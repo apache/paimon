@@ -1067,6 +1067,86 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         assertThat(search(table, query, 1)).containsExactly(2L);
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "full,outside",
+        "detail,outside",
+        "full,deleted",
+        "detail,deleted",
+        "fast,outside",
+        "full,live"
+    })
+    void testBitmapBudgetUsesLiveVectorScope(String scalarMode, String secondShard)
+            throws Exception {
+        boolean deleted = secondShard.equals("deleted");
+        FileStoreTable table =
+                createTable(
+                        "vector_bitmap_scope_" + scalarMode + secondShard,
+                        schemaBuilder(false)
+                                .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        scalarMode)
+                                .option(
+                                        CoreOptions.DELETION_VECTORS_ENABLED.key(),
+                                        Boolean.toString(deleted)));
+        String[] names = {"a", "b", "c", "d", "e"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors, new Range(0, deleted ? 4 : 2));
+        if (secondShard.equals("live")) {
+            buildAndCommitVectorIndex(table, vectors, new Range(3, 4));
+        }
+        long first = buildAndCommitIdIndex(table, new Range(0, 1), "bitmap");
+        long second = buildAndCommitIdIndex(table, new Range(3, 4), "bitmap");
+        if (deleted) {
+            DeletionVectorTestUtils.commitDeletionVectors(table, 3L, 4L);
+        }
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size",
+                                Math.max(first, second) + " b"));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {2, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 1));
+        VectorScan.Plan plan = transportPlan(builder.newVectorScan().scan());
+        if (scalarMode.equals("fast")) {
+            assertThat(rawRanges(plan)).isEmpty();
+            assertThat(builder.newVectorRead().read(plan).results()).containsExactly(1L);
+        } else if (secondShard.equals("live")) {
+            // Two live vector splits share a single budget. Fall back to ANN post-filtering.
+            assertThat(rawRanges(plan)).isEmpty();
+            assertThat(builder.newVectorRead().read(plan).results()).containsExactly(2L);
+        } else {
+            // The second shard is outside the vector search or entirely deleted.
+            assertThat(rawRanges(plan)).containsExactly(new Range(2, 2));
+            assertThat(builder.newVectorRead().read(plan).results()).containsExactly(2L);
+        }
+    }
+
+    @Test
+    void testOverBudgetBitmapRetriesPartialVectorFilter() throws Exception {
+        FileStoreTable table = createTable("vector_bitmap_budget_and", schemaBuilder(false));
+        String[] names = {"alpha", "beta", "gamma"};
+        float[][] vectors = {{1.0f, 0.0f}, {0.6f, 0.8f}, {0.0f, 1.0f}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, names.length);
+        long budget = buildAndCommitIdBitmapIndex(table);
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", budget + " b"));
+
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate filter = PredicateBuilder.and(b.greaterOrEqual(0, 1), b.notEqual(0, 2));
+        assertThat(search(table, filter, 1)).containsExactly(1L);
+    }
+
     @Test
     public void testPartiallyIndexedConjunctionRanksOnlyMatchingRows() throws Exception {
         createTableDefault();
@@ -1507,27 +1587,30 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
     }
 
     private void buildAndCommitIdBTreeIndex(FileStoreTable table, Range rowRange) throws Exception {
+        buildAndCommitIdIndex(table, rowRange, BTreeGlobalIndexerFactory.IDENTIFIER);
+    }
+
+    private long buildAndCommitIdIndex(FileStoreTable table, Range rowRange, String type)
+            throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField idField = table.rowType().getField("id");
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table,
-                                BTreeGlobalIndexerFactory.IDENTIFIER,
-                                Collections.singletonList(idField),
-                                options);
+                                table, type, Collections.singletonList(idField), options);
         for (long rowId = rowRange.from; rowId <= rowRange.to; rowId++) {
             writer.write((int) rowId, rowId - rowRange.from);
         }
-        commitIndex(
-                table,
+        List<IndexFileMeta> files =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
                         table.coreOptions(),
                         rowRange,
                         idField.id(),
-                        BTreeGlobalIndexerFactory.IDENTIFIER,
-                        writer.finish()));
+                        type,
+                        writer.finish());
+        commitIndex(table, files);
+        return files.stream().mapToLong(IndexFileMeta::fileSize).sum();
     }
 
     private static void commitIndex(FileStoreTable table, List<IndexFileMeta> indexFiles)

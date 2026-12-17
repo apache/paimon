@@ -692,7 +692,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
             long lookupStart = System.nanoTime();
             Optional<GlobalIndexEvaluator.Evaluation> result =
-                    scanner.scanWithCoverage(globalIndexFilter);
+                    scanner.scanForBatch(globalIndexFilter);
             long lookupDuration = System.nanoTime() - lookupStart;
             if (result.isPresent()) {
                 long coverageStart = System.nanoTime();
@@ -709,6 +709,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
                         lookupDuration / 1_000_000,
                         coverageDuration / 1_000_000);
                 return Optional.of(finalResult);
+            }
+            if (options.scalarScanSearchMode() == GlobalIndexSearchMode.FAST) {
+                // A budget refusal leaves metadata coverage intact. Restrict the residual scan
+                // to those rows, just as the deferred IndexQuerySplit path does.
+                return scanner.bitmapBudgetFallback(globalIndexFilter)
+                        .map(query -> GlobalIndexResult.fromRanges(query.indexedRanges()));
             }
             return Optional.empty();
         } catch (IOException e) {

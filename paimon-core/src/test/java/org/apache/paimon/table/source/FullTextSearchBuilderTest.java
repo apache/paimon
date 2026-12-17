@@ -29,6 +29,7 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexCache;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
@@ -82,7 +83,9 @@ import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -168,6 +171,186 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         .withLimit(10)
                         .executeLocal();
         assertThat(result.results()).containsExactlyInAnyOrder(0L, 1L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"6,fast", "3,full"})
+    public void testOverBudgetBitmapKeepsCoveringBTreeOrFallsBack(int btreeRows, String mode)
+            throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] documents = {"keyword", "keyword", "keyword", "keyword", "keyword", "keyword"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitIdBTreeIndex(table, btreeRows);
+        long firstShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 2));
+        long secondShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(3, 5));
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), mode);
+        options.put(
+                "bitmap-index.fallback-scan-max-size", Math.max(firstShard, secondShard) + " b");
+        table = table.copy(options);
+
+        GlobalIndexResult result =
+                table.newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("keyword"))
+                        .withLimit(6)
+                        .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 1))
+                        .executeLocal();
+        assertThat(result.results()).containsExactly(1L, 2L, 3L, 4L, 5L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFastBitmapRetryRequiresCoverageOnlyWithinIndexedRows(boolean gap) throws Exception {
+        FileStoreTable table = createTable("fast_bitmap_retry", "fast", false);
+        String[] documents = {
+            "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake"
+        };
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        if (gap) {
+            buildAndCommitIdBTreeIndexRange(table, new Range(0, 1));
+            buildAndCommitIdBTreeIndexRange(table, new Range(3, 3));
+        } else {
+            buildAndCommitIdBTreeIndex(table, 4);
+        }
+        long first = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 1));
+        long second = buildAndCommitIdIndexRange(table, "bitmap", new Range(2, 3));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter = builder.greaterOrEqual(0, 1);
+        FileStoreTable withinBudget =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", (first + second) + " b"));
+        assertThat(searchWithFilter(withinBudget, filter, 6).results()).containsExactly(1L, 2L, 3L);
+
+        FileStoreTable overBudget =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size",
+                                Math.max(first, second) + " b"));
+        if (gap) {
+            // Row 2 is indexed by Bitmap. A retry missing it cannot replace the declined lookup.
+            assertThat(searchWithFilter(overBudget, filter, 6).results()).isEmpty();
+        } else {
+            // Rows 4 and 5 are outside both scalar indexes and must not veto the retry.
+            assertThat(searchWithFilter(overBudget, filter, 6).results())
+                    .containsExactly(1L, 2L, 3L);
+            assertThat(
+                            searchWithFilter(
+                                            overBudget,
+                                            PredicateBuilder.and(filter, builder.notEqual(0, 2)),
+                                            6)
+                                    .results())
+                    .containsExactly(1L, 3L);
+        }
+    }
+
+    @Test
+    void testOverBudgetBitmapRetriesPartialRankedFilter() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] documents = {
+            "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake"
+        };
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        long firstShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 2));
+        long secondShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(3, 5));
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate lower = b.greaterOrEqual(0, 1);
+        Predicate upper = b.notEqual(0, 3);
+        Predicate conjunction = PredicateBuilder.and(lower, upper);
+
+        for (long budget :
+                new long[] {firstShard + secondShard, Math.max(firstShard, secondShard)}) {
+            FileStoreTable configured =
+                    table.copy(
+                            Collections.singletonMap(
+                                    "bitmap-index.fallback-scan-max-size", budget + " b"));
+            assertThat(searchWithFilter(configured, conjunction, 6).results())
+                    .as("AND with a Bitmap budget of %d bytes", budget)
+                    .containsExactly(1L, 2L, 4L, 5L);
+            assertThat(
+                            searchWithFilter(configured, PredicateBuilder.and(upper, lower), 6)
+                                    .results())
+                    .containsExactly(1L, 2L, 4L, 5L);
+            assertThat(
+                            searchWithFilter(
+                                            configured,
+                                            PredicateBuilder.or(conjunction, b.equal(0, 0)),
+                                            6)
+                                    .results())
+                    .containsExactly(0L, 1L, 2L, 4L, 5L);
+            assertThat(
+                            searchWithFilter(
+                                            configured,
+                                            PredicateBuilder.and(lower, b.equal(0, 7)),
+                                            6)
+                                    .results())
+                    .isEmpty();
+            Predicate bounded = PredicateBuilder.and(b.greaterOrEqual(0, 0), b.lessThan(0, 2));
+            assertThat(searchWithFilter(configured, bounded, 6).results())
+                    .as("paired range bounds with a Bitmap budget of %d bytes", budget)
+                    .containsExactly(0L, 1L);
+            Predicate shardBoundary =
+                    PredicateBuilder.and(b.greaterOrEqual(0, 0), b.lessThan(0, 3));
+            assertThat(searchWithFilter(configured, shardBoundary, 6).results())
+                    .as(
+                            "exclusive bound at a shard boundary with a Bitmap budget of %d bytes",
+                            budget)
+                    .containsExactly(0L, 1L, 2L);
+        }
+    }
+
+    @Test
+    void testOverBudgetBitmapKeepsOriginalCandidatesWhenRetryIsUnsafe() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] documents = {"keyword", "keyword", "keyword", "keyword", "keyword", "keyword"};
+        writeDocuments(table, documents);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        buildAndCommitBTreeIndex(table, Arrays.copyOf(documents, 3));
+        long firstShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 2));
+        long secondShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(3, 5));
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size",
+                                Math.max(firstShard, secondShard) + " b"));
+        List<IndexFileMeta> files = new ArrayList<>();
+        for (String indexType : Arrays.asList("btree", "bitmap")) {
+            table.store()
+                    .newIndexFileHandler()
+                    .scan(indexType)
+                    .forEach(entry -> files.add(entry.indexFile()));
+        }
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate lower = b.greaterOrEqual(0, 1);
+        RoaringNavigableMap64 eligible = GlobalIndexResult.fromRange(new Range(0, 5)).results();
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                                table, table.latestSnapshot().get(), null, files)
+                        .get()) {
+            // The retry can evaluate both predicates, but the content index covers only [0, 2].
+            Predicate gap =
+                    PredicateBuilder.and(lower, b.equal(1, BinaryString.fromString("keyword")));
+            Evaluation partial = scanner.scanWithCoverage(gap, eligible).get();
+            assertThat(partial.allPredicatesEvaluated()).isFalse();
+            assertThat(partial.result().results()).containsExactly(0L, 1L, 2L);
+
+            // The retry can cover the eligible rows for id but cannot evaluate NOT LIKE.
+            Predicate unsupported =
+                    PredicateBuilder.and(
+                            lower,
+                            b.notEqual(0, 3),
+                            b.notLike(1, BinaryString.fromString("%missing%")));
+            partial = scanner.scanWithCoverage(unsupported, eligible).get();
+            assertThat(partial.allPredicatesEvaluated()).isFalse();
+            assertThat(partial.result().results()).containsExactly(0L, 1L, 2L, 4L, 5L);
+        }
     }
 
     @ParameterizedTest
@@ -1443,6 +1626,30 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         assertThat(searchWithFilter(table, withNull, 1).results()).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full"})
+    void testNullBitmapContainsDoesNotInvalidateOtherOrBranch(String mode) throws Exception {
+        FileStoreTable table = createTable("null_bitmap_contains", mode, false);
+        String[] documents = {"paimon alpha", "paimon zeta"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitTextColumnIndex(table, documents, BitmapGlobalIndexerFactory.IDENTIFIER);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate alpha = builder.equal(1, BinaryString.fromString(documents[0]));
+        Predicate zeta = builder.equal(1, BinaryString.fromString(documents[1]));
+        Predicate impossible = PredicateBuilder.and(zeta, builder.contains(1, null));
+        assertThat(searchWithFilter(table, PredicateBuilder.or(impossible, alpha), 2).results())
+                .containsExactly(0L);
+        FileStoreTable disabled =
+                table.copy(Collections.singletonMap("bitmap-index.fallback-scan-max-size", "0 b"));
+        Predicate grouped =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("zeta")),
+                        builder.contains(1, null));
+        assertThat(searchWithFilter(disabled, PredicateBuilder.or(alpha, grouped), 2).results())
+                .containsExactly(0L);
+    }
+
     @Test
     public void testFullTextSearchWithDisabledContentCache() throws Exception {
         Options options = new Options();
@@ -2703,16 +2910,18 @@ public class FullTextSearchBuilderTest extends TableTestBase {
     /** Builds a btree index on {@code id} for rows in {@code rowRange}; ids equal row ids. */
     private void buildAndCommitIdBTreeIndexRange(FileStoreTable table, Range rowRange)
             throws Exception {
+        buildAndCommitIdIndexRange(table, BTreeGlobalIndexerFactory.IDENTIFIER, rowRange);
+    }
+
+    private long buildAndCommitIdIndexRange(FileStoreTable table, String indexType, Range rowRange)
+            throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField idField = table.rowType().getField("id");
 
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table,
-                                BTreeGlobalIndexerFactory.IDENTIFIER,
-                                Collections.singletonList(idField),
-                                options);
+                                table, indexType, Collections.singletonList(idField), options);
         for (long rowId = rowRange.from; rowId <= rowRange.to; rowId++) {
             writer.write((int) rowId, rowId - rowRange.from);
         }
@@ -2724,7 +2933,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         table.coreOptions(),
                         rowRange,
                         idField.id(),
-                        BTreeGlobalIndexerFactory.IDENTIFIER,
+                        indexType,
                         entries);
 
         CommitMessage message =
@@ -2737,6 +2946,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(Collections.singletonList(message));
         }
+        return indexFiles.stream().mapToLong(IndexFileMeta::fileSize).sum();
     }
 
     private void buildAndCommitBTreeIndex(FileStoreTable table, String[] documents)

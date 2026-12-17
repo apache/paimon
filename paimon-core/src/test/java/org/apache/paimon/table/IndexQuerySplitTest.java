@@ -596,6 +596,35 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFastBudgetFallbackKeepsIndexedRows(boolean evaluateInReader) throws Exception {
+        write(500);
+        appendRows(500, 1_000);
+        FileStoreTable table = smallSplits(getTableDefault());
+        List<DataSplit> dataSplits =
+                table.newScan().plan().splits().stream()
+                        .map(split -> (DataSplit) split)
+                        .collect(Collectors.toList());
+        createIndex("bitmap", "f1", dataSplits);
+        List<IndexFileMeta> files = indexFiles(getTableDefault());
+        assertThat(files).hasSize(2);
+        long budget = files.stream().mapToLong(IndexFileMeta::fileSize).max().getAsLong();
+        appendRows(1_000, 1_010);
+
+        Map<String, String> options = new HashMap<>();
+        options.put("bitmap-index.fallback-scan-max-size", budget + " b");
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast");
+        table = table.copy(options);
+        if (evaluateInReader) {
+            table = distributedTable(table);
+        }
+        ReadBuilder read =
+                table.newReadBuilder()
+                        .withFilter(new PredicateBuilder(table.rowType()).contains(1, str("5")));
+        assertThat(read(read, read.newScan().plan().splits())).hasSize(271).doesNotContain(1_005);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"btree", "bitmap"})
     public void testBudgetFallbackIsDeferredToReader(String indexType) throws Exception {
         write(10);

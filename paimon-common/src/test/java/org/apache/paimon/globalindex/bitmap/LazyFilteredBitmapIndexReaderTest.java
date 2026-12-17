@@ -33,8 +33,10 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -45,6 +47,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -64,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -72,6 +76,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for {@link LazyFilteredBitmapReader}. */
 public class LazyFilteredBitmapIndexReaderTest {
@@ -200,6 +208,25 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(files.openCount()).isOne();
         assertThat(cache.metadata().retainedBytes()).isPositive();
         assertThat(cache.content().retainedBytes()).isPositive();
+    }
+
+    @Test
+    void testShardedCacheKeepsRowIdsRelativeToEachFile() throws Exception {
+        GlobalIndexIOMeta meta = writeData(Collections.singletonList(Pair.of(str("A"), 0L)));
+        CountingGlobalIndexFileReader files = new CountingGlobalIndexFileReader();
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (long offset : new long[] {10L, 20L}) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createShardedReader(
+                            files,
+                            Collections.singletonMap(
+                                    new Range(offset, offset), Collections.singletonList(meta)),
+                            newDirectExecutorService(),
+                            cache)) {
+                assertRows(reader.visitEqual(fieldRef, str("A")).join(), offset);
+            }
+        }
+        assertThat(files.openCount()).isOne();
     }
 
     @Test
@@ -415,6 +442,12 @@ public class LazyFilteredBitmapIndexReaderTest {
             assertRows(reader.visitGreaterThan(intFieldRef, 255).join(), 6L, 7L);
             assertRows(reader.visitGreaterOrEqual(intFieldRef, 255).join(), 5L, 6L, 7L);
             assertRows(reader.visitBetween(intFieldRef, -256, 255).join(), 1L, 2L, 3L, 4L, 5L);
+            assertRows(
+                    reader.visitRange(intFieldRef, -256, 255, false, true).join(), 2L, 3L, 4L, 5L);
+            assertRows(
+                    reader.visitRange(intFieldRef, -256, 255, true, false).join(), 1L, 2L, 3L, 4L);
+            assertRows(reader.visitRange(intFieldRef, -256, 255, false, false).join(), 2L, 3L, 4L);
+            assertRows(reader.visitRange(intFieldRef, -256, -256, false, true).join());
             assertRows(reader.visitBetween(intFieldRef, -255, 254).join(), 2L, 3L, 4L);
             assertRows(
                     reader.visitBetween(intFieldRef, -2000, 2000).join(),
@@ -659,6 +692,165 @@ public class LazyFilteredBitmapIndexReaderTest {
                         newDirectExecutorService())) {
             assertRows(reader.visitGreaterOrEqual(fieldRef, str("Y")).join(), 2L, 3L);
             assertThat(reader.visitContains(fieldRef, str("Z")).join()).isEmpty();
+        }
+    }
+
+    @Test
+    void testShardedFallbackBudgetIsCheckedBeforeOpeningAnyFiles() throws Exception {
+        GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(str("Alpha"), 0L)));
+        GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(str("Delta"), 0L)));
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        shards.put(new Range(0, 0), Collections.singletonList(first));
+        shards.put(new Range(1L << 32, 1L << 32), Collections.singletonList(second));
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                MemorySize.ofBytes(Math.max(first.fileSize(), second.fileSize())));
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        try (GlobalIndexReader reader =
+                new BitmapGlobalIndexer(dataField, options)
+                        .createShardedReader(counting, shards, newDirectExecutorService())) {
+            assertThat(reader.visitContains(fieldRef, str("a")).join()).isEmpty();
+            assertThat(reader.visitLike(fieldRef, str("%a%")).join()).isEmpty();
+            assertThat(reader.visitRange(fieldRef, str("Alpha"), str("Delta"), true, true).join())
+                    .isEmpty();
+            assertThat(counting.openCount()).isZero();
+            assertRows(
+                    reader.visitRange(fieldRef, str("Alpha"), str("Delta"), true, false).join(),
+                    0L);
+            assertThat(counting.openCount()).isEqualTo(1);
+            assertRows(reader.visitEqual(fieldRef, str("Alpha")).join(), 0L);
+            assertRows(reader.visitGreaterOrEqual(fieldRef, str("D")).join(), 1L << 32);
+            assertThat(counting.openCount()).isEqualTo(2);
+        }
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                MemorySize.ofBytes(first.fileSize() + second.fileSize()));
+        try (GlobalIndexReader reader =
+                new BitmapGlobalIndexer(dataField, options)
+                        .createShardedReader(fileReader, shards, newDirectExecutorService())) {
+            assertRows(reader.visitContains(fieldRef, str("a")).join(), 0L, 1L << 32);
+        }
+    }
+
+    @Test
+    void testContainsPrunesShardsWithSiblingCandidatesBeforeCheckingBudget() throws Exception {
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        long budget = 0;
+        for (int i = 0; i < 10; i++) {
+            GlobalIndexIOMeta file =
+                    writeData(Arrays.asList(Pair.of(str("Alpha"), 0L), Pair.of(str("Beta"), 1L)));
+            shards.put(new Range(i * 10L, i * 10L + 1), Collections.singletonList(file));
+            budget = Math.max(budget, file.fileSize());
+        }
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                MemorySize.ofBytes(budget));
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        GlobalIndexReader bitmap =
+                new BitmapGlobalIndexer(dataField, options)
+                        .createShardedReader(counting, shards, newDirectExecutorService());
+        GlobalIndexReader sibling = mock(GlobalIndexReader.class);
+        when(sibling.visitEqual(any(), eq(1)))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(91, 91)))));
+        RowType rowType = RowType.of(new DataField(0, "id", DataTypes.INT()), dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType, id -> Collections.singletonList(id == 0 ? sibling : bitmap))) {
+            Predicate filter =
+                    PredicateBuilder.and(
+                            builder.equal(0, 1),
+                            builder.contains(1, str("a")),
+                            builder.contains(1, str("et")));
+            assertRows(
+                    evaluator
+                            .evaluateWithContributingFields(filter)
+                            .map(GlobalIndexEvaluator.Evaluation::result),
+                    91L);
+            assertThat(counting.openCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testShardedLookupDeclinesWhenAnyFileDeclines() throws Exception {
+        BinaryString key = str("match");
+        GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(key, 0L)));
+        GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(key, 0L)));
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        shards.put(new Range(0, 0), Collections.singletonList(first));
+        shards.put(new Range(10, 10), Collections.singletonList(second));
+        BitmapIndexReader unsupported = mock(BitmapIndexReader.class);
+        when(unsupported.visitEqual(key)).thenReturn(Optional.empty());
+        try (LazyFilteredBitmapReader reader =
+                new LazyFilteredBitmapReader(
+                        fileReader,
+                        shards,
+                        KeySerializer.create(dataType),
+                        Long.MAX_VALUE,
+                        newDirectExecutorService(),
+                        null) {
+                    @Override
+                    protected BitmapIndexReader openReader(GlobalIndexIOMeta meta) {
+                        return meta.filePath().equals(second.filePath())
+                                ? unsupported
+                                : super.openReader(meta);
+                    }
+                }) {
+            assertThat(reader.visitEqual(fieldRef, key).join()).isEmpty();
+        }
+    }
+
+    @Test
+    void testShardedNotNullMergesDenseRangesFromMetadata() throws Exception {
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        byte[] key = str("value").toBytes();
+        byte[] metadata = new SortedIndexFileMeta(key, key, false).serialize();
+        for (int shard = 0; shard < 1000; shard++) {
+            long start = shard * 100_000L;
+            shards.put(
+                    new Range(start, start + 99_999),
+                    Collections.singletonList(
+                            new GlobalIndexIOMeta(new Path("bitmap-" + shard), 1, metadata)));
+        }
+        try (GlobalIndexReader reader =
+                globalIndexer.createShardedReader(
+                        file -> {
+                            throw new AssertionError(
+                                    "Unexpected bitmap file open: " + file.filePath());
+                        },
+                        shards,
+                        newDirectExecutorService())) {
+            assertThat(reader.visitIsNotNull(fieldRef).join().get().results().toRangeList())
+                    .containsExactly(new Range(0, 99_999_999));
+        }
+    }
+
+    @Test
+    void testShardedComplementPreservesGapsAndOverlappingCoverage() throws Exception {
+        GlobalIndexIOMeta first =
+                writeData(Arrays.asList(Pair.of(null, 1L), Pair.of(str("A"), 0L)));
+        GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        shards.put(new Range(5, 6), Collections.singletonList(first));
+        shards.put(new Range(10, 10), Collections.singletonList(second));
+        try (GlobalIndexReader reader =
+                globalIndexer.createShardedReader(fileReader, shards, newDirectExecutorService())) {
+            assertRows(reader.visitIsNotNull(fieldRef).join(), 5L, 10L);
+            assertRows(reader.visitNotEqual(fieldRef, str("B")).join(), 5L);
+        }
+        shards.put(new Range(6, 6), Collections.singletonList(second));
+        try (GlobalIndexReader reader =
+                globalIndexer.createShardedReader(fileReader, shards, newDirectExecutorService())) {
+            assertRows(reader.visitIsNotNull(fieldRef).join(), 5L, 6L, 10L);
+            assertRows(reader.visitEqual(fieldRef, str("B")).join(), 6L, 10L);
+            assertRows(
+                    reader.visitNotIn(fieldRef, Collections.singletonList(str("A"))).join(),
+                    6L,
+                    10L);
         }
     }
 

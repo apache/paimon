@@ -28,7 +28,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Metadata-only planning for deferred index queries, matching sorted index reader support and
@@ -98,6 +100,29 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
                 : Optional.empty();
     }
 
+    Optional<List<GlobalIndexIOMeta>> selectContainsFiles(
+            FieldRef fieldRef, List<Object> literals, Predicate<GlobalIndexIOMeta> inScope) {
+        // Like visitContains, a null literal rules out the entire conjunction without a scan.
+        if (literals.contains(null)) {
+            return Optional.of(Collections.emptyList());
+        }
+        if (literals.isEmpty()
+                || !literals.stream().allMatch(literal -> isString(fieldRef, literal))) {
+            return Optional.empty();
+        }
+        // All non-null contains literals have the same manifest-level file candidates.
+        Object literal = literals.get(0);
+        return fallback(
+                () ->
+                        super.visitContains(fieldRef, literal)
+                                .map(
+                                        files ->
+                                                files.stream()
+                                                        .filter(inScope)
+                                                        .collect(Collectors.toList())),
+                literal);
+    }
+
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitLike(FieldRef fieldRef, Object literal) {
         if (!isString(fieldRef, literal)) {
@@ -138,9 +163,14 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
+        return selectRangeFiles(from, to, true, true);
+    }
+
+    Optional<List<GlobalIndexIOMeta>> selectRangeFiles(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
         return to == null
                 ? Optional.empty()
-                : fallback(() -> super.visitBetween(fieldRef, from, to), from);
+                : fallback(() -> selectRange(from, to, fromInclusive, toInclusive), from);
     }
 
     @Override
@@ -167,16 +197,17 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
             return Optional.empty();
         }
         Optional<List<GlobalIndexIOMeta>> selected = selector.get();
-        if (!selected.isPresent()) {
-            return Optional.empty();
-        }
-        long remaining = fallbackScanMaxSize;
-        for (GlobalIndexIOMeta file : selected.get()) {
+        return selected.filter(files -> fitsFallbackBudget(files, fallbackScanMaxSize));
+    }
+
+    static boolean fitsFallbackBudget(List<GlobalIndexIOMeta> files, long budget) {
+        long remaining = budget;
+        for (GlobalIndexIOMeta file : files) {
             if (file.fileSize() > remaining) {
-                return Optional.empty();
+                return false;
             }
             remaining -= file.fileSize();
         }
-        return selected;
+        return budget > 0;
     }
 }

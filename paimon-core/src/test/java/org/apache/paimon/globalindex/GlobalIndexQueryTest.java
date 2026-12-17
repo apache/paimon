@@ -27,6 +27,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -35,6 +36,7 @@ import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.CompoundPredicate;
@@ -76,6 +78,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.utils.SerializationUtils.deserializedBytes;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -88,10 +91,185 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Tests predicate type preservation and unsupported predicates in index queries. */
 class GlobalIndexQueryTest {
+
+    @Test
+    void testBitmapFallbackBudgetBeforeDistributingQueryToSplits() throws IOException {
+        RowType rowType = RowType.of(DataTypes.STRING());
+        KeySerializer serializer = KeySerializer.create(DataTypes.STRING());
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(call -> new Path(call.<IndexFileMeta>getArgument(0).fileName()));
+        List<IndexFileMeta> files = new ArrayList<>();
+        for (String key : Arrays.asList("Alpha", "Delta")) {
+            byte[] encoded = serializer.serialize(BinaryString.fromString(key));
+            long rowId = files.size() * 10L;
+            files.add(
+                    new IndexFileMeta(
+                            "bitmap",
+                            key,
+                            200,
+                            1,
+                            new GlobalIndexMeta(
+                                    rowId,
+                                    rowId,
+                                    0,
+                                    null,
+                                    new SortedIndexFileMeta(encoded, encoded, false).serialize()),
+                            null));
+        }
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate contains = builder.contains(0, BinaryString.fromString("a"));
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                MemorySize.ofBytes(256));
+        GlobalIndexQuery query = GlobalIndexQuery.create(rowType, contains, files, paths, options);
+        assertThat(query).isNotNull();
+        List<Range> indexedRanges = Arrays.asList(new Range(0, 0), new Range(10, 10));
+        assertThat(query.indexedRanges()).containsExactlyElementsOf(indexedRanges);
+        FileIO fileIO = mock(FileIO.class);
+        for (Range range : indexedRanges) {
+            List<Range> splitRanges = Collections.singletonList(range);
+            GlobalIndexQuery splitQuery = query.forRanges(splitRanges);
+            assertThat(splitQuery.indexedRanges()).containsExactly(range);
+            assertThat(splitQuery.evaluateCandidates(fileIO, options, splitRanges)).isEmpty();
+        }
+        List<Range> firstShard = Collections.singletonList(indexedRanges.get(0));
+        IndexQuerySplit firstSplit =
+                new IndexQuerySplit(
+                        dataSplit(),
+                        query.forRanges(firstShard),
+                        options.toMap(),
+                        Collections.emptyList());
+        IndexQuerySplit restoredSplit =
+                (IndexQuerySplit)
+                        SplitSerializer.deserialize(SplitSerializer.serialize(firstSplit));
+        assertThat(restoredSplit.evaluate(fileIO).rowRanges())
+                .containsExactlyElementsOf(firstShard);
+        verifyNoInteractions(fileIO);
+        GlobalIndexQuery mixedBudget =
+                GlobalIndexQuery.create(
+                        rowType,
+                        PredicateBuilder.or(
+                                contains, builder.equal(0, BinaryString.fromString("Alpha"))),
+                        files,
+                        paths,
+                        options);
+        assertThat(mixedBudget.hasBitmapBudgetFallback()).isTrue();
+        assertV1CheckpointRestore(mixedBudget);
+        assertThat(
+                        GlobalIndexQuery.create(
+                                rowType,
+                                builder.notLike(0, BinaryString.fromString("%a%")),
+                                files,
+                                paths,
+                                options))
+                .isNotNull();
+        assertThat(
+                        GlobalIndexQuery.create(
+                                rowType,
+                                builder.equal(0, BinaryString.fromString("Alpha")),
+                                files,
+                                paths,
+                                options))
+                .isNotNull();
+        assertThat(
+                        GlobalIndexQuery.create(
+                                rowType,
+                                builder.greaterOrEqual(0, BinaryString.fromString("Delta")),
+                                files,
+                                paths,
+                                options))
+                .isNotNull();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                MemorySize.ofBytes(400));
+        assertThat(GlobalIndexQuery.create(rowType, contains, files, paths, options)).isNotNull();
+    }
+
+    private void assertV1CheckpointRestore(GlobalIndexQuery query) throws IOException {
+        DataSplit data = dataSplit();
+        IndexQuerySplit split =
+                new IndexQuerySplit(data, query, Collections.emptyMap(), Collections.emptyList());
+        DataOutputSerializer out = new DataOutputSerializer(256);
+        split.serialize(out);
+        byte[] checkpoint = out.getCopyOfBuffer();
+        assertThat(IndexQuerySplit.deserialize(new DataInputDeserializer(checkpoint)))
+                .isEqualTo(split);
+
+        // Decode the v1 structure used before Bitmap decisions were introduced. An old reader
+        // accepts only the three query tags and treats options as an opaque string map.
+        DataInputDeserializer oldReader = new DataInputDeserializer(checkpoint);
+        assertThat(oldReader.readInt()).isEqualTo(1);
+        assertThat(DataSplit.deserialize(oldReader)).isEqualTo(data);
+        int queryStart = oldReader.getPosition();
+        readLegacyQuery(oldReader);
+        int optionsStart = oldReader.getPosition();
+        assertThat(oldReader.readInt()).isEqualTo(1);
+        assertThat(GlobalIndexQuery.readString(oldReader))
+                .isEqualTo("internal.index-query.bitmap-budget-decisions");
+        assertThat(GlobalIndexQuery.readString(oldReader)).isEqualTo("10");
+        assertThat(oldReader.readInt()).isZero();
+        assertThat(oldReader.available()).isZero();
+
+        // A checkpoint written before the upgrade has the same query payload and no decision.
+        DataOutputSerializer legacyCheckpoint = new DataOutputSerializer(256);
+        legacyCheckpoint.write(checkpoint, 0, optionsStart);
+        legacyCheckpoint.writeInt(0);
+        legacyCheckpoint.writeInt(0);
+        GlobalIndexQuery legacyQuery =
+                GlobalIndexQuery.deserialize(
+                        new DataInputDeserializer(
+                                Arrays.copyOfRange(checkpoint, queryStart, optionsStart)));
+        assertThat(legacyQuery.hasBitmapBudgetFallback()).isFalse();
+        assertThat(
+                        IndexQuerySplit.deserialize(
+                                new DataInputDeserializer(legacyCheckpoint.getCopyOfBuffer())))
+                .isEqualTo(
+                        new IndexQuerySplit(
+                                data,
+                                legacyQuery,
+                                Collections.emptyMap(),
+                                Collections.emptyList()));
+    }
+
+    private static void readLegacyQuery(DataInputDeserializer in) throws IOException {
+        int tag = in.readByte();
+        if (tag != 0) {
+            assertThat(tag).isIn(1, 2);
+            int children = in.readInt();
+            for (int i = 0; i < children; i++) {
+                readLegacyQuery(in);
+            }
+            return;
+        }
+        deserializedBytes(in);
+        int groups = in.readInt();
+        for (int i = 0; i < groups; i++) {
+            GlobalIndexQuery.readString(in);
+            GlobalIndexQuery.readString(in);
+            int extraFields = in.readInt();
+            for (int j = 0; j < extraFields; j++) {
+                GlobalIndexQuery.readString(in);
+            }
+            in.readLong();
+            in.readLong();
+            int files = in.readInt();
+            for (int j = 0; j < files; j++) {
+                GlobalIndexQuery.readString(in);
+                in.readLong();
+                in.readLong();
+                if (in.readBoolean()) {
+                    deserializedBytes(in);
+                }
+            }
+        }
+    }
 
     @Test
     void testCompositeNonNullRangeLeavesSmallInAsDataFilter() {

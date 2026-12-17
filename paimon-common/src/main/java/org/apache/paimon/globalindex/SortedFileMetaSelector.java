@@ -42,6 +42,30 @@ import java.util.stream.Collectors;
  */
 public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<GlobalIndexIOMeta>>> {
 
+    /** Checks a candidate set already pruned by metadata, before it is split among readers. */
+    public static boolean exceedsFallbackBudget(
+            org.apache.paimon.predicate.Predicate predicate,
+            List<GlobalIndexIOMeta> candidates,
+            KeySerializer serializer,
+            long budget) {
+        if (candidates.isEmpty() || SortedFileIndexPlanner.fitsFallbackBudget(candidates, budget)) {
+            return false;
+        }
+        // Probe with no files to distinguish dictionary scans from point lookups and predicates
+        // the planner does not handle.
+        List<GlobalIndexIOMeta> noFiles = Collections.emptyList();
+        try {
+            return predicate
+                            .visit(new SortedFileIndexPlanner(noFiles, serializer, Long.MAX_VALUE))
+                            .isPresent()
+                    && !predicate
+                            .visit(new SortedFileIndexPlanner(noFiles, serializer, 0))
+                            .isPresent();
+        } catch (UnsupportedOperationException e) {
+            return false;
+        }
+    }
+
     /** Select files conservatively before distributing a query to data splits. */
     public static List<GlobalIndexIOMeta> selectFiles(
             org.apache.paimon.predicate.Predicate predicate,
@@ -221,10 +245,29 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
-        if (from == null || to == null || compareKeys(from, to) > 0) {
+        return selectRange(from, to, true, true);
+    }
+
+    protected Optional<List<GlobalIndexIOMeta>> selectRange(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        if (from == null || to == null) {
             return Optional.of(Collections.emptyList());
         }
-        return Optional.of(filter(meta -> !meta.onlyNulls() && overlaps(meta, from, to)));
+        int boundsOrder = compareKeys(from, to);
+        if (boundsOrder > 0 || (boundsOrder == 0 && !(fromInclusive && toInclusive))) {
+            return Optional.of(Collections.emptyList());
+        }
+        return Optional.of(
+                filter(
+                        meta -> {
+                            if (meta.onlyNulls()) {
+                                return false;
+                            }
+                            int lower = compareLastKey(meta, from);
+                            int upper = compareFirstKey(meta, to);
+                            return (lower > 0 || (fromInclusive && lower == 0))
+                                    && (upper < 0 || (toInclusive && upper == 0));
+                        }));
     }
 
     @Override

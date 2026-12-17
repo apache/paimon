@@ -42,13 +42,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Base reader for sorted global index files with manifest-level min/max pruning. */
 public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         implements GlobalIndexReader {
 
-    protected final SortedFileMetaSelector fileSelector;
+    private final SortedFileIndexPlanner fileSelector;
     private final List<GlobalIndexIOMeta> files;
     private final Map<Path, R> readerCache;
     private final ExecutorService executor;
@@ -174,8 +175,7 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
     public CompletableFuture<Optional<GlobalIndexResult>> visitEqual(
             FieldRef fieldRef, Object literal) {
         return visitParallel(
-                () -> fileSelector.visitEqual(fieldRef, literal),
-                reader -> visitEqual(reader, literal));
+                () -> selectEqualFiles(fieldRef, literal), reader -> visitEqual(reader, literal));
     }
 
     @Override
@@ -209,16 +209,18 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
-        return visitRange(fieldRef, from, to, reader -> visitBetween(reader, from, to));
+        return visitRange(from, to, true, true, reader -> visitBetween(reader, from, to));
     }
 
-    /** Prune files using enclosing inclusive bounds, then apply the exact range in the reader. */
+    /** Prune candidate files by both bounds before checking the dictionary-scan budget. */
     protected CompletableFuture<Optional<GlobalIndexResult>> visitRange(
-            FieldRef fieldRef,
             Object from,
             Object to,
+            boolean fromInclusive,
+            boolean toInclusive,
             Function<R, Optional<GlobalIndexResult>> visitor) {
-        return visitParallel(() -> fileSelector.visitBetween(fieldRef, from, to), visitor);
+        return visitParallel(
+                () -> fileSelector.selectRangeFiles(from, to, fromInclusive, toInclusive), visitor);
     }
 
     @Override
@@ -298,26 +300,31 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
+    /** Returns a fresh bitmap covering the row IDs represented by this reader. */
+    protected RoaringNavigableMap64 coveredRows() {
+        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+        if (totalRowCount > 0) {
+            rows.addRange(new Range(0, totalRowCount - 1));
+        }
+        return rows;
+    }
+
     @SafeVarargs
     private final CompletableFuture<Optional<GlobalIndexResult>> complement(
             CompletableFuture<Optional<GlobalIndexResult>>... excludeFutures) {
         return CompletableFuture.allOf(excludeFutures)
                 .thenApply(
                         ignored -> {
-                            GlobalIndexResult result =
-                                    totalRowCount == 0
-                                            ? GlobalIndexResult.createEmpty()
-                                            : GlobalIndexResult.fromRange(
-                                                    new Range(0, totalRowCount - 1));
+                            RoaringNavigableMap64 result = coveredRows();
                             for (CompletableFuture<Optional<GlobalIndexResult>> future :
                                     excludeFutures) {
                                 Optional<GlobalIndexResult> excluded = future.join();
                                 if (!excluded.isPresent()) {
                                     return Optional.empty();
                                 }
-                                result = result.andNot(excluded.get());
+                                result.andNot(excluded.get().results());
                             }
-                            return Optional.of(result);
+                            return Optional.of(GlobalIndexResult.create(result));
                         });
     }
 
@@ -344,7 +351,7 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
             futures.add(visitFile(meta, visitor));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(v -> unionResults(futures));
+                .thenApply(v -> unionResults(selected, futures));
     }
 
     protected <T> CompletableFuture<T> visitFile(GlobalIndexIOMeta meta, Function<R, T> visitor) {
@@ -357,11 +364,22 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return visitSelectedFiles(Optional.of(files), visitor);
     }
 
+    protected Optional<List<GlobalIndexIOMeta>> selectEqualFiles(
+            FieldRef fieldRef, Object literal) {
+        return fileSelector.visitEqual(fieldRef, literal);
+    }
+
+    protected Optional<List<GlobalIndexIOMeta>> selectContainsFiles(
+            FieldRef fieldRef, List<Object> literals, Predicate<GlobalIndexIOMeta> inScope) {
+        return fileSelector.selectContainsFiles(fieldRef, literals, inScope);
+    }
+
     private R getOrCreateReader(GlobalIndexIOMeta meta) {
         return readerCache.computeIfAbsent(meta.filePath(), ignored -> openReader(meta));
     }
 
-    private Optional<GlobalIndexResult> unionResults(
+    protected Optional<GlobalIndexResult> unionResults(
+            List<GlobalIndexIOMeta> selected,
             List<CompletableFuture<Optional<GlobalIndexResult>>> futures) {
         Optional<GlobalIndexResult> result = Optional.empty();
         for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {

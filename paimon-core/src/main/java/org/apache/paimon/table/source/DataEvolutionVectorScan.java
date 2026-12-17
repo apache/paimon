@@ -41,6 +41,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
@@ -55,6 +56,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
@@ -158,6 +160,7 @@ public class DataEvolutionVectorScan implements VectorScan {
                                         .distinct()
                                         .collect(Collectors.toList()));
         List<VectorSearchSplit> splits = new ArrayList<>();
+        List<IndexVectorSearchSplit> scalarSplits = new ArrayList<>();
         List<Range> indexedRanges = new ArrayList<>();
         List<Range> vectorCoverage = new ArrayList<>();
         List<Range> bitmapCoverage = new ArrayList<>();
@@ -179,17 +182,20 @@ public class DataEvolutionVectorScan implements VectorScan {
             }
             Range range = entry.getKey().getLeft();
             indexedRanges.add(range);
-            if (!scalarFiles.isEmpty()
-                    && CentroidBitmapFilter.create(table, filter, files, bitmapBuildSchemas)
-                            != null) {
-                bitmapCoverage.add(range);
-            }
-            splits.add(
+            IndexVectorSearchSplit split =
                     new IndexVectorSearchSplit(
                             range.from,
                             range.to,
                             files,
-                            scalarFilesByRange.getOrDefault(range, Collections.emptyList())));
+                            scalarFilesByRange.getOrDefault(range, Collections.emptyList()));
+            splits.add(split);
+            if (!scalarFiles.isEmpty()) {
+                if (CentroidBitmapFilter.create(table, filter, files, bitmapBuildSchemas) != null) {
+                    bitmapCoverage.add(range);
+                } else {
+                    scalarSplits.add(split);
+                }
+            }
         }
         CoreOptions effectiveOptions = effectiveCoreOptions();
         GlobalIndexSearchMode vectorSearchMode = effectiveOptions.vectorIndexSearchMode();
@@ -206,6 +212,8 @@ public class DataEvolutionVectorScan implements VectorScan {
                     scalarUnindexedRanges(
                             snapshot,
                             scalarFiles,
+                            scalarSplits,
+                            indexedRanges,
                             effectiveOptions.scalarPrefilterSearchMode(),
                             filterFieldIds);
             if (!bitmapCoverage.isEmpty()) {
@@ -264,9 +272,11 @@ public class DataEvolutionVectorScan implements VectorScan {
     private List<Range> scalarUnindexedRanges(
             @Nullable Snapshot snapshot,
             List<IndexFileMeta> scalarFiles,
+            List<IndexVectorSearchSplit> scalarSplits,
+            List<Range> indexedRanges,
             GlobalIndexSearchMode searchMode,
             Set<Integer> filterFieldIds) {
-        if (searchMode == GlobalIndexSearchMode.FAST) {
+        if (searchMode == GlobalIndexSearchMode.FAST || scalarSplits.isEmpty()) {
             return Collections.emptyList();
         }
         DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
@@ -289,14 +299,23 @@ public class DataEvolutionVectorScan implements VectorScan {
 
         // Metadata alone cannot prove operator support. Probe only partial coverage, and
         // use the actual contributing fields so a declined OR arm does not generate raw work.
+        ScalarFilterScope scope =
+                new ScalarFilterScope(
+                        scalarSplits,
+                        GlobalIndexLiveRowFilter.liveRows(
+                                table, snapshot, partitionFilter, indexedRanges));
+        if (scope.rows.isEmpty()) {
+            return Collections.emptyList();
+        }
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
                 DataEvolutionGlobalIndexScanner.createForScalarFilters(
-                        table, snapshot, partitionFilter, scalarFiles, searchMode, schema);
+                        table, snapshot, partitionFilter, scope.files, searchMode, schema);
         if (!optionalScanner.isPresent()) {
             return Collections.emptyList();
         }
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
-            Optional<GlobalIndexEvaluator.Evaluation> evaluation = scanner.scanWithCoverage(filter);
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation =
+                    scanner.scanWithCoverage(filter, scope.rows);
             if (!evaluation.isPresent()) {
                 return Collections.emptyList();
             }
@@ -307,6 +326,24 @@ public class DataEvolutionVectorScan implements VectorScan {
         } catch (IOException e) {
             throw new RuntimeException(
                     "Failed to evaluate scalar index coverage for vector search.", e);
+        }
+    }
+
+    /** The coverage probe and vector reader must charge the same live scalar index shards. */
+    static final class ScalarFilterScope {
+        final Set<IndexFileMeta> files =
+                new TreeSet<>(Comparator.comparing(IndexFileMeta::fileName));
+        final RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+
+        ScalarFilterScope(
+                List<IndexVectorSearchSplit> splits, @Nullable RoaringNavigableMap64 liveRows) {
+            for (IndexVectorSearchSplit split : splits) {
+                files.addAll(split.scalarIndexFiles());
+                rows.addRange(new Range(split.rowRangeStart(), split.rowRangeEnd()));
+            }
+            if (liveRows != null) {
+                rows.and(liveRows);
+            }
         }
     }
 
