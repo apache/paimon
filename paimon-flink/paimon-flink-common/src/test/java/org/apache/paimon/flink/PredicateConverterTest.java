@@ -692,31 +692,44 @@ public class PredicateConverterTest {
         // does not match -0.0 against 0.0, yet the widened list does.
         org.apache.paimon.types.RowType tableType = LogicalTypeConversion.toDataType(rowType);
         assertThat(
-                        PredicateConverter.convertExact(
+                        requiresResidual(
                                 tableType, call(BuiltInFunctionDefinitions.EQUALS, field, zero)))
-                .isEmpty();
+                .isTrue();
         assertThat(
-                        PredicateConverter.convertExact(
+                        requiresResidual(
                                 tableType, call(BuiltInFunctionDefinitions.IN, field, one, zero)))
-                .isEmpty();
+                .isTrue();
         assertThat(
-                        PredicateConverter.convertExact(
+                        requiresResidual(
                                 tableType, call(BuiltInFunctionDefinitions.LESS_THAN, field, zero)))
-                .isEmpty();
+                .isTrue();
         // d <> 0 keeps the other zero under compareTo, which Flink may reject
         assertThat(
-                        PredicateConverter.convertExact(
+                        requiresResidual(
                                 tableType,
                                 call(BuiltInFunctionDefinitions.NOT_EQUALS, field, zero)))
-                .isEmpty();
+                .isTrue();
         assertThat(
-                        PredicateConverter.convertExact(
-                                tableType, call(BuiltInFunctionDefinitions.NOT_EQUALS, field, one)))
-                .contains(builder.notEqual(0, oneValue));
+                        PredicateConverter.convertWithResidual(
+                                        tableType,
+                                        call(BuiltInFunctionDefinitions.NOT_EQUALS, field, one))
+                                .orElseThrow(AssertionError::new))
+                .returns(builder.notEqual(0, oneValue), PredicateConverter.Converted::predicate)
+                .returns(false, PredicateConverter.Converted::requiresResidual);
         assertThat(
-                        PredicateConverter.convertExact(
-                                tableType, call(BuiltInFunctionDefinitions.EQUALS, field, one)))
-                .contains(builder.equal(0, oneValue));
+                        PredicateConverter.convertWithResidual(
+                                        tableType,
+                                        call(BuiltInFunctionDefinitions.EQUALS, field, one))
+                                .orElseThrow(AssertionError::new))
+                .returns(builder.equal(0, oneValue), PredicateConverter.Converted::predicate)
+                .returns(false, PredicateConverter.Converted::requiresResidual);
+    }
+
+    private static boolean requiresResidual(
+            org.apache.paimon.types.RowType tableType, ResolvedExpression filter) {
+        return PredicateConverter.convertWithResidual(tableType, filter)
+                .orElseThrow(AssertionError::new)
+                .requiresResidual();
     }
 
     public static Stream<Arguments> provideFloatingPointZeros() {
