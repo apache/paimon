@@ -22,6 +22,7 @@ from typing import Optional
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.tag.tag_manager import TagManager
 
@@ -80,7 +81,7 @@ def _parse_timestamp_to_millis(timestamp_str: str) -> int:
     for fmt in formats:
         try:
             dt = datetime.strptime(timestamp_str, fmt)
-            return int(dt.timestamp() * 1000)
+            return local_datetime_to_system_zone_millis(dt)
         except ValueError:
             continue
     raise ValueError(
