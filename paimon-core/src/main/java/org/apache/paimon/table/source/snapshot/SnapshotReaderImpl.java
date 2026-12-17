@@ -802,11 +802,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 Set<ManifestEntry> removed = new HashSet<>(oldFiles);
                 bucket.getValue().forEach(removed::remove);
                 List<Range> removedRanges = new ArrayList<>();
-                Set<Integer> removedFields = new HashSet<>();
+                List<ManifestEntry> comparisonFiles = new ArrayList<>();
                 for (ManifestEntry entry : removed) {
                     if (evolutionScan.matchesIncrementalDiffFile(entry)) {
                         removedRanges.add(entry.file().nonNullRowIdRange());
-                        removedFields.addAll(evolutionScan.fileFieldIdsForEntry(entry));
+                        comparisonFiles.add(entry);
                     }
                 }
                 RowRangeIndex removedIndex = RowRangeIndex.create(removedRanges);
@@ -816,7 +816,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     int firstAddedRange = addedRanges.size();
                     boolean changed = false;
                     boolean visibilityChanged = false;
-                    Set<Integer> comparison = new HashSet<>();
                     for (ManifestEntry entry : group) {
                         Range range = entry.file().nonNullRowIdRange();
                         if (!oldFiles.contains(entry)) {
@@ -824,7 +823,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                 continue;
                             }
                             if (range.from < before.nextRowId()) {
-                                comparison.addAll(evolutionScan.fileFieldIdsForEntry(entry));
+                                comparisonFiles.add(entry);
                             }
                         } else {
                             // A cleared DV and a removed update can affect the same row.
@@ -835,7 +834,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                                     newDv.get(entry.fileName()))
                                             && evolutionScan.matchesIncrementalDiffFile(entry);
                             if (removedIndex.intersects(range.from, range.to)) {
-                                comparison.addAll(removedFields);
                                 changed = true;
                                 for (Range overlap :
                                         removedIndex.intersectedRanges(range.from, range.to)) {
@@ -858,17 +856,21 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         skippedFiles += group.size();
                         addedRanges.subList(firstAddedRange, addedRanges.size()).clear();
                     } else {
-                        // Retain comparison inputs even when the output projects only a key.
                         compareVisibility |= visibilityChanged;
-                        fields.addAll(comparison);
                         dependencies.add(group);
                     }
                 }
                 if (!dependencies.isEmpty()) {
-                    groups.put(Pair.of(part.getKey(), bucket.getKey()), dependencies);
-                    changedRanges.put(
-                            Pair.of(part.getKey(), bucket.getKey()),
-                            RowRangeIndex.create(addedRanges));
+                    RowRangeIndex candidates = RowRangeIndex.create(addedRanges);
+                    // Only authorize and compare columns that can affect surviving candidates.
+                    for (ManifestEntry entry : comparisonFiles) {
+                        Range range = entry.file().nonNullRowIdRange();
+                        if (candidates.intersects(range.from, range.to)) {
+                            fields.addAll(evolutionScan.fileFieldIdsForEntry(entry));
+                        }
+                    }
+                    groups.put(key, dependencies);
+                    changedRanges.put(key, candidates);
                 }
             }
         }

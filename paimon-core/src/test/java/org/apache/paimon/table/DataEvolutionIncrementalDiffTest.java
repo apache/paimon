@@ -1278,6 +1278,48 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(text("new")),
                 GenericRow.of(text("new")),
                 GenericRow.of(text("old")));
+        FileStoreTable authorized = authorizedTable(table, rule);
+        if (rule.equals("deny")) {
+            assertThatThrownBy(() -> collect(diff(authorized, "1,2").withProjection(new int[] {0})))
+                    .hasRootCauseMessage("Denied f2");
+            return;
+        }
+        List<InternalRow> rows = collect(diff(authorized, "1,2").withProjection(new int[] {0}));
+        if (rule.equals("mask")) {
+            assertThat(rows).isEmpty();
+        } else if (rule.equals("filter")) {
+            assertThat(rows).containsExactly(GenericRow.of(1));
+        } else {
+            assertThat(rows).containsExactly(GenericRow.of(0), GenericRow.of(1));
+        }
+    }
+
+    @Test
+    void testDiffQueryAuthAfterRollbackWithRowRanges() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        write(table, row(1, "b", "old"));
+        Snapshot original = table.latestSnapshot().get();
+        update(table, new String[] {"f1"}, 0, GenericRow.of(text("changed")));
+        update(table, new String[] {"f2"}, 1, GenericRow.of(text("changed")));
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+
+        FileStoreTable authorized = authorizedTable(table, "deny");
+        ReadBuilder first = diff(authorized, "4,5").withProjection(new int[] {0});
+        ReadBuilder second = diff(authorized, "4,5").withProjection(new int[] {0});
+        assertThat(collect(first.withRowRanges(Collections.singletonList(new Range(0, 0)))))
+                .containsExactly(GenericRow.of(0));
+        assertThatThrownBy(
+                        () ->
+                                collect(
+                                        second.withRowRanges(
+                                                Collections.singletonList(new Range(1, 1)))))
+                .hasRootCauseMessage("Denied f2");
+    }
+
+    private FileStoreTable authorizedTable(FileStoreTable table, String rule) throws Exception {
         TableQueryAuthResult result =
                 new TableQueryAuthResult(
                         rule.equals("filter")
@@ -1314,25 +1356,8 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         identifier(), null, () -> authCatalog, null, null, null, false, false);
         Map<String, String> options = new HashMap<>(table.options());
         options.put("query-auth.enabled", "true");
-        FileStoreTable authorized =
-                FileStoreTableFactory.create(
-                        table.fileIO(),
-                        table.location(),
-                        table.schema().copy(options),
-                        environment);
-        if (rule.equals("deny")) {
-            assertThatThrownBy(() -> collect(diff(authorized, "1,2").withProjection(new int[] {0})))
-                    .hasRootCauseMessage("Denied f2");
-            return;
-        }
-        List<InternalRow> rows = collect(diff(authorized, "1,2").withProjection(new int[] {0}));
-        if (rule.equals("mask")) {
-            assertThat(rows).isEmpty();
-        } else if (rule.equals("filter")) {
-            assertThat(rows).containsExactly(GenericRow.of(1));
-        } else {
-            assertThat(rows).containsExactly(GenericRow.of(0), GenericRow.of(1));
-        }
+        return FileStoreTableFactory.create(
+                table.fileIO(), table.location(), table.schema().copy(options), environment);
     }
 
     private FileStoreTable create() throws Exception {
