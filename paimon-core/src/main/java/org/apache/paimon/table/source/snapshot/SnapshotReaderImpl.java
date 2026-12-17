@@ -822,11 +822,27 @@ public class SnapshotReaderImpl implements SnapshotReader {
         }
         List<Split> splits = new ArrayList<>();
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selected = new HashMap<>();
+        Set<DataFileMeta> comparisonOnly = new HashSet<>();
         groups.forEach(
                 (key, values) -> {
                     List<ManifestEntry> files = new ArrayList<>();
                     for (List<ManifestEntry> group : values) {
-                        files.addAll(evolutionScan.pruneIncrementalDiffDependencies(group, fields));
+                        List<ManifestEntry> retained =
+                                evolutionScan.pruneIncrementalDiffDependencies(group, fields);
+                        files.addAll(retained);
+                        if (!fields.isEmpty() && retained.size() > 1) {
+                            // Use the same projection, filter and deletion-vector rules for the
+                            // final read as a scan without the extra comparison columns.
+                            Set<ManifestEntry> output =
+                                    new HashSet<>(
+                                            evolutionScan.pruneIncrementalDiffDependencies(
+                                                    retained, Collections.emptySet()));
+                            for (ManifestEntry entry : retained) {
+                                if (!output.contains(entry)) {
+                                    comparisonOnly.add(entry.file());
+                                }
+                            }
+                        }
                     }
                     selected.computeIfAbsent(key.getLeft(), ignored -> new HashMap<>())
                             .put(key.getRight(), files);
@@ -877,7 +893,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         }
                     });
             List<DataSplit> startSplits = generateSplits(before, false, splitGenerator, candidates);
-            splits = RowDiffSplit.attach(startSplits, splits, end.schemaId(), projection);
+            splits =
+                    RowDiffSplit.attach(
+                            startSplits, splits, end.schemaId(), projection, comparisonOnly);
         }
         evolutionScan.reportIncrementalDiffFileCounts(skippedFiles, resultedFiles);
         return new PlanImpl(

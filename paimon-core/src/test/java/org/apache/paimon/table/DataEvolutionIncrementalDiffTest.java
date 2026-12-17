@@ -691,7 +691,21 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         .plan()
                         .splits();
         assertThat(projectedSplits).hasSize(1);
-        assertThat(((IndexedSplit) projectedSplits.get(0)).dataSplit().dataFiles()).hasSize(2);
+        Split restored =
+                SplitSerializer.deserialize(SplitSerializer.serialize(projectedSplits.get(0)));
+        assertThat(((IndexedSplit) restored).dataSplit().dataFiles()).hasSize(2);
+        try (RecordReader<InternalRow> reader =
+                diff(table, "1,3").withProjection(new int[] {0}).newRead().createReader(restored)) {
+            RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+            try {
+                assertThat(batch).isInstanceOf(FileRecordIterator.class);
+                assertThat(batch.next().getInt(0)).isEqualTo(1);
+                assertThat(((FileRecordIterator<?>) batch).returnedPosition()).isEqualTo(1L);
+                assertThat(batch.next()).isNull();
+            } finally {
+                batch.releaseBatch();
+            }
+        }
         assertThat(
                         ((Gauge<?>)
                                         metrics.getMetrics()

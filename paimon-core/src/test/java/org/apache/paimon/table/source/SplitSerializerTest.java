@@ -45,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -171,14 +172,18 @@ public class SplitSerializerTest {
     void testRowDiffSplitIdentity() throws IOException {
         IndexedSplit end = indexedSplit(dataSplit());
         List<Split> before = Collections.singletonList(end);
-        RowDiffSplit split = new RowDiffSplit(end, before, 1, new int[] {0});
+        Set<String> extra = Collections.singleton(end.dataSplit().dataFiles().get(1).fileName());
+        RowDiffSplit split = new RowDiffSplit(end, before, 1, new int[] {0}, extra);
         assertThat(SplitSerializer.deserialize(SplitSerializer.serialize(split)))
                 .isEqualTo(split)
                 .hasSameHashCodeAs(split);
         assertThat(split)
-                .isNotEqualTo(new RowDiffSplit(end, Collections.emptyList(), 1, new int[] {0}))
-                .isNotEqualTo(new RowDiffSplit(end, before, 2, new int[] {0}))
-                .isNotEqualTo(new RowDiffSplit(end, before, 1, new int[] {1}));
+                .isNotEqualTo(
+                        new RowDiffSplit(end, before, 1, new int[] {0}, Collections.emptySet()))
+                .isNotEqualTo(
+                        new RowDiffSplit(end, Collections.emptyList(), 1, new int[] {0}, extra))
+                .isNotEqualTo(new RowDiffSplit(end, before, 2, new int[] {0}, extra))
+                .isNotEqualTo(new RowDiffSplit(end, before, 1, new int[] {1}, extra));
     }
 
     private static IndexedSplit indexedSplit(DataSplit dataSplit) {

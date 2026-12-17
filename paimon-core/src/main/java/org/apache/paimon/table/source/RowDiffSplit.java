@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.table.FileStoreTable;
@@ -45,12 +46,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 /** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
 public final class RowDiffSplit extends IndexedSplit {
@@ -58,12 +62,19 @@ public final class RowDiffSplit extends IndexedSplit {
     private final List<Split> before;
     private final long schemaId;
     private final int[] projection;
+    private final Set<String> comparisonOnly;
 
-    RowDiffSplit(IndexedSplit end, List<Split> before, long schemaId, int[] projection) {
+    RowDiffSplit(
+            IndexedSplit end,
+            List<Split> before,
+            long schemaId,
+            int[] projection,
+            Set<String> comparisonOnly) {
         super(end.dataSplit(), end.rowRanges(), null);
         this.before = before;
         this.schemaId = schemaId;
         this.projection = projection;
+        this.comparisonOnly = comparisonOnly;
     }
 
     @Override
@@ -74,12 +85,14 @@ public final class RowDiffSplit extends IndexedSplit {
         RowDiffSplit that = (RowDiffSplit) other;
         return schemaId == that.schemaId
                 && Arrays.equals(projection, that.projection)
-                && before.equals(that.before);
+                && before.equals(that.before)
+                && comparisonOnly.equals(that.comparisonOnly);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), before, schemaId, Arrays.hashCode(projection));
+        return Objects.hash(
+                super.hashCode(), before, schemaId, Arrays.hashCode(projection), comparisonOnly);
     }
 
     @Override
@@ -90,7 +103,11 @@ public final class RowDiffSplit extends IndexedSplit {
 
     /** Pair the two endpoint inventories by row ID even if compaction changed file boundaries. */
     public static List<Split> attach(
-            List<DataSplit> start, List<Split> end, long schemaId, int[] projection) {
+            List<DataSplit> start,
+            List<Split> end,
+            long schemaId,
+            int[] projection,
+            Set<DataFileMeta> comparisonOnly) {
         NavigableMap<Range, DataSplit> starts =
                 new TreeMap<>(Comparator.comparingLong(range -> range.from));
         for (DataSplit split : start) {
@@ -103,10 +120,16 @@ public final class RowDiffSplit extends IndexedSplit {
         for (Split split : end) {
             IndexedSplit indexed = (IndexedSplit) split;
             List<Split> before = matchingSplits(starts, indexed.rowRanges());
+            DataSplit data = indexed.dataSplit();
+            Set<String> extra =
+                    data.dataFiles().stream()
+                            .filter(comparisonOnly::contains)
+                            .map(DataFileMeta::fileName)
+                            .collect(Collectors.toSet());
             result.add(
                     before.isEmpty()
-                            ? indexed
-                            : new RowDiffSplit(indexed, before, schemaId, projection));
+                            ? new IndexedSplit(outputSplit(data, extra), indexed.rowRanges(), null)
+                            : new RowDiffSplit(indexed, before, schemaId, projection, extra));
         }
         return result;
     }
@@ -153,6 +176,13 @@ public final class RowDiffSplit extends IndexedSplit {
         return new IndexedSplit(data, ranges, null);
     }
 
+    // Avoid a multi-file merge that loses physical file paths and row positions.
+    private static DataSplit outputSplit(DataSplit data, Set<String> comparisonOnly) {
+        return comparisonOnly.isEmpty()
+                ? data
+                : data.filterDataFile(file -> !comparisonOnly.contains(file.fileName())).get();
+    }
+
     IndexedSplit refine(FileStoreTable table) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
@@ -161,7 +191,7 @@ public final class RowDiffSplit extends IndexedSplit {
                         table.schema().id() == schemaId
                                 ? table
                                 : table.copyWithHistoricalSchema(schemaId)));
-        return new IndexedSplit(dataSplit(), keep.toRangeList(), null);
+        return new IndexedSplit(outputSplit(dataSplit(), comparisonOnly), keep.toRangeList(), null);
     }
 
     private RoaringNavigableMap64 unchanged(FileStoreTable table) {
@@ -252,6 +282,9 @@ public final class RowDiffSplit extends IndexedSplit {
 
     void serializeDiff(DataOutputView out) throws IOException {
         super.serialize(out);
+        for (DataFileMeta file : dataSplit().dataFiles()) {
+            out.writeBoolean(comparisonOnly.contains(file.fileName()));
+        }
         out.writeLong(schemaId);
         out.writeInt(projection.length);
         for (int field : projection) {
@@ -265,6 +298,12 @@ public final class RowDiffSplit extends IndexedSplit {
 
     static RowDiffSplit deserializeDiff(DataInputView in) throws IOException {
         IndexedSplit end = IndexedSplit.deserialize(in);
+        Set<String> comparisonOnly = new HashSet<>();
+        for (DataFileMeta file : end.dataSplit().dataFiles()) {
+            if (in.readBoolean()) {
+                comparisonOnly.add(file.fileName());
+            }
+        }
         long schemaId = in.readLong();
         int[] fields = new int[in.readInt()];
         for (int i = 0; i < fields.length; i++) {
@@ -275,6 +314,6 @@ public final class RowDiffSplit extends IndexedSplit {
         for (int i = 0; i < size; i++) {
             before.add(IndexedSplit.deserialize(in));
         }
-        return new RowDiffSplit(end, before, schemaId, fields);
+        return new RowDiffSplit(end, before, schemaId, fields, comparisonOnly);
     }
 }
