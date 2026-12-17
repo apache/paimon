@@ -22,7 +22,7 @@ from dataclasses import replace
 from typing import List, Optional, Tuple
 
 from pypaimon.common.identifier import UNKNOWN_DATABASE
-from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
@@ -276,10 +276,6 @@ class NativeTableScan:
         # Rust rejects schemas whose primary keys are all partition keys.
         if getattr(scan.table, 'is_primary_key_table', False) \
                 and not scan.table.trimmed_primary_keys:
-            return False
-        if scan.table.options.startup_mode() == StartupMode.LATEST_DELTA:
-            # Latest-delta reads the latest delta manifest; Rust has no
-            # equivalent startup mode.
             return False
         options = scan.table.options.options
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS

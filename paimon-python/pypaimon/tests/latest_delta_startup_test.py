@@ -26,14 +26,21 @@ from pypaimon import CatalogFactory, Schema
 SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 
 
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+def native(request):
+    if request.param:
+        pytest.importorskip('pypaimon_rust.datafusion')
+    return request.param
+
+
 @pytest.fixture(params=['append', 'pk'])
-def catalog(tmp_path, request):
+def catalog(tmp_path, request, native):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     options = {
         'write.native.enabled': 'false',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
+        'read.native.enabled': str(native).lower(),
+        'scan.native-plan.enabled': str(native).lower(),
     }
     primary_keys = []
     if request.param == 'pk':
@@ -73,7 +80,11 @@ def _overwrite(catalog, rows):
 def _read(catalog):
     table = catalog.get_table('default.t').copy({'scan.mode': 'latest-delta'})
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan()
+    scan = builder.new_scan()
+    plan = scan.plan()
+    if table.options.native_plan_enabled():
+        assert scan._execution._is_native
+        assert scan._execution.plan_files(False, False) is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -103,3 +114,48 @@ def test_latest_delta_on_empty_table_is_empty(catalog):
 
     assert plan.snapshot_id is None
     assert rows == []
+
+
+def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path, native):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    data = pa.table({
+        'id': [10, 11],
+        'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+        'image': pa.array([b'a', b'b'], pa.large_binary()),
+    })
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'vector.file.format': 'parquet',
+        'scan.native-plan.enabled': str(native).lower(),
+        'read.native.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    for columns in [['id'], ['embedding', 'image']]:
+        writer, commit = builder.new_write().with_write_type(columns), builder.new_commit()
+        try:
+            writer.write_arrow(data.select(columns))
+            messages = writer.prepare_commit()
+            if 'id' not in columns:
+                for message in messages:
+                    for file in message.new_files:
+                        file.first_row_id = 0
+            commit.commit(messages)
+        finally:
+            writer.close()
+            commit.close()
+
+    reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder().with_projection(
+        ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
+    scan = reader.new_scan()
+    plan = scan.plan()
+    if native:
+        assert scan._execution._is_native
+    assert plan.snapshot_id == 2
+    assert all(s.is_streaming for s in plan.splits())
+    assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {
+        'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
+        '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [2, 2],
+    }

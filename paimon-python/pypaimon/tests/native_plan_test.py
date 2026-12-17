@@ -535,12 +535,12 @@ class NativePlanTest(unittest.TestCase):
 
                 self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
-    def test_latest_delta_uses_the_python_scanner(self):
+    def test_latest_delta_supports_native_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(native_enabled=True, file_scanner=fs)
         scan.table.options.startup_mode.return_value = StartupMode.LATEST_DELTA
 
-        self.assertFalse(NativeTableScan(scan)._native_plan_supported())
+        self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
     def test_plan_native_empty_preserves_snapshot_without_fallback(self):
         for snapshot_id in (None, 7):

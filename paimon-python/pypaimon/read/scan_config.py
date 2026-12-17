@@ -35,9 +35,6 @@ def _validate_scan_mode(table):
     mode = core_options.startup_mode()
     options = core_options.options
 
-    if mode == StartupMode.LATEST_DELTA and core_options.data_evolution_enabled():
-        raise ValueError("scan.mode 'latest-delta' is not supported for Data Evolution tables in pypaimon.")
-
     has_snapshot_id = options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
     has_tag_name = options.contains(CoreOptions.SCAN_TAG_NAME)
     has_version = options.contains(CoreOptions.SCAN_VERSION)
@@ -49,6 +46,10 @@ def _validate_scan_mode(table):
     has_creation_time = options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS)
 
     present_keys = []
+    if mode == StartupMode.LATEST_DELTA:
+        for key in (CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE, CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT):
+            if options.contains(key):
+                present_keys.append(key.key())
     if has_version:
         present_keys.append(CoreOptions.SCAN_VERSION.key())
     if has_snapshot_id:

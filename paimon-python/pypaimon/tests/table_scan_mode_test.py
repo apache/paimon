@@ -67,16 +67,10 @@ class TableScanModeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scan.snapshot-id"):
             scan._validate_scan_mode()
 
-    def test_latest_delta_rejects_data_evolution(self):
-        # A partial-column update commits an APPEND snapshot whose delta has
-        # no anchor file, so columns from earlier snapshots would read NULL.
-        scan = _scan({
-            CoreOptions.SCAN_MODE.key(): StartupMode.LATEST_DELTA.value,
-            CoreOptions.DATA_EVOLUTION_ENABLED.key(): "true",
-        })
-
-        with self.assertRaisesRegex(ValueError, "Data Evolution"):
-            scan._validate_scan_mode()
+    def test_latest_delta_rejects_incremental_options(self):
+        for key in ('incremental-between-scan-mode', 'incremental-between-tag-to-snapshot'):
+            with self.subTest(option=key), self.assertRaisesRegex(ValueError, key):
+                _scan({'scan.mode': 'latest-delta', key: 'true'})._validate_scan_mode()
 
     def test_default_with_timestamp_millis_resolves_to_from_timestamp(self):
         options = CoreOptions.from_dict({
