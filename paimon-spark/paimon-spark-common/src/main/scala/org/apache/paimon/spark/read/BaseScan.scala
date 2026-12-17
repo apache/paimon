@@ -128,7 +128,9 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     }
 
     if (ROW_TRACKING_META_COLUMNS.contains(fieldName)) {
-      if (!coreOptions.rowTrackingEnabled()) {
+      val physicalPosition = fieldName == ROW_ID_COLUMN && !table.primaryKeys().isEmpty &&
+        pushedVectorSearch.exists(_.distanceRange() != null)
+      if (!coreOptions.rowTrackingEnabled() && !physicalPosition) {
         throw new UnsupportedOperationException(
           s"Only row-tracking tables support metadata column: $fieldName")
       }

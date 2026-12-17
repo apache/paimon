@@ -800,8 +800,10 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
     require(
       innerTable.isInstanceOf[FileStoreTable] &&
-        CoreOptions.fromMap(innerTable.options()).dataEvolutionEnabled(),
-      "vector_search distance bounds require a Data Evolution table."
+        (!innerTable.primaryKeys().isEmpty ||
+          CoreOptions.fromMap(innerTable.options()).dataEvolutionEnabled()),
+      "vector_search distance bounds require a Data Evolution table or a primary-key table " +
+        "with a configured vector index."
     )
     def parseBound(key: String, raw: String): Double = {
       val trimmed = raw.trim

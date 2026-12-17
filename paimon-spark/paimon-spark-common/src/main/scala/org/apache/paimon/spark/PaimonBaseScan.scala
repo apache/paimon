@@ -24,11 +24,11 @@ import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
 import org.apache.paimon.spark.metric.SparkMetricRegistry
-import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
+import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl, VectorSearchResultUtils}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchRanker, Split, VectorRangeRead, VectorSearchBuilder}
 import org.apache.paimon.utils.InstantiationUtil
 
 import org.apache.spark.sql.SparkSession
@@ -335,7 +335,7 @@ object PaimonBaseScan {
       val rangeRead = vectorBuilder.newVectorRangeRead(vectorSearch.distanceRange())
       val query = vectorSearch.vector()
       return if (distributed) {
-        searchRangeTopKInSpark(rangeRead, query, vectorSearch.limit())
+        searchRangeTopKInSpark(rangeRead, query, vectorSearch.limit(), !table.primaryKeys().isEmpty)
       } else {
         val topK = rangeRead.searchTopK(Array(query))
         SearchResult(topK.results().get(0), topK.snapshot())
@@ -352,13 +352,13 @@ object PaimonBaseScan {
 
   /**
    * Searches each planned range task in its own Spark task and merges the per-task top-k on the
-   * driver. The plan assigns each row ID to exactly one task, so the merged result equals a local
-   * search, including the higher-score-first and smaller-row-ID tie-breaking order.
+   * driver. Each task owns one primary-key bucket or a disjoint set of Data Evolution row IDs.
    */
   private def searchRangeTopKInSpark(
       rangeRead: VectorRangeRead,
       query: Array[Float],
-      limit: Int): SearchResult = {
+      limit: Int,
+      primaryKey: Boolean): SearchResult = {
     val tasks = rangeRead.plan()
     if (tasks.size() <= 1) {
       val topK = rangeRead.searchTopK(tasks, Array(query))
@@ -375,13 +375,35 @@ object PaimonBaseScan {
             Thread.currentThread().getContextClassLoader)
           val result =
             rangeRead.searchTopK(Collections.singletonList(task), Array(query)).results().get(0)
-          if (result.results().isEmpty) null
-          else new GlobalIndexResultSerializer().serialize(result)
+          VectorSearchResultUtils.primaryKeyResult(result) match {
+            case Some(physical) =>
+              if (physical.positions.isEmpty) null else InstantiationUtil.serializeObject(physical)
+            case None =>
+              if (result.results().isEmpty) null
+              else new GlobalIndexResultSerializer().serialize(result)
+          }
       }
       .collect()
-    val serializer = new GlobalIndexResultSerializer()
-    val results = remoteResults.filter(_ != null).map(bytes => serializer.deserialize(bytes)).toSeq
-    SearchResult(ScoredGlobalIndexResult.merge(results.asJava).topK(limit), tasks.get(0).snapshot())
+      .filter(_ != null)
+    val snapshot = tasks.get(0).snapshot()
+    val merged = if (primaryKey) {
+      val loader = Thread.currentThread().getContextClassLoader
+      val results = remoteResults.map {
+        bytes =>
+          InstantiationUtil.deserializeObject[VectorSearchResultUtils.PhysicalResult](bytes, loader)
+      }
+      require(
+        results.forall(_.snapshotId == snapshot.id()),
+        "Primary-key range results must belong to the planned snapshot.")
+      val positions =
+        PrimaryKeySearchRanker.topKByScore(results.map(_.positions).toSeq.asJava, limit)
+      new PrimaryKeyScoredResult(snapshot.id(), results.flatMap(_.files).toSeq.asJava, positions)
+    } else {
+      val serializer = new GlobalIndexResultSerializer()
+      val results = remoteResults.map(bytes => serializer.deserialize(bytes)).toSeq
+      ScoredGlobalIndexResult.merge(results.asJava).topK(limit)
+    }
+    SearchResult(merged, snapshot)
   }
 
   private def readVectorSearch(builder: VectorSearchBuilder): SearchResult = {
