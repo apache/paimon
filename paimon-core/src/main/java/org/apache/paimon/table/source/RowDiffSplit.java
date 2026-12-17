@@ -212,15 +212,23 @@ public final class RowDiffSplit extends IndexedSplit {
         RowType columns = comparison.rowType().project(projection);
         RowType readType = SpecialFields.rowTypeWithRowId(columns);
         if (auth != null && comparison != table) {
-            auth.validateReadableWithoutRename(table.rowType(), comparison.rowType());
-            // Rebind by name because the current schema may reorder or widen columns.
-            for (String name : ReadTransform.requiredFields(readType, null, auth)) {
-                if (!comparison.rowType().containsField(name)
-                        && table.rowType().containsField(name)) {
+            RowType current = table.rowType();
+            RowType historical = comparison.rowType();
+            auth.validateReadableWithoutRename(current, historical);
+            // Masks produce current types even when their inputs have not changed.
+            Set<String> fields = ReadTransform.requiredFields(readType, null, auth);
+            fields.addAll(auth.extractColumnMasking().keySet());
+            for (String name : fields) {
+                if (current.containsField(name)
+                        && (!historical.containsField(name)
+                                || !historical
+                                        .getField(name)
+                                        .type()
+                                        .equals(current.getField(name).type()))) {
                     comparison = table;
                     readType =
                             SpecialFields.rowTypeWithRowId(
-                                    table.rowType().project(columns.getFieldNames()));
+                                    current.project(columns.getFieldNames()));
                     break;
                 }
             }

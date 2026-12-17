@@ -59,6 +59,7 @@ import org.apache.paimon.metrics.MetricGroupImpl;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.predicate.CastTransform;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FieldTransform;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -1362,23 +1363,31 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         assertThat(collect(query)).containsExactly(GenericRow.of((Object) null));
     }
 
-    @Test
-    void testDiffQueryAuthWithWidenedColumn() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"widened", "bigintFilter", "bigintMask"})
+    void testDiffQueryAuthWithWidenedColumn(String rule) throws Exception {
         FileStoreTable table = create();
-        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        write(table, row(0, "5000000000", "old"), row(1, "1", "old"));
         update(table, new String[] {"f0"}, 0, GenericRow.of(2), GenericRow.of(1));
         table.schemaManager()
-                .commitChanges(
-                        SchemaChange.updateColumnType("f0", DataTypes.BIGINT()),
-                        SchemaChange.addColumn(
-                                "tenant",
-                                DataTypes.STRING(),
-                                null,
-                                SchemaChange.Move.first("tenant")));
-        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), "widened");
+                .commitChanges(SchemaChange.updateColumnType("f0", DataTypes.BIGINT()));
+        if (rule.equals("widened")) {
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.addColumn(
+                                    "tenant",
+                                    DataTypes.STRING(),
+                                    null,
+                                    SchemaChange.Move.first("tenant")));
+        }
+        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), rule);
         int output = latest.rowType().getFieldIndex("f1");
-        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {output})))
-                .containsExactly(GenericRow.of(text("a")));
+        List<InternalRow> rows = collect(diff(latest, "1,2").withProjection(new int[] {output}));
+        if (rule.equals("bigintMask")) {
+            assertThat(rows).isEmpty();
+        } else {
+            assertThat(rows).containsExactly(GenericRow.of(text("5000000000")));
+        }
     }
 
     @Test
@@ -1477,6 +1486,21 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                                     builder.isNull(table.rowType().getFieldIndex("tenant"))),
                             JsonSerdeUtil.toFlatJson(
                                     builder.isNotNull(table.rowType().getFieldIndex("f0"))));
+        } else if (rule.equals("bigintFilter")) {
+            filters =
+                    Collections.singletonList(
+                            JsonSerdeUtil.toFlatJson(builder.greaterOrEqual(0, 0L)));
+        } else if (rule.equals("bigintMask")) {
+            masks =
+                    Collections.singletonMap(
+                            "f0",
+                            JsonSerdeUtil.toFlatJson(
+                                    new CastTransform(
+                                            new FieldRef(
+                                                    table.rowType().getField("f1").id(),
+                                                    "f1",
+                                                    DataTypes.STRING()),
+                                            DataTypes.BIGINT())));
         } else if (rule.equals("filter") || rule.equals("tenant")) {
             filters =
                     Collections.singletonList(
