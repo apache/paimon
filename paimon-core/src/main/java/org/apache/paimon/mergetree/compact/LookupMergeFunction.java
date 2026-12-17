@@ -135,14 +135,13 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
         return mergeFunction.getResult();
     }
 
-    @Override
-    public boolean requireCopy() {
-        return true;
+    MergeFunction<KeyValue> wrapped() {
+        return mergeFunction;
     }
 
     @Override
-    public boolean requireMergeForSingleRecord(KeyValue kv) {
-        return mergeFunction.requireMergeForSingleRecord(kv);
+    public boolean requireCopy() {
+        return true;
     }
 
     public static MergeFunctionFactory<KeyValue> wrap(

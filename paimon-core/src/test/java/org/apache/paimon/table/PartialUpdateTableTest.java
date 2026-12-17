@@ -18,27 +18,46 @@
 
 package org.apache.paimon.table;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.memory.HeapMemorySegmentPool;
+import org.apache.paimon.mergetree.SortBufferWriteBuffer;
+import org.apache.paimon.mergetree.localmerge.SortBufferLocalMerger;
 import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.table.source.PostponeMergePlan;
+import org.apache.paimon.table.source.PostponeMergeReadBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.InternalRowUtils;
+import org.apache.paimon.utils.KeyComparatorSupplier;
+import org.apache.paimon.utils.UserDefinedSeqComparator;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -212,6 +231,183 @@ public class PartialUpdateTableTest {
                     .containsExactlyInAnyOrder(
                             GenericRow.of(1, 50, 10, 7), GenericRow.of(2, 10, null, 7));
         }
+    }
+
+    @Test
+    public void testNullSequenceGroupKeepsNotNullFieldOfOtherGroup() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("s", DataTypes.STRING().notNull())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("file.format", "parquet")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.ts.sequence-group", "a")
+                        .option("fields.v.sequence-group", "s")
+                        .option("fields.s.aggregate-function", "listagg")
+                        .build();
+        Identifier id = Identifier.create("my_db", "null_sequence_group_listagg");
+        catalog.createTable(id, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+
+        // only the group of 'ts' is skipped, the listagg of the other group must not run
+        BatchWriteBuilder writer = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writer.newWrite();
+                BatchTableCommit commit = writer.newCommit()) {
+            write.write(GenericRow.of(1, 10, null, BinaryString.fromString(""), 1));
+            commit.commit(write.prepareCommit());
+        }
+
+        ReadBuilder read = table.newReadBuilder();
+        assertThat(toRows(table.rowType(), read.newRead().createReader(read.newScan().plan())))
+                .containsExactly(GenericRow.of(1, null, null, BinaryString.fromString(""), 1));
+    }
+
+    @Test
+    public void testNullSequenceGroupInPostponeMergeOnRead() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("s", DataTypes.STRING())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "-2")
+                        .option("postpone.batch-write-fixed-bucket", "false")
+                        .option("postpone.merge-on-read", "true")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.ts.sequence-group", "a")
+                        .option("fields.v.sequence-group", "s")
+                        .option("fields.s.aggregate-function", "listagg")
+                        .build();
+        Identifier id = Identifier.create("my_db", "null_sequence_group_postpone");
+        catalog.createTable(id, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+
+        BatchWriteBuilder writer = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writer.newWrite();
+                BatchTableCommit commit = writer.newCommit()) {
+            write.write(GenericRow.of(1, 10, null, BinaryString.fromString(""), 1));
+            commit.commit(write.prepareCommit());
+        }
+
+        // the result of 's' must not depend on whether 'a' is read
+        assertThat(readPostponeMerge(table, "s"))
+                .containsExactly(GenericRow.of(BinaryString.fromString("")));
+        assertThat(readPostponeMerge(table, "a", "s"))
+                .containsExactly(GenericRow.of(null, BinaryString.fromString("")));
+    }
+
+    @Test
+    public void testLocalMergeKeepsRowKindField() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("op", DataTypes.STRING())
+                        .column("ts", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("rowkind.field", "op")
+                        .option("fields.ts.sequence-group", "op")
+                        .option("local-merge-buffer-size", "5m")
+                        .build();
+        Identifier id = Identifier.create("my_db", "null_sequence_group_local_merge");
+        catalog.createTable(id, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+
+        // the same local merger as LocalMergeOperator builds for a STRING value column
+        TableSchema tableSchema = table.schema();
+        CoreOptions options = table.coreOptions();
+        RowType valueType = tableSchema.logicalRowType();
+        RowType keyType =
+                PrimaryKeyTableUtils.addKeyNamePrefix(tableSchema.logicalPrimaryKeysType());
+        SortBufferLocalMerger merger =
+                new SortBufferLocalMerger(
+                        new SortBufferWriteBuffer(
+                                keyType,
+                                valueType,
+                                UserDefinedSeqComparator.create(valueType, options),
+                                new HeapMemorySegmentPool(
+                                        options.localMergeBufferSize(), options.pageSize()),
+                                false,
+                                MemorySize.MAX_VALUE,
+                                options.localSortMaxNumFileHandles(),
+                                options.spillCompressOptions(),
+                                null),
+                        new KeyComparatorSupplier(keyType).get(),
+                        PrimaryKeyTableUtils.createMergeFunctionFactory(tableSchema).create());
+        assertThat(
+                        merger.put(
+                                RowKind.INSERT,
+                                BinaryRow.singleColumn(1),
+                                GenericRow.of(1, BinaryString.fromString("+I"), null)))
+                .isTrue();
+        InternalRowSerializer serializer = new InternalRowSerializer(valueType);
+        List<InternalRow> merged = new ArrayList<>();
+        merger.forEach(row -> merged.add(serializer.copy(row)));
+        merger.clear();
+
+        // the writer reads the row kind from 'op' again
+        assertThat(merged).hasSize(1);
+        assertThat(merged.get(0).getString(1).toString()).isEqualTo("+I");
+        BatchWriteBuilder writer = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writer.newWrite();
+                BatchTableCommit commit = writer.newCommit()) {
+            write.write(merged.get(0));
+            commit.commit(write.prepareCommit());
+        }
+
+        ReadBuilder read = table.newReadBuilder();
+        assertThat(toRows(table.rowType(), read.newRead().createReader(read.newScan().plan())))
+                .containsExactly(GenericRow.of(1, null, null));
+    }
+
+    private static List<GenericRow> readPostponeMerge(FileStoreTable table, String... fields)
+            throws Exception {
+        RowType readType = table.rowType().project(fields);
+        PostponeMergeReadBuilder builder =
+                PostponeMergeReadBuilder.create(table, null).get().withReadType(readType);
+        PostponeMergePlan plan = builder.plan();
+        assertThat(plan.realSplits()).isEmpty();
+        assertThat(plan.postponeSplits()).hasSize(1);
+        try (IOManager ioManager = IOManager.create(tempDir.toString())) {
+            return toRows(
+                    readType,
+                    builder.newRead()
+                            .withIOManager(ioManager)
+                            .createBucketMergeReader(
+                                    null,
+                                    builder.newRead()
+                                            .withIOManager(ioManager)
+                                            .createPostponeReader(plan.postponeSplits().get(0))));
+        }
+    }
+
+    private static List<GenericRow> toRows(RowType rowType, RecordReader<InternalRow> reader)
+            throws Exception {
+        InternalRow.FieldGetter[] getters =
+                InternalRowUtils.createFieldGetters(rowType.getFieldTypes());
+        List<GenericRow> result = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> rows = new RecordReaderIterator<>(reader)) {
+            while (rows.hasNext()) {
+                InternalRow row = rows.next();
+                GenericRow copy = new GenericRow(getters.length);
+                for (int i = 0; i < getters.length; i++) {
+                    Object field = getters[i].getFieldOrNull(row);
+                    copy.setField(
+                            i,
+                            field instanceof BinaryString ? ((BinaryString) field).copy() : field);
+                }
+                result.add(copy);
+            }
+        }
+        return result;
     }
 
     private static List<GenericRow> readRows(Table table) throws Exception {

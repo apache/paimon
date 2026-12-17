@@ -45,7 +45,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -138,16 +137,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
-    // ordering fields and nullable protected fields of each sequence group
-    private final int[][] groupSequenceFields;
-    private final int[][] groupProtectedFields;
-    // NOT NULL fields of skipped sequence groups that keep the value of the first record
-    private final List<Integer> keptNotNullFields = new ArrayList<>();
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
     private GenericRow row;
     private KeyValue reused;
+    private KeyValue reusedSingleInput;
     private boolean currentDeleteRow;
     private boolean notNullColumnFilled;
 
@@ -187,27 +182,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         }
                     }
                 });
-        Map<List<Integer>, List<Integer>> groups = new LinkedHashMap<>();
-        this.fieldSeqComparators.forEach(
-                w -> {
-                    List<Integer> sequenceFields =
-                            Arrays.stream(w.getValue().compareFields())
-                                    .boxed()
-                                    .collect(Collectors.toList());
-                    List<Integer> protectedFields =
-                            groups.computeIfAbsent(sequenceFields, k -> new ArrayList<>());
-                    if (!isSequenceField[w.fieldIndex] && nullables[w.fieldIndex]) {
-                        protectedFields.add(w.fieldIndex);
-                    }
-                });
-        this.groupSequenceFields = new int[groups.size()][];
-        this.groupProtectedFields = new int[groups.size()][];
-        int group = 0;
-        for (Map.Entry<List<Integer>, List<Integer>> entry : groups.entrySet()) {
-            groupSequenceFields[group] = entry.getKey().stream().mapToInt(i -> i).toArray();
-            groupProtectedFields[group] = entry.getValue().stream().mapToInt(i -> i).toArray();
-            group++;
-        }
     }
 
     @Override
@@ -216,7 +190,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.currentDeleteRow = false;
         this.meetInsert = false;
         this.notNullColumnFilled = false;
-        this.keptNotNullFields.clear();
         this.row = new GenericRow(getters.length);
         this.latestSequenceNumber = 0;
         fieldAggregators.forEach(w -> w.getValue().reset());
@@ -226,13 +199,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     public void add(KeyValue kv) {
         // refresh key object to avoid reference overwritten
         currentKey = kv.key();
-        if (!keptNotNullFields.isEmpty()) {
-            // the first record is not the only one, so merge as if it had skipped these fields
-            for (int field : keptNotNullFields) {
-                row.setField(field, null);
-            }
-            keptNotNullFields.clear();
-        }
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
@@ -335,12 +301,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
                 if (isEmptySequenceGroup(kv, seqComparator, isProcessedSequenceField)) {
                     // skip null sequence group
-                    if (!notNullColumnFilled && !nullables[i]) {
-                        // The result of a single record can't leave a NOT NULL field null, so it
-                        // keeps the value, which the null sequence skips in later merges.
-                        row.setField(i, getters[i].getFieldOrNull(kv.value()));
-                        keptNotNullFields.add(i);
-                    }
                     continue;
                 }
 
@@ -497,21 +457,40 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         return false;
     }
 
-    @Override
-    public boolean requireMergeForSingleRecord(KeyValue kv) {
+    /**
+     * Returns the result of a single {@link RowKind#INSERT} or {@link RowKind#UPDATE_AFTER} input
+     * record of a key, which skips the nullable fields of a sequence group whose ordering fields
+     * are all null, like {@link #add} does. Returns the record itself if nothing is skipped.
+     */
+    KeyValue singleInputRecord(KeyValue kv) {
         if (!kv.isAdd()) {
-            return false;
+            return kv;
         }
-        // A group whose ordering fields are all null is skipped, so the record must not keep
-        // the values it carries for that group.
         InternalRow value = kv.value();
-        for (int group = 0; group < groupSequenceFields.length; group++) {
-            if (allNull(value, groupSequenceFields[group])
-                    && !allNull(value, groupProtectedFields[group])) {
-                return true;
+        GenericRow result = null;
+        for (WrapperWithFieldIndex<FieldsComparator> comparator : fieldSeqComparators) {
+            int field = comparator.fieldIndex;
+            if (isSequenceField[field] || !nullables[field] || value.isNullAt(field)) {
+                continue;
             }
+            if (!allNull(value, comparator.getValue().compareFields())) {
+                continue;
+            }
+            if (result == null) {
+                result = new GenericRow(getters.length);
+                for (int i = 0; i < getters.length; i++) {
+                    result.setField(i, getters[i].getFieldOrNull(value));
+                }
+            }
+            result.setField(field, null);
         }
-        return false;
+        if (result == null) {
+            return kv;
+        }
+        if (reusedSingleInput == null) {
+            reusedSingleInput = new KeyValue();
+        }
+        return reusedSingleInput.replace(kv.key(), kv.sequenceNumber(), kv.valueKind(), result);
     }
 
     private static boolean allNull(InternalRow row, int[] fields) {
