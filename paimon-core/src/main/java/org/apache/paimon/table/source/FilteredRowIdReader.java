@@ -510,11 +510,7 @@ class FilteredRowIdReader {
             ExecutorService executor) {
         AtomicInteger nextSplit = new AtomicInteger(0);
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
-        Thread callerThread = Thread.currentThread();
-        ClassLoader contextClassLoader = callerThread.getContextClassLoader();
-        Object callerInterruptLock = new Object();
-        boolean[] callerInRead = new boolean[] {false};
-        AtomicBoolean callerInterruptedForFailure = new AtomicBoolean(false);
+        ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
 
         int backgroundWorkers = workerCount - 1;
         AtomicBoolean[] startedFlags = new AtomicBoolean[backgroundWorkers];
@@ -550,12 +546,6 @@ class FilteredRowIdReader {
                                     } catch (Throwable t) {
                                         if (firstFailure.compareAndSet(null, t)) {
                                             cancelWorkers(startedFlags, futures, workerIndex);
-                                            synchronized (callerInterruptLock) {
-                                                if (callerInRead[0]) {
-                                                    callerInterruptedForFailure.set(true);
-                                                    callerThread.interrupt();
-                                                }
-                                            }
                                         }
                                         throw t;
                                     } finally {
@@ -570,33 +560,21 @@ class FilteredRowIdReader {
                 }
             }
 
-            RoaringNavigableMap64 matching;
-            synchronized (callerInterruptLock) {
-                Throwable failure = firstFailure.get();
-                if (failure != null) {
-                    throw failure;
-                }
-                callerInRead[0] = true;
-            }
-            try {
-                matching =
-                        readSplitsConcurrently(
-                                filteredReadBuilder,
-                                candidateSplits,
-                                nextSplit,
-                                firstFailure,
-                                rowIdIndex,
-                                rows);
-            } finally {
-                synchronized (callerInterruptLock) {
-                    callerInRead[0] = false;
-                    if (callerInterruptedForFailure.get()) {
-                        Thread.interrupted();
-                    }
-                }
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                throw failure;
             }
 
-            Throwable failure = firstFailure.get();
+            RoaringNavigableMap64 matching =
+                    readSplitsConcurrently(
+                            filteredReadBuilder,
+                            candidateSplits,
+                            nextSplit,
+                            firstFailure,
+                            rowIdIndex,
+                            rows);
+
+            failure = firstFailure.get();
             if (failure != null) {
                 throw failure;
             }
