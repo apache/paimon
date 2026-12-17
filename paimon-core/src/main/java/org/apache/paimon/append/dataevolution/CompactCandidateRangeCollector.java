@@ -45,6 +45,7 @@ final class CompactCandidateRangeCollector {
 
     private static final int BASE_ENTRY_WORDS = 4;
     private static final int DELETION_ENTRY_WORDS = 5;
+    private static final long BLOB_META_BYTES_PER_ROW = 16L;
     private static final int ENTRY_CHUNK_SIZE = 1 << 20;
     private static final int RADIX_BITS = 16;
     private static final int RADIX_BUCKETS = 1 << RADIX_BITS;
@@ -827,7 +828,15 @@ final class CompactCandidateRangeCollector {
             if (liveBefore > 0L) {
                 minLiveBefore = Math.min(minLiveBefore, liveBefore);
             }
-            addSmallFile(start, end, fileSize);
+            long effectiveFileSize =
+                    purged > 0L ? Math.max(fileSize, blobMetaIndexBytes(rowCount)) : fileSize;
+            addSmallFile(start, end, effectiveFileSize);
+        }
+
+        private static long blobMetaIndexBytes(long rowCount) {
+            return rowCount >= Long.MAX_VALUE / BLOB_META_BYTES_PER_ROW
+                    ? Long.MAX_VALUE
+                    : rowCount * BLOB_META_BYTES_PER_ROW;
         }
 
         private void addSmallFile(long start, long end, long fileSize) {

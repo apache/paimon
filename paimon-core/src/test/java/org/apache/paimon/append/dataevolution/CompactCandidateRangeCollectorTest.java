@@ -259,6 +259,31 @@ class CompactCandidateRangeCollectorTest {
         assertThat(finish(withDv)).containsExactly("0-14:2");
     }
 
+    @Test
+    void testHighRowCountPurgedBlobFilesActAsBarriersInPhaseOne() {
+        long target = 32L * 1024L * 1024L;
+        long hugeRowsPerFile = 2_097_152L; // 2^21 * 16 B == 32 MiB
+
+        // Two adjacent 1024-byte already-purged files whose BlobFileMeta footprint reaches target
+        // must not trigger a false-positive Phase 1 candidate range.
+        CompactCandidateRangeCollector purged =
+                new CompactCandidateRangeCollector(
+                        16, 100L, target, 1L, 5L, Long.MAX_VALUE, true, 0.3d);
+        purged.add(0, NORMAL_FILE, 0L, hugeRowsPerFile * 2L, 200L, hugeRowsPerFile * 2L);
+        purged.add(0, 3, 0L, hugeRowsPerFile, 1024L, hugeRowsPerFile);
+        purged.add(0, 3, hugeRowsPerFile, hugeRowsPerFile, 1024L, hugeRowsPerFile);
+        assertThat(finish(purged)).isEmpty();
+
+        // Non-purged small files with the same file size still trigger normal small-file merging.
+        CompactCandidateRangeCollector unpurged =
+                new CompactCandidateRangeCollector(
+                        16, 100L, target, 1L, 5L, Long.MAX_VALUE, true, 0.3d);
+        unpurged.add(0, NORMAL_FILE, 0L, hugeRowsPerFile * 2L, 200L, 0L);
+        unpurged.add(0, 3, 0L, hugeRowsPerFile, 1024L, 0L);
+        unpurged.add(0, 3, hugeRowsPerFile, hugeRowsPerFile, 1024L, 0L);
+        assertThat(finish(unpurged)).containsExactly("0-" + (hugeRowsPerFile * 2L - 1L) + ":3");
+    }
+
     private CompactCandidateRangeCollector dvCollector(double deletionRatio) {
         return new CompactCandidateRangeCollector(
                 16, 100L, 100L, 1L, 5L, Long.MAX_VALUE, true, deletionRatio);
