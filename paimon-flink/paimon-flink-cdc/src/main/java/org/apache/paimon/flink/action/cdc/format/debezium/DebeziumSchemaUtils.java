@@ -184,6 +184,20 @@ public class DebeziumSchemaUtils {
     @Nullable
     private static String formatTemporalAvroValue(
             @Nullable Object value, @Nullable Schema schema, @Nullable TypeMapping typeMapping) {
+        return formatTemporalAvroValue(value, schema, typeMapping, false);
+    }
+
+    /**
+     * Format the temporal value only when the effective type inferred for it is {@code STRING}. The
+     * effective type must be the same as the one produced by the schema conversion: nested fields
+     * ignore {@code connect.parameters} during inference, so they must ignore them here as well.
+     */
+    @Nullable
+    private static String formatTemporalAvroValue(
+            @Nullable Object value,
+            @Nullable Schema schema,
+            @Nullable TypeMapping typeMapping,
+            boolean nested) {
         if (value == null || schema == null || typeMapping == null) {
             return null;
         }
@@ -202,7 +216,11 @@ public class DebeziumSchemaUtils {
 
         // The field might still be mapped to a non-string type, for example an avro int annotated
         // as date but with connect.parameters only carrying the column name.
-        if (!DataTypes.STRING().equals(avroToPaimonDataType(actualSchema, typeMapping))) {
+        DataType inferredType =
+                nested
+                        ? fromDebeziumAvroType(actualSchema, typeMapping)
+                        : avroToPaimonDataType(actualSchema, typeMapping);
+        if (!DataTypes.STRING().equals(inferredType)) {
             return null;
         }
 
@@ -432,7 +450,7 @@ public class DebeziumSchemaUtils {
 
     private static Object convertAvroObjectToJsonCompatible(
             Object avroObject, @Nullable Schema schema, @Nullable TypeMapping typeMapping) {
-        String temporal = formatTemporalAvroValue(avroObject, schema, typeMapping);
+        String temporal = formatTemporalAvroValue(avroObject, schema, typeMapping, true);
         if (temporal != null) {
             return temporal;
         }

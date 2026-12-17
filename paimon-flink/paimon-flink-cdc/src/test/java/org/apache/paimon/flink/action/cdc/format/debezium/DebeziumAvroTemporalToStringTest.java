@@ -120,22 +120,52 @@ public class DebeziumAvroTemporalToStringTest {
                         });
     }
 
+    @Test
+    public void testTopLevelColumnNameOnlyKeepsExistingBehavior() throws Exception {
+        TypeMapping typeMapping =
+                TypeMapping.parse(new String[] {"date-to-string", "timestamp-to-string"});
+        DebeziumAvroRecordParser parser =
+                new DebeziumAvroRecordParser(typeMapping, Collections.emptyList());
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        parser.flatMap(
+                new CdcSourceRecord("test-topic", null, createEnvelope(false, true)),
+                new ListCollector<>(records));
+
+        RichCdcMultiplexRecord richRecord = records.get(0);
+        List<DataField> fields = richRecord.cdcSchema().fields();
+        // connect.parameters only carries the column name, so the field is still inferred as INT
+        assertThat(typeOf(fields, "d")).isEqualTo(DataTypes.INT());
+        assertThat(richRecord.toRichCdcRecord().toCdcRecord().data()).containsEntry("d", "19358");
+    }
+
     private static GenericRecord createEnvelope(
             boolean includeDateArray, boolean withColumnNameParameters) {
-        Schema dateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+        // keep the top-level date schema separate from the array element schema, because only the
+        // array element carries the debezium column metadata in the reported case
+        Schema topLevelDateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+        Schema arrayElementDateSchema =
+                LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+        Map<String, String> columnNameParameters = new HashMap<>();
+        columnNameParameters.put("__debezium.source.column.name", "d");
+        if (withColumnNameParameters) {
+            topLevelDateSchema.addProp("connect.parameters", columnNameParameters);
+        }
+        if (includeDateArray) {
+            arrayElementDateSchema.addProp("connect.parameters", columnNameParameters);
+        }
+
         Schema timestampSchema =
                 LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG));
         Schema nullableDate =
-                Schema.createUnion(Arrays.asList(Schema.create(Schema.Type.NULL), dateSchema));
+                Schema.createUnion(
+                        Arrays.asList(Schema.create(Schema.Type.NULL), topLevelDateSchema));
         Schema nullableTimestamp =
                 Schema.createUnion(Arrays.asList(Schema.create(Schema.Type.NULL), timestampSchema));
-        Schema dateArray = Schema.createArray(nullableDate);
-
-        if (withColumnNameParameters) {
-            Map<String, String> parameters = new HashMap<>();
-            parameters.put("__debezium.source.column.name", "d");
-            dateSchema.addProp("connect.parameters", parameters);
-        }
+        Schema dateArray =
+                Schema.createArray(
+                        Schema.createUnion(
+                                Arrays.asList(
+                                        Schema.create(Schema.Type.NULL), arrayElementDateSchema)));
 
         List<Schema.Field> afterFields = new ArrayList<>();
         afterFields.add(new Schema.Field("id", Schema.create(Schema.Type.INT), null, null));
