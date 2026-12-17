@@ -25,7 +25,7 @@ import pyarrow.compute as pc
 
 from pypaimon.execution.native.table import _native_query_auth_supported
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, VectorType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -123,8 +123,9 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     if columns is not None:
         update.with_update_type(columns)
     read = read_builder.new_read()
+    read_type = runtime_read_type(RowType(True, read_builder.read_type()))
     writer = update.new_shard_updator(
-        shard, shard_count, read_type=json.dumps(RowType(True, read_builder.read_type()).to_dict()))
+        shard, shard_count, read_type=json.dumps(read_type.to_dict()))
     return NativeShardTableUpdator(table, read, writer)
 
 

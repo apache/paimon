@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (33d2cb94) with Python fixes
+    name: Build paimon-rust main (2fd49d83) with Python fixes
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -43,16 +43,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 33d2cb94ab34fcca240c95b1855ef96cc265f433
+          ref: 2fd49d83f882ccf98f9b24dee51e2e6ec7f97838
           persist-credentials: false
       - name: Apply pending paimon-rust fixes for the Python matrix
         shell: bash
         run: |
           fixes=(
-            762f528aaee14a14b2678009bef7e4a3b9d9ebd1  # apache/paimon-rust#1699
-            af69df99e503de40a696136f62deed2a8c1d4cb1  # apache/paimon-rust#1700
-            76a29947e4f749e8e0c93dac9ebd0a9bc11195a8  # apache/paimon-rust#1701
-            7a3a67c803aeffc036077a42b551f0624f9e9bc7  # apache/paimon-rust#1703
+            80a43549c2f1d08f944644d68d6fb89000f8e77c  # apache/paimon-rust#1704
+            f8bbf53744b2dfebb01df26f3dea6ba446bc43fb  # apache/paimon-rust#1705
+            fa5fb1eee26eae65e3be7c37098e91460cffac85  # apache/paimon-rust#1706
           )
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git fetch --no-tags --depth=1 origin "${fixes[@]}"

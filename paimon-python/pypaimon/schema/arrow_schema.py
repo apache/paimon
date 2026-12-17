@@ -17,6 +17,9 @@
 
 """Shared Arrow read schemas, STRING compatibility and canonical writer input."""
 
+from copy import copy
+from dataclasses import replace
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -48,15 +51,21 @@ def parquet_storage_schema(schema):
                      metadata=schema.metadata)
 
 
-def _read_arrow_type(data_type):
+def runtime_read_type(data_type, nullable=True):
+    """Request a result that can contain NULLs from missing fields and Java casts."""
     if isinstance(data_type, RowType):
-        return pa.struct([pa.field(field.name, _read_arrow_type(field.type)) for field in data_type.fields])
+        return RowType(nullable, [replace(field, type=runtime_read_type(field.type)) for field in data_type.fields])
     if isinstance(data_type, ArrayType):
-        return pa.list_(pa.field('element', _read_arrow_type(data_type.element)))
+        return ArrayType(nullable, runtime_read_type(data_type.element))
     if isinstance(data_type, MapType):
-        return pa.map_(pa.field('key', _read_arrow_type(data_type.key), nullable=False),
-                       pa.field('value', _read_arrow_type(data_type.value)))
-    return PyarrowFieldParser.from_paimon_type(data_type)
+        # A key stays required in Arrow. Fields inside a ROW key can contain NULL.
+        key = runtime_read_type(data_type.key, data_type.key.nullable)
+        return MapType(nullable, key, runtime_read_type(data_type.value))
+    if data_type.nullable == nullable:
+        return data_type
+    result = copy(data_type)
+    result.nullable = nullable
+    return result
 
 
 def read_arrow_schema(fields):
@@ -66,7 +75,8 @@ def read_arrow_schema(fields):
     overflow. ROW fields, ARRAY elements and MAP values therefore stay nullable
     in read results, including declared NOT NULL children.
     """
-    return pa.schema([pa.field(field.name, _read_arrow_type(field.type)) for field in fields])
+    return pa.schema([pa.field(field.name, PyarrowFieldParser.from_paimon_type(runtime_read_type(field.type)))
+                      for field in fields])
 
 
 def _normalize_string_type(data_type, ignore_child_nullability=False):
