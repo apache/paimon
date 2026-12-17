@@ -26,6 +26,7 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.LongArrayList;
 import org.apache.paimon.utils.ObjectSerializer;
 import org.apache.paimon.utils.Pair;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /** Keeps one copy of the manifest in file order and indexes row offsets by partition and bucket. */
 final class IndexManifestEntryCache extends SimpleObjectsCache<Path, IndexManifestEntry> {
@@ -111,19 +113,38 @@ final class IndexManifestEntryCache extends SimpleObjectsCache<Path, IndexManife
         return result;
     }
 
-    /** Uncached and oversized manifests apply the same selection before materializing entries. */
+    /** Only uncached and oversized manifests use {@link #test}. Cached reads use bucket offsets. */
     static final class BucketFilter implements Filter<InternalRow> {
         private final Set<Pair<BinaryRow, Integer>> buckets;
         private final Filter<InternalRow> rowFilter;
+        @Nullable private final LazyField<Set<BinaryRow>> partitions;
 
-        BucketFilter(Set<Pair<BinaryRow, Integer>> buckets, Filter<InternalRow> rowFilter) {
+        BucketFilter(
+                Set<Pair<BinaryRow, Integer>> buckets,
+                Filter<InternalRow> rowFilter,
+                boolean prefetchPartitions) {
             this.buckets = buckets;
             this.rowFilter = rowFilter;
+            this.partitions =
+                    prefetchPartitions
+                            ? new LazyField<>(
+                                    () ->
+                                            buckets.stream()
+                                                    .map(Pair::getLeft)
+                                                    .collect(Collectors.toSet()))
+                            : null;
         }
 
         @Override
         public boolean test(InternalRow row) {
-            return rowFilter.test(row) && buckets.contains(bucket(row));
+            if (!rowFilter.test(row)) {
+                return false;
+            }
+            return partitions == null
+                    ? buckets.contains(bucket(row))
+                    : partitions
+                            .get()
+                            .contains(IndexManifestEntrySerializer.partitionGetter().apply(row));
         }
     }
 

@@ -22,6 +22,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -191,12 +192,11 @@ class BinaryIndexManifestEntryTest extends TableTestBase {
                 threshold < 0
                         ? null
                         : new SegmentsCache<>(256, MemorySize.ofMebiBytes(8), threshold);
-        if (cache != null) {
-            table.setManifestCache(cache);
-        }
+        table.setManifestCache(cache);
         IndexManifestFile manifest = table.store().indexManifestFileFactory().create();
         IndexManifestEntry first = entry(FileKind.ADD, partition(1), 3, "hash", null);
         IndexManifestEntry other = entry(FileKind.ADD, partition(2), 3, "hash", null);
+        IndexManifestEntry sibling = entry(FileKind.ADD, partition(1), 4, "hash", null);
         IndexManifestEntry last =
                 entry(
                         FileKind.ADD,
@@ -204,13 +204,18 @@ class BinaryIndexManifestEntryTest extends TableTestBase {
                         3,
                         "btree",
                         new GlobalIndexMeta(0, 9, 1, null, new byte[1024]));
-        List<IndexManifestEntry> entries =
-                Arrays.asList(
-                        first, other, entry(FileKind.ADD, partition(1), 4, "hash", null), last);
+        List<IndexManifestEntry> entries = Arrays.asList(first, other, sibling, last);
         String name = manifest.writeWithoutRolling(entries);
         Set<Pair<BinaryRow, Integer>> bucket = Collections.singleton(Pair.of(partition(1), 3));
         assertThat(manifest.readBuckets(name, bucket, Filter.alwaysTrue(), Filter.alwaysTrue()))
                 .containsExactly(first, last);
+        Filter<InternalRow> hashIndex =
+                row -> "hash".equals(IndexManifestEntrySerializer.indexTypeGetter().apply(row));
+        assertThat(manifest.readBuckets(name, bucket, hashIndex, Filter.alwaysTrue(), true))
+                .containsExactlyElementsOf(
+                        threshold > 0
+                                ? Collections.singletonList(first)
+                                : Arrays.asList(first, sibling));
         if (threshold > 0) {
             assertThat(cache.estimatedSize()).isOne();
         } else if (cache != null) {
@@ -230,7 +235,7 @@ class BinaryIndexManifestEntryTest extends TableTestBase {
                                 selected,
                                 row -> IndexManifestEntrySerializer.bucketGetter().apply(row) == 4,
                                 Filter.alwaysTrue()))
-                .containsExactly(entries.get(2));
+                .containsExactly(sibling);
         assertThat(
                         manifest.readBuckets(
                                 name,

@@ -78,19 +78,24 @@ public class IndexManifestFile extends ObjectsFile<IndexManifestEntry> {
         return new IndexManifestEntryCache(cache, serializer, formatType, this);
     }
 
-    public boolean hasCache() {
-        return cache != null;
+    public List<IndexManifestEntry> readBuckets(
+            String fileName,
+            Set<Pair<BinaryRow, Integer>> buckets,
+            Filter<InternalRow> rowFilter,
+            Filter<IndexManifestEntry> entryFilter) {
+        return readBuckets(fileName, buckets, rowFilter, entryFilter, false);
     }
 
     public List<IndexManifestEntry> readBuckets(
             String fileName,
             Set<Pair<BinaryRow, Integer>> buckets,
             Filter<InternalRow> rowFilter,
-            Filter<IndexManifestEntry> entryFilter) {
+            Filter<IndexManifestEntry> entryFilter,
+            boolean prefetchPartitions) {
         return read(
                 fileName,
                 null,
-                new IndexManifestEntryCache.BucketFilter(buckets, rowFilter),
+                new IndexManifestEntryCache.BucketFilter(buckets, rowFilter, prefetchPartitions),
                 entryFilter);
     }
 
