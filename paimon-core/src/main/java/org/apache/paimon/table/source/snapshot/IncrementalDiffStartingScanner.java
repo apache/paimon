@@ -31,10 +31,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.LocalDateTime;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -48,29 +45,13 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
 
     private final Snapshot start;
     private final Snapshot end;
-    private final Map<Long, Snapshot> taggedSnapshots;
 
     public IncrementalDiffStartingScanner(
             SnapshotManager snapshotManager, Snapshot start, Snapshot end) {
         super(snapshotManager);
-        if (start instanceof Tag && end instanceof Tag) {
-            this.start = ((Tag) start).trimToSnapshot();
-            this.end = ((Tag) end).trimToSnapshot();
-            Map<Long, Snapshot> tagged = new HashMap<>();
-            tagged.put(start.id(), this.start);
-            tagged.put(end.id(), this.end);
-            this.taggedSnapshots = Collections.unmodifiableMap(tagged);
-        } else {
-            this.start = start;
-            this.end = end;
-            this.taggedSnapshots = Collections.emptyMap();
-        }
+        this.start = start;
+        this.end = end;
         this.startingSnapshotId = start.id();
-    }
-
-    /** Endpoints retained by tags even after the snapshot files expire. */
-    public Map<Long, Snapshot> taggedSnapshots() {
-        return taggedSnapshots;
     }
 
     public Snapshot start() {
@@ -97,10 +78,8 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
             Tag endTag,
             SnapshotManager snapshotManager,
             Pair<String, String> incrementalBetween) {
-        IncrementalDiffStartingScanner scanner =
-                new IncrementalDiffStartingScanner(snapshotManager, startTag, endTag);
-        Snapshot start = scanner.start;
-        Snapshot end = scanner.end;
+        Snapshot start = startTag.trimToSnapshot();
+        Snapshot end = endTag.trimToSnapshot();
 
         LOG.info(
                 "{} start and end are parsed to tag with snapshot id {} to {}.",
@@ -116,10 +95,11 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
                 incrementalBetween.getLeft(),
                 start.id());
 
-        if (start.equals(end)) {
+        if (start.id() == end.id()) {
             return new EmptyResultStartingScanner(snapshotManager);
         }
-        return scanner;
+
+        return new IncrementalDiffStartingScanner(snapshotManager, start, end);
     }
 
     public static StartingScanner betweenSnapshotIds(

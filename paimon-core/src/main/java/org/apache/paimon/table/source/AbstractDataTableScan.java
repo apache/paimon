@@ -671,6 +671,10 @@ abstract class AbstractDataTableScan implements DataTableScan {
                             endTag.get().id(),
                             snapshotManager,
                             toSnapshotScanMode(scanMode));
+                } else if (rowDiff) {
+                    // Keep the resolved tags for the change planner.
+                    return new IncrementalDiffStartingScanner(
+                            snapshotManager, startTag.get(), endTag.get());
                 } else {
                     return IncrementalDiffStartingScanner.betweenTags(
                             startTag.get(), endTag.get(), snapshotManager, incrementalBetween);

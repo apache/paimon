@@ -34,6 +34,7 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.tag.Tag;
 import org.apache.paimon.utils.DataEvolutionUtils;
 import org.apache.paimon.utils.ManifestReadThreadPool;
 import org.apache.paimon.utils.Pair;
@@ -74,7 +75,6 @@ public final class DataEvolutionChangePlanner {
 
     private final FileStoreTable table;
     private final SnapshotManager snapshots;
-    private final Map<Long, Snapshot> taggedSnapshots;
     private final ManifestList manifestList;
     private final ManifestFile.Factory manifestFileFactory;
     private final IndexFileHandler indexFileHandler;
@@ -85,11 +85,6 @@ public final class DataEvolutionChangePlanner {
     private Map<String, Pair<BinaryRow, DeletionFile>> lastDeletionFiles = Collections.emptyMap();
 
     public DataEvolutionChangePlanner(FileStoreTable table) {
-        this(table, Collections.emptyMap());
-    }
-
-    DataEvolutionChangePlanner(FileStoreTable table, Map<Long, Snapshot> taggedSnapshots) {
-        this.taggedSnapshots = taggedSnapshots;
         this.table = table;
         this.snapshots = table.snapshotManager();
         this.manifestList = table.store().manifestListFactory().create();
@@ -100,24 +95,13 @@ public final class DataEvolutionChangePlanner {
     /** Compare two retained tags even if their snapshot files have expired. */
     public List<Range> changedRanges(String startTag, String endTag) {
         TagManager tags = table.tagManager();
-        Snapshot start = tags.getOrThrow(startTag).trimToSnapshot();
-        Snapshot end = tags.getOrThrow(endTag).trimToSnapshot();
-        return forTags(start, end).changedRanges(start, end);
+        return changedRanges(tags.getOrThrow(startTag), tags.getOrThrow(endTag));
     }
 
     /** Find net deletions between two retained tags. */
     public List<Range> deletedRowIds(String startTag, String endTag) {
         TagManager tags = table.tagManager();
-        Snapshot start = tags.getOrThrow(startTag).trimToSnapshot();
-        Snapshot end = tags.getOrThrow(endTag).trimToSnapshot();
-        return forTags(start, end).deletedRowIds(start, end);
-    }
-
-    private DataEvolutionChangePlanner forTags(Snapshot start, Snapshot end) {
-        Map<Long, Snapshot> endpoints = new HashMap<>();
-        endpoints.put(start.id(), start);
-        endpoints.put(end.id(), end);
-        return new DataEvolutionChangePlanner(table, endpoints);
+        return deletedRowIds(tags.getOrThrow(startTag), tags.getOrThrow(endTag));
     }
 
     /** Row IDs with different values or visibility at the two endpoints. */
@@ -202,10 +186,10 @@ public final class DataEvolutionChangePlanner {
             Snapshot previous = start;
             while (batches.hasNext()) {
                 for (Pair<Snapshot, List<ManifestEntry>> delta :
-                        loadBatch(batches.next(), start.id(), parallelism)) {
+                        loadBatch(batches.next(), start, end, parallelism)) {
                     Snapshot next = delta.getLeft();
                     if (next.id() == start.id()) {
-                        if (!next.equals(start)) {
+                        if (!next.equals(asSnapshot(start))) {
                             return Optional.empty();
                         }
                     } else if (!collectChanges(
@@ -220,7 +204,7 @@ public final class DataEvolutionChangePlanner {
                     previous = next;
                 }
             }
-            if (!previous.equals(end)) {
+            if (!previous.equals(asSnapshot(end))) {
                 return Optional.empty();
             }
         } catch (IOException | RuntimeException e) {
@@ -311,13 +295,13 @@ public final class DataEvolutionChangePlanner {
     }
 
     private List<Pair<Snapshot, List<ManifestEntry>>> loadBatch(
-            List<Long> ids, long startId, int parallelism) {
+            List<Long> ids, Snapshot start, Snapshot end, int parallelism) {
         // Drain this batch before deciding on a full refresh. Closing a partially consumed
         // iterator interrupts running manifest reads and can turn a normal fallback into an error.
         List<Pair<Snapshot, List<ManifestEntry>>> batch = new ArrayList<>(ids.size());
         try (CloseableBatchIterator<Pair<Snapshot, List<ManifestEntry>>> deltas =
                 ManifestReadThreadPool.sequentialBatchedExecuteCloseable(
-                        id -> Collections.singletonList(loadDelta(id, startId)),
+                        id -> Collections.singletonList(loadDelta(id, start, end)),
                         ids,
                         parallelism)) {
             deltas.forEachRemaining(batch::add);
@@ -325,19 +309,24 @@ public final class DataEvolutionChangePlanner {
         return batch;
     }
 
-    private Pair<Snapshot, List<ManifestEntry>> loadDelta(long id, long startId) {
+    private static Snapshot asSnapshot(Snapshot endpoint) {
+        return endpoint instanceof Tag ? ((Tag) endpoint).trimToSnapshot() : endpoint;
+    }
+
+    private Pair<Snapshot, List<ManifestEntry>> loadDelta(long id, Snapshot start, Snapshot end) {
         Snapshot snapshot;
         try {
             // A rollback can reuse a snapshot ID, including a cached intermediate snapshot.
             snapshot = SnapshotManager.tryFromPath(snapshots.fileIO(), snapshots.snapshotPath(id));
         } catch (FileNotFoundException e) {
             // Only a retained tag can supply an expired endpoint.
-            snapshot = taggedSnapshots.get(id);
-            if (snapshot == null) {
+            Snapshot endpoint = id == start.id() ? start : end;
+            if (id != endpoint.id() || !(endpoint instanceof Tag)) {
                 throw new UncheckedIOException(e);
             }
+            snapshot = asSnapshot(endpoint);
         }
-        if (id == startId) {
+        if (id == start.id()) {
             return Pair.of(snapshot, Collections.emptyList());
         }
         ManifestFile manifestFile = manifestFileFactory.create();
