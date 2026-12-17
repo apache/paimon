@@ -88,7 +88,9 @@ public class SparkUtils {
             // Only a single element, use current catalog and namespace
             return Pair.of(currentCatalog, identifierProvider.apply(currentNamespace, name));
         } else {
-            C catalog = catalogProvider.apply(nameParts.get(0));
+            // Paimon requires a database. A two-part name is always database.object,
+            // even when the database happens to have the name of a registered catalog.
+            C catalog = nameParts.size() == 2 ? null : catalogProvider.apply(nameParts.get(0));
             if (catalog == null) {
                 // The first element was not a valid catalog, treat it like part of the namespace
                 String[] namespace = nameParts.subList(0, lastElementIndex).toArray(new String[0]);
@@ -124,13 +126,11 @@ public class SparkUtils {
         Pair<CatalogPlugin, Identifier> catalogIdentifier =
                 SparkUtils.catalogAndIdentifier(
                         nameParts,
-                        catalogName -> {
-                            try {
-                                return catalogManager.catalog(catalogName);
-                            } catch (Exception e) {
-                                return null;
-                            }
-                        },
+                        // Spark distinguishes a missing catalog from a plugin that failed to load.
+                        catalogName ->
+                                catalogManager.isCatalogRegistered(catalogName)
+                                        ? catalogManager.catalog(catalogName)
+                                        : null,
                         Identifier::of,
                         defaultCatalog,
                         currentNamespace);

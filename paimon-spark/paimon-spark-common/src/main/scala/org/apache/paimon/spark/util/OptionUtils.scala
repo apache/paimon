@@ -152,13 +152,27 @@ object OptionUtils extends SQLConfHelper with Logging {
   private def mergeSQLConfWithIdentifier(
       extraOptions: JMap[String, String],
       catalogName: String,
-      ident: Identifier): JMap[String, String] = {
+      ident: Identifier,
+      nestedNamespaces: Boolean): JMap[String, String] = {
+    // A bare sales.cn.orders targets orders in sales.cn. Dots in an object name
+    // must be quoted, otherwise the same key also matches cn.orders in sales.
+    def component(name: String, database: Boolean): String = {
+      val bare = Pattern.quote(name)
+      if (!nestedNamespaces) {
+        bare
+      } else {
+        val quoted = Pattern.quote("`" + name.replace("`", "``") + "`")
+        if (name.contains("`") || (!database && name.contains("."))) quoted
+        else s"$bare|$quoted"
+      }
+    }
+
     val tableOptionsTemplate = String.format(
       "^(%s)(%s|\\*)\\.(%s|\\*)\\.(%s|\\*)\\.(.+)",
       Pattern.quote(PAIMON_OPTION_PREFIX),
       Pattern.quote(catalogName),
-      Pattern.quote(ident.getDatabaseName),
-      Pattern.quote(ident.getObjectName)
+      component(ident.getDatabaseName, database = true),
+      component(ident.getObjectName, database = false)
     )
     val tableOptionsPattern = Pattern.compile(tableOptionsTemplate)
     val mergedOptions = org.apache.paimon.options.OptionsUtils
@@ -207,8 +221,16 @@ object OptionUtils extends SQLConfHelper with Logging {
       catalogName: String = null,
       ident: Identifier = null,
       extraOptions: JMap[String, String] = new JHashMap[String, String]()): JMap[String, String] = {
+    getMergedOptions(catalogName, ident, extraOptions, nestedNamespaces = false)
+  }
+
+  def getMergedOptions(
+      catalogName: String,
+      ident: Identifier,
+      extraOptions: JMap[String, String],
+      nestedNamespaces: Boolean): JMap[String, String] = {
     if (catalogName != null && ident != null) {
-      mergeSQLConfWithIdentifier(extraOptions, catalogName, ident)
+      mergeSQLConfWithIdentifier(extraOptions, catalogName, ident, nestedNamespaces)
     } else {
       mergeSQLConf(extraOptions)
     }
@@ -219,10 +241,25 @@ object OptionUtils extends SQLConfHelper with Logging {
       ident: Identifier,
       catalogOptions: JMap[String, String],
       tableOptions: JMap[String, String]): Boolean = {
+    usePaimonFormatTableImplementation(
+      catalogName,
+      ident,
+      catalogOptions,
+      tableOptions,
+      nestedNamespaces = false)
+  }
+
+  def usePaimonFormatTableImplementation(
+      catalogName: String,
+      ident: Identifier,
+      catalogOptions: JMap[String, String],
+      tableOptions: JMap[String, String],
+      nestedNamespaces: Boolean): Boolean = {
     val mergedOptions =
       new JHashMap[String, String](CatalogUtils.tableDefaultOptions(catalogOptions))
     mergedOptions.putAll(tableOptions)
-    mergedOptions.putAll(getMergedOptions(catalogName, ident))
+    mergedOptions.putAll(
+      getMergedOptions(catalogName, ident, Collections.emptyMap(), nestedNamespaces))
     new CoreOptions(mergedOptions).formatTableImplementationIsPaimon
   }
 

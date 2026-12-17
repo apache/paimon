@@ -31,25 +31,29 @@ import java.util.List;
 import java.util.Map;
 
 import static org.apache.paimon.spark.SparkTypeUtils.toPaimonRowType;
-import static org.apache.paimon.spark.utils.CatalogUtils.checkNamespace;
-import static org.apache.paimon.spark.utils.CatalogUtils.toIdentifier;
 
 /** Catalog methods for working with Views. */
 public interface SupportView extends WithPaimonCatalog {
 
     String DIALECT = "spark";
 
+    default boolean hasChildNamespaces(String[] namespace) {
+        return false;
+    }
+
     default List<String> listViews(String[] namespace) throws NoSuchNamespaceException {
         try {
-            checkNamespace(namespace, paimonCatalogName());
-            return paimonCatalog().listViews(namespace[0]);
+            return paimonCatalog().listViews(getDatabaseNameFromNamespace(namespace));
         } catch (Catalog.DatabaseNotExistException e) {
+            if (hasChildNamespaces(namespace)) {
+                return Collections.emptyList();
+            }
             throw new NoSuchNamespaceException(namespace);
         }
     }
 
     default View loadView(Identifier ident) throws Catalog.ViewNotExistException {
-        return paimonCatalog().getView(toIdentifier(ident, paimonCatalogName()));
+        return paimonCatalog().getView(toPaimonIdentifier(ident));
     }
 
     default void createView(
@@ -60,7 +64,7 @@ public interface SupportView extends WithPaimonCatalog {
             Map<String, String> properties,
             Boolean ignoreIfExists)
             throws NoSuchNamespaceException {
-        org.apache.paimon.catalog.Identifier paimonIdent = toIdentifier(ident, paimonCatalogName());
+        org.apache.paimon.catalog.Identifier paimonIdent = toPaimonIdentifier(ident);
         try {
             paimonCatalog()
                     .createView(
@@ -82,7 +86,7 @@ public interface SupportView extends WithPaimonCatalog {
 
     default void dropView(Identifier ident, Boolean ignoreIfNotExists) {
         try {
-            paimonCatalog().dropView(toIdentifier(ident, paimonCatalogName()), ignoreIfNotExists);
+            paimonCatalog().dropView(toPaimonIdentifier(ident), ignoreIfNotExists);
         } catch (Catalog.ViewNotExistException e) {
             throw new RuntimeException("view not exists: " + ident, e);
         }
