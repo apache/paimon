@@ -19,6 +19,15 @@
 package org.apache.paimon.spark.data
 
 import org.apache.paimon.spark.AbstractSparkInternalRow
-import org.apache.paimon.types.RowType
+import org.apache.paimon.types.{RowType, VariantType}
 
-class Spark3InternalRow(rowType: RowType) extends AbstractSparkInternalRow(rowType) {}
+import org.apache.spark.unsafe.types.UTF8String
+
+class Spark3InternalRow(rowType: RowType) extends AbstractSparkInternalRow(rowType) {
+
+  // Spark 3 has no Variant type, VARIANT is exposed as its JSON string.
+  override def getUTF8String(ordinal: Int): UTF8String = rowType.getTypeAt(ordinal) match {
+    case _: VariantType => UTF8String.fromString(row.getVariant(ordinal).toJson)
+    case _ => super.getUTF8String(ordinal)
+  }
+}

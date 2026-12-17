@@ -21,10 +21,10 @@ package org.apache.paimon.spark
 import org.apache.paimon.data.Timestamp
 import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
 import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
-import org.apache.paimon.types.{ArrayType, DataTypeChecks, DataTypeFamily, RowType}
+import org.apache.paimon.types.{ArrayType, DataType, DataTypeChecks, DataTypeFamily, MapType, RowType, VariantType}
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.connector.expressions.{Expression, Literal}
+import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.{And, Not, Or, Predicate => SparkPredicate}
 import org.apache.spark.sql.types.{ArrayType => SparkArrayType}
 
@@ -47,6 +47,12 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
   }
 
   private def convert(sparkPredicate: SparkPredicate): Predicate = {
+    // VARIANT has no literal representation in Paimon predicates. Spark exposes VARIANT as a
+    // string, so keep such comparisons in Spark instead of pushing them down.
+    if (comparesVariant(sparkPredicate)) {
+      throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+    }
+
     sparkPredicate.name() match {
       case EQUAL_TO =>
         sparkPredicate match {
@@ -244,6 +250,16 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
     }
   }
 
+  private def comparesVariant(sparkPredicate: SparkPredicate): Boolean = {
+    val children = sparkPredicate.children()
+    children.exists(_.isInstanceOf[Literal[_]]) && children.exists {
+      // Resolve the full path, a variant can also be nested inside a row or an array.
+      case ref: NamedReference =>
+        toPaimonTransform(ref, rowType).exists(transform => containsVariant(transform.outputType()))
+      case _ => false
+    }
+  }
+
   private object UnaryPredicate {
     def unapply(sparkPredicate: SparkPredicate): Option[Transform] = {
       sparkPredicate.children() match {
@@ -329,6 +345,15 @@ object SparkV2FilterConverter extends Logging {
   private def isNaN(value: Object): Boolean = value match {
     case f: java.lang.Float => f.isNaN
     case d: java.lang.Double => d.isNaN
+    case _ => false
+  }
+
+  /** Whether a VARIANT is nested anywhere inside the type, including array elements and maps. */
+  private def containsVariant(dataType: DataType): Boolean = dataType match {
+    case _: VariantType => true
+    case array: ArrayType => containsVariant(array.getElementType())
+    case map: MapType => containsVariant(map.getKeyType()) || containsVariant(map.getValueType())
+    case row: RowType => row.getFields.asScala.exists(field => containsVariant(field.`type`()))
     case _ => false
   }
 
