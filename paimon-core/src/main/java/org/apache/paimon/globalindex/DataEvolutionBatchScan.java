@@ -42,14 +42,19 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.AbstractBatchTableScan;
 import org.apache.paimon.table.source.AppendBatchTableScan;
+import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.PlanImpl;
 import org.apache.paimon.table.source.QueryAuthSplit;
+import org.apache.paimon.table.source.RowDiffSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.source.snapshot.EmptyResultStartingScanner;
+import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.table.source.snapshot.StartingScanner;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Preconditions;
@@ -334,22 +339,45 @@ public class DataEvolutionBatchScan implements DataTableScan {
         if (options.startupMode() == CoreOptions.StartupMode.INCREMENTAL
                 && options.incrementalBetweenScanMode()
                         == CoreOptions.IncrementalBetweenScanMode.ROW_DIFF) {
-            Preconditions.checkArgument(
-                    globalIndexResult == null,
-                    "Cannot use an external global-index result for row-diff.");
-            return batchScan.planRowDiff(
-                    table,
-                    pushedRowRangeIndex,
-                    changes -> {
-                        withRowRanges(changes);
-                        return planEager();
-                    });
+            return planRowDiff();
         }
         return table.coreOptions()
                         .toConfiguration()
                         .get(CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED)
                 ? planWithIndexQuery()
                 : planEager();
+    }
+
+    private Plan planRowDiff() {
+        Preconditions.checkArgument(
+                globalIndexResult == null,
+                "Cannot use an external global-index result for row-diff.");
+        StartingScanner scanner = batchScan.prepareStartingScanner();
+        if (scanner instanceof EmptyResultStartingScanner) {
+            return batchScan.plan();
+        }
+        Preconditions.checkState(
+                scanner instanceof IncrementalDiffStartingScanner,
+                "row-diff requires an incremental snapshot interval.");
+        IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
+        Set<Integer> fields = new HashSet<>();
+        List<Range> changes =
+                new DataEvolutionChangePlanner(table)
+                        .candidateRanges(diff.start(), diff.end(), fields);
+        if (pushedRowRangeIndex != null) {
+            changes = Range.and(changes, pushedRowRangeIndex.ranges());
+        }
+        if (changes.isEmpty()) {
+            return batchScan.planEmpty();
+        }
+
+        batchScan.withStartingSnapshot(diff.end());
+        // Keep comparison columns even when the caller projects only a key.
+        if (!fields.isEmpty()) {
+            batchScan.withReadType(null);
+        }
+        withRowRanges(changes);
+        return RowDiffSplit.attach(table, diff.start(), changes, fields, planEager());
     }
 
     private Plan planEager() {

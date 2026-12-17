@@ -28,7 +28,6 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
-import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.EmptyResultStartingScanner;
 import org.apache.paimon.table.source.snapshot.FullStartingScanner;
 import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
@@ -39,8 +38,6 @@ import org.apache.paimon.table.source.snapshot.StartingScanner.ScannedResult;
 import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
-import org.apache.paimon.utils.Range;
-import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
@@ -51,12 +48,9 @@ import javax.annotation.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
-import java.util.function.Function;
 
 import static org.apache.paimon.table.source.PushDownUtils.minmaxAvailable;
 
@@ -196,38 +190,16 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
                 listPartitionEntries(), schema.logicalPartitionType(), num, partitionFieldCount);
     }
 
-    /** Resolve both endpoints once, then read the changed ranges from the same end snapshot. */
-    public Plan planRowDiff(
-            FileStoreTable table,
-            @Nullable RowRangeIndex selection,
-            Function<List<Range>, Plan> endPlan) {
+    /** Resolve the starting scanner before planning consumes this batch scan. */
+    public StartingScanner prepareStartingScanner() {
         checkHasNext();
-        StartingScanner scanner = startingScanner();
-        if (scanner instanceof EmptyResultStartingScanner) {
-            return plan();
-        }
-        if (!(scanner instanceof IncrementalDiffStartingScanner)) {
-            throw new IllegalStateException("row-diff requires an incremental snapshot interval.");
-        }
-        IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
-        Set<Integer> fields = new HashSet<>();
-        List<Range> changes =
-                new DataEvolutionChangePlanner(table)
-                        .candidateRanges(diff.start(), diff.end(), fields);
-        if (selection != null) {
-            changes = Range.and(changes, selection.ranges());
-        }
-        if (changes.isEmpty()) {
-            startingScanner = new EmptyResultStartingScanner(snapshotReader.snapshotManager());
-            return plan();
-        }
-        withStartingSnapshot(diff.end());
-        // Keep dependencies of the comparison even when the caller projects only a key.
-        if (!fields.isEmpty()) {
-            withReadType(null);
-        }
-        Plan result = endPlan.apply(changes);
-        return RowDiffSplit.attach(table, diff.start(), changes, fields, result);
+        return startingScanner();
+    }
+
+    /** Complete an empty batch through the normal scan lifecycle. */
+    public Plan planEmpty() {
+        startingScanner = new EmptyResultStartingScanner(snapshotReader.snapshotManager());
+        return plan();
     }
 
     /** Whether the resolved starting scanner implements an incremental DIFF. */

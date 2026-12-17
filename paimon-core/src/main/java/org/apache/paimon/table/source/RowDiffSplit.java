@@ -55,7 +55,7 @@ import java.util.stream.IntStream;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
-final class RowDiffSplit extends IndexedSplit {
+public final class RowDiffSplit extends IndexedSplit {
     private static final long serialVersionUID = 1L;
     private final List<Split> before;
     private final long schemaId;
@@ -109,7 +109,8 @@ final class RowDiffSplit extends IndexedSplit {
         return table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
     }
 
-    static TableScan.Plan attach(
+    /** Pair each end split with the overlapping start files for comparison. */
+    public static TableScan.Plan attach(
             FileStoreTable table,
             Snapshot start,
             List<Range> candidates,

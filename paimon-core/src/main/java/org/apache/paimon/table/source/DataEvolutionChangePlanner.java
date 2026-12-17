@@ -114,7 +114,8 @@ public final class DataEvolutionChangePlanner {
         return RowDiffSplit.changedRanges(table, start, end, candidates, fields);
     }
 
-    List<Range> candidateRanges(Snapshot start, Snapshot end, Set<Integer> fields) {
+    /** Collect candidate row ranges and the field IDs to compare on the readers. */
+    public List<Range> candidateRanges(Snapshot start, Snapshot end, Set<Integer> fields) {
         checkState(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Row diff requires a Data Evolution table.");
