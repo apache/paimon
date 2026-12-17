@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobRef;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.IndexedSplit;
@@ -41,7 +42,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -127,49 +128,66 @@ final class RowDiffSplit extends IndexedSplit {
                         .filter(i -> fields.contains(type.getFields().get(i).id()))
                         .toArray();
         // Compaction can change file boundaries. Match intervals by row ID, not by file name.
-        NavigableMap<Long, IndexedSplit> starts = new TreeMap<>();
+        NavigableMap<Range, DataSplit> starts =
+                new TreeMap<>(Comparator.comparingLong(range -> range.from));
         for (Split split : scan(table, start, candidates).splits()) {
             IndexedSplit indexed = (IndexedSplit) split;
             for (Range r : indexed.rowRanges()) {
-                starts.put(
-                        r.from,
-                        new IndexedSplit(indexed.dataSplit(), Collections.singletonList(r), null));
+                starts.put(r, indexed.dataSplit());
             }
         }
         List<Split> result = new ArrayList<>();
         for (Split split : end.splits()) {
             IndexedSplit indexed = (IndexedSplit) split;
-            List<Split> before = new ArrayList<>();
-            for (Range r : indexed.rowRanges()) {
-                Map.Entry<Long, IndexedSplit> entry = starts.floorEntry(r.from);
-                if (entry == null) {
-                    entry = starts.ceilingEntry(r.from);
-                }
-                while (entry != null && entry.getKey() <= r.to) {
-                    IndexedSplit old = entry.getValue();
-                    Range overlap = Range.intersection(old.rowRanges().get(0), r);
-                    if (overlap != null) {
-                        DataSplit data =
-                                old.dataSplit()
-                                        .filterDataFile(
-                                                file ->
-                                                        Range.intersection(
-                                                                        file.nonNullRowIdRange(),
-                                                                        overlap)
-                                                                != null)
-                                        .get();
-                        before.add(
-                                new IndexedSplit(data, Collections.singletonList(overlap), null));
-                    }
-                    entry = starts.higherEntry(entry.getKey());
-                }
-            }
+            List<Split> before = matchingSplits(starts, indexed.rowRanges());
             result.add(
                     before.isEmpty()
                             ? indexed
                             : new RowDiffSplit(indexed, before, start.schemaId(), projection));
         }
         return () -> result;
+    }
+
+    private static List<Split> matchingSplits(
+            NavigableMap<Range, DataSplit> starts, List<Range> ranges) {
+        List<Split> before = new ArrayList<>();
+        DataSplit current = null;
+        List<Range> overlaps = new ArrayList<>();
+        for (Range range : ranges) {
+            Map.Entry<Range, DataSplit> entry = starts.floorEntry(range);
+            if (entry == null) {
+                entry = starts.firstEntry();
+            }
+            while (entry != null && entry.getKey().from <= range.to) {
+                Range overlap = Range.intersection(entry.getKey(), range);
+                if (overlap != null) {
+                    // Group consecutive matches only. The merge reader needs row-ID order.
+                    if (current != null && current != entry.getValue()) {
+                        before.add(restrict(current, overlaps));
+                        overlaps = new ArrayList<>();
+                    }
+                    current = entry.getValue();
+                    overlaps.add(overlap);
+                }
+                entry = starts.higherEntry(entry.getKey());
+            }
+        }
+        if (current != null) {
+            before.add(restrict(current, overlaps));
+        }
+        return before;
+    }
+
+    private static IndexedSplit restrict(DataSplit split, List<Range> ranges) {
+        RowRangeIndex index = RowRangeIndex.create(ranges);
+        DataSplit data =
+                split.filterDataFile(
+                                file -> {
+                                    Range range = file.nonNullRowIdRange();
+                                    return index.intersects(range.from, range.to);
+                                })
+                        .get();
+        return new IndexedSplit(data, ranges, null);
     }
 
     static List<Range> changedRanges(
@@ -251,6 +269,13 @@ final class RowDiffSplit extends IndexedSplit {
     private static boolean equalBlobs(Blob left, Blob right) {
         if (left.equals(right)) {
             return true;
+        }
+        if (left instanceof BlobRef && right instanceof BlobRef) {
+            long a = left.toDescriptor().length();
+            long b = right.toDescriptor().length();
+            if (a >= 0 && b >= 0 && a != b) {
+                return false;
+            }
         }
         try (InputStream a = left.newInputStream();
                 InputStream b = right.newInputStream()) {

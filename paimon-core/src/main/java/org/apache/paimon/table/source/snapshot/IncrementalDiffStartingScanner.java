@@ -113,7 +113,7 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
                 incrementalBetween.getLeft(),
                 start.id());
 
-        if (start.id() == end.id()) {
+        if (start.equals(end)) {
             return new EmptyResultStartingScanner(snapshotManager);
         }
 

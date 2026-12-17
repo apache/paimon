@@ -156,7 +156,10 @@ public final class DataEvolutionChangePlanner {
                 "Cannot expose raw deleted row IDs with query authorization.");
         List<Range> ranges = candidateRanges(start, end, new HashSet<>());
         // IDs allocated after the starting snapshot cannot contribute a net deletion.
-        if (start.nextRowId() != null && start.nextRowId() > 0) {
+        if (start.nextRowId() != null) {
+            if (start.nextRowId() == 0) {
+                return Collections.emptyList();
+            }
             ranges =
                     Range.and(
                             ranges, Collections.singletonList(new Range(0, start.nextRowId() - 1)));

@@ -834,6 +834,20 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testRowDiffRejectsConflictingTags() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        write(table, row(1, "b", "old"));
+        Snapshot old = table.snapshotManager().snapshot(2);
+        table.rollbackTo(1);
+        write(table, row(1, "c", "new"));
+        table.tagManager().createTag(old, "old", null, Collections.emptyList(), false);
+        table.createTag("current", 2);
+        assertThatThrownBy(() -> rowDiff(table, "old,current").newScan().plan())
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void testRowDiffSkipsCopiedRowsInPartialUpdate() throws Exception {
         FileStoreTable table = create();
         InternalRow[] original = new InternalRow[1000];
@@ -855,6 +869,21 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .extracting(r -> r.getInt(0))
                 .containsExactly(0, 100, 200, 300, 400, 500, 600, 700, 800, 900);
         assertThat(collect(rowDiff(table, "1,2").withProjection(new int[0]))).hasSize(10);
+
+        List<Range> ranges =
+                Arrays.asList(new Range(0, 1), new Range(300, 301), new Range(900, 901));
+        ReadBuilder sparse =
+                rowDiff(table, "1,2").withProjection(new int[] {0}).withRowRanges(ranges);
+        List<Split> selected = sparse.newScan().plan().splits();
+        assertThat(selected).hasSize(1);
+        // Each extra range adds only its bounds in the start and end splits.
+        assertThat(SplitSerializer.serialize(selected.get(0)))
+                .hasSize(
+                        SplitSerializer.serialize(splits.get(0)).length
+                                + (ranges.size() - 1) * 4 * Long.BYTES);
+        assertThat(collect(sparse, selected))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(0, 300, 900);
     }
 
     @ParameterizedTest

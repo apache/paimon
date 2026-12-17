@@ -24,6 +24,7 @@ import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.schema.TableSchema;
@@ -48,6 +49,18 @@ import static org.mockito.Mockito.when;
 
 /** Tests for {@link DataEvolutionTableRead}. */
 class DataEvolutionTableReadTest {
+
+    @Test
+    void testRowDiffSkipsDifferentLengthBlobReads() {
+        Blob shortBlob = Blob.fromFile(LocalFileIO.create(), "missing", 0, 1);
+        Blob longBlob = Blob.fromFile(LocalFileIO.create(), "missing", 0, 2);
+        assertThat(
+                        RowDiffSplit.equalValues(
+                                GenericRow.of(shortBlob, 0L),
+                                GenericRow.of(longBlob, 0L),
+                                DataTypes.ROW(DataTypes.BLOB(), DataTypes.BIGINT())))
+                .isFalse();
+    }
 
     @Test
     void testRowDiffComparesNestedBlobReferences(@TempDir Path dir) throws IOException {
