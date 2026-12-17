@@ -39,10 +39,8 @@ import org.apache.paimon.utils.DataEvolutionUtils;
 import org.apache.paimon.utils.ManifestReadThreadPool;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
-import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
-import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.utils.ThreadPoolUtils.CloseableBatchIterator;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
@@ -92,28 +90,6 @@ public final class DataEvolutionChangePlanner {
         this.indexFileHandler = table.store().newIndexFileHandler();
     }
 
-    /** Compare two retained tags even if their snapshot files have expired. */
-    public List<Range> changedRanges(String startTag, String endTag) {
-        TagManager tags = table.tagManager();
-        return changedRanges(tags.getOrThrow(startTag), tags.getOrThrow(endTag));
-    }
-
-    /** Find net deletions between two retained tags. */
-    public List<Range> deletedRowIds(String startTag, String endTag) {
-        TagManager tags = table.tagManager();
-        return deletedRowIds(tags.getOrThrow(startTag), tags.getOrThrow(endTag));
-    }
-
-    /** Row IDs with different values or visibility at the two endpoints. */
-    public List<Range> changedRanges(Snapshot start, Snapshot end) {
-        Set<Integer> fields = new HashSet<>();
-        List<Range> candidates = candidateRanges(start, end, fields);
-        if (candidates.isEmpty()) {
-            return candidates;
-        }
-        return RowDiffSplit.changedRanges(table, start, end, candidates, fields);
-    }
-
     /** Collect candidate row ranges and the field IDs to compare on the readers. */
     public List<Range> candidateRanges(Snapshot start, Snapshot end, Set<Integer> fields) {
         checkState(
@@ -132,31 +108,6 @@ public final class DataEvolutionChangePlanner {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-    }
-
-    /** IDs visible at the start but absent at the end, including deletion-vector changes. */
-    public List<Range> deletedRowIds(Snapshot start, Snapshot end) {
-        checkState(
-                !table.coreOptions().queryAuthEnabled(),
-                "Cannot expose raw deleted row IDs with query authorization.");
-        List<Range> ranges = candidateRanges(start, end, new HashSet<>());
-        // IDs allocated after the starting snapshot cannot contribute a net deletion.
-        if (start.nextRowId() != null) {
-            if (start.nextRowId() == 0) {
-                return Collections.emptyList();
-            }
-            ranges =
-                    Range.and(
-                            ranges, Collections.singletonList(new Range(0, start.nextRowId() - 1)));
-        }
-        if (ranges.isEmpty()) {
-            return ranges;
-        }
-        RoaringNavigableMap64 before =
-                GlobalIndexLiveRowFilter.snapshotRows(table, start, null, ranges);
-        before.andNot(GlobalIndexLiveRowFilter.snapshotRows(table, end, null, ranges));
-        // Snapshot readers prune file groups, which can extend beyond the requested ranges.
-        return Range.and(ranges, before.toRangeList());
     }
 
     /** An absent result requires a full refresh. A present empty list advances only the cursor. */

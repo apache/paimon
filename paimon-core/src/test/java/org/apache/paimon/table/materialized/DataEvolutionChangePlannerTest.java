@@ -62,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -210,8 +211,6 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
             commit.commit(write.prepareCommit());
         }
         Snapshot overwritten = latest(source);
-        assertThat(new DataEvolutionChangePlanner(source).deletedRowIds(before, overwritten))
-                .containsExactly(new Range(0, 1));
         assertThat(plan(source, before, overwritten, "value"))
                 .hasValue(Arrays.asList(new Range(0, 1), new Range(4, 4)));
 
@@ -259,13 +258,12 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         assertThat(replacement.id()).isEqualTo(old.id());
 
         DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(source);
-        assertThatThrownBy(() -> planner.changedRanges(old, end))
+        assertThatThrownBy(() -> planner.candidateRanges(old, end, new HashSet<>()))
                 .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> planner.deletedRowIds(old, end))
+        assertThatThrownBy(() -> planner.candidateRanges(start, old, new HashSet<>()))
                 .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> planner.changedRanges(start, old))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(planner.changedRanges(replacement, end)).containsExactly(new Range(2, 2));
+        assertThat(planner.candidateRanges(replacement, end, new HashSet<>()))
+                .containsExactly(new Range(2, 2));
     }
 
     @Test
@@ -307,7 +305,10 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         source.snapshotManager().deleteSnapshot(intermediate.id());
 
         assertThat(plan(source, initial, end, "value")).isEmpty();
-        assertThatThrownBy(() -> new DataEvolutionChangePlanner(source).changedRanges(initial, end))
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionChangePlanner(source)
+                                        .candidateRanges(initial, end, new HashSet<>()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Rebuild the baseline");
     }

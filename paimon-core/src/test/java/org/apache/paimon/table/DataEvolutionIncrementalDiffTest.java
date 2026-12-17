@@ -66,7 +66,6 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
-import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -803,17 +802,11 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
 
         deleteRows(table, 0);
-        table.createTag("deleted", 4);
         table.newExpireSnapshots()
                 .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
                 .expire();
         assertThat(table.snapshotManager().snapshotExists(3)).isFalse();
         assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
-
-        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(table);
-        assertThat(planner.changedRanges("start", "end")).containsExactly(new Range(2, 2));
-        assertThat(planner.deletedRowIds("start", "end")).isEmpty();
-        assertThat(planner.deletedRowIds("end", "deleted")).containsExactly(new Range(0, 0));
 
         // The tag interval cannot replace a missing intermediate snapshot.
         assertThatThrownBy(() -> rowDiff(table, "base,end").newScan().plan())
@@ -904,12 +897,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         FileStoreTable latest = table.copyWithLatestSchema();
         ReadBuilder builder = rowDiff(latest, "1,2").withProjection(new int[] {0});
         assertThat(collect(builder)).extracting(r -> r.getInt(0)).containsExactly(0);
-        assertThat(
-                        new DataEvolutionChangePlanner(latest)
-                                .changedRanges(
-                                        latest.snapshotManager().snapshot(1),
-                                        latest.snapshotManager().snapshot(2)))
-                .containsExactly(new Range(0, 0));
     }
 
     @Test
@@ -969,12 +956,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         write(table, row(4, "added", "new"));
         assertThat(collect(rowDiff(table, "2,6").withProjection(new int[] {0})))
                 .containsExactlyInAnyOrder(GenericRow.of(2), GenericRow.of(4));
-        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(table);
-        assertThat(
-                        planner.changedRanges(
-                                table.snapshotManager().snapshot(2),
-                                table.snapshotManager().snapshot(6)))
-                .containsExactly(new Range(1, 2), new Range(4, 4));
         assertThat(
                         collect(
                                 rowDiff(table, "2,6")
@@ -1099,12 +1080,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .containsExactly(row(2, "c", "new"));
         assertThat(collect(rowDiff(table, "5,6"))).isEmpty();
         assertThat(collect(rowDiff(table, "6,6"))).isEmpty();
-        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(table);
-        Snapshot end = table.snapshotManager().snapshot(6);
-        assertThat(planner.deletedRowIds(table.snapshotManager().snapshot(2), end))
-                .containsExactly(new Range(1, 1));
-        assertThat(planner.deletedRowIds(table.snapshotManager().snapshot(5), end))
-                .containsExactly(new Range(1, 1), new Range(3, 3));
     }
 
     private ReadBuilder rowDiff(FileStoreTable table, String between) {

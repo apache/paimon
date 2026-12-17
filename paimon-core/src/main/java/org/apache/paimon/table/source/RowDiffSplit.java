@@ -191,31 +191,6 @@ public final class RowDiffSplit extends IndexedSplit {
         return new IndexedSplit(data, ranges, null);
     }
 
-    static List<Range> changedRanges(
-            FileStoreTable table,
-            Snapshot start,
-            Snapshot end,
-            List<Range> candidates,
-            Set<Integer> fields) {
-        checkState(
-                !table.coreOptions().queryAuthEnabled(),
-                "Cannot expose raw changed row IDs with query authorization.");
-        table = comparisonTable(table, end.schemaId());
-        RoaringNavigableMap64 changed =
-                GlobalIndexLiveRowFilter.snapshotRows(table, start, null, candidates);
-        changed.or(GlobalIndexLiveRowFilter.snapshotRows(table, end, null, candidates));
-        if (!fields.isEmpty()) {
-            for (Split split :
-                    attach(table, start, candidates, fields, scan(table, end, candidates))
-                            .splits()) {
-                if (split instanceof RowDiffSplit) {
-                    changed.andNot(((RowDiffSplit) split).unchanged(table));
-                }
-            }
-        }
-        return Range.and(candidates, changed.toRangeList());
-    }
-
     IndexedSplit refine(FileStoreTable table) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);

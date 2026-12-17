@@ -548,8 +548,7 @@ re-plan the operation against the latest snapshot.
 
 With `incremental-between-scan-mode=row-diff` and `incremental-between=100,105`,
 Paimon returns rows in snapshot 105 that are new or differ from snapshot 100
-in any column, including unprojected columns. For deleted row IDs, use
-`DataEvolutionChangePlanner.deletedRowIds(start, end)`.
+in any column, including unprojected columns. Deleted rows are excluded.
 
 Specify two snapshot IDs or two tags. Tags can reference expired endpoints.
 Rebuild the baseline if intermediate snapshots are missing or the interval spans
