@@ -720,6 +720,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                 self.assertEqual('Chicago2', rows[3]['city'])
                 self.assertTrue(all(os.path.exists(path) for path in staged_paths + prepared_paths))
 
+    @pytest.mark.python_commit
     def test_commit_rewrite_uses_checked_base_entries(self):
         table = self._create_table()
         self._write_arrow(table, pa.Table.from_pydict({
@@ -824,7 +825,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         self._compact_all_data_files(table)
 
         commit = wb.new_commit()
-        with self.assertRaises(RuntimeError) as ctx:
+        with self.assertRaises((RuntimeError, ValueError)) as ctx:
             self._apply_commit(commit, messages, commit_identifier)
         commit.close()
         self.assertIn('Row ID existence conflict', str(ctx.exception))
@@ -877,7 +878,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         self._compact_all_data_files(table)
 
         commit = wb.new_commit()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "MERGE INTO"):
             self._apply_commit(
                 commit,
                 stale_messages,

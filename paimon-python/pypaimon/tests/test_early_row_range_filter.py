@@ -50,6 +50,8 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
             ('value', pa.string()),
         ])
         schema = Schema.from_pyarrow_schema(pa_schema, options={
+            # Keep all twenty data files distinct while merging only manifests.
+            'write-only': 'true',
             'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
         })

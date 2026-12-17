@@ -156,6 +156,7 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
         assert query.to_list() == [{"id": 1, "category": "allowed"}]
 
 
+@pytest.mark.python_read
 def test_full_text_plan_pins_live_rows_and_raw_fallback_without_leaking_to_read(table):
     table.add(DATA)
     snapshot = table.raw_table.snapshot_manager().get_latest_snapshot()

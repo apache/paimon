@@ -34,12 +34,12 @@ def _table(name='files', enabled=True):
         row_type=lambda: RowType(False, [DataField(0, 'id', AtomicType('INT', nullable=False))]))
 
 
-@pytest.mark.parametrize('reason', ['disabled', 'old-binding', 'custom-io', 'unknown-table'])
+@pytest.mark.parametrize('reason', ['disabled', 'no-runtime', 'custom-io', 'unknown-table'])
 def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
     table = _table('unknown' if reason == 'unknown-table' else 'files', enabled=reason != 'disabled')
     with patch('pypaimon.execution.native.read.system_table.native_runtime_available',
-               return_value=reason != 'old-binding'):
-        with patch('pypaimon.execution.native.read.system_table._rest_catalog_supported',
+               return_value=reason != 'no-runtime'):
+        with patch('pypaimon.execution.native.read.system_table._native_catalog_supported',
                    return_value=reason != 'custom-io'):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
                 assert try_read_native_system_table(table) is None
@@ -48,7 +48,7 @@ def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
 
 def _read_with_native_result(result=None, error=None):
     with patch('pypaimon.execution.native.read.system_table.native_runtime_available', return_value=True):
-        with patch('pypaimon.execution.native.read.system_table._rest_catalog_supported', return_value=True):
+        with patch('pypaimon.execution.native.read.system_table._native_catalog_supported', return_value=True):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
                 read = create.return_value.new_system_read.return_value.read
                 read.return_value = result

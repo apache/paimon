@@ -1465,7 +1465,9 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         check('7,8', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'image2': [b'c', b'd']})
 
         if not partitioned:
-            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 5]})
+            # Row 2 gets its sequence from the BLOB at snapshot 3. The newer
+            # v2 file only supplies the vector column in this window.
+            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 3]})
             check('3,5', {'_ROW_ID': [0, 2], '_SEQUENCE_NUMBER': [4, 5]})
             check('5,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6]})
             check('4,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6], 'v2': [None, [7., 8.]]})

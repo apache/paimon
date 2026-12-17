@@ -24,6 +24,7 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
@@ -135,6 +136,7 @@ class PartitionsTableTest(unittest.TestCase):
             for value in arrow_table.column(field).to_pylist():
                 self.assertIsNone(value)
 
+    @pytest.mark.python_read
     def test_aggregates_deleted_record_count(self):
         self._create_partitioned_table()
         self._write_two_partitions()

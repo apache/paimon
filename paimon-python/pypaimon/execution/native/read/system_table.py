@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Materialize REST metadata through the Rust core system reader."""
+"""Materialize catalog metadata through the Rust core system reader."""
 
 import pyarrow
 
@@ -39,7 +39,29 @@ def try_read_native_system_table(system_table):
         return None
     # Capture the full result for the existing in-memory SystemSplit. Reading
     # or pickling that split never recreates REST credentials or file IO.
-    batch = _native_table(base).new_system_read(name).read()
+    native = _native_table(base)
+    batch = native.new_system_read(name).read()
     table = pyarrow.Table.from_batches([batch])
+    if name in ('files', 'file_key_ranges') and 'file_path' in table.column_names:
+        table = _restore_file_uri(table, base, native)
     schema = PyarrowFieldParser.from_paimon_schema(system_table.row_type().fields)
     return table.cast(schema)
+
+
+def _restore_file_uri(table, base, native):
+    # Only the local table root was decoded for FileIO. Keep escaped partition
+    # values and external paths intact and match the paths in $file_indexes.
+    from pypaimon.utils.path import resolve_path
+
+    root = str(base.table_path)
+    if not root.startswith('file:'):
+        return table
+    physical = native.location().rstrip('/') + '/'
+    logical = resolve_path(root, '.').rstrip('/') + '/'
+    if physical.startswith('file:') or logical == physical:
+        return table
+    import pyarrow.compute as pc
+    paths = table.column('file_path')
+    paths = pc.if_else(pc.starts_with(paths, physical),
+                       pc.replace_substring(paths, physical, logical, max_replacements=1), paths)
+    return table.set_column(table.schema.get_field_index('file_path'), 'file_path', paths)
