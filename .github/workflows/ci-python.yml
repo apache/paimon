@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main with catalog fixes (728cd896)
+    name: Build paimon-rust main (7a31e79b) with Python fixes
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -42,9 +42,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: JingsongLi/paimon-rust
-          ref: 728cd896a08105d2928693b6e5a86a83c7e971ae
+          repository: apache/paimon-rust
+          ref: 7a31e79bbf0a570ba44fbca76e03b7467afd79b6
           persist-credentials: false
+      - name: Apply pending paimon-rust fixes for the Python matrix
+        shell: bash
+        run: |
+          fixes=(
+            fe1050e1eb0da335127662ec58c21a9d17f3a8ea  # apache/paimon-rust#1699
+            f0adc554773a52fd8a99651bd9080d8442880726  # apache/paimon-rust#1700
+            89ad1f007bcd96f66b20763f8c7b703885dd866f  # apache/paimon-rust#1701
+          )
+          git fetch --no-tags --depth=1 origin "${fixes[@]}"
+          for fix in "${fixes[@]}"; do
+            git diff HEAD "$fix" | git apply --index
+          done
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
