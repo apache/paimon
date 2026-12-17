@@ -30,6 +30,7 @@ import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
+import org.apache.paimon.table.sink.RowKeyExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.AppendBatchTableScan;
 import org.apache.paimon.table.source.AppendOnlySplitGenerator;
@@ -181,6 +182,25 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
                 rowType(),
                 writer,
                 this::createRowKeyExtractor,
+                (record, rowKind) -> {
+                    Preconditions.checkState(
+                            rowKind.isAdd(),
+                            "Append only writer can not accept row with RowKind %s",
+                            rowKind);
+                    return record.row();
+                },
+                rowKindGenerator(),
+                RowKindFilter.of(coreOptions()));
+    }
+
+    @Override
+    public TableWriteImpl<InternalRow> newWrite(
+            String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor) {
+        BaseAppendFileStoreWrite writer = store().newWrite(commitUser, writeId);
+        return new TableWriteImpl<>(
+                rowType(),
+                writer,
+                writeType -> rowKeyExtractor,
                 (record, rowKind) -> {
                     Preconditions.checkState(
                             rowKind.isAdd(),

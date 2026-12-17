@@ -38,8 +38,11 @@ import org.apache.paimon.table.BlobDescriptorReaderFactory;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PostponeUtils;
+import org.apache.paimon.table.SchemaBucketFileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.ChannelComputer;
+import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
+import org.apache.paimon.table.sink.PartitionBucketMapping;
 import org.apache.paimon.utils.UriReaderFactory;
 
 import org.apache.flink.api.common.functions.MapFunction;
@@ -428,9 +431,24 @@ public class FlinkSinkBuilder {
                             + " then the parallelism of writerOperator will be set to bucketNums.");
             parallelism = bucketNums;
         }
+        // Overwrite routing must use the target schema bucket count instead of the existing
+        // per-partition mapping from manifests.
+        FileStoreTable sinkTable =
+                overwritePartition != null ? new SchemaBucketFileStoreTable(table) : table;
+        PartitionBucketMapping partitionBucketMapping =
+                overwritePartition != null
+                        ? PartitionBucketMapping.defaultBuckets(sinkTable.schema().numBuckets())
+                        : PartitionBucketMapping.loadFromTable(sinkTable);
         DataStream<InternalRow> partitioned =
-                partition(input, new RowDataChannelComputer(table.schema()), parallelism);
-        return configureSink(new FixedBucketSink(table, overwritePartition)).sinkFrom(partitioned);
+                partition(
+                        input,
+                        new RowDataChannelComputer(
+                                new FixedBucketRowKeyExtractor(
+                                        sinkTable.schema(), partitionBucketMapping)),
+                        parallelism);
+        return configureSink(
+                        new FixedBucketSink(sinkTable, overwritePartition, partitionBucketMapping))
+                .sinkFrom(partitioned);
     }
 
     private DataStreamSink<?> buildPostponeBucketSink(DataStream<InternalRow> input) {

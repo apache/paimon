@@ -25,6 +25,7 @@ import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.table.sink.PartitionBucketMapping;
 import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
@@ -37,9 +38,12 @@ import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETIO
 /** {@link WriteRestore} to restore files directly from file system. */
 public class FileSystemWriteRestore implements WriteRestore {
 
+    private final CoreOptions options;
     private final SnapshotManager snapshotManager;
     private final FileStoreScan scan;
     private final IndexFileHandler indexFileHandler;
+    @Nullable private Long partitionBucketMappingSnapshotId;
+    @Nullable private PartitionBucketMapping partitionBucketMapping;
     private final @Nullable Long snapshotId;
 
     public FileSystemWriteRestore(
@@ -65,6 +69,7 @@ public class FileSystemWriteRestore implements WriteRestore {
             FileStoreScan scan,
             IndexFileHandler indexFileHandler,
             @Nullable Long snapshotId) {
+        this.options = options;
         this.snapshotManager = snapshotManager;
         this.scan = scan;
         this.indexFileHandler = indexFileHandler;
@@ -74,6 +79,24 @@ public class FileSystemWriteRestore implements WriteRestore {
                 this.scan.dropStats();
             }
         }
+        this.partitionBucketMapping = null;
+    }
+
+    private PartitionBucketMapping partitionBucketMapping(Snapshot snapshot) {
+        if (!options.bucketPerPartitionCountEnabled()) {
+            return PartitionBucketMapping.defaultBuckets(options.bucket());
+        }
+        if (partitionBucketMapping == null
+                || partitionBucketMappingSnapshotId == null
+                || partitionBucketMappingSnapshotId != snapshot.id()) {
+            partitionBucketMapping =
+                    PartitionBucketMapping.loadFromScan(
+                            scan.clearPartitionAndBucketFilters().withSnapshot(snapshot),
+                            options.bucket(),
+                            true);
+            partitionBucketMappingSnapshotId = snapshot.id();
+        }
+        return partitionBucketMapping;
     }
 
     @Override
@@ -118,15 +141,23 @@ public class FileSystemWriteRestore implements WriteRestore {
             return RestoreFiles.empty();
         }
 
+        // Load the layout from the snapshot being restored before narrowing the mutable scan to a
+        // single bucket. Do not use the job's routing mapping here: it may be stale after a
+        // partition rescale.
+        PartitionBucketMapping bucketMapping = partitionBucketMapping(snapshot);
         List<DataFileMeta> restoreFiles = new ArrayList<>();
-        Integer totalBuckets = null;
+        Integer totalBuckets =
+                partition.getFieldCount() > 0
+                        ? bucketMapping.getNumBucketsOverride(partition)
+                        : null;
         if (scanDataFileMetas) {
             List<ManifestEntry> entries =
                     scan.withSnapshot(snapshot)
                             .withPartitionBucket(partition, bucket)
                             .plan()
                             .files();
-            totalBuckets = WriteRestore.extractDataFiles(entries, restoreFiles);
+            WriteRestore.extractDataFiles(entries, restoreFiles);
+            totalBuckets = WriteRestore.extractTotalBuckets(entries, partition, bucketMapping);
         }
 
         IndexFileMeta dynamicBucketIndex = null;
