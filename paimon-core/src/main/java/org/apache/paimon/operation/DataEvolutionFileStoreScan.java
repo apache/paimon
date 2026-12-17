@@ -271,11 +271,14 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
     /** Prunes a complete dependency group after identifying the changed RowIDs. */
     public List<ManifestEntry> pruneIncrementalDiffDependencies(
             List<ManifestEntry> group, Set<Integer> comparison) {
-        List<ManifestEntry> dependencies =
-                readType != null && readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())
-                        // The newest file can supply the sequence number without projected columns.
-                        ? group
-                        : pruneByReadType(group, comparison);
+        return readType != null && readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())
+                // The newest file can supply the sequence number without projected columns.
+                ? group
+                : pruneByReadType(group, comparison);
+    }
+
+    /** Remove statistics deferred by planForIncrementalDiff after evaluating group filters. */
+    public List<ManifestEntry> dropIncrementalDiffStats(List<ManifestEntry> dependencies) {
         return dropStats && (inputFilter != null || manifestEntryFilter != null)
                 ? dependencies.stream().map(this::dropStats).collect(Collectors.toList())
                 : dependencies;

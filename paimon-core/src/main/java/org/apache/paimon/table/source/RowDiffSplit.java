@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobRef;
 import org.apache.paimon.data.BlobView;
 import org.apache.paimon.data.InternalRow;
@@ -206,20 +207,26 @@ public final class RowDiffSplit extends IndexedSplit {
     IndexedSplit refine(FileStoreTable table, @Nullable TableQueryAuthResult auth) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        FileStoreTable comparison = table;
-        if (table.schema().id() != schemaId) {
-            comparison = table.copyWithHistoricalSchema(schemaId);
-            if (auth != null) {
-                auth.validateReadableWithoutRename(table.rowType(), comparison.rowType());
+        FileStoreTable comparison =
+                table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
+        RowType readType = SpecialFields.rowTypeWithRowId(comparison.rowType().project(projection));
+        if (auth != null && comparison != table) {
+            auth.validateReadableWithoutRename(table.rowType(), comparison.rowType());
+            // Keep the historical projection, but let the reader supply later rule columns.
+            for (String name : ReadTransform.requiredFields(readType, null, auth)) {
+                if (!comparison.rowType().containsField(name)
+                        && table.rowType().containsField(name)) {
+                    comparison = table;
+                    break;
+                }
             }
         }
-        keep.andNot(unchanged(comparison, auth));
+        keep.andNot(unchanged(comparison, readType, auth));
         return new IndexedSplit(outputSplit(dataSplit(), comparisonOnly), keep.toRangeList(), null);
     }
 
     private RoaringNavigableMap64 unchanged(
-            FileStoreTable table, @Nullable TableQueryAuthResult auth) {
-        RowType readType = SpecialFields.rowTypeWithRowId(table.rowType().project(projection));
+            FileStoreTable table, RowType readType, @Nullable TableQueryAuthResult auth) {
         int id = readType.getFieldCount() - 1;
         RoaringNavigableMap64 same = new RoaringNavigableMap64();
         List<Split> leftSplits = before;
@@ -278,22 +285,25 @@ public final class RowDiffSplit extends IndexedSplit {
                     && right instanceof BlobView
                     && ((BlobView) left).viewStruct().equals(((BlobView) right).viewStruct());
         }
-        VideoFrameDescriptor aFrame = VideoFrameDescriptor.fromBlob(left);
-        VideoFrameDescriptor bFrame = VideoFrameDescriptor.fromBlob(right);
-        if (aFrame != null || bFrame != null) {
-            if (aFrame == null || bFrame == null || aFrame.frameIndex() != bFrame.frameIndex()) {
+        BlobDescriptor aDesc = descriptor(left);
+        BlobDescriptor bDesc = descriptor(right);
+        if (aDesc instanceof VideoFrameDescriptor || bDesc instanceof VideoFrameDescriptor) {
+            if (!(aDesc instanceof VideoFrameDescriptor)
+                    || !(bDesc instanceof VideoFrameDescriptor)
+                    || ((VideoFrameDescriptor) aDesc).frameIndex()
+                            != ((VideoFrameDescriptor) bDesc).frameIndex()) {
                 return false;
             }
         }
-        if (left.equals(right)) {
+        if (aDesc != null && bDesc != null) {
+            if (aDesc.equals(bDesc)) {
+                return true;
+            }
+            if (aDesc.length() >= 0 && bDesc.length() >= 0 && aDesc.length() != bDesc.length()) {
+                return false;
+            }
+        } else if (left.equals(right)) {
             return true;
-        }
-        if (left instanceof BlobRef && right instanceof BlobRef) {
-            long a = left.toDescriptor().length();
-            long b = right.toDescriptor().length();
-            if (a >= 0 && b >= 0 && a != b) {
-                return false;
-            }
         }
         try (InputStream a = left.newInputStream();
                 InputStream b = right.newInputStream()) {
@@ -311,6 +321,11 @@ public final class RowDiffSplit extends IndexedSplit {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    @Nullable
+    private static BlobDescriptor descriptor(Blob blob) {
+        return blob instanceof BlobRef || blob instanceof BlobView ? blob.toDescriptor() : null;
     }
 
     void serializeDiff(DataOutputView out) throws IOException {

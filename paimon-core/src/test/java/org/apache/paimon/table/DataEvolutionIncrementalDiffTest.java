@@ -1266,6 +1266,90 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .containsExactlyInAnyOrder(row(0, "a", "old"), row(2, "c", "new"));
     }
 
+    @Test
+    void testDiffRollbackAfterReplacingBaseFile() throws Exception {
+        FileStoreTable table = create();
+        RowType baseType = table.rowType().project(Arrays.asList("f0", "f1"));
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer = builder.newWrite().withWriteType(baseType);
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.write(GenericRow.of(0, text("a")));
+            commit.commit(writer.prepareCommit());
+        }
+        Snapshot original = table.latestSnapshot().get();
+        List<DataFileMeta> old =
+                table.store().newScan().plan().files(FileKind.ADD).stream()
+                        .map(ManifestEntry::file)
+                        .collect(Collectors.toList());
+        builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer = builder.newWrite().withWriteType(baseType);
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.write(GenericRow.of(0, text("a")));
+            List<CommitMessage> messages = writer.prepareCommit();
+            setFirstRowId(messages, 0);
+            List<DataFileMeta> rewritten =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.emptyIncrement(),
+                                    new CompactIncrement(
+                                            old, rewritten, Collections.emptyList()))));
+        }
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("changed")));
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+        assertThat(collect(diff(table, "3,4").withProjection(new int[] {0, 2})))
+                .containsExactly(GenericRow.of(0, null));
+    }
+
+    @Test
+    void testDiffVisibilityAcrossSchemas() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        deleteRows(table, 0);
+        table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        deleteRows(latest, 0, 1);
+        assertThat(collect(diff(latest, "2,3").withProjection(new int[] {0}))).isEmpty();
+    }
+
+    @Test
+    void testDiffQueryAuthDropStats() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("changed")));
+        ReadBuilder builder =
+                diff(authorizedTable(table, "allow"), "1,2")
+                        .withFilter(new PredicateBuilder(table.rowType()).equal(0, 0))
+                        .withProjection(new int[] {0})
+                        .dropStats();
+        List<Split> splits = builder.newScan().plan().splits();
+        assertThat(((IndexedSplit) splits.get(0)).dataSplit().dataFiles())
+                .allSatisfy(file -> assertThat(file.valueStatsCols()).isEmpty());
+        assertThat(collect(builder, splits)).containsExactly(GenericRow.of(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tenant", "tenantMask"})
+    void testDiffQueryAuthWithAddedColumn(String rule) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("changed")));
+        table.schemaManager().commitChanges(SchemaChange.addColumn("tenant", DataTypes.STRING()));
+        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), rule);
+        List<InternalRow> result = collect(diff(latest, "1,2").withProjection(new int[] {0}));
+        if (rule.equals("tenantMask")) {
+            assertThat(result).isEmpty();
+        } else {
+            assertThat(result).containsExactly(GenericRow.of(0));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"allow", "filter", "mask", "deny"})
     void testDiffQueryAuth(String rule) throws Exception {
@@ -1320,20 +1404,31 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     private FileStoreTable authorizedTable(FileStoreTable table, String rule) throws Exception {
-        TableQueryAuthResult result =
-                new TableQueryAuthResult(
-                        rule.equals("filter")
-                                ? Collections.singletonList(
-                                        JsonSerdeUtil.toFlatJson(
-                                                new PredicateBuilder(table.rowType()).equal(0, 1)))
-                                : null,
-                        rule.equals("mask")
-                                ? Collections.singletonMap(
-                                        "f2",
-                                        JsonSerdeUtil.toFlatJson(
-                                                new FieldTransform(
-                                                        new FieldRef(1, "f1", DataTypes.STRING()))))
-                                : null);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        List<String> filters = null;
+        Map<String, String> masks = null;
+        if (rule.equals("filter") || rule.equals("tenant")) {
+            filters =
+                    Collections.singletonList(
+                            JsonSerdeUtil.toFlatJson(
+                                    rule.equals("filter")
+                                            ? builder.equal(0, 1)
+                                            : builder.isNull(
+                                                    table.rowType().getFieldIndex("tenant"))));
+        }
+        if (rule.equals("mask") || rule.equals("tenantMask")) {
+            String source = rule.equals("mask") ? "f1" : "tenant";
+            masks =
+                    Collections.singletonMap(
+                            "f2",
+                            JsonSerdeUtil.toFlatJson(
+                                    new FieldTransform(
+                                            new FieldRef(
+                                                    table.rowType().getField(source).id(),
+                                                    source,
+                                                    DataTypes.STRING()))));
+        }
+        TableQueryAuthResult result = new TableQueryAuthResult(filters, masks);
         Catalog authCatalog = Mockito.mock(Catalog.class);
         Mockito.when(authCatalog.authTableQuery(Mockito.any(), Mockito.any()))
                 .thenAnswer(

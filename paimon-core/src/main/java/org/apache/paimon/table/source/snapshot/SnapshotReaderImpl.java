@@ -887,16 +887,20 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                         ? group
                                         : evolutionScan.pruneIncrementalDiffDependencies(
                                                 group, fields);
+                        retained = evolutionScan.dropIncrementalDiffStats(retained);
                         files.addAll(retained);
                         if (!fields.isEmpty() && retained.size() > 1) {
                             // Use the same projection, filter and deletion-vector rules for the
                             // final read as a scan without the extra comparison columns.
-                            Set<ManifestEntry> output =
-                                    new HashSet<>(
-                                            evolutionScan.pruneIncrementalDiffDependencies(
-                                                    retained, Collections.emptySet()));
+                            Set<String> output =
+                                    evolutionScan
+                                            .pruneIncrementalDiffDependencies(
+                                                    group, Collections.emptySet())
+                                            .stream()
+                                            .map(ManifestEntry::fileName)
+                                            .collect(Collectors.toSet());
                             for (ManifestEntry entry : retained) {
-                                if (!output.contains(entry)) {
+                                if (!output.contains(entry.fileName())) {
                                     comparisonOnly.add(entry.file());
                                 }
                             }
@@ -924,7 +928,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
         }
         if ((!fields.isEmpty() || compareVisibility) && !splits.isEmpty()) {
             checkState(
-                    before.schemaId() == end.schemaId(),
+                    fields.isEmpty() || before.schemaId() == end.schemaId(),
                     "Cannot compare different schemas in Data Evolution DIFF.");
             int[] projection = evolutionScan.comparisonProjection(end.schemaId(), fields);
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> candidates = new HashMap<>();
@@ -943,7 +947,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         if (!files.isEmpty()) {
                             candidates
                                     .computeIfAbsent(key.getLeft(), ignored -> new HashMap<>())
-                                    .put(key.getRight(), files);
+                                    .put(
+                                            key.getRight(),
+                                            evolutionScan.dropIncrementalDiffStats(files));
                         }
                     });
             List<DataSplit> startSplits =

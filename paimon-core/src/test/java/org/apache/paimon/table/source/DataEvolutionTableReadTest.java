@@ -20,10 +20,14 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobView;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.ReadBatchSizer;
@@ -31,6 +35,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.UriReader;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -49,6 +54,24 @@ import static org.mockito.Mockito.when;
 
 /** Tests for {@link DataEvolutionTableRead}. */
 class DataEvolutionTableReadTest {
+
+    @Test
+    void testRowDiffComparesResolvedVideoViews() {
+        BlobViewStruct reference = new BlobViewStruct(Identifier.create("db", "source"), 1, 0L);
+        BlobView first = new BlobView(reference);
+        BlobView second = new BlobView(reference);
+        UriReader reader = UriReader.fromFile(LocalFileIO.create());
+        first.resolve(reader, new VideoFrameDescriptor("missing", 0, 3, 0));
+        second.resolve(reader, new VideoFrameDescriptor("missing", 0, 3, 1));
+        RowType type = DataTypes.ROW(DataTypes.BLOB(), DataTypes.BIGINT());
+        GenericRow a = GenericRow.of(first, 0L);
+        GenericRow b = GenericRow.of(second, 0L);
+        assertThat(RowDiffSplit.equalValues(a, b, type)).isFalse();
+        second.resolve(reader, new VideoFrameDescriptor("missing", 0, 4, 0));
+        assertThat(RowDiffSplit.equalValues(a, b, type)).isFalse();
+        second.resolve(reader, first.toDescriptor());
+        assertThat(RowDiffSplit.equalValues(a, b, type)).isTrue();
+    }
 
     @Test
     void testRowDiffSkipsDifferentLengthBlobReads() {

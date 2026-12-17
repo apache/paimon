@@ -550,9 +550,9 @@ even when the changed column is outside the projection. Deleted rows, unchanged
 copies and updates reverted by snapshot 105 are excluded.
 
 Specify two snapshot IDs or two tags, or use `incremental-between-timestamp`.
-DIFF compares candidate rows by RowID using the two snapshots. Comparisons require
-matching schemas and stable RowIDs. With Query Auth, DIFF requires access to the
-comparison columns and compares masked values. Rebuild the baseline after a
+DIFF requires stable RowIDs. Comparing column values also requires matching
+snapshot schemas. With Query Auth, DIFF requires access to the comparison
+columns and compares masked values. Rebuild the baseline after a
 rollback that reuses snapshot IDs or
 [row ID reassignment](./data-evolution-maintenance#row-id-lifetime).
 
