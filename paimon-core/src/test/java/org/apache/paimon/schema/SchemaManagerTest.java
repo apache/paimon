@@ -1595,6 +1595,39 @@ public class SchemaManagerTest {
                 .hasMessageContaining("Column nonexistent does not exist");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "false"})
+    public void testRenameColumnKeepsMapKeyTimeOptions(String overwriteOnEqualTs) throws Exception {
+        RowType valueType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "events", DataTypes.INT()),
+                        DataTypes.FIELD(1, "value", DataTypes.INT()));
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("events", DataTypes.MAP(DataTypes.INT(), valueType))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.events.aggregate-function", "merge_map_with_keytime")
+                        .option("fields.events.ts-field", "events")
+                        .option("fields.events.overwrite-on-equal-ts", overwriteOnEqualTs)
+                        .build();
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        manager.createTable(schema);
+
+        TableSchema renamed = manager.commitChanges(SchemaChange.renameColumn("events", "history"));
+
+        assertThat(renamed.options())
+                .containsEntry("fields.history.aggregate-function", "merge_map_with_keytime")
+                .containsEntry("fields.history.ts-field", "events")
+                .containsEntry("fields.history.overwrite-on-equal-ts", overwriteOnEqualTs)
+                .doesNotContainKeys(
+                        "fields.events.aggregate-function",
+                        "fields.events.ts-field",
+                        "fields.events.overwrite-on-equal-ts");
+    }
+
     @Test
     public void testRenameNestedColumns() throws Exception {
         RowType innerType =
