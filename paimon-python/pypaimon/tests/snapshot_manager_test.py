@@ -319,6 +319,20 @@ class SnapshotManagerWatermarkTest(unittest.TestCase):
         self.assertIsNone(manager.later_or_equal_watermark(25))
         manager.list_snapshot_ids.assert_called()
 
+    def test_gap_fallback_respects_the_earliest_bound(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap3 = _create_mock_snapshot_with_watermark(3, None)
+        snap5 = _create_mock_snapshot_with_watermark(5, 20)
+        manager = self._manager({1: snap1, 3: snap3, 5: snap5})
+        # EARLIEST points at snapshot 3; snapshot 1 is a stale file below it.
+        # The fast path hits the missing ID 4 and must not fall back to 1.
+        manager.try_get_earliest_snapshot = lambda *args: snap3
+        manager.get_latest_snapshot = lambda: snap5
+
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 5)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
     def test_leading_missing_watermarks_are_skipped(self):
         manager = self._manager({
             1: _create_mock_snapshot_with_watermark(1, None),

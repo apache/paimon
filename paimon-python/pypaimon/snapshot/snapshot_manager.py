@@ -423,11 +423,12 @@ class SnapshotManager:
         if not gap:
             return result
 
-        # Expiration can leave gaps. List the retained IDs, still capped at
-        # the catalog's latest snapshot.
+        # Expiration can leave gaps. List the retained IDs, keeping both the
+        # earliest retained snapshot and the catalog's latest snapshot as
+        # bounds; stale files below EARLIEST must not re-enter the search.
         snapshot_ids = [
             snapshot_id for snapshot_id in self.list_snapshot_ids()
-            if snapshot_id <= latest_snap.id
+            if first_id <= snapshot_id <= latest_snap.id
         ]
         if not snapshot_ids:
             return None
