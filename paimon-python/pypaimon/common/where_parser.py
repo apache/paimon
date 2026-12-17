@@ -214,7 +214,7 @@ def _cast_literal(value_str: str, type_name: str) -> Any:
 
 _TOKEN_PATTERN = re.compile(
     r"""
-      '(?:[^'\\]|\\.)*'       # single-quoted string
+      '(?:[^'\\]|\\.|'')*'    # single-quoted string ('' is an escaped quote)
     | "(?:[^"\\]|\\.)*"        # double-quoted string
     | <=                       # <=
     | >=                       # >=
@@ -464,8 +464,9 @@ def _consume_literal(tokens: List[str]) -> (str, List[str]):
     tokens = tokens[1:]
 
     # Strip surrounding quotes from string literals
-    if (token.startswith("'") and token.endswith("'")) or \
-       (token.startswith('"') and token.endswith('"')):
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1].replace("''", "'"), tokens
+    if (token.startswith('"') and token.endswith('"')):
         return token[1:-1], tokens
 
     return token, tokens
