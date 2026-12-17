@@ -29,12 +29,16 @@ public interface RangePlanningGlobalIndexReader extends GlobalIndexReader {
     /** A single-use lookup with the files selected during planning. */
     @FunctionalInterface
     interface RangeScan {
+        /** Skip the combined scan, but let the evaluator try each bound separately. */
+        RangeScan BOUNDS_ONLY = () -> CompletableFuture.completedFuture(Optional.empty());
+
         CompletableFuture<Optional<GlobalIndexResult>> execute();
     }
 
     /**
-     * An absent plan means neither the range nor either bound can be evaluated. A scan that
-     * declines at execution time still allows the evaluator to try the bounds separately.
+     * An absent plan rules out both the range and the individual bounds. Return {@link
+     * RangeScan#BOUNDS_ONLY} if a bound may still be useful but the combined scan is known to be
+     * unavailable. Wrappers must propagate this decision before starting any sibling scans.
      */
     Optional<RangeScan> planRange(
             FieldRef field, Object from, Object to, boolean fromInclusive, boolean toInclusive);

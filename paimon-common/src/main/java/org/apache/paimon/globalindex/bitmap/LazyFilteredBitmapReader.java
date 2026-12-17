@@ -167,18 +167,12 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     @Override
     public Optional<RangeScan> planRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        // Either bound alone selects a superset of these files, so neither can fit if the
-        // combined range exceeds the scan budget.
-        Optional<List<GlobalIndexIOMeta>> selected =
-                selectRangeFiles(from, to, fromInclusive, toInclusive);
-        if (!selected.isPresent()) {
-            return Optional.empty();
-        }
-        return Optional.of(
-                () ->
-                        visitSelectedFiles(
-                                selected,
-                                reader -> reader.visitRange(from, to, fromInclusive, toInclusive)));
+        return planRangeFiles(
+                from,
+                to,
+                fromInclusive,
+                toInclusive,
+                reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
     }
 
     @Override

@@ -188,9 +188,13 @@ public class OffsetGlobalIndexReader
     @Override
     public Optional<RangeScan> planRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        return RangePlanningGlobalIndexReader.planRange(
-                        wrapped, fieldRef, from, to, fromInclusive, toInclusive)
-                .map(scan -> () -> scan.execute().thenApply(this::applyOffset));
+        Optional<RangeScan> scan =
+                RangePlanningGlobalIndexReader.planRange(
+                        wrapped, fieldRef, from, to, fromInclusive, toInclusive);
+        if (!scan.isPresent() || scan.get() == RangeScan.BOUNDS_ONLY) {
+            return scan;
+        }
+        return Optional.of(() -> scan.get().execute().thenApply(this::applyOffset));
     }
 
     @Override

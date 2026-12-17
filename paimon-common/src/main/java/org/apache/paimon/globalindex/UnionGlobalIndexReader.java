@@ -193,20 +193,31 @@ public class UnionGlobalIndexReader
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
         long start = durationConsumer == null ? 0L : System.nanoTime();
         List<RangeScan> scans = new ArrayList<>(readers.size());
+        boolean boundsOnly = false;
         for (GlobalIndexReader reader : readers) {
             Optional<RangeScan> scan =
                     RangePlanningGlobalIndexReader.planRange(
                             reader, fieldRef, from, to, fromInclusive, toInclusive);
             // A union needs every shard. Do not start any scans until all shards agree.
             if (!scan.isPresent()) {
-                if (durationConsumer != null) {
-                    durationConsumer.accept(System.nanoTime() - start);
-                }
+                recordDuration(start);
                 return Optional.empty();
             }
+            // Keep planning: a later shard may rule out the individual bounds as well.
+            boundsOnly |= scan.get() == RangeScan.BOUNDS_ONLY;
             scans.add(scan.get());
         }
+        if (boundsOnly) {
+            recordDuration(start);
+            return Optional.of(RangeScan.BOUNDS_ONLY);
+        }
         return Optional.of(() -> unionAsync(scans, RangeScan::execute, start));
+    }
+
+    private void recordDuration(long start) {
+        if (durationConsumer != null) {
+            durationConsumer.accept(System.nanoTime() - start);
+        }
     }
 
     @Override
@@ -245,12 +256,7 @@ public class UnionGlobalIndexReader
                             }
                             return Optional.of(ScoredGlobalIndexResult.merge(results));
                         })
-                .whenComplete(
-                        (ignored, throwable) -> {
-                            if (durationConsumer != null) {
-                                durationConsumer.accept(System.nanoTime() - start);
-                            }
-                        });
+                .whenComplete((ignored, throwable) -> recordDuration(start));
     }
 
     @Override
@@ -292,8 +298,7 @@ public class UnionGlobalIndexReader
                                     return union;
                                 });
         if (durationConsumer != null) {
-            return result.whenComplete(
-                    (ignored, throwable) -> durationConsumer.accept(System.nanoTime() - start));
+            return result.whenComplete((ignored, throwable) -> recordDuration(start));
         }
         return result;
     }

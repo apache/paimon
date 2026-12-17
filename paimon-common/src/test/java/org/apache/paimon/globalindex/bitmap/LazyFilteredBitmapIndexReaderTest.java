@@ -35,6 +35,9 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.UnionGlobalIndexReader;
+import org.apache.paimon.globalindex.btree.BTreeGlobalIndexer;
+import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
+import org.apache.paimon.globalindex.btree.BTreeIndexWriter;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.memory.MemorySlice;
@@ -55,6 +58,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
@@ -780,6 +784,137 @@ public class LazyFilteredBitmapIndexReaderTest {
             assertThat(counting.openCount()).isZero();
             assertThat(decodes.get()).as("min and max of each file").isLessThanOrEqualTo(4);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "false,true", "false,false"})
+    void testRangeUnionWithBTreeChecksBudgetBeforeScanningBitmap(
+            boolean btreeFits, boolean bitmapFits) throws Exception {
+        BinaryString middle = str("C");
+        List<Pair<BinaryString, Long>> rows =
+                Arrays.asList(Pair.of(str("B"), 0L), Pair.of(middle, 1L), Pair.of(str("D"), 2L));
+        AtomicInteger scans = new AtomicInteger();
+        AtomicInteger decodes = new AtomicInteger();
+        KeySerializer serializer =
+                new KeySerializer.StringSerializer() {
+                    @Override
+                    public Object deserialize(MemorySlice data) {
+                        decodes.incrementAndGet();
+                        Object key = super.deserialize(data);
+                        // Only a dictionary scan decodes the middle key. Metadata uses B and D.
+                        if (middle.equals(key)) {
+                            scans.incrementAndGet();
+                        }
+                        return key;
+                    }
+                };
+        GlobalIndexIOMeta bitmapFile = writeData(rows);
+        GlobalIndexReader bitmap =
+                new LazyFilteredBitmapReader(
+                        fileReader,
+                        Collections.singletonList(bitmapFile),
+                        serializer,
+                        bitmapFits ? bitmapFile.fileSize() : 1,
+                        rows.size(),
+                        newDirectExecutorService(),
+                        null);
+
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        GlobalIndexReader btree = createBTreeReader(rows, btreeFits, counting);
+
+        // Eager scans union the shards of each index type, then union the types for the field.
+        List<GlobalIndexReader> groups = new ArrayList<>();
+        for (GlobalIndexReader reader : Arrays.asList(btree, bitmap)) {
+            groups.add(
+                    new UnionGlobalIndexReader(
+                            Collections.singletonList(
+                                    new OffsetGlobalIndexReader(reader, 10, 12))));
+        }
+        GlobalIndexReader union = new UnionGlobalIndexReader(groups);
+        RowType rowType = RowType.of(dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, ignored -> Collections.singletonList(union))) {
+            if (!bitmapFits) {
+                // The BTree can prove both bounds, but the Bitmap rules out any fallback.
+                assertThat(
+                                evaluator.evaluate(
+                                        PredicateBuilder.and(
+                                                builder.greaterThan(0, str("A")),
+                                                builder.lessThan(0, str("E")))))
+                        .isEmpty();
+                assertThat(decodes.get())
+                        .as("check the Bitmap min and max only once")
+                        .isLessThanOrEqualTo(2);
+                assertThat(scans).hasValue(0);
+                return;
+            }
+            Predicate range =
+                    PredicateBuilder.and(
+                            builder.greaterThan(0, str("B")), builder.lessThan(0, str("D")));
+            if (btreeFits) {
+                assertRows(evaluator.evaluate(range), 11L);
+                assertThat(scans).hasValue(1);
+                return;
+            }
+            // Neither bound covers the entire BTree. Skip the Bitmap even for single bounds.
+            assertThat(evaluator.evaluate(range)).isEmpty();
+            assertThat(scans).hasValue(0);
+
+            // Including either endpoint lets the BTree prove that bound from metadata.
+            for (Predicate predicate :
+                    Arrays.asList(
+                            PredicateBuilder.and(
+                                    builder.greaterOrEqual(0, str("B")),
+                                    builder.lessThan(0, str("D"))),
+                            PredicateBuilder.and(
+                                    builder.lessOrEqual(0, str("D")),
+                                    builder.greaterThan(0, str("B"))))) {
+                Optional<GlobalIndexEvaluator.Evaluation> partial =
+                        evaluator.evaluateWithContributingFields(predicate);
+                assertRows(partial.map(GlobalIndexEvaluator.Evaluation::result), 10L, 11L, 12L);
+                assertThat(partial.get().allPredicatesEvaluated()).isFalse();
+                assertThat(scans.getAndSet(0)).isLessThanOrEqualTo(2);
+            }
+
+            Optional<GlobalIndexEvaluator.Evaluation> full =
+                    evaluator.evaluateWithContributingFields(
+                            PredicateBuilder.and(
+                                    builder.greaterThan(0, str("A")),
+                                    builder.lessThan(0, str("E"))));
+            assertRows(full.map(GlobalIndexEvaluator.Evaluation::result), 10L, 11L, 12L);
+            assertThat(full.get().allPredicatesEvaluated()).isTrue();
+            assertThat(scans.get()).isLessThanOrEqualTo(2);
+            assertThat(counting.openCount()).isZero();
+        }
+    }
+
+    private GlobalIndexReader createBTreeReader(
+            List<Pair<BinaryString, Long>> rows, boolean btreeFits, GlobalIndexFileReader counting)
+            throws IOException {
+        Options options = new Options();
+        if (!btreeFits) {
+            options.set(
+                    BTreeIndexOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                    org.apache.paimon.options.MemorySize.ofBytes(1));
+        }
+        BTreeGlobalIndexer indexer =
+                new BTreeGlobalIndexer(Collections.singletonList(dataField), options);
+        GlobalIndexIOMeta btreeFile;
+        try (BTreeIndexWriter writer = indexer.createWriter(fileWriter)) {
+            rows.forEach(row -> writer.write(row.getKey(), row.getValue()));
+            ResultEntry entry = writer.finish().get(0);
+            Path path = new Path(entry.filePath());
+            btreeFile =
+                    new GlobalIndexIOMeta(
+                            path, fileIO.getFileSize(path), entry.rowCount(), entry.meta());
+        }
+        return indexer.createReader(
+                counting,
+                Collections.singletonList(btreeFile),
+                rows.size(),
+                null,
+                newDirectExecutorService());
     }
 
     @Test
