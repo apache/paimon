@@ -297,15 +297,20 @@ def test_empty_row_id_filter_skips_deleted_payload(table, tmp_path, batch, mode,
         raw.data_split.data_deletion_files = [deletion]
     elif raw_filter == "unknown_cardinality":
         raw.data_split.data_deletion_files = [replace(deletion, cardinality=None)]
+    else:
+        # FAST and an empty range should ignore even a partially deleted file.
+        raw.data_split.data_deletion_files = [DeletionFile("unused.dv", 0, 0, 1)]
 
     reader = batch_builder(table).new_batch_vector_search_read() if batch else builder(table).new_vector_search_read()
-    with patch.object(table.file_io, "new_input_stream", wraps=table.file_io.new_input_stream) as opened:
-        for executor in (None, InlineExecutor()):
+    for executor in (None, InlineExecutor()):
+        with patch.object(table.file_io, "new_input_stream", wraps=table.file_io.new_input_stream) as opened:
             results = (reader.read_batch_plan(plan, executor=executor) if batch
                        else [reader.read_plan(plan, executor=executor)])
             assert len(results) == (len(QUERIES) if batch else 1)
             assert all(not result.positions for result in results)
-    assert not any(payload.file_name in str(call.args[0]) for call in opened.call_args_list)
+        paths = [str(call.args[0]) for call in opened.call_args_list]
+        assert not any(payload.file_name in name for name in paths)
+        assert paths.count(str(path)) == (1 if raw_filter == "unknown_cardinality" else 0)
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -580,20 +585,20 @@ def test_batch_reuses_index_reader_across_query_blocks_and_closes_on_failure(tab
 def test_batch_refinement_reads_candidate_union_once(table):
     reader = batch_builder(table, limit=3, options={"ivf.refine_factor": "2"}).new_batch_vector_search_read()
     plan = builder(table).new_vector_search_scan().scan()
-    original = reader._raw_batches
+    read_type = type(table.new_read_builder().new_read())
+    original = read_type.to_arrow
     read_files = []
 
-    def raw_batches(selected):
-        for split, file, positions, vectors in original(selected):
-            read_files.append((file.file_name, tuple(positions)))
-            yield split, file, positions, vectors
+    def read(execution, splits, *args, **kwargs):
+        read_files.extend(file.file_name for split in splits for file in split.files)
+        return original(execution, splits, *args, **kwargs)
 
-    with patch.object(reader, "_raw_batches", side_effect=raw_batches):
+    with patch.object(read_type, "to_arrow", read):
         actual = reader.read_batch_plan(plan)
     expected = [builder(table, limit=3, options={"ivf.refine_factor": "2"})
                 .with_query_vector(query).new_vector_search_read().read_plan(plan).positions for query in QUERIES]
     assert [result.positions for result in actual] == expected
-    assert len(read_files) == 1
+    assert read_files == [plan.splits()[0].data_split.files[0].file_name]
 
 
 def test_batch_keeps_each_query_global_refinement_budget(table):
@@ -697,6 +702,33 @@ def test_batch_raw_scan_reads_each_file_once(table):
         actual = reader.read_batch_plan(plan)
     assert len(actual) == len(QUERIES)
     assert reads == [file.file_name for split in plan.splits() for file in split.data_split.files]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("cardinality", [1, None])
+def test_indexed_search_reuses_visibility_for_refinement(table, tmp_path, batch, cardinality):
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.table.source.deletion_file import DeletionFile
+
+    plan = builder(table).new_vector_search_scan().scan()
+    split, = plan.splits()
+    vector = BitmapDeletionVector()
+    vector.delete(0)
+    data = vector.serialize()
+    path = tmp_path / "indexed.dv"
+    path.write_bytes(data)
+    deletion = DeletionFile(str(path), 0, len(data) - 8, cardinality)
+    split.data_split.data_deletion_files = [deletion]
+    request = (batch_builder if batch else builder)(table, limit=4, options={"ivf.refine_factor": "2"})
+    reader = request.new_batch_vector_search_read() if batch else request.new_vector_search_read()
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        results = reader.read_batch_plan(plan) if batch else [reader.read_plan(plan)]
+        read.assert_called_once()
+    for result in results:
+        assert {p.row_position for p in result.positions} == {1, 2, 3}
+        assert result.splits[0].data_split().data_deletion_files == [deletion]
+    assert split.data_split.data_deletion_files == [deletion]
 
 
 def test_batch_wrong_result_arity_closes_scheduled_work(table):
