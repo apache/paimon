@@ -64,6 +64,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
@@ -247,7 +249,7 @@ class FilteredRowIdReader {
         if (workerCount <= 1) {
             TableRead tableRead = filteredReadBuilder.newRead().executeFilter();
             for (Split split : candidateSplits) {
-                readSplit(tableRead, split, rowIdIndex, rows, matching);
+                readSplit(tableRead, split, rowIdIndex, rows, matching, null);
             }
             return matching;
         }
@@ -267,15 +269,27 @@ class FilteredRowIdReader {
             int workerCount,
             ExecutorService executor) {
         AtomicInteger nextSplit = new AtomicInteger(0);
-        AtomicBoolean failed = new AtomicBoolean(false);
-        ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        Thread callerThread = Thread.currentThread();
+        ClassLoader contextClassLoader = callerThread.getContextClassLoader();
+        Object callerInterruptLock = new Object();
+        boolean[] callerInRead = new boolean[] {false};
+        AtomicBoolean callerInterruptedForFailure = new AtomicBoolean(false);
 
         int backgroundWorkers = workerCount - 1;
-        List<AtomicBoolean> startedFlags = new ArrayList<>(backgroundWorkers);
-        List<Future<RoaringNavigableMap64>> futures = new ArrayList<>(backgroundWorkers);
+        AtomicBoolean[] startedFlags = new AtomicBoolean[backgroundWorkers];
+        for (int i = 0; i < backgroundWorkers; i++) {
+            startedFlags[i] = new AtomicBoolean(false);
+        }
+        AtomicReferenceArray<Future<RoaringNavigableMap64>> futures =
+                new AtomicReferenceArray<>(backgroundWorkers);
         try {
             for (int i = 0; i < backgroundWorkers; i++) {
-                AtomicBoolean started = new AtomicBoolean(false);
+                if (firstFailure.get() != null) {
+                    break;
+                }
+                int workerIndex = i;
+                AtomicBoolean started = startedFlags[workerIndex];
                 Future<RoaringNavigableMap64> future =
                         executor.submit(
                                 () -> {
@@ -290,43 +304,100 @@ class FilteredRowIdReader {
                                                 filteredReadBuilder,
                                                 candidateSplits,
                                                 nextSplit,
-                                                failed,
+                                                firstFailure,
                                                 rowIdIndex,
                                                 rows);
+                                    } catch (Throwable t) {
+                                        if (firstFailure.compareAndSet(null, t)) {
+                                            cancelWorkers(startedFlags, futures, workerIndex);
+                                            synchronized (callerInterruptLock) {
+                                                if (callerInRead[0]) {
+                                                    callerInterruptedForFailure.set(true);
+                                                    callerThread.interrupt();
+                                                }
+                                            }
+                                        }
+                                        throw t;
                                     } finally {
                                         currentThread.setContextClassLoader(previous);
                                     }
                                 });
-                startedFlags.add(started);
-                futures.add(future);
+                futures.set(workerIndex, future);
+                if (firstFailure.get() != null) {
+                    started.set(true);
+                    future.cancel(true);
+                    break;
+                }
             }
 
-            RoaringNavigableMap64 matching =
-                    readSplitsConcurrently(
-                            filteredReadBuilder,
-                            candidateSplits,
-                            nextSplit,
-                            failed,
-                            rowIdIndex,
-                            rows);
+            RoaringNavigableMap64 matching;
+            synchronized (callerInterruptLock) {
+                Throwable failure = firstFailure.get();
+                if (failure != null) {
+                    throw failure;
+                }
+                callerInRead[0] = true;
+            }
+            try {
+                matching =
+                        readSplitsConcurrently(
+                                filteredReadBuilder,
+                                candidateSplits,
+                                nextSplit,
+                                firstFailure,
+                                rowIdIndex,
+                                rows);
+            } finally {
+                synchronized (callerInterruptLock) {
+                    callerInRead[0] = false;
+                    if (callerInterruptedForFailure.get()) {
+                        Thread.interrupted();
+                    }
+                }
+            }
 
-            for (int i = 0; i < futures.size(); i++) {
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+
+            for (int i = 0; i < backgroundWorkers; i++) {
                 Future<RoaringNavigableMap64> future = futures.get(i);
-                if (!future.isDone() && startedFlags.get(i).compareAndSet(false, true)) {
+                if (future == null) {
+                    continue;
+                }
+                if (!future.isDone() && startedFlags[i].compareAndSet(false, true)) {
                     future.cancel(false);
                     continue;
                 }
                 matching.or(awaitFuture(future));
+                failure = firstFailure.get();
+                if (failure != null) {
+                    throw failure;
+                }
             }
             return matching;
         } catch (Throwable t) {
-            failed.set(true);
-            for (int i = 0; i < futures.size(); i++) {
-                startedFlags.get(i).set(true);
-                futures.get(i).cancel(true);
-            }
-            rethrow(t);
+            firstFailure.compareAndSet(null, t);
+            cancelWorkers(startedFlags, futures, -1);
+            rethrow(firstFailure.get());
             throw new AssertionError("Unreachable");
+        }
+    }
+
+    private static void cancelWorkers(
+            AtomicBoolean[] startedFlags,
+            AtomicReferenceArray<Future<RoaringNavigableMap64>> futures,
+            int excludeIndex) {
+        for (int i = 0; i < startedFlags.length; i++) {
+            if (i == excludeIndex) {
+                continue;
+            }
+            startedFlags[i].set(true);
+            Future<RoaringNavigableMap64> future = futures.get(i);
+            if (future != null) {
+                future.cancel(true);
+            }
         }
     }
 
@@ -334,25 +405,31 @@ class FilteredRowIdReader {
             ReadBuilder filteredReadBuilder,
             List<Split> candidateSplits,
             AtomicInteger nextSplit,
-            AtomicBoolean failed,
+            AtomicReference<Throwable> firstFailure,
             int rowIdIndex,
             RoaringNavigableMap64 rows) {
         RoaringNavigableMap64 localMatching = new RoaringNavigableMap64();
         TableRead tableRead = null;
-        try {
-            while (!failed.get()) {
-                int index = nextSplit.getAndIncrement();
-                if (index >= candidateSplits.size()) {
-                    break;
-                }
-                if (tableRead == null) {
-                    tableRead = filteredReadBuilder.newRead().executeFilter();
-                }
-                readSplit(tableRead, candidateSplits.get(index), rowIdIndex, rows, localMatching);
+        while (firstFailure.get() == null) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new RuntimeException(
+                        "Interrupted while evaluating the row filter on table data.",
+                        new InterruptedException());
             }
-        } catch (Throwable t) {
-            failed.set(true);
-            throw t;
+            int index = nextSplit.getAndIncrement();
+            if (index >= candidateSplits.size()) {
+                break;
+            }
+            if (tableRead == null) {
+                tableRead = filteredReadBuilder.newRead().executeFilter();
+            }
+            readSplit(
+                    tableRead,
+                    candidateSplits.get(index),
+                    rowIdIndex,
+                    rows,
+                    localMatching,
+                    firstFailure);
         }
         return localMatching;
     }
@@ -362,18 +439,31 @@ class FilteredRowIdReader {
             Split split,
             int rowIdIndex,
             RoaringNavigableMap64 rows,
-            RoaringNavigableMap64 matching) {
+            RoaringNavigableMap64 matching,
+            @Nullable AtomicReference<Throwable> firstFailure) {
         try (RecordReader<InternalRow> reader = tableRead.createReader(split)) {
-            reader.forEachRemaining(
-                    row -> {
+            RecordReader.RecordIterator<InternalRow> batch;
+            while (!shouldStop(firstFailure) && (batch = reader.readBatch()) != null) {
+                try {
+                    InternalRow row;
+                    while (!shouldStop(firstFailure) && (row = batch.next()) != null) {
                         long rowId = row.getLong(rowIdIndex);
                         if (rows.contains(rowId)) {
                             matching.add(rowId);
                         }
-                    });
+                    }
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
         } catch (IOException e) {
             throw new RuntimeException("Failed to evaluate the row filter on table data.", e);
         }
+    }
+
+    private static boolean shouldStop(@Nullable AtomicReference<Throwable> firstFailure) {
+        return firstFailure != null
+                && (firstFailure.get() != null || Thread.currentThread().isInterrupted());
     }
 
     private static RoaringNavigableMap64 awaitFuture(Future<RoaringNavigableMap64> future) {
