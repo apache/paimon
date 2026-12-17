@@ -107,7 +107,9 @@ def _row_ranges_from_predicate(predicate: Optional[Predicate]) -> Optional[List]
         if p.method == 'in':
             if not p.literals:
                 return []
-            return Range.to_ranges([int(x) for x in p.literals])
+            # Repeated IN values would create overlapping ranges and read some BLOB rows twice.
+            row_ids = {int(x) for x in p.literals}
+            return Range.to_ranges(list(row_ids))
         if p.method == 'between':
             if not p.literals or len(p.literals) < 2:
                 return []

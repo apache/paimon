@@ -44,6 +44,8 @@ class RangeTest(unittest.TestCase):
         assert _row_ranges_from_predicate(pred_in) == [Range(10, 10)]
         pred_in_multi = Predicate('in', 0, SpecialFields.ROW_ID.name, [1, 2, 3, 5, 6])
         assert _row_ranges_from_predicate(pred_in_multi) == [Range(1, 3), Range(5, 6)]
+        pred_in_repeated = Predicate('in', 0, SpecialFields.ROW_ID.name, [5, 1, 2, 1, 3, 5, 6])
+        assert _row_ranges_from_predicate(pred_in_repeated) == [Range(1, 3), Range(5, 6)]
 
         pred_between = Predicate('between', 0, SpecialFields.ROW_ID.name, [10, 20])
         result = _row_ranges_from_predicate(pred_between)
