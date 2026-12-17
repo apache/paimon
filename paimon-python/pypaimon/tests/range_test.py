@@ -32,7 +32,8 @@ class RangeTest(unittest.TestCase):
         assert Range.to_ranges([1, 3, 5]) == [
             Range(1, 1), Range(3, 3), Range(5, 5)
         ]
-        assert Range.to_ranges([1, 1, 2]) == [Range(1, 1), Range(1, 2)]
+        assert Range.to_ranges([1, 1, 2]) == [Range(1, 2)]
+        assert Range.to_ranges([5, 2, 1, 2, 5]) == [Range(1, 2), Range(5, 5)]
 
     def test_row_ranges_from_predicate(self):
         assert _row_ranges_from_predicate(None) is None

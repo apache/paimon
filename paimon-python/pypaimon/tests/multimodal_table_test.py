@@ -2194,24 +2194,33 @@ class MultimodalTableTest(unittest.TestCase):
 
         self.assertEqual([], docs.take_row_ids([]).select(["id"]).to_list())
 
+    @pytest.mark.execution_defaults
     def test_repeated_row_ids_keep_blobs_aligned(self):
         rows = [{"id": 10, "image": b"A"}, {"id": 20, "image": b"B"}]
         images = self.conn.create_table(
             "images", data=rows,
             schema=_schema({"id": pa.int32(), "image": pa.large_binary()}),
-            options={
-                **_PARQUET_OPTIONS,
-                "scan.native-plan.enabled": "false",
-                "read.native.enabled": "false",
-                "blob-as-descriptor": "false",
-            },
+            options=_PARQUET_OPTIONS,
         )
+        python_images = images.copy({
+            "scan.native-plan.enabled": "false",
+            "read.native.enabled": "false",
+            "blob-as-descriptor": "false",
+        })
         requested = [0, 1, 0]
 
-        batch = images.take_batch(requested)
-        self.assertEqual([rows[i] for i in requested], batch.to_pylist())
-        filtered = images.take_row_ids(requested).to_arrow()
-        self.assertCountEqual(rows, filtered.to_pylist())
+        def materialize(batch):
+            result = batch.to_pylist()
+            for row in result:
+                row["image"] = pmm.Blob.from_bytes(row["image"], images.raw_table.file_io).to_data()
+            return result
+
+        for backend, table in (("default", images), ("python", python_images)):
+            with self.subTest(backend=backend):
+                batch = table.take_batch(requested)
+                self.assertEqual([rows[i] for i in requested], materialize(batch))
+                filtered = table.take_row_ids(requested).to_arrow()
+                self.assertCountEqual(rows, materialize(filtered))
 
     def test_row_id_filter_and_ordered_batch_have_distinct_contracts(self):
         docs = self.conn.create_table(
