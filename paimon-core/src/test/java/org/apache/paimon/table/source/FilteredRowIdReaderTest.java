@@ -58,6 +58,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -259,6 +260,79 @@ public class FilteredRowIdReaderTest extends TableTestBase {
                 .hasMessage("Failed to evaluate the row filter on table data.")
                 .hasCauseInstanceOf(IOException.class)
                 .hasRootCauseMessage("simulated split read failure");
+    }
+
+    @Test
+    void testConcurrentSplitReadFailsFastWhenAnotherSplitBlocks() throws Exception {
+        FileStoreTable base = createMultiSplitTable("concurrent_fail_fast", 4, 4);
+        FileStoreTable configured =
+                base.copy(Collections.singletonMap(CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "4"));
+
+        List<Split> splits = configured.newReadBuilder().newScan().plan().splits();
+        assertThat(splits).hasSize(4);
+        String blockedFileName = ((DataSplit) splits.get(0)).dataFiles().get(0).fileName();
+        String failingFileName = ((DataSplit) splits.get(1)).dataFiles().get(0).fileName();
+
+        AtomicBoolean blockedOnce = new AtomicBoolean(false);
+        CountDownLatch blockedStarted = new CountDownLatch(1);
+        CountDownLatch blockedInterrupted = new CountDownLatch(1);
+        CountDownLatch unblock = new CountDownLatch(1);
+
+        FileIO spyFileIO = spy(configured.fileIO());
+        doAnswer(
+                        invocation -> {
+                            Path path = invocation.getArgument(0);
+                            if (path.getName().equals(blockedFileName)
+                                    && blockedOnce.compareAndSet(false, true)) {
+                                blockedStarted.countDown();
+                                try {
+                                    unblock.await(15, TimeUnit.SECONDS);
+                                } catch (InterruptedException e) {
+                                    blockedInterrupted.countDown();
+                                    Thread.currentThread().interrupt();
+                                    throw new IOException("blocked split interrupted", e);
+                                }
+                            } else if (path.getName().equals(failingFileName)) {
+                                assertThat(blockedStarted.await(10, TimeUnit.SECONDS)).isTrue();
+                                throw new IOException("fast failure");
+                            }
+                            return invocation.callRealMethod();
+                        })
+                .when(spyFileIO)
+                .newInputStream(any(Path.class));
+
+        FileStoreTable table =
+                new AppendOnlyFileStoreTable(
+                                spyFileIO,
+                                base.location(),
+                                base.schema(),
+                                base.catalogEnvironment())
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "4"));
+        Snapshot snapshot = table.latestSnapshot().get();
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("target"));
+        RoaringNavigableMap64 candidates = new RoaringNavigableMap64();
+        candidates.addRange(new Range(0, 15));
+
+        long startNanos = System.nanoTime();
+        try {
+            assertThatThrownBy(
+                            () ->
+                                    new FilteredRowIdReader(table, snapshot, null, filter)
+                                            .matchingRowIds(candidates))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessage("Failed to evaluate the row filter on table data.")
+                    .hasCauseInstanceOf(IOException.class)
+                    .hasRootCauseMessage("fast failure");
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertThat(elapsedMillis).isLessThan(10_000L);
+            assertThat(Thread.currentThread().isInterrupted()).isFalse();
+            assertThat(blockedInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            unblock.countDown();
+        }
     }
 
     @Test
