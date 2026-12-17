@@ -18,9 +18,14 @@
 
 package org.apache.paimon.flink.sink;
 
+import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.memory.HeapMemorySegmentPool;
+import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.TableWriteImpl;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.runtime.io.disk.iomanager.IOManager;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.operators.testutils.MockEnvironment;
 import org.apache.flink.runtime.operators.testutils.MockEnvironmentBuilder;
@@ -28,18 +33,25 @@ import org.apache.flink.streaming.api.graph.StreamConfig;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 import org.apache.flink.streaming.runtime.tasks.StreamTask;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.concurrent.ExecutionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Tests which writer close failures may be handled during Flink task teardown. */
@@ -77,6 +89,37 @@ class TableWriteOperatorCloseTest {
         } else {
             assertThat(thrown).isSameAs(failure);
         }
+    }
+
+    @Test
+    void spillDirectoryIsRemovedWhenWriterCloseThrowsError(@TempDir Path tempDir) throws Exception {
+        IOManager ioManager = mock(IOManager.class);
+        when(ioManager.getSpillingDirectoriesPaths()).thenReturn(new String[] {tempDir.toString()});
+        StoreSinkWriteState state = mock(StoreSinkWriteState.class);
+        TableWriteImpl<?> tableWrite = mock(TableWriteImpl.class, RETURNS_SELF);
+        AssertionError failure = new AssertionError("writer close failed");
+        doThrow(failure).when(tableWrite).close();
+
+        StoreSinkWriteImpl write =
+                new StoreSinkWriteImpl(
+                        mock(FileStoreTable.class),
+                        "test",
+                        state,
+                        ioManager,
+                        false,
+                        false,
+                        true,
+                        new MemoryPoolFactory(new HeapMemorySegmentPool(1024, 1024)),
+                        null,
+                        (table, commitUser, writeId) -> tableWrite);
+        ArgumentCaptor<IOManagerImpl> paimonIOManager =
+                ArgumentCaptor.forClass(IOManagerImpl.class);
+        verify(tableWrite).withIOManager(paimonIOManager.capture());
+        File spillDirectory = paimonIOManager.getValue().getSpillingDirectories()[0];
+        assertThat(spillDirectory).isDirectory();
+
+        assertThatThrownBy(write::close).isSameAs(failure);
+        assertThat(spillDirectory).doesNotExist();
     }
 
     @SuppressWarnings("unchecked")

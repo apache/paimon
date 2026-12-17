@@ -31,7 +31,6 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.UriReaderFactory;
 
@@ -227,7 +226,11 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
 
     @Override
     public void close() throws Exception {
-        IOUtils.closeAll(write, paimonIOManager);
+        try (IOManagerImpl ioManager = paimonIOManager) {
+            if (write != null) {
+                write.close();
+            }
+        }
     }
 
     @Override
