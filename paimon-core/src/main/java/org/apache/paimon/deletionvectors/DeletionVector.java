@@ -59,6 +59,18 @@ public interface DeletionVector extends DeletionVectorJudger {
     void merge(DeletionVector deletionVector);
 
     /**
+     * Merges two {@link DeletionVector}s into a single one. If one is 32-bit and the other is
+     * 64-bit, widens the 32-bit vector to {@link Bitmap64DeletionVector}.
+     */
+    static DeletionVector merge(DeletionVector first, DeletionVector second) {
+        if (first instanceof BitmapDeletionVector && second instanceof Bitmap64DeletionVector) {
+            first = Bitmap64DeletionVector.fromBitmapDeletionVector((BitmapDeletionVector) first);
+        }
+        first.merge(second);
+        return first;
+    }
+
+    /**
      * Marks the row at the specified position as deleted.
      *
      * @param position The position of the row to be marked as deleted.
