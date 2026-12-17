@@ -65,7 +65,7 @@ case class PaimonV1FunctionRegistry(session: SparkSession) extends SQLConfHelper
         u.arguments,
         functionRegistry,
         makeFunctionBuilder)
-      validateFunction(resolvedFun, u.arguments.length, u)
+      PaimonV1FunctionRegistry.validateFunction(resolvedFun, u)
     }
   }
 
@@ -179,10 +179,24 @@ case class PaimonV1FunctionRegistry(session: SparkSession) extends SQLConfHelper
     if (conf.caseSensitiveAnalysis) name else name.toLowerCase(Locale.ROOT)
   }
 
-  private def validateFunction(
-      func: Expression,
-      numArgs: Int,
-      u: UnResolvedPaimonV1Function): Expression = {
+}
+
+object PaimonV1FunctionRegistry {
+  // Keep the reference to AnyValue out of the class the JVM loads on Spark 3.2 and 3.3.
+  private object Spark34Aggregates {
+    def ignoreNulls(agg: AggregateFunction): AggregateFunction = agg match {
+      case value: AnyValue => value.copy(ignoreNulls = true)
+      case _ => throw unsupportedIgnoreNulls(agg)
+    }
+  }
+
+  private def unsupportedIgnoreNulls(agg: AggregateFunction) =
+    QueryCompilationErrors.functionWithUnsupportedSyntaxError(agg.prettyName, "IGNORE NULLS")
+
+  def resolveBuiltin(u: UnResolvedPaimonV1Function): Expression =
+    validateFunction(FunctionRegistry.builtin.lookupFunction(u.funcIdent, u.arguments), u)
+
+  private def validateFunction(func: Expression, u: UnResolvedPaimonV1Function): Expression = {
     func match {
       // AggregateWindowFunctions are AggregateFunctions that can only be evaluated within
       // the context of a Window clause. They do not need to be wrapped in an
@@ -239,10 +253,10 @@ case class PaimonV1FunctionRegistry(session: SparkSession) extends SQLConfHelper
           case Some(filter) if filter.dataType != BooleanType =>
             throw new RuntimeException(
               "FILTER expression is not of type boolean. It cannot be used in an aggregate function.")
-          case Some(filter) if filter.exists(_.isInstanceOf[AggregateExpression]) =>
+          case Some(filter) if filter.find(_.isInstanceOf[AggregateExpression]).isDefined =>
             throw new RuntimeException(
               "FILTER expression contains aggregate. It cannot be used in an aggregate function.")
-          case Some(filter) if filter.exists(_.isInstanceOf[WindowExpression]) =>
+          case Some(filter) if filter.find(_.isInstanceOf[WindowExpression]).isDefined =>
             throw new RuntimeException(
               "FILTER expression contains window function. It cannot be used in an aggregate function.")
           case _ =>
@@ -251,11 +265,8 @@ case class PaimonV1FunctionRegistry(session: SparkSession) extends SQLConfHelper
           val aggFunc = agg match {
             case first: First => first.copy(ignoreNulls = u.ignoreNulls)
             case last: Last => last.copy(ignoreNulls = u.ignoreNulls)
-            case any_value: AnyValue => any_value.copy(ignoreNulls = u.ignoreNulls)
-            case _ =>
-              throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
-                agg.prettyName,
-                "IGNORE NULLS")
+            case _ if org.apache.spark.SPARK_VERSION >= "3.4" => Spark34Aggregates.ignoreNulls(agg)
+            case _ => throw unsupportedIgnoreNulls(agg)
           }
           aggFunc.toAggregateExpression(u.isDistinct, u.filter)
         } else {

@@ -22,9 +22,11 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.CatalogLoader;
+import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.rest.RESTCatalog;
 import org.apache.paimon.utils.BlobDescriptorUtils;
 import org.apache.paimon.utils.UriReaderFactory;
 
@@ -57,12 +59,15 @@ public final class BlobDescriptorReaderFactory {
                         "Option '%s' is not supported for tables without a catalog loader, "
                                 + "including external tables in REST catalogs.",
                         BLOB_DESCRIPTOR_SOURCE_TABLE.key());
-        Identifier sourceIdentifier = Identifier.fromString(sourceTable);
         CatalogContext dependencyContext = catalogEnvironment.dependencyReadContext();
         try (Catalog catalog =
                 dependencyContext == catalogEnvironment.catalogContext()
                         ? catalogLoader.load()
                         : CatalogFactory.createCatalog(dependencyContext)) {
+            Identifier sourceIdentifier =
+                    Identifier.fromString(
+                            sourceTable,
+                            DelegateCatalog.rootCatalog(catalog) instanceof RESTCatalog);
             FileIO sourceFileIO = catalog.getTable(sourceIdentifier).fileIO();
             // Initialize lazy credentials before serializing FileIO to distributed workers.
             sourceFileIO.isObjectStore();

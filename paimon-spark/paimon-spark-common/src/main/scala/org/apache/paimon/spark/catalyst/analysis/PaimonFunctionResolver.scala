@@ -24,7 +24,8 @@ import org.apache.paimon.spark.catalog.functions.PaimonFunctions
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.UnresolvedFunction
-import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal}
+import org.apache.spark.sql.catalyst.catalog.PaimonV1FunctionRegistry
+import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, LambdaFunction, Literal}
 import org.apache.spark.sql.catalyst.parser.extensions.{UnResolvedPaimonV1Function, UnResolvedPaimonV1Generator}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -50,7 +51,10 @@ case class PaimonFunctionResolver(spark: SparkSession) extends Rule[LogicalPlan]
           case u: UnresolvedFunction
               if isBlobViewFunction(u.nameParts) && u.arguments.forall(_.resolved) =>
             resolveBlobView(u)
-          case u: UnResolvedPaimonV1Function if u.arguments.forall(_.resolved) =>
+          case u: UnResolvedPaimonV1Function
+              if u.childrenResolved || (u.funcIdent.database.isEmpty &&
+                u.children.forall(child => child.resolved || child.isInstanceOf[LambdaFunction])) =>
+            // Spark binds the lambda's variables after it has the higher-order function.
             resolveV1Function(u)
           case u: UnResolvedPaimonV1Generator if u.childrenResolved =>
             val function = UnResolvedPaimonV1Function(
@@ -63,6 +67,11 @@ case class PaimonFunctionResolver(spark: SparkSession) extends Rule[LogicalPlan]
     }
 
   private def resolveV1Function(u: UnResolvedPaimonV1Function): Expression = {
+    // Persisted built-ins are unqualified and also work on Spark 3.2 and 3.3, where
+    // FunctionIdentifier has no catalog field.
+    if (u.funcIdent.database.isEmpty && u.func.isEmpty) {
+      return PaimonV1FunctionRegistry.resolveBuiltin(u)
+    }
     u.funcIdent.catalog match {
       case Some(catalog) =>
         catalogManager.catalog(catalog) match {

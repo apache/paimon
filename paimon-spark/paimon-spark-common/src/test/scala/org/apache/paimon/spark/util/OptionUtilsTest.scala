@@ -47,6 +47,28 @@ class OptionUtilsTest extends AnyFunSuite {
     }
   }
 
+  test("REST table options preserve the database boundary and literal backticks") {
+    val sqlConf = new SQLConf
+    sqlConf.setConfString("spark.paimon.cat.sales.cn.orders.branch", "nested")
+    sqlConf.setConfString("spark.paimon.cat.sales.`cn.orders`.branch", "flat")
+    sqlConf.setConfString("spark.paimon.cat.`sales.cn`.`we``ird.v1`.branch", "quoted")
+
+    def branch(db: String, name: String): String = {
+      OptionUtils
+        .getMergedOptions("cat", Identifier.create(db, name), Collections.emptyMap(), true)
+        .get("branch")
+    }
+
+    SQLConf.withExistingConf(sqlConf) {
+      assert(branch("sales.cn", "orders") == "nested")
+      assert(branch("sales", "cn.orders") == "flat")
+      assert(branch("sales.cn", "we`ird.v1") == "quoted")
+      // Non-REST catalogs keep the original unquoted dotted table key.
+      val old = Identifier.create("sales", "cn.orders")
+      assert(OptionUtils.withBranchFromOptions("cat", old).getBranchNameOrDefault == "nested")
+    }
+  }
+
   test("keep the default branch identifier when a table overrides the session branch with main") {
     val ident = Identifier.create("db", "t")
     val sqlConf = new SQLConf

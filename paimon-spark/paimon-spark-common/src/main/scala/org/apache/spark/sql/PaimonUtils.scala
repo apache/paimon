@@ -84,6 +84,24 @@ object PaimonUtils {
     SparkShimLoader.shim.classicApi.createDiskCachedDataset(sparkSession, logicalPlan)
   }
 
+  /** Resolve a relation in stored SQL without inheriting the reader's current namespace. */
+  def qualifyTableName(
+      spark: SparkSession,
+      catalog: String,
+      namespace: Seq[String],
+      parts: Seq[String]): Seq[String] = {
+    if (parts.size == 1) {
+      Seq(catalog) ++ namespace ++ parts
+    } else if (
+      parts.size >= 3 &&
+      (parts.head == catalog || spark.sessionState.catalogManager.isCatalogRegistered(parts.head))
+    ) {
+      parts
+    } else {
+      catalog +: parts
+    }
+  }
+
   /**
    * Parse a read-only query, preferring [[ParserInterface.parseQuery]] which rejects non-query
    * statements at parse time. `parseQuery` was added in Spark 3.3, so on Spark 3.2 (where it is

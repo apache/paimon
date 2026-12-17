@@ -44,7 +44,7 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
             .filter("col_name = 'View Text'")
             .select("data_type")
             .collect()(0)(0))
-        .isEqualTo(query)
+        .isEqualTo(query.replace("FROM T", s"FROM `paimon`.`$dbName0`.T"))
 
     checkViewQuery(viewName, query)
 
