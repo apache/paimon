@@ -41,6 +41,7 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.utils.ThreadPoolUtils.CloseableBatchIterator;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
@@ -94,6 +95,29 @@ public final class DataEvolutionChangePlanner {
         this.manifestList = table.store().manifestListFactory().create();
         this.manifestFileFactory = table.store().manifestFileFactory();
         this.indexFileHandler = table.store().newIndexFileHandler();
+    }
+
+    /** Compare two retained tags even if their snapshot files have expired. */
+    public List<Range> changedRanges(String startTag, String endTag) {
+        TagManager tags = table.tagManager();
+        Snapshot start = tags.getOrThrow(startTag).trimToSnapshot();
+        Snapshot end = tags.getOrThrow(endTag).trimToSnapshot();
+        return forTags(start, end).changedRanges(start, end);
+    }
+
+    /** Find net deletions between two retained tags. */
+    public List<Range> deletedRowIds(String startTag, String endTag) {
+        TagManager tags = table.tagManager();
+        Snapshot start = tags.getOrThrow(startTag).trimToSnapshot();
+        Snapshot end = tags.getOrThrow(endTag).trimToSnapshot();
+        return forTags(start, end).deletedRowIds(start, end);
+    }
+
+    private DataEvolutionChangePlanner forTags(Snapshot start, Snapshot end) {
+        Map<Long, Snapshot> endpoints = new HashMap<>();
+        endpoints.put(start.id(), start);
+        endpoints.put(end.id(), end);
+        return new DataEvolutionChangePlanner(table, endpoints);
     }
 
     /** Row IDs with different values or visibility at the two endpoints. */

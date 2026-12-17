@@ -802,12 +802,18 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
         assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
 
-        write(table, row(3, "d", "later"));
+        deleteRows(table, 0);
+        table.createTag("deleted", 4);
         table.newExpireSnapshots()
                 .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
                 .expire();
         assertThat(table.snapshotManager().snapshotExists(3)).isFalse();
         assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+
+        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(table);
+        assertThat(planner.changedRanges("start", "end")).containsExactly(new Range(2, 2));
+        assertThat(planner.deletedRowIds("start", "end")).isEmpty();
+        assertThat(planner.deletedRowIds("end", "deleted")).containsExactly(new Range(0, 0));
 
         // The tag interval cannot replace a missing intermediate snapshot.
         assertThatThrownBy(() -> rowDiff(table, "base,end").newScan().plan())
@@ -841,7 +847,9 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         ReadBuilder builder = rowDiff(table, "1,2").withProjection(new int[] {0});
         List<Split> splits = new ArrayList<>();
         for (Split split : builder.newScan().plan().splits()) {
-            splits.add(SplitSerializer.deserialize(SplitSerializer.serialize(split)));
+            Split restored = SplitSerializer.deserialize(SplitSerializer.serialize(split));
+            assertThat(restored).isEqualTo(split).hasSameHashCodeAs(split);
+            splits.add(restored);
         }
         assertThat(collect(builder, splits))
                 .extracting(r -> r.getInt(0))
@@ -873,6 +881,20 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                                         latest.snapshotManager().snapshot(1),
                                         latest.snapshotManager().snapshot(2)))
                 .containsExactly(new Range(0, 0));
+    }
+
+    @Test
+    void testRowDiffAfterAddingBlob() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("new")));
+        table.schemaManager()
+                .commitChanges(SchemaChange.addColumn("extra", DataTypes.BYTES(), "__BLOB_FIELD"));
+        assertThat(
+                        collect(
+                                rowDiff(table.copyWithLatestSchema(), "1,2")
+                                        .withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
     }
 
     @Test
@@ -949,6 +971,51 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(new BlobData(new byte[] {1})),
                 GenericRow.of(new BlobData(new byte[] {3})));
         assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRowDiffNestedBlobContents(boolean map) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "payload",
+                                map
+                                        ? DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB())
+                                        : DataTypes.ARRAY(DataTypes.BLOB()))
+                        .option(CoreOptions.BLOB_FIELD.key(), "payload")
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true")
+                        .build();
+        catalog.createTable(identifier("nested"), schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("nested"));
+        BlobData first = new BlobData(new byte[] {1});
+        BlobData second = new BlobData(new byte[] {2});
+        Object original =
+                map
+                        ? new GenericMap(Collections.singletonMap(text("k"), first))
+                        : new GenericArray(new Object[] {first, null});
+        Object changed =
+                map
+                        ? new GenericMap(Collections.singletonMap(text("k"), second))
+                        : new GenericArray(new Object[] {second, null});
+        write(table, GenericRow.of(0, original), GenericRow.of(1, original));
+        update(table, new String[] {"payload"}, 0, GenericRow.of(original), GenericRow.of(changed));
+        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+
+        table.schemaManager().commitChanges(SchemaChange.dropColumn("payload"));
+        assertThat(
+                        collect(
+                                rowDiff(
+                                                (FileStoreTable)
+                                                        catalog.getTable(identifier("nested")),
+                                                "1,2")
+                                        .withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
     }
 

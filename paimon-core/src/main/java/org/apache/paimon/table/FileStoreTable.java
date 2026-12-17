@@ -28,6 +28,7 @@ import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
@@ -52,6 +53,7 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cach
 import javax.annotation.Nullable;
 
 import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -173,6 +175,15 @@ public interface FileStoreTable extends DataTable {
 
     /** TODO: this method is weird, old options will overwrite new options. */
     FileStoreTable copyWithLatestSchema();
+
+    /** Reuse runtime read options with the column storage declarations of a historical schema. */
+    default FileStoreTable copyWithHistoricalSchema(long schemaId) {
+        TableSchema historical = schemaManager().schema(schemaId);
+        return copy(
+                historical.copy(
+                        AbstractFileStoreTable.excludeCurrentSchemaFieldOptions(
+                                historical, Options.fromMap(options()), Collections.emptySet())));
+    }
 
     @Override
     TableWriteImpl<?> newWrite(String commitUser);

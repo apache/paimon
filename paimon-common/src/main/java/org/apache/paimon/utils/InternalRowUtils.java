@@ -23,6 +23,7 @@ import org.apache.paimon.data.BinaryMap;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.DataGetters;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
@@ -56,11 +57,18 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiPredicate;
 
 /** Utils for {@link InternalRow} structures. */
 public class InternalRowUtils {
 
     public static boolean equals(Object data1, Object data2, DataType dataType) {
+        return equals(data1, data2, dataType, Object::equals);
+    }
+
+    /** Compares nested values with a caller-supplied equality test for BLOB leaves. */
+    public static boolean equals(
+            Object data1, Object data2, DataType dataType, BiPredicate<Blob, Blob> blobEquals) {
         if ((data1 == null) != (data2 == null)) {
             return false;
         }
@@ -71,7 +79,7 @@ public class InternalRowUtils {
                 for (int i = 0; i < len; i++) {
                     Object value1 = get((InternalRow) data1, i, rowType.getTypeAt(i));
                     Object value2 = get((InternalRow) data2, i, rowType.getTypeAt(i));
-                    if (!equals(value1, value2, rowType.getTypeAt(i))) {
+                    if (!equals(value1, value2, rowType.getTypeAt(i), blobEquals)) {
                         return false;
                     }
                 }
@@ -83,7 +91,7 @@ public class InternalRowUtils {
                 for (int i = 0; i < ((InternalArray) data1).size(); i++) {
                     Object value1 = get((InternalArray) data1, i, elementType);
                     Object value2 = get((InternalArray) data2, i, elementType);
-                    if (!equals(value1, value2, elementType)) {
+                    if (!equals(value1, value2, elementType, blobEquals)) {
                         return false;
                     }
                 }
@@ -112,10 +120,13 @@ public class InternalRowUtils {
                             valueArray2,
                             matched,
                             mapType.getKeyType(),
-                            mapType.getValueType())) {
+                            mapType.getValueType(),
+                            blobEquals)) {
                         return false;
                     }
                 }
+            } else if (data1 instanceof Blob && data2 instanceof Blob) {
+                return blobEquals.test((Blob) data1, (Blob) data2);
             } else if (data1 instanceof byte[]) {
                 if (!java.util.Arrays.equals((byte[]) data1, (byte[]) data2)) {
                     return false;
@@ -145,7 +156,8 @@ public class InternalRowUtils {
             InternalArray valueArray2,
             boolean[] matched,
             DataType keyType,
-            DataType valueType) {
+            DataType valueType,
+            BiPredicate<Blob, Blob> blobEquals) {
         Object key1 = get(keyArray1, pos1, keyType);
         Object value1 = get(valueArray1, pos1, valueType);
         for (int j = 0; j < keyArray2.size(); j++) {
@@ -153,9 +165,9 @@ public class InternalRowUtils {
                 continue;
             }
             Object key2 = get(keyArray2, j, keyType);
-            if (equals(key1, key2, keyType)) {
+            if (equals(key1, key2, keyType, blobEquals)) {
                 Object value2 = get(valueArray2, j, valueType);
-                if (equals(value1, value2, valueType)) {
+                if (equals(value1, value2, valueType, blobEquals)) {
                     matched[j] = true;
                     return true;
                 }

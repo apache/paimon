@@ -38,12 +38,14 @@ import org.apache.paimon.shade.guava30.com.google.common.io.ByteStreams;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
@@ -58,11 +60,27 @@ final class RowDiffSplit extends IndexedSplit {
     private final long schemaId;
     private final int[] projection;
 
-    private RowDiffSplit(IndexedSplit end, List<Split> before, long schemaId, int[] projection) {
+    RowDiffSplit(IndexedSplit end, List<Split> before, long schemaId, int[] projection) {
         super(end.dataSplit(), end.rowRanges(), null);
         this.before = before;
         this.schemaId = schemaId;
         this.projection = projection;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        if (!super.equals(other)) {
+            return false;
+        }
+        RowDiffSplit that = (RowDiffSplit) other;
+        return schemaId == that.schemaId
+                && Arrays.equals(projection, that.projection)
+                && before.equals(that.before);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), before, schemaId, Arrays.hashCode(projection));
     }
 
     @Override
@@ -87,9 +105,7 @@ final class RowDiffSplit extends IndexedSplit {
     // The planner rejects schema changes inside the interval. Later DDL must not change
     // which columns are compared, even if the output projection no longer includes them.
     private static FileStoreTable comparisonTable(FileStoreTable table, long schemaId) {
-        return table.schema().id() == schemaId
-                ? table
-                : table.copy(table.schemaManager().schema(schemaId).copy(table.options()));
+        return table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
     }
 
     static TableScan.Plan attach(
@@ -220,23 +236,22 @@ final class RowDiffSplit extends IndexedSplit {
         return same;
     }
 
-    private static boolean equalValues(InternalRow a, InternalRow b, RowType type)
-            throws IOException {
+    static boolean equalValues(InternalRow a, InternalRow b, RowType type) {
         for (int i = 0; i < type.getFieldCount() - 1; i++) {
             Object left = InternalRowUtils.get(a, i, type.getTypeAt(i));
             Object right = InternalRowUtils.get(b, i, type.getTypeAt(i));
-            if (left instanceof Blob && right instanceof Blob) {
-                if (!left.equals(right) && !equalBlobs((Blob) left, (Blob) right)) {
-                    return false;
-                }
-            } else if (!InternalRowUtils.equals(left, right, type.getTypeAt(i))) {
+            if (!InternalRowUtils.equals(
+                    left, right, type.getTypeAt(i), RowDiffSplit::equalBlobs)) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean equalBlobs(Blob left, Blob right) throws IOException {
+    private static boolean equalBlobs(Blob left, Blob right) {
+        if (left.equals(right)) {
+            return true;
+        }
         try (InputStream a = left.newInputStream();
                 InputStream b = right.newInputStream()) {
             byte[] x = new byte[8192];
@@ -250,6 +265,8 @@ final class RowDiffSplit extends IndexedSplit {
                     return true;
                 }
             }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 

@@ -167,6 +167,20 @@ public class SplitSerializerTest {
                 true);
     }
 
+    @Test
+    void testRowDiffSplitIdentity() throws IOException {
+        IndexedSplit end = indexedSplit(dataSplit());
+        List<Split> before = Collections.singletonList(end);
+        RowDiffSplit split = new RowDiffSplit(end, before, 1, new int[] {0});
+        assertThat(SplitSerializer.deserialize(SplitSerializer.serialize(split)))
+                .isEqualTo(split)
+                .hasSameHashCodeAs(split);
+        assertThat(split)
+                .isNotEqualTo(new RowDiffSplit(end, Collections.emptyList(), 1, new int[] {0}))
+                .isNotEqualTo(new RowDiffSplit(end, before, 2, new int[] {0}))
+                .isNotEqualTo(new RowDiffSplit(end, before, 1, new int[] {1}));
+    }
+
     private static IndexedSplit indexedSplit(DataSplit dataSplit) {
         return new IndexedSplit(
                 dataSplit,

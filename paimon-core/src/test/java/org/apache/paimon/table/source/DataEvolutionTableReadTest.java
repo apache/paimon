@@ -20,6 +20,10 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.schema.TableSchema;
@@ -28,10 +32,14 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -40,6 +48,32 @@ import static org.mockito.Mockito.when;
 
 /** Tests for {@link DataEvolutionTableRead}. */
 class DataEvolutionTableReadTest {
+
+    @Test
+    void testRowDiffComparesNestedBlobReferences(@TempDir Path dir) throws IOException {
+        byte[] data = new byte[8193];
+        Blob first = Blob.fromLocal(Files.write(dir.resolve("first"), data).toString());
+        Blob copy = Blob.fromLocal(Files.write(dir.resolve("copy"), data).toString());
+        data[8192] = 1;
+        Blob changed = Blob.fromLocal(Files.write(dir.resolve("changed"), data).toString());
+        RowType type =
+                DataTypes.ROW(
+                        DataTypes.ARRAY(DataTypes.BLOB()),
+                        DataTypes.MAP(DataTypes.INT(), DataTypes.BLOB()),
+                        DataTypes.BIGINT());
+        GenericRow row = blobRow(first, first);
+        assertThat(first).isNotEqualTo(copy);
+        assertThat(RowDiffSplit.equalValues(row, blobRow(copy, copy), type)).isTrue();
+        assertThat(RowDiffSplit.equalValues(row, blobRow(changed, copy), type)).isFalse();
+        assertThat(RowDiffSplit.equalValues(row, blobRow(copy, changed), type)).isFalse();
+    }
+
+    private static GenericRow blobRow(Blob element, Blob value) {
+        return GenericRow.of(
+                new GenericArray(new Object[] {element, null}),
+                new GenericMap(Collections.singletonMap(1, value)),
+                0L);
+    }
 
     @Test
     void testReadBatchSizerPropagatesToBlobPrescan() throws IOException {

@@ -549,7 +549,9 @@ re-plan the operation against the latest snapshot.
 Set `incremental-between-scan-mode=row-diff` and `incremental-between=100,105` to
 read rows added or changed since snapshot 100 as they appear in snapshot 105.
 Readers compare updated columns by row ID across both snapshots, even when those
-columns are not projected. Unchanged rows, reverted updates and deletions are excluded. For deleted IDs, use `DataEvolutionChangePlanner.deletedRowIds(start, end)` in Java.
+columns are not projected. Unchanged rows, reverted updates and deletions are excluded. For deleted IDs, call
+`DataEvolutionChangePlanner.deletedRowIds(start, end)` with two snapshots or two tag names.
+Pass tag names to `changedRanges` or `deletedRowIds` if the endpoint snapshots have expired.
 
 Specify two snapshot IDs or two tags. After a rollback, rebuild the baseline before reusing a numeric cursor.
 Also rebuild it if snapshot history
