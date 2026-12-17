@@ -23,6 +23,8 @@ import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
 import org.apache.spark.sql.Row
 import org.junit.jupiter.api.Assertions
 
+import java.util.Collections
+
 class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase {
 
   import testImplicits._
@@ -52,6 +54,30 @@ class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase
       checkAnswer(
         sql(s"SELECT id, data FROM t VERSION AS OF $oldSnapshotId"),
         Seq((1L, "old")).toDF())
+    }
+  }
+
+  test("Replace table with REST catalog: incremental preflight keeps the source projection") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      sql(
+        "CREATE TABLE t (id INT, note STRING) " +
+          "TBLPROPERTIES ('query-auth.enabled' = 'true')")
+      sql("INSERT INTO t VALUES (1, 'first')")
+      sql("INSERT INTO t VALUES (2, 'second')")
+      sql(
+        "CALL sys.grant_permission(resource_type => 'COLUMN', access => 'SELECT', " +
+          "principal => 'analyst', database => 'test', table => 't', column_names => array('id'))")
+      restCatalogServer.setQueryPrincipals(Collections.singleton("analyst"))
+      try {
+        val source = spark.read.option("incremental-between", "1,2").table("t")
+        val delta = source.union(source).selectExpr("id", "CAST(NULL AS STRING) AS note")
+        checkAnswer(delta, Seq(Row(2, null), Row(2, null)))
+        delta.writeTo("t").tableProperty("query-auth.enabled", "true").replace()
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(2), Row(2)))
+      } finally {
+        restCatalogServer.setQueryPrincipals(Collections.emptySet[String]())
+      }
     }
   }
 

@@ -38,15 +38,18 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.types.StructType
 
-import java.util.Optional
+import java.util.{Collections, Optional}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
-/** Base scan. */
-trait BaseScan extends Scan with SupportsReportStatistics with Logging {
-
+/** A Spark scan with an identifiable backing Paimon table. */
+trait PaimonTableScan extends Scan {
   def table: Table
+}
+
+/** Base scan. */
+trait BaseScan extends PaimonTableScan with SupportsReportStatistics with Logging {
 
   // Column pruning
   def requiredSchema: StructType
@@ -157,9 +160,21 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
    */
   def readBuilder: ReadBuilder = initialReadBuilder
 
+  /** Plans an incremental scan using the same projection, metadata and filters as execution. */
+  def planIncrementalPreflight(): Unit = {
+    val preflightTable = table.copy(
+      Collections.singletonMap(CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(), null))
+    buildReadBuilder(pushedPartitionFilters, preflightTable).newScan().plan()
+  }
+
   /** Builds a ReadBuilder; runtime filtering rebuilds one instead of mutating the previous. */
-  protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder = {
-    val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
+  protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder =
+    buildReadBuilder(partitionFilters, table)
+
+  private def buildReadBuilder(
+      partitionFilters: Seq[PartitionPredicate],
+      readTable: Table): ReadBuilder = {
+    val _readBuilder = readTable.newReadBuilder().withReadType(readRowTypeWithPartitions)
     if (partitionFilters.nonEmpty) {
       _readBuilder.withPartitionFilter(PartitionPredicate.and(partitionFilters.asJava))
     }
