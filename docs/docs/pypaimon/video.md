@@ -251,7 +251,7 @@ rows with a byte range. To select the underlying MP4 explicitly, pass
 `row.descriptor.payload_descriptor` for a frame row returned by `table.blobs()`.
 To select frames within a complete MP4 BLOB use
 `VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
-`clip.plan()` inspects the MP4 index and the initial sample headers without
+`clip.plan()` inspects the MP4 index and codec headers without
 writing objects or decoding frames. The plan reports the byte offset, byte
 length, output frame count and native dimensions.
 
@@ -259,9 +259,43 @@ The reader requires a non-fragmented MP4 with one video track and a readable
 sample index. For the full frame range, OSS copies the exact MP4 payload,
 preserving variable frame timing and any audio tracks. For a subrange, the
 reader uploads a small MP4 header and copies encoded packets with UploadPartCopy.
-Subranges require a single constant-rate AVC or HEVC track, no other tracks,
-a decodable IDR start and contiguous samples. A cut that would add or omit
-frames raises `VideoClipError`. No re-encoding or automatic resizing occurs.
+Subranges require a single constant-rate video track, no other tracks, and
+contiguous samples. The first sample must allow independent decoding.
+
+| MP4 video codec | Requirements for a subrange |
+| --- | --- |
+| AVC or HEVC | Start at an IDR frame. |
+| AV1 (`av01`) | Start with an in-band sequence header followed by a displayed key frame in the same sample. Only single-layer video without a `ctts` box is supported. |
+| MPEG-4 Part 2 (`mp4v`) | Use a single Simple Object Type video object layer in the decoder configuration, without composition offsets. Start at a coded I-VOP, optionally preceded by a group header. |
+
+For MPEG-4 Part 2, an uncoded VOP occupies a sample but produces no decoded
+frame. Even one before the requested range would shift the frame numbers.
+The planner checks up to 32 bytes per sample through the last requested frame
+and rejects uncoded VOPs in that prefix.
+
+AV1 samples can contain hidden reference pictures displayed later. Prefer
+ending at EOF or immediately before another independent sync sample. The
+planner verifies that next sync sample without copying it. For a cut inside
+a group of pictures (GOP), each selected sample in the final GOP must contain
+exactly one newly decoded, displayed picture. Otherwise the planner rejects
+the cut to avoid sharing pictures beyond the requested end.
+
+The planner accepts identical AV1 sequence headers repeated before a frame.
+It checks for a single operating point and layer and limits each sequence
+header payload to 4 KiB. The `av1C` configuration may contain only one sequence
+header, which must come first. The planner initially requests up to 64 bytes
+per inspected sample. It parses the available bytes before requesting any
+missing header fields and skips intervening metadata payloads.
+
+Both codecs group nearby headers in batches of 128. The planner honors the
+FileIO gap, block size and concurrency limits. To limit extra reads, it spends
+at most 2 KiB per header on average and one coalescing block in total on gaps.
+Large or sparse samples can still require separate range reads. Local cache
+reads run serially within a plan to avoid fetching the same cold block
+concurrently. Direct OSS reads can run in parallel.
+
+A cut that would add or omit frames raises `VideoClipError`. No re-encoding
+or automatic resizing occurs.
 
 The default placement is a unique `_videourl_*.mp4` object beside the source.
 Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private

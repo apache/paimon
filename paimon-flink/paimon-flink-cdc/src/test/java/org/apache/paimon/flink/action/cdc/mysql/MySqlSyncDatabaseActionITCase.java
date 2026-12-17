@@ -1326,9 +1326,11 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
                         .build();
 
         JobClient jobClient = runActionWithDefaultEnv(action1);
-
-        waitingTables("t1");
-        jobClient.cancel();
+        try {
+            waitingTables("t1");
+        } finally {
+            cancelJob(jobClient);
+        }
 
         tableConfig.put("sink.savepoint.auto-tag", "true");
         tableConfig.put("tag.num-retained-max", "5");
@@ -1348,11 +1350,15 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
 
         MySqlSyncDatabaseAction action2 =
                 syncDatabaseActionBuilder(mySqlConfig).withTableConfig(tableConfig).build();
-        runActionWithDefaultEnv(action2);
-        waitingTables("t2");
+        JobClient jobClient2 = runActionWithDefaultEnv(action2);
+        try {
+            waitingTables("t2");
 
-        Map<String, String> tableOptions = getFileStoreTable("t2").options();
-        assertThat(tableOptions).containsAllEntriesOf(tableConfig).containsKey("path");
+            Map<String, String> tableOptions = getFileStoreTable("t2").options();
+            assertThat(tableOptions).containsAllEntriesOf(tableConfig).containsKey("path");
+        } finally {
+            cancelJob(jobClient2);
+        }
     }
 
     @Test
@@ -1515,7 +1521,7 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
                                         "duplicate columns: [database_name]"));
             }
         } finally {
-            jobClient.cancel();
+            cancelJob(jobClient);
         }
     }
 
@@ -1552,7 +1558,7 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
                 assertThat(table.primaryKeys()).isEmpty();
             }
         } finally {
-            jobClient.cancel();
+            cancelJob(jobClient);
         }
     }
 

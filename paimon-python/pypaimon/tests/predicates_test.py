@@ -725,6 +725,11 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.is_not_in('f0', [1, 2])
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[2:4])
 
+    def test_is_not_in_empty_string_list(self):
+        read = self.catalog.get_table('default.test_append').new_read_builder()
+        predicate = read.new_predicate_builder().is_not_in('f1', [])
+        _check_filtered_result(read.with_filter(predicate), self.df.iloc[:4])
+
     def test_is_not_in_with_null_literal_append(self):
         table = self.catalog.get_table('default.test_append')
         predicate_builder = table.new_read_builder().new_predicate_builder()

@@ -252,6 +252,11 @@ class WhereParserParseTest(unittest.TestCase):
         self.assertEqual(predicate.field, 'city')
         self.assertEqual(predicate.literals, ['Beijing', 'Shanghai'])
 
+    def test_in_string_list_with_doubled_quote(self):
+        predicate = parse_where_clause("city IN ('it''s', 'Shanghai')", self.fields)
+        self.assertEqual(predicate.method, 'in')
+        self.assertEqual(predicate.literals, ["it's", 'Shanghai'])
+
     def test_not_in(self):
         predicate = parse_where_clause("id NOT IN (4, 5)", self.fields)
         self.assertIsNotNone(predicate)
