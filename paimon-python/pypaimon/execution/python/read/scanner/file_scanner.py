@@ -101,15 +101,15 @@ def _row_ranges_from_predicate(predicate: Optional[Predicate]) -> Optional[List]
         if p.field != SpecialFields.ROW_ID.name:
             return None
         if p.method == 'equal':
-            if not p.literals:
+            if not p.literals or p.literals[0] is None:
                 return []
             return Range.to_ranges([int(p.literals[0])])
         if p.method == 'in':
             if not p.literals:
                 return []
-            return Range.to_ranges([int(x) for x in p.literals])
+            return Range.to_ranges([int(x) for x in p.literals if x is not None])
         if p.method == 'between':
-            if not p.literals or len(p.literals) < 2:
+            if not p.literals or len(p.literals) < 2 or None in p.literals[:2]:
                 return []
             lower, upper = int(p.literals[0]), int(p.literals[1])
             return [Range(lower, upper)] if lower <= upper else []

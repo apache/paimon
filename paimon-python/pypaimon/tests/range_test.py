@@ -34,6 +34,14 @@ class RangeTest(unittest.TestCase):
         ]
         assert Range.to_ranges([1, 1, 2]) == [Range(1, 1), Range(1, 2)]
 
+    def test_row_ranges_with_null_literals(self):
+        row_id = SpecialFields.ROW_ID.name
+        assert _row_ranges_from_predicate(Predicate('equal', 0, row_id, [None])) == []
+        assert _row_ranges_from_predicate(Predicate('in', 0, row_id, [1, None, 2])) == [Range(1, 2)]
+        assert _row_ranges_from_predicate(Predicate('in', 0, row_id, [None])) == []
+        assert _row_ranges_from_predicate(Predicate('between', 0, row_id, [None, 2])) == []
+        assert _row_ranges_from_predicate(Predicate('between', 0, row_id, [1, None])) == []
+
     def test_row_ranges_from_predicate(self):
         assert _row_ranges_from_predicate(None) is None
 
