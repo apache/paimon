@@ -1328,6 +1328,24 @@ class GlobalIndexEvaluatorTest {
     }
 
     @Test
+    void pruneGuardOnlyWhenAllDisjunctsRequireTheField() {
+        PredicateBuilder builder =
+                new PredicateBuilder(RowType.of(DataTypes.INT(), DataTypes.INT()));
+        Predicate guard = builder.isNotNull(0);
+        Predicate both = PredicateBuilder.and(builder.equal(0, 1), builder.equal(1, 2));
+        Predicate either = PredicateBuilder.or(both, builder.equal(1, 3));
+        assertThat(
+                        GlobalIndexEvaluator.normalizedChildren(
+                                (CompoundPredicate) PredicateBuilder.and(guard, either)))
+                .containsExactly(guard, either);
+        assertThat(
+                        GlobalIndexEvaluator.normalizedChildren(
+                                (CompoundPredicate)
+                                        PredicateBuilder.and(builder.isNotNull(1), either)))
+                .containsExactly(either);
+    }
+
+    @Test
     void testRedundantIsNotNullStillPrunedWithNullRejectingSibling() {
         executor = Executors.newFixedThreadPool(2);
         RowType rowType = rowType();

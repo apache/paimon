@@ -256,6 +256,16 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             }
             indexedLiveRows =
                     GlobalIndexLiveRowFilter.liveRows(table, planSnapshot, partitionFilter, ranges);
+            // Raw search owns these rows. Exclude them before deriving the ANN include bitmap.
+            if (filter != null
+                    && !rawSplits.isEmpty()
+                    && scalarPrefilterMode != GlobalIndexSearchMode.FAST
+                    && DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(filter)) {
+                if (indexedLiveRows == null) {
+                    indexedLiveRows = bitmapOf(ranges);
+                }
+                indexedLiveRows.andNot(bitmapOf(rawRowRanges(rawSplits)));
+            }
         }
         liveRowsPrepared = true;
         if (filter == null || indexSplits.isEmpty()) {
@@ -457,9 +467,18 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             include.or(result.get().result().results());
-            include.or(
-                    scanner.unindexedRowsForContributingFields(result.get().contributingFieldIds())
-                            .results());
+            if (result.get().coveredRanges() != null) {
+                if (scalarPrefilterMode != GlobalIndexSearchMode.FAST) {
+                    RoaringNavigableMap64 missing = bitmapOf(rawRowRanges(splits));
+                    missing.andNot(bitmapOf(result.get().coveredRanges()));
+                    include.or(missing);
+                }
+            } else {
+                include.or(
+                        scanner.unindexedRowsForContributingFields(
+                                        result.get().contributingFieldIds())
+                                .results());
+            }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }

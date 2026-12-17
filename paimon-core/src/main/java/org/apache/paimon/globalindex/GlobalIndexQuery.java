@@ -25,6 +25,8 @@ import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFi
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -34,6 +36,7 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
@@ -145,8 +148,9 @@ class GlobalIndexQuery {
             Map<Integer, List<IndexGroup>> groups,
             Options options) {
         if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
-            Optional<FieldRef> field = leaf.fieldRefOptional();
+            LeafPredicate leaf =
+                    GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate, rowType);
+            Optional<FieldRef> field = GlobalIndexEvaluator.indexField(leaf);
             if (!field.isPresent()) {
                 return null;
             }
@@ -358,6 +362,15 @@ class GlobalIndexQuery {
         }
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
+            // A shard built for another child is uncovered, not a declined lookup.
+            if (predicate instanceof LeafPredicate
+                    && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform) {
+                ArrayFieldTransform transform =
+                        (ArrayFieldTransform) ((LeafPredicate) predicate).transform();
+                if (!group.coversChild(transform.fieldId())) {
+                    continue;
+                }
+            }
             // Scalar lookups use independent single-field index definitions.
             if (group.extraFields.isEmpty()
                     && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
@@ -599,7 +612,7 @@ class GlobalIndexQuery {
     Optional<Evaluation> evaluateWithCoverage(
             FileIO fileIO,
             Options options,
-            List<Range> ranges,
+            @Nullable List<Range> ranges,
             @Nullable RoaringNavigableMap64 eligibleRows)
             throws IOException {
         return evaluateWithCoverage(fileIO, options, ranges, eligibleRows, null);
@@ -608,7 +621,7 @@ class GlobalIndexQuery {
     Optional<Evaluation> evaluateWithCoverage(
             FileIO fileIO,
             Options options,
-            List<Range> ranges,
+            @Nullable List<Range> ranges,
             @Nullable RoaringNavigableMap64 eligibleRows,
             @Nullable GlobalIndexCache cache)
             throws IOException {
@@ -620,7 +633,7 @@ class GlobalIndexQuery {
     private Optional<Evaluation> evaluateWithExecutor(
             FileIO fileIO,
             Options options,
-            List<Range> ranges,
+            @Nullable List<Range> ranges,
             ExecutorService executor,
             boolean allowUnsupported,
             @Nullable RoaringNavigableMap64 eligibleRows,
@@ -724,11 +737,8 @@ class GlobalIndexQuery {
                 if (group.isCompositeBTree()) {
                     matches = reader.visitComposite(predicate).get();
                 } else if (predicate instanceof LeafPredicate) {
-                    LeafPredicate leaf = (LeafPredicate) predicate;
                     matches =
-                            leaf.function()
-                                    .visit(reader, leaf.fieldRefOptional().get(), leaf.literals())
-                                    .get();
+                            GlobalIndexEvaluator.visitLeaf(reader, (LeafPredicate) predicate).get();
                 } else {
                     CompoundPredicate range = (CompoundPredicate) predicate;
                     Optional<RangeScan> scan = GlobalIndexEvaluator.planRange(reader, range);
@@ -775,9 +785,11 @@ class GlobalIndexQuery {
                         new Evaluation(
                                 GlobalIndexResult.create(result),
                                 fields,
-                                Range.and(
-                                        Range.sortAndMergeOverlap(coverage, true),
-                                        Range.sortAndMergeOverlap(ranges, true)),
+                                ranges == null
+                                        ? Range.sortAndMergeOverlap(coverage, true)
+                                        : Range.and(
+                                                Range.sortAndMergeOverlap(coverage, true),
+                                                Range.sortAndMergeOverlap(ranges, true)),
                                 complete,
                                 result.isEmpty()
                                         ? Collections.emptyList()
@@ -785,7 +797,12 @@ class GlobalIndexQuery {
                 : Optional.empty();
     }
 
-    private static GlobalIndexResult localSplitRows(List<Range> ranges, Range groupRange) {
+    private static GlobalIndexResult localSplitRows(
+            @Nullable List<Range> ranges, Range groupRange) {
+        // An unrestricted scan already owns the entire group, regardless of other shards.
+        if (ranges == null) {
+            return GlobalIndexResult.fromRange(new Range(0, groupRange.count() - 1));
+        }
         List<Range> localRanges = new ArrayList<>();
         for (Range range : ranges) {
             long from = Math.max(range.from, groupRange.from);
@@ -981,6 +998,18 @@ class GlobalIndexQuery {
 
         private boolean isBitmap() {
             return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type);
+        }
+
+        private boolean coversChild(int fieldId) {
+            if (files.isEmpty() || !MultiValueGlobalIndexerFactory.IDENTIFIER.equals(type)) {
+                return false;
+            }
+            for (GlobalIndexIOMeta file : files) {
+                if (!MultiValueIndexFileMeta.containsChild(file.metadata(), fieldId)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private boolean routed() {

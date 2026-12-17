@@ -18,29 +18,43 @@
 
 package org.apache.paimon.globalindex.sorted;
 
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
+import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.SortUtil;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -55,6 +69,47 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class SortedGlobalIndexTestUtils {
 
     private SortedGlobalIndexTestUtils() {}
+
+    public static void buildArrayIndex(
+            FileStoreTable table, GenericArray[] tags, String children, long firstRow)
+            throws Exception {
+        DataField tagsField = table.rowType().getField("tags");
+        Options options = table.coreOptions().toConfiguration();
+        options.setString("fields.tags.index-options", "{\"fields\":\"" + children + "\"}");
+        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tagsField, options);
+        List<Map.Entry<Object, Long>> keys = new ArrayList<>();
+        for (int i = 0; i < tags.length; i++) {
+            final long rowId = i;
+            indexer.keyExtractor()
+                    .extract(tags[i], key -> keys.add(new AbstractMap.SimpleEntry<>(key, rowId)));
+        }
+        keys.sort((a, b) -> SortUtil.compareBinary((byte[]) a.getKey(), (byte[]) b.getKey()));
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, "multivalue", Collections.singletonList(tagsField), options);
+        for (Map.Entry<Object, Long> key : keys) {
+            writer.write(key.getKey(), key.getValue());
+        }
+        List<IndexFileMeta> indexFiles =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(firstRow, firstRow + tags.length - 1),
+                        tagsField.id(),
+                        "multivalue",
+                        writer.finish(tags.length));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(indexFiles),
+                                    CompactIncrement.emptyIncrement())));
+        }
+    }
 
     /** Delete physical index files without changing manifests, and restore them on close. */
     public static Closeable deleteIndexFiles(FileStoreTable table, int fieldCount)
@@ -141,11 +196,15 @@ public final class SortedGlobalIndexTestUtils {
             }
         }
 
-        Comparator<Object> comparator =
-                (keyExtractor.keyType() instanceof RowType
-                                ? new CompositeKeySerializer((RowType) keyExtractor.keyType())
-                                : KeySerializer.create(keyExtractor.keyType()))
-                        .createComparator();
+        Comparator<Object> comparator;
+        if (keyExtractor.keyType() instanceof VarBinaryType) {
+            comparator = (a, b) -> SortUtil.compareBinary((byte[]) a, (byte[]) b);
+        } else if (keyExtractor.keyType() instanceof RowType) {
+            comparator =
+                    new CompositeKeySerializer((RowType) keyExtractor.keyType()).createComparator();
+        } else {
+            comparator = KeySerializer.create(keyExtractor.keyType()).createComparator();
+        }
         rows.sort(
                 (left, right) -> {
                     if (left.getKey() == null) {

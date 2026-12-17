@@ -20,6 +20,10 @@ package org.apache.paimon.globalindex;
 
 import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundFunction;
 import org.apache.paimon.predicate.CompoundPredicate;
@@ -42,7 +46,9 @@ import org.apache.paimon.predicate.NotEqual;
 import org.apache.paimon.predicate.NotIn;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateRemapper;
 import org.apache.paimon.predicate.TopN;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
@@ -187,8 +193,8 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
-        LeafPredicate lookup = indexLookup(predicate);
-        Optional<FieldRef> fieldRefOptional = lookup.fieldRefOptional();
+        LeafPredicate lookup = indexLookup(predicate, rowType);
+        Optional<FieldRef> fieldRefOptional = indexField(lookup);
         if (!fieldRefOptional.isPresent()) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
@@ -199,9 +205,36 @@ public class GlobalIndexEvaluator implements Closeable {
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(readers.size());
         for (GlobalIndexReader reader : readers) {
-            futures.add(lookup.function().visit(reader, fieldRef, lookup.literals()));
+            futures.add(visitLeaf(reader, lookup));
         }
         return combineFieldResults(predicate, fieldId, futures);
+    }
+
+    static Optional<FieldRef> indexField(LeafPredicate leaf) {
+        return leaf.transform() instanceof ArrayFieldTransform
+                ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
+                : leaf.fieldRefOptional();
+    }
+
+    static CompletableFuture<Optional<GlobalIndexResult>> visitLeaf(
+            GlobalIndexReader reader, LeafPredicate leaf) {
+        if (leaf.transform() instanceof ArrayFieldTransform) {
+            ArrayFieldTransform transform = (ArrayFieldTransform) leaf.transform();
+            return reader.visitArrayField(
+                    transform.fieldRef(), transform.fieldId(), leaf.function(), leaf.literals());
+        }
+        return leaf.function().visit(reader, leaf.fieldRefOptional().get(), leaf.literals());
+    }
+
+    static LeafPredicate indexLookup(LeafPredicate leaf, RowType rowType) {
+        if (leaf.transform() instanceof ArrayFieldTransform) {
+            FieldRef parent = ((ArrayFieldTransform) leaf.transform()).fieldRef();
+            // Saved literals must use the current child type before index key encoding.
+            if (!parent.type().equals(rowType.getField(parent.name()).type())) {
+                return (LeafPredicate) PredicateRemapper.remap(leaf, rowType);
+            }
+        }
+        return indexLookup(leaf);
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf) {
@@ -571,7 +604,7 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     /** Shared normalization for eager evaluation and metadata-only index planning. */
-    static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
+    public static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
         return pruneRedundantIsNotNullForAnd(flattenChildren(predicate), predicate);
     }
 
@@ -597,37 +630,70 @@ public class GlobalIndexEvaluator implements Closeable {
 
     private static List<Predicate> pruneRedundantIsNotNullForAnd(
             List<Predicate> children, CompoundPredicate predicate) {
-        if (predicate.function() instanceof Or) {
+        if (predicate.function() instanceof Or
+                || children.stream().noneMatch(GlobalIndexEvaluator::isIsNotNull)) {
             return children;
         }
 
-        // Only a null-rejecting sibling makes "f IS NOT NULL" redundant. A predicate such as
-        // "f IS NULL" must NOT count here: pruning IS NOT NULL from "f IS NULL AND f IS NOT NULL"
-        // would turn the empty result into the set of null rows. So we whitelist explicitly
-        // null-rejecting predicates instead of treating every non-IsNotNull leaf as constraining.
-        Set<String> constrainedFields = new HashSet<>();
+        Set<String> required = new HashSet<>();
         for (Predicate child : children) {
-            if (!isNullRejecting(child)) {
-                continue;
-            }
-            Optional<FieldRef> fieldRef = ((LeafPredicate) child).fieldRefOptional();
-            fieldRef.ifPresent(ref -> constrainedFields.add(ref.name()));
+            required.addAll(requiredNonNullFields(child));
         }
-        if (constrainedFields.isEmpty()) {
-            return children;
-        }
+        children.removeIf(
+                child ->
+                        isIsNotNull(child)
+                                && nullCheckField((LeafPredicate) child)
+                                        .map(required::contains)
+                                        .orElse(false));
+        return children;
+    }
 
-        List<Predicate> pruned = new ArrayList<>(children.size());
-        for (Predicate child : children) {
-            if (isIsNotNull(child)) {
-                Optional<FieldRef> fieldRef = ((LeafPredicate) child).fieldRefOptional();
-                if (fieldRef.isPresent() && constrainedFields.contains(fieldRef.get().name())) {
-                    continue;
+    // A matching AND requires every term. An OR only guarantees fields required by every arm.
+    private static Set<String> requiredNonNullFields(Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            CompoundPredicate compound = (CompoundPredicate) predicate;
+            boolean union = compound.function() instanceof Or;
+            Set<String> fields = new HashSet<>();
+            boolean first = true;
+            for (Predicate child : flattenChildren(compound)) {
+                Set<String> required = requiredNonNullFields(child);
+                if (union && !first) {
+                    fields.retainAll(required);
+                } else {
+                    fields.addAll(required);
                 }
+                if (union && fields.isEmpty()) {
+                    break;
+                }
+                first = false;
             }
-            pruned.add(child);
+            return fields;
         }
-        return pruned;
+        // IS NULL must never justify removing IS NOT NULL, nor can a guard justify itself.
+        return isNullRejecting(predicate)
+                ? nullCheckField((LeafPredicate) predicate)
+                        .map(Collections::singleton)
+                        .orElse(Collections.emptySet())
+                : Collections.emptySet();
+    }
+
+    /** The array column known to be non-null for every row matching this leaf. */
+    public static Optional<String> nonNullArrayField(LeafPredicate leaf) {
+        return (isIsNotNull(leaf) || isNullRejecting(leaf))
+                        && leaf.transform().outputType() instanceof ArrayType
+                ? nullCheckField(leaf)
+                : Optional.empty();
+    }
+
+    private static Optional<String> nullCheckField(LeafPredicate leaf) {
+        if (leaf.transform() instanceof ArrayFieldTransform
+                && (leaf.function() instanceof IsNotNull
+                        || leaf.function() instanceof ArrayContains
+                        || leaf.function() instanceof ArraysOverlap
+                        || leaf.function() instanceof ArrayContainsAll)) {
+            return Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef().name());
+        }
+        return leaf.fieldRefOptional().map(FieldRef::name);
     }
 
     private static boolean isIsNotNull(Predicate predicate) {

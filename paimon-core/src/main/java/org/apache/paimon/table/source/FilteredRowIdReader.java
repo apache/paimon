@@ -30,9 +30,6 @@ import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.predicate.ArrayContains;
-import org.apache.paimon.predicate.ArrayContainsAll;
-import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
@@ -165,18 +162,9 @@ class FilteredRowIdReader {
             }
         } else if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = (LeafPredicate) predicate;
-            LeafFunction function = leaf.function();
-            if (leaf.transform().outputType() instanceof ArrayType
-                    && (function instanceof IsNotNull
-                            || function instanceof ArrayContains
-                            || function instanceof ArrayContainsAll
-                            || function instanceof ArraysOverlap)) {
-                leaf.fieldRefOptional()
-                        .ifPresent(
-                                ref ->
-                                        arrays.computeIfAbsent(ref.name(), k -> new HashSet<>())
-                                                .add(leaf));
-            }
+            GlobalIndexEvaluator.nonNullArrayField(leaf)
+                    .ifPresent(
+                            field -> arrays.computeIfAbsent(field, k -> new HashSet<>()).add(leaf));
         }
     }
 
@@ -196,8 +184,7 @@ class FilteredRowIdReader {
         }
         CompoundPredicate compound = (CompoundPredicate) predicate;
         boolean union = compound.function() instanceof Or;
-        List<Predicate> children =
-                union ? PredicateBuilder.splitOr(predicate) : PredicateBuilder.splitAnd(predicate);
+        List<Predicate> children = GlobalIndexEvaluator.normalizedChildren(compound);
         Map<Predicate, RoaringNavigableMap64> bounds = new HashMap<>();
         if (!union) {
             // Keep range bounds and composite keys together, but consume array guards

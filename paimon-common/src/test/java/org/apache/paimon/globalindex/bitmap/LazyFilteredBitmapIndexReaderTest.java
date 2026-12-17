@@ -1057,6 +1057,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         2,
                         executor,
+                        dataType,
                         null)) {
             assertRows(
                     reader.visitArrayContainsAll(
@@ -1088,6 +1089,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         2,
                         newDirectExecutorService(),
+                        dataType,
                         new GlobalIndexCache(4096, 0))) {
             assertRows(
                     reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
@@ -1139,6 +1141,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         3,
                         newDirectExecutorService(),
+                        dataType,
                         cache)) {
             assertRows(reader.visitArraysOverlap(fieldRef, keys).join(), 0L, 1L, 2L);
             assertThat(reads.getAndSet(0)).isEqualTo(4);
