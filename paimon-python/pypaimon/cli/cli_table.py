@@ -833,6 +833,47 @@ def cmd_table_list_indexes(args):
         sys.exit(1)
 
 
+def cmd_table_list_file_indexes(args):
+    """
+    Execute the 'table list-file-indexes' command.
+
+    Lists the column indexes of live data files in a snapshot.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.system.file_indexes_table import FileIndexesTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Cannot list file indexes for this table type (expected a FileStoreTable).')
+        if table.options.query_auth_enabled:
+            raise NotImplementedError(
+                "System table 'file_indexes' is not supported on a query-auth table: it reports "
+                "raw file statistics, which column masking cannot be applied to.")
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        indexes = FileIndexesTable(view)._build_arrow_table()
+        if args.limit is not None and indexes.num_rows > args.limit:
+            indexes = indexes.slice(0, args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        columns = indexes.to_pydict()
+        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No indexes found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + indexes.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list file indexes for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_table_list_file_key_ranges(args):
     """
     Execute the 'table list-file-key-ranges' command.
@@ -1777,6 +1818,25 @@ def add_table_subcommands(table_parser):
         help='Output format: table (default) or json'
     )
     list_indexes_parser.set_defaults(func=cmd_table_list_indexes)
+
+    # table list-file-indexes command
+    list_file_indexes_parser = table_subparsers.add_parser(
+        'list-file-indexes', help='List column indexes of data files in a snapshot'
+    )
+    list_file_indexes_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_file_indexes_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_file_indexes_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of file index rows to display (default: all)'
+    )
+    list_file_indexes_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_file_indexes_parser.set_defaults(func=cmd_table_list_file_indexes)
 
     # table list-file-key-ranges command
     list_file_key_ranges_parser = table_subparsers.add_parser(

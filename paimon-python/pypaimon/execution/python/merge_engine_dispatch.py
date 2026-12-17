@@ -41,9 +41,9 @@ _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = (
     "partial-update.ignore-delete",
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
-    "partial-update.remove-record-on-delete",
     "partial-update.remove-record-on-sequence-group",
 )
+_REMOVE_RECORD_ON_DELETE_KEY = "partial-update.remove-record-on-delete"
 _FIELDS_PREFIX = "fields."
 _FIELD_SEQUENCE_GROUP_SUFFIX = ".sequence-group"
 _FIELD_AGGREGATE_FUNCTION_SUFFIX = ".aggregate-function"
@@ -95,8 +95,9 @@ def build_merge_function(
                 "options that pypaimon does not yet implement: {}. The "
                 "supported subset is per-key last-non-null merge with "
                 "no sequence-group, no per-field aggregator override, "
-                "no ignore-delete and no partial-update.remove-record-on-* "
-                "flags. Open an issue to track Python support.".format(
+                "no ignore-delete and no partial-update.remove-record-on-"
+                "sequence-group flag. Open an issue to track Python "
+                "support.".format(
                     ", ".join(sorted(unsupported))
                 )
             )
@@ -107,6 +108,8 @@ def build_merge_function(
             value_field_names=(
                 list(value_field_names)
                 if value_field_names is not None else None),
+            remove_record_on_delete=remove_record_on_delete_enabled(
+                raw_options),
         )
     if engine == MergeEngine.FIRST_ROW:
         return FirstRowMergeFunction(
@@ -144,6 +147,15 @@ def partial_update_unsupported_options(raw_options: dict):
                 or key.endswith(_FIELD_AGGREGATE_FUNCTION_SUFFIX)):
             flagged.add(key)
     return flagged
+
+
+def remove_record_on_delete_enabled(raw_options: dict) -> bool:
+    """Whether ``partial-update.remove-record-on-delete`` is turned on.
+
+    Shared with the read path's raw-split guard so both sides agree on
+    how the option is parsed.
+    """
+    return _option_is_truthy(raw_options.get(_REMOVE_RECORD_ON_DELETE_KEY))
 
 
 def _option_is_truthy(raw):

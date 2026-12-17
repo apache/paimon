@@ -288,6 +288,85 @@ public class DeletionVectorTest {
         }
     }
 
+    @Test
+    public void testMergeBitmap32IntoBitmap64() throws IOException {
+        BitmapDeletionVector empty32 = new BitmapDeletionVector();
+        Bitmap64DeletionVector empty64 = new Bitmap64DeletionVector();
+        empty64.merge(empty32);
+        assertThat(empty64.isEmpty()).isTrue();
+        assertThat(empty64).isEqualTo(new Bitmap64DeletionVector());
+        assertThat(Bitmap64DeletionVector.fromBitmapDeletionVector(empty32))
+                .isEqualTo(new Bitmap64DeletionVector());
+
+        long highPos = (long) Integer.MAX_VALUE + 100L;
+        Bitmap64DeletionVector target = new Bitmap64DeletionVector();
+        target.delete(10L);
+        target.delete(highPos);
+
+        BitmapDeletionVector source = new BitmapDeletionVector();
+        source.delete(5L);
+        source.delete(10L);
+
+        target.merge(source);
+        assertThat(target.getCardinality()).isEqualTo(3L);
+        assertThat(target.isDeleted(5L)).isTrue();
+        assertThat(target.isDeleted(10L)).isTrue();
+        assertThat(target.isDeleted(highPos)).isTrue();
+
+        byte[] serialized = DeletionVector.serializeToBytes(target);
+        DeletionVector deserialized =
+                readDeletionVector(serialized, serializedLength(serialized, true));
+        assertThat(deserialized).isInstanceOf(Bitmap64DeletionVector.class);
+        assertThat(deserialized.isDeleted(5L)).isTrue();
+        assertThat(deserialized.isDeleted(10L)).isTrue();
+        assertThat(deserialized.isDeleted(highPos)).isTrue();
+    }
+
+    @Test
+    public void testStaticMergeAcrossBitmapTypes() {
+        long highPos = (long) Integer.MAX_VALUE + 42L;
+
+        // (64, 32)
+        Bitmap64DeletionVector dv64 = new Bitmap64DeletionVector();
+        dv64.delete(highPos);
+        BitmapDeletionVector dv32 = new BitmapDeletionVector();
+        dv32.delete(7L);
+        DeletionVector merged64First = DeletionVector.merge(dv64, dv32);
+        assertThat(merged64First).isSameAs(dv64);
+        assertThat(merged64First.isDeleted(7L)).isTrue();
+        assertThat(merged64First.isDeleted(highPos)).isTrue();
+
+        // (32, 64)
+        BitmapDeletionVector first32 = new BitmapDeletionVector();
+        first32.delete(3L);
+        Bitmap64DeletionVector second64 = new Bitmap64DeletionVector();
+        second64.delete(highPos);
+        DeletionVector merged32First = DeletionVector.merge(first32, second64);
+        assertThat(merged32First).isInstanceOf(Bitmap64DeletionVector.class);
+        assertThat(merged32First.isDeleted(3L)).isTrue();
+        assertThat(merged32First.isDeleted(highPos)).isTrue();
+
+        // (32, 32)
+        BitmapDeletionVector left32 = new BitmapDeletionVector();
+        left32.delete(1L);
+        BitmapDeletionVector right32 = new BitmapDeletionVector();
+        right32.delete(2L);
+        DeletionVector merged32 = DeletionVector.merge(left32, right32);
+        assertThat(merged32).isInstanceOf(BitmapDeletionVector.class);
+        assertThat(merged32.isDeleted(1L)).isTrue();
+        assertThat(merged32.isDeleted(2L)).isTrue();
+
+        // (64, 64)
+        Bitmap64DeletionVector left64 = new Bitmap64DeletionVector();
+        left64.delete(1L);
+        Bitmap64DeletionVector right64 = new Bitmap64DeletionVector();
+        right64.delete(highPos);
+        DeletionVector merged64 = DeletionVector.merge(left64, right64);
+        assertThat(merged64).isInstanceOf(Bitmap64DeletionVector.class);
+        assertThat(merged64.isDeleted(1L)).isTrue();
+        assertThat(merged64.isDeleted(highPos)).isTrue();
+    }
+
     private static byte[] serializeDeletionVector(boolean bitmap64) {
         DeletionVector deletionVector =
                 bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector();

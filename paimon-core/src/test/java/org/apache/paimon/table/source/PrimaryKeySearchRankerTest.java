@@ -32,6 +32,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PrimaryKeySearchRankerTest {
 
     @Test
+    void topKBreaksRoundedVectorScoreTiesByDistanceThenPosition() {
+        PrimaryKeySearchPosition far =
+                new PrimaryKeySearchPosition(BinaryRow.EMPTY_ROW, 0, "a", 0, 1F, 4e-8F);
+        PrimaryKeySearchPosition near =
+                new PrimaryKeySearchPosition(BinaryRow.EMPTY_ROW, 1, "b", 0, 1F, 1e-8F);
+        PrimaryKeySearchPosition tied =
+                new PrimaryKeySearchPosition(BinaryRow.EMPTY_ROW, 1, "b", 1, 1F, 1e-8F);
+        assertThat(
+                        PrimaryKeySearchRanker.topKByScore(
+                                Arrays.asList(
+                                        Arrays.asList(tied, near), Collections.singletonList(far)),
+                                2))
+                .containsExactly(near, tied);
+        assertThat(
+                        PrimaryKeySearchRanker.topKByScore(
+                                Collections.singletonList(
+                                        Arrays.asList(near.withScore(1F), far.withScore(1F))),
+                                1))
+                .containsExactly(far);
+    }
+
+    @Test
     void testFusesDuplicatePositionsAndAssignsTheSameRankToLocalTies() {
         PrimaryKeySearchPosition a = position("a", 0, 10F);
         PrimaryKeySearchPosition b = position("b", 0, 10F);

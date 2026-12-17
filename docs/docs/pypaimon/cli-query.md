@@ -520,6 +520,35 @@ snapshot_id partition bucket index_type                                         
           2        {}      0      btree btree-global-index-942da0ae-7145-41a9-842a-f5744d81b2fd.index       120         3         -               0             2              0               id
 ```
 
+## Table List File Indexes
+
+List the column indexes of live data files in the latest or a specific retained snapshot.
+Each row represents one index type for one column in one data file.
+
+```shell
+paimon table list-file-indexes mydb.orders
+paimon table list-file-indexes mydb.orders --snapshot-id 1 --format json
+paimon table list-file-indexes mydb.orders --snapshot-id 1 --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of file index rows to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and an `indexes` array.
+For `EMBEDDED` indexes, `index_file_path` is null. For `FILE` indexes, it points to the separate
+index file. Multiple rows can share a container, so count `index_container_size_in_bytes` only
+once per container.
+
+Output:
+```text
+snapshot_id partition bucket                                                                                       file_path file_size_in_bytes record_count schema_id column_name   index_type storage_type index_file_path index_size_in_bytes index_container_size_in_bytes is_empty
+          1     {a/b}      0 /warehouse/mydb.db/orders/pt=a%2Fb/bucket-0/data-464db89a-0c96-4599-b4ad-bdea7e87d38a-0.parquet                525            2         0          id bloom-filter     EMBEDDED               -              599071                        599215    False
+          1     {a/b}      0 /warehouse/mydb.db/orders/pt=a%2Fb/bucket-0/data-464db89a-0c96-4599-b4ad-bdea7e87d38a-0.parquet                525            2         0          id       bitmap     EMBEDDED               -                  54                        599215    False
+```
+
 ## Table List File Key Ranges
 
 List the recorded key bounds and first row ID of each live data file in the latest or a specific
