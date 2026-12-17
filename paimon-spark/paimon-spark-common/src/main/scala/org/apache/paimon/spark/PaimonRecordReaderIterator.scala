@@ -18,19 +18,23 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.Snapshot
+import org.apache.paimon.bucket.BucketFunction
 import org.apache.paimon.data.{BinaryString, GenericRow, InternalRow => PaimonInternalRow, JoinedRow}
+import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.fs.Path
 import org.apache.paimon.io.{DataFileMeta, DataFilePathFactory}
 import org.apache.paimon.reader.{FileRecordIterator, RecordReader, ScoreRecordIterator, ScoreRecordReader}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{PATH_AND_INDEX_META_COLUMNS, VECTOR_SEARCH_META_COLUMN_NAMES}
+import org.apache.paimon.table.{BucketMode, FallbackReadFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.source.{ChainSplit, DataSplit, Split, Splits}
-import org.apache.paimon.types.RowType
-import org.apache.paimon.utils.{CloseableIterator, Preconditions, ProjectedRow}
+import org.apache.paimon.types.{RowKind, RowType}
+import org.apache.paimon.utils.{CloseableIterator, IntHashSet, Preconditions, ProjectedRow}
 
 import org.apache.spark.sql.PaimonUtils
 
-import java.io.IOException
+import java.io.{EOFException, FileNotFoundException, IOException}
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.collection.JavaConverters._
@@ -39,7 +43,8 @@ case class PaimonRecordReaderIterator(
     reader: RecordReader[PaimonInternalRow],
     metadataColumns: Seq[PaimonMetadataColumn],
     split: Split,
-    readType: RowType = null)
+    readType: RowType = null,
+    charKeyVerifyTable: Option[FileStoreTable] = None)
   extends CloseableIterator[PaimonInternalRow] {
 
   private val partitionRow = metadataColumns
@@ -67,16 +72,25 @@ case class PaimonRecordReaderIterator(
     }
 
   private val needMetadata = metadataColumns.nonEmpty
-  private val allowMixedCharKeyRows = metadataColumns.exists(
-    column => column.id == PaimonMetadataColumn.CHAR_KEY_BUCKET.id && column.allowMixedCharKeyRows)
+  private lazy val charKeyTargetTable: Option[FileStoreTable] =
+    charKeyVerifyTable.map {
+      case fallback: FallbackReadFileStoreTable => fallback.tableForSplit(split)
+      case other => other
+    }
+  private lazy val allowMixedCharKeyRows: Boolean =
+    charKeyTargetTable.exists {
+      fileStore =>
+        val mode = fileStore.bucketMode()
+        mode == BucketMode.HASH_FIXED ||
+        mode == BucketMode.POSTPONE_MODE ||
+        mode == BucketMode.HASH_DYNAMIC
+    }
   private lazy val (charKeyFiles, charKeyBucket) = {
     Splits.underlying(split) match {
       case dataSplit: DataSplit =>
-        (
-          dataSplit.dataFiles().asScala,
-          GenericRow.of(Int.box(dataSplit.bucket()), dataSplit.totalBuckets()))
+        (dataSplit.dataFiles().asScala, Int.box(dataSplit.bucket()))
       case chainSplit: ChainSplit =>
-        (chainSplit.dataFiles().asScala, GenericRow.of(Int.box(chainSplit.bucket()), null))
+        (chainSplit.dataFiles().asScala, Int.box(chainSplit.bucket()))
       case _ => (Seq.empty[DataFileMeta], null)
     }
   }
@@ -107,6 +121,183 @@ case class PaimonRecordReaderIterator(
   private lazy val useRowKeyProvenance = allowMixedCharKeyRows && !allCharKeysPreserved &&
     charKeyPreservingFiles.nonEmpty &&
     Option(Splits.authResult(split)).forall(_.extractColumnMasking().isEmpty)
+  private lazy val fixedBucketVerifier
+      : Option[(ProjectedRow, InternalRowSerializer, BucketFunction, Int, Int)] =
+    charKeyTargetTable.flatMap {
+      fileStore =>
+        val mode = fileStore.bucketMode()
+        if (mode == BucketMode.HASH_FIXED || mode == BucketMode.POSTPONE_MODE) {
+          val (splitBucket, totalBuckets) = Splits.underlying(split) match {
+            case dataSplit: DataSplit =>
+              val total =
+                if (dataSplit.totalBuckets() != null) dataSplit.totalBuckets().intValue()
+                else if (mode == BucketMode.HASH_FIXED) fileStore.coreOptions().bucket()
+                else -1
+              (dataSplit.bucket(), total)
+            case chainSplit: ChainSplit if mode == BucketMode.HASH_FIXED =>
+              (chainSplit.bucket(), fileStore.coreOptions().bucket())
+            case _ => (-1, -1)
+          }
+          val schema = fileStore.schema()
+          val bucketKeys = schema.bucketKeys()
+          val keyType = schema.logicalBucketKeyType()
+          if (
+            splitBucket >= 0 && totalBuckets > 0 && readType != null &&
+            bucketKeys.asScala.forall(readType.containsField)
+          ) {
+            val indices = readType.getFieldIndices(bucketKeys)
+            val compatible = indices.indices.forall {
+              i => readType.getTypeAt(indices(i)).equalsIgnoreNullable(keyType.getTypeAt(i))
+            }
+            if (compatible) {
+              Some(
+                (
+                  ProjectedRow.from(indices),
+                  new InternalRowSerializer(keyType),
+                  BucketFunction.create(fileStore.coreOptions(), keyType),
+                  splitBucket,
+                  totalBuckets))
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        } else {
+          None
+        }
+    }
+  private lazy val dynamicBucketKeyProjector: Option[(ProjectedRow, InternalRowSerializer)] =
+    charKeyTargetTable.flatMap {
+      fileStore =>
+        if (fileStore.bucketMode() == BucketMode.HASH_DYNAMIC && readType != null) {
+          val schema = fileStore.schema()
+          val trimmedKeys = schema.trimmedPrimaryKeys()
+          val keyType = schema.logicalTrimmedPrimaryKeysType()
+          if (trimmedKeys.asScala.forall(readType.containsField)) {
+            val indices = readType.getFieldIndices(trimmedKeys)
+            val compatible = indices.indices.forall {
+              i => readType.getTypeAt(indices(i)).equalsIgnoreNullable(keyType.getTypeAt(i))
+            }
+            if (compatible) {
+              Some((ProjectedRow.from(indices), new InternalRowSerializer(keyType)))
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        } else {
+          None
+        }
+    }
+  private var dynamicBucketHashesLoaded = false
+  private var dynamicBucketHashes: IntHashSet = _
+
+  private def bucketMatchesCharKey(dataRow: PaimonInternalRow): Boolean = {
+    charKeyTargetTable match {
+      case None => false
+      case Some(fileStore) =>
+        fileStore.bucketMode() match {
+          case BucketMode.HASH_FIXED | BucketMode.POSTPONE_MODE =>
+            fixedBucketVerifier.exists {
+              case (projected, serializer, bucketFunction, splitBucket, totalBuckets) =>
+                val key = serializer.toBinaryRow(projected.replaceRow(dataRow))
+                // Bucket key extractors hash keys with RowKind.INSERT (header byte 0x00),
+                // whereas MergeFileSplitRead rows from UPDATE/MERGE carry RowKind.UPDATE_AFTER.
+                key.setRowKind(RowKind.INSERT)
+                bucketFunction.bucket(key, totalBuckets) == splitBucket
+            }
+          case BucketMode.HASH_DYNAMIC =>
+            inDynamicBucketIndex(fileStore, dataRow)
+          case _ =>
+            true
+        }
+    }
+  }
+
+  private def inDynamicBucketIndex(
+      fileStore: FileStoreTable,
+      dataRow: PaimonInternalRow): Boolean = {
+    dynamicBucketKeyProjector match {
+      case None => false
+      case Some((projected, serializer)) =>
+        if (!dynamicBucketHashesLoaded) {
+          dynamicBucketHashesLoaded = true
+          dynamicBucketHashes = loadDynamicBucketHashes(fileStore)
+        }
+        if (dynamicBucketHashes == null || dynamicBucketHashes.size() == 0) {
+          false
+        } else {
+          val key = serializer.toBinaryRow(projected.replaceRow(dataRow))
+          // RowPartitionKeyExtractor hashes keys with RowKind.INSERT (header byte 0x00),
+          // whereas MergeFileSplitRead rows from UPDATE/MERGE carry RowKind.UPDATE_AFTER.
+          key.setRowKind(RowKind.INSERT)
+          dynamicBucketHashes.contains(key.hashCode())
+        }
+    }
+  }
+
+  private def resolveSnapshot(fileStore: FileStoreTable, snapshotId: Long): Snapshot = {
+    val snapshotManager = fileStore.snapshotManager()
+    if (snapshotId <= 0) {
+      snapshotManager.latestSnapshot()
+    } else {
+      try {
+        snapshotManager.tryGetSnapshot(snapshotId)
+      } catch {
+        case _: FileNotFoundException =>
+          val tagManager = fileStore.tagManager()
+          val scanTag = Option(fileStore.coreOptions().scanTagName())
+            .filter(_.trim.nonEmpty)
+            .flatMap(name => Option(tagManager.get(name).orElse(null)).map(_.trimToSnapshot()))
+            .filter(_.id() == snapshotId)
+          scanTag
+            .orElse(tagManager.taggedSnapshots().asScala.find(_.id() == snapshotId))
+            .orNull
+      }
+    }
+  }
+
+  private def loadDynamicBucketHashes(fileStore: FileStoreTable): IntHashSet = {
+    // Check each dynamic bucket during its own split scan so only one bucket's hash index is
+    // retained at a time and released as soon as the split finishes.
+    Splits.underlying(split) match {
+      case dataSplit: DataSplit =>
+        val snapshot = resolveSnapshot(fileStore, dataSplit.snapshotId())
+        if (snapshot == null) {
+          new IntHashSet()
+        } else {
+          val indexFileHandler = fileStore.store().newIndexFileHandler()
+          val indexFile =
+            indexFileHandler.scanHashIndex(snapshot, dataSplit.partition(), dataSplit.bucket())
+          if (!indexFile.isPresent) {
+            new IntHashSet()
+          } else {
+            val meta = indexFile.get()
+            val expected = Math.min(meta.rowCount(), Int.MaxValue.toLong).toInt
+            val hashes = new IntHashSet(Math.max(expected, 16))
+            val iterator =
+              indexFileHandler.hashIndex(dataSplit.partition(), dataSplit.bucket()).read(meta)
+            try {
+              var done = false
+              while (!done) {
+                try {
+                  hashes.add(iterator.next())
+                } catch {
+                  case _: EOFException => done = true
+                }
+              }
+            } finally {
+              iterator.close()
+            }
+            hashes
+          }
+        }
+      case _ => new IntHashSet()
+    }
+  }
+
   private val needPathAndIndexMetadata =
     metadataColumns.exists(c => PATH_AND_INDEX_META_COLUMNS.contains(c.name))
   private val needVectorSearchMetadata = reader.isInstanceOf[ScoreRecordReader[_]] &&
@@ -153,6 +344,7 @@ case class PaimonRecordReaderIterator(
         currentResult = null
       }
     } finally {
+      dynamicBucketHashes = null
       reader.close()
       PaimonUtils.unsetInputFileName()
     }
@@ -246,7 +438,8 @@ case class PaimonRecordReaderIterator(
           case _ if metadataColumn.id == PaimonMetadataColumn.CHAR_KEY_BUCKET.id =>
             val preserved = allCharKeysPreserved || (useRowKeyProvenance &&
               (batchPreservedCharKeys || iterator.lastRecordPreservedCharKeyBytes()))
-            metadataRow.setField(index, if (preserved) charKeyBucket else null)
+            val valid = preserved && bucketMatchesCharKey(dataRow)
+            metadataRow.setField(index, if (valid) charKeyBucket else null)
         }
     }
   }

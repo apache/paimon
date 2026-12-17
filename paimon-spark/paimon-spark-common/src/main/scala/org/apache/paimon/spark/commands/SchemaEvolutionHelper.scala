@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.commands
 
+import org.apache.paimon.catalog.Catalog
 import org.apache.paimon.options.Options
 import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
 import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
@@ -26,7 +27,7 @@ import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.SparseUpdateSparkWrite
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.types.RowType
+import org.apache.paimon.types.{ArrayType => PaimonArrayType, DataType => PaimonDataType, MapType => PaimonMapType, MultisetType => PaimonMultisetType, RowType}
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -192,19 +193,149 @@ private[spark] object SchemaEvolutionHelper {
   /**
    * Persist the schema that MERGE INTO evolved in memory (see [[evolvedTableInMemory]]) and refresh
    * the catalog cache. Called from the merge command's `run`, so the commit happens at execution,
-   * not during analysis.
+   * not during analysis. When `expectedBaseSchema` is given, publication is bound to that base
+   * schema and verified against the planned writer schema before returning the published table.
    */
   def commitEvolvedSchemaAtExecution(
       table: FileStoreTable,
       relation: DataSourceV2Relation,
-      sparkSession: SparkSession): Unit = {
-    if (!OptionUtils.writeMergeSchemaEnabled()) return
-    val evolved = SparkTypeUtils.fromPaimonRowType(table.schema().logicalRowType())
-    if (commitSchemaEvolution(table, evolved, sparkSession)) {
-      // Refresh the catalog cache so later queries see the new schema.
-      for (catalog <- relation.catalog; ident <- relation.identifier) {
-        catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
+      sparkSession: SparkSession,
+      expectedBaseSchema: Option[TableSchema] = None): FileStoreTable = {
+    if (!OptionUtils.writeMergeSchemaEnabled()) return table
+    expectedBaseSchema match {
+      case Some(baseSchema) =>
+        commitPlannedSchemaEvolution(table, relation, sparkSession, baseSchema)
+      case None =>
+        val evolved = SparkTypeUtils.fromPaimonRowType(table.schema().logicalRowType())
+        if (commitSchemaEvolution(table, evolved, sparkSession)) {
+          invalidateCatalogTable(relation)
+        }
+        table
+    }
+  }
+
+  private def commitPlannedSchemaEvolution(
+      table: FileStoreTable,
+      relation: DataSourceV2Relation,
+      sparkSession: SparkSession,
+      baseSchema: TableSchema): FileStoreTable = {
+    val planned = table.schema()
+    val schemaManager = table.schemaManager()
+    val latest = schemaManager.latestOrThrow("Missing MERGE target schema.")
+    if (matchesPlannedSchema(latest, planned, baseSchema)) {
+      invalidateCatalogTable(relation)
+      return copyWithMergedOptions(table, latest)
+    }
+    if (!sameExactSchema(latest, baseSchema)) {
+      invalidateCatalogTable(relation)
+      throw new IllegalStateException(
+        s"Target table schema changed concurrently from schema ${baseSchema.id()} to " +
+          s"${latest.id()} before MERGE schema evolution; please retry.")
+    }
+    val schemaModification = table.catalogEnvironment().schemaModification()
+    if (schemaModification == null) {
+      // Persist only the stored table options; transient runtime options (such as branch or
+      // session overrides) belong only on the in-memory FileStoreTable.
+      schemaManager.commit(planned.copy(latest.options()))
+    } else {
+      try {
+        val caseSensitive = sparkSession.sessionState.conf.caseSensitiveAnalysis
+        val changes = SchemaMergingUtils.diffSchemaChanges(baseSchema, planned, caseSensitive)
+        if (!changes.isEmpty) {
+          try {
+            schemaModification.alterSchema(changes)
+          } catch {
+            case _: Catalog.ColumnAlreadyExistException =>
+            // A concurrent identical MERGE may have already published the exact planned schema;
+            // fall through to verify the published schema below.
+          }
+        }
+      } finally {
+        schemaModification.close()
       }
+    }
+    invalidateCatalogTable(relation)
+    val published = schemaManager.latestOrThrow("Missing MERGE target schema.")
+    if (!matchesPlannedSchema(published, planned, baseSchema)) {
+      throw new IllegalStateException(
+        s"Published schema ${published.id()} does not match the planned MERGE writer schema " +
+          s"${planned.id()}; please retry.")
+    }
+    copyWithMergedOptions(table, published)
+  }
+
+  private def copyWithMergedOptions(
+      table: FileStoreTable,
+      persistedSchema: TableSchema): FileStoreTable = {
+    val mergedOptions = new java.util.HashMap[String, String](persistedSchema.options())
+    mergedOptions.putAll(table.schema().options())
+    table.copy(persistedSchema.copy(mergedOptions))
+  }
+
+  private def sameExactSchema(actual: TableSchema, expected: TableSchema): Boolean = {
+    actual.id() == expected.id() &&
+    actual.highestFieldId() == expected.highestFieldId() &&
+    actual.fields().equals(expected.fields()) &&
+    actual.primaryKeys().equals(expected.primaryKeys()) &&
+    actual.partitionKeys().equals(expected.partitionKeys())
+  }
+
+  private def matchesPlannedSchema(
+      published: TableSchema,
+      planned: TableSchema,
+      baseSchema: TableSchema): Boolean = {
+    published.id() == planned.id() &&
+    published.primaryKeys().equals(planned.primaryKeys()) &&
+    published.partitionKeys().equals(planned.partitionKeys()) &&
+    sameTypeShape(published.logicalRowType(), planned.logicalRowType()) &&
+    preservesBaseFieldIds(published.logicalRowType(), baseSchema.logicalRowType())
+  }
+
+  private def preservesBaseFieldIds(published: PaimonDataType, base: PaimonDataType): Boolean =
+    (published, base) match {
+      case (p: RowType, b: RowType) =>
+        val publishedByName = p.getFields.asScala.map(f => f.name() -> f).toMap
+        b.getFields.asScala.forall {
+          baseField =>
+            publishedByName.get(baseField.name()).exists {
+              pubField =>
+                pubField.id() == baseField.id() &&
+                preservesBaseFieldIds(pubField.`type`(), baseField.`type`())
+            }
+        }
+      case (p: PaimonArrayType, b: PaimonArrayType) =>
+        preservesBaseFieldIds(p.getElementType, b.getElementType)
+      case (p: PaimonMapType, b: PaimonMapType) =>
+        preservesBaseFieldIds(p.getKeyType, b.getKeyType) &&
+        preservesBaseFieldIds(p.getValueType, b.getValueType)
+      case (p: PaimonMultisetType, b: PaimonMultisetType) =>
+        preservesBaseFieldIds(p.getElementType, b.getElementType)
+      case _ => true
+    }
+
+  private def sameTypeShape(actual: PaimonDataType, expected: PaimonDataType): Boolean =
+    (actual, expected) match {
+      case (a: RowType, e: RowType) =>
+        val af = a.getFields
+        val ef = e.getFields
+        af.size() == ef.size() && (0 until af.size()).forall {
+          i =>
+            af.get(i).name() == ef.get(i).name() &&
+            sameTypeShape(af.get(i).`type`(), ef.get(i).`type`())
+        }
+      case (a: PaimonArrayType, e: PaimonArrayType) =>
+        sameTypeShape(a.getElementType, e.getElementType)
+      case (a: PaimonMapType, e: PaimonMapType) =>
+        sameTypeShape(a.getKeyType, e.getKeyType) && sameTypeShape(a.getValueType, e.getValueType)
+      case (a: PaimonMultisetType, e: PaimonMultisetType) =>
+        sameTypeShape(a.getElementType, e.getElementType)
+      case _ => actual.equalsIgnoreNullable(expected)
+    }
+
+  private def invalidateCatalogTable(relation: DataSourceV2Relation): Unit = {
+    // Refresh the catalog cache so later queries or retries see the latest schema.
+    for (catalog <- relation.catalog; ident <- relation.identifier) {
+      catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
     }
   }
 

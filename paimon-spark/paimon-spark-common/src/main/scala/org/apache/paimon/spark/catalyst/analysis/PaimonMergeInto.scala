@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.schema.TableSchema
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{MergeIntoPaimonDataEvolutionTable, MergeIntoPaimonTable}
@@ -89,10 +90,14 @@ case class PaimonMergeInto(spark: SparkSession)
             merge
           }
           // Alignment uses the evolved schema. The merge command commits it during execution.
-          val (resolvedMerge, targetRelation) =
+          val baseSchema = v2Table.getTable match {
+            case fileStore: FileStoreTable => Some(fileStore.schema())
+            case _ => None
+          }
+          val (resolvedMerge, targetRelation, expectedBaseSchema) =
             evolveTargetIfNeeded(reads, relation, v2Table, spark, resolveNotMatchedBySourceActions)
-              .map { case (m, r, t) => v2Table = t; (m, r) }
-              .getOrElse((reads, relation))
+              .map { case (m, r, t) => v2Table = t; (m, r, baseSchema) }
+              .getOrElse((reads, relation, None))
 
           val targetOutput = v2Table.getTable match {
             case table: FileStoreTable if parquetCharPrimaryKeys(table).nonEmpty =>
@@ -111,7 +116,7 @@ case class PaimonMergeInto(spark: SparkSession)
             } else {
               aligned
             }
-            buildV1Command(v2Table, commandMerge)
+            buildV1Command(v2Table, commandMerge, expectedBaseSchema)
           }
       }
     }
@@ -201,7 +206,10 @@ case class PaimonMergeInto(spark: SparkSession)
       .asInstanceOf[MergeIntoTable]
   }
 
-  private def buildV1Command(v2Table: SparkTable, aligned: MergeIntoTable): LogicalPlan = {
+  private def buildV1Command(
+      v2Table: SparkTable,
+      aligned: MergeIntoTable,
+      expectedBaseSchema: Option[TableSchema]): LogicalPlan = {
     val notMatchedBySource = resolveNotMatchedBySourceActions(aligned)
     if (v2Table.coreOptions.dataEvolutionEnabled()) {
       MergeIntoPaimonDataEvolutionTable(
@@ -223,7 +231,8 @@ case class PaimonMergeInto(spark: SparkSession)
         aligned.matchedActions.map(rewriteUpdate),
         aligned.notMatchedActions,
         notMatchedBySource.map(rewriteUpdate),
-        targetValues
+        targetValues,
+        expectedBaseSchema
       )
     }
   }
@@ -237,6 +246,7 @@ case class PaimonMergeInto(spark: SparkSession)
       return (merge.targetTable, identity, Nil)
     }
 
+    val primaryKeys = storeTable.primaryKeys().asScala.toSet
     val relation = PaimonRelation.getPaimonRelation(merge.targetTable)
     val dataKeys = charKeys -- storeTable.partitionKeys().asScala
     val (scan, keyCheck) =
@@ -255,12 +265,24 @@ case class PaimonMergeInto(spark: SparkSession)
         val updated = assignments.map {
           case assignment @ Assignment(key: Attribute, value) if charKeys.contains(key.name) =>
             val output = if (!key.semanticEquals(value)) {
-              val sameKey = EqualNullSafe(StringTrimRight(value), StringTrimRight(key))
+              val sameKey = if (conf.charVarcharAsString) {
+                EqualNullSafe(value, key)
+              } else {
+                EqualNullSafe(StringTrimRight(value), StringTrimRight(key))
+              }
               requireCharKey(sameKey, key, "Can't update the CHAR primary key column in MERGE.")
             } else {
               value
             }
             assignment.copy(value = guard(key, output))
+          case assignment @ Assignment(key: Attribute, value) if primaryKeys.contains(key.name) =>
+            val output = if (!key.semanticEquals(value)) {
+              val sameKey = EqualNullSafe(value, key)
+              requireCharKey(sameKey, key, "Can't update the primary key column in update clause.")
+            } else {
+              value
+            }
+            assignment.copy(value = output)
           case assignment => assignment
         }
         SparkShimLoader.shim.createUpdateAction(condition, updated)
