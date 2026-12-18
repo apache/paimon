@@ -198,6 +198,7 @@ class FilteredRowIdReader {
         boolean union = compound.function() instanceof Or;
         List<Predicate> children =
                 union ? PredicateBuilder.splitOr(predicate) : PredicateBuilder.splitAnd(predicate);
+        Map<Predicate, RoaringNavigableMap64> bounds = new HashMap<>();
         if (!union) {
             // Keep range bounds and composite keys together, but consume array guards
             // separately so their proven rows also apply inside nested conjunctions.
@@ -232,18 +233,8 @@ class FilteredRowIdReader {
             if (branches.isEmpty()) {
                 return lookup.apply(predicate);
             }
-            // Pair bounds before lookup. A one-sided scan can exceed the bitmap budget
-            // even when the bounded range fits. Never distribute OR over another OR.
-            // Sibling ORs can share a bound. Remove it only after pairing all branches.
-            Set<Predicate> distributed = new HashSet<>();
-            for (int i = 0; i < branches.size() && !terms.isEmpty(); i++) {
-                Predicate branch = branches.get(i);
-                if (!(branch instanceof CompoundPredicate)) {
-                    continue;
-                }
-                branches.set(i, pairRangeBounds(terms, branch, distributed));
-            }
-            terms.removeAll(distributed);
+            lookup = pairRangeBounds(terms, branches, lookup, bounds);
+            terms.removeAll(bounds.keySet());
             children = branches;
             if (!terms.isEmpty()) {
                 children.add(0, PredicateBuilder.and(terms));
@@ -270,51 +261,58 @@ class FilteredRowIdReader {
                 result.and(rows);
             }
             if (!union && result.isEmpty()) {
-                break;
+                return result;
+            }
+        }
+        // Only probe a one-sided range if another arm matched rows outside its known hits.
+        for (Map.Entry<Predicate, RoaringNavigableMap64> entry : bounds.entrySet()) {
+            RoaringNavigableMap64 confirmed = entry.getValue();
+            if (confirmed.getLongCardinality() < result.getLongCardinality()
+                    || !RoaringNavigableMap64.and(result, confirmed).equals(result)) {
+                result.and(RoaringNavigableMap64.or(confirmed, lookup.apply(entry.getKey())));
             }
         }
         return result;
     }
 
-    private static Predicate pairRangeBounds(
-            List<Predicate> terms, Predicate branch, Set<Predicate> distributed) {
-        List<Predicate> arms = PredicateBuilder.splitOr(branch);
-        List<Predicate> bounds = new ArrayList<>();
+    // Each bounded scan proves both leaves. Share its rows across sibling ORs, keeping
+    // closed outer ranges together and checking other outer bounds after the intersection.
+    private static Function<Predicate, RoaringNavigableMap64> pairRangeBounds(
+            List<Predicate> terms,
+            List<Predicate> branches,
+            Function<Predicate, RoaringNavigableMap64> lookup,
+            Map<Predicate, RoaringNavigableMap64> bounds) {
+        if (terms.stream().noneMatch(GlobalIndexEvaluator::isRangeBound)) {
+            return lookup;
+        }
+        Set<Predicate> arms = new HashSet<>();
+        for (Predicate branch : branches) {
+            if (branch instanceof CompoundPredicate) {
+                PredicateBuilder.splitOr(branch).stream()
+                        .filter(GlobalIndexEvaluator::isRangeBound)
+                        .forEach(arms::add);
+            }
+        }
+        Map<Predicate, RoaringNavigableMap64> paired = new HashMap<>();
         for (Predicate term : terms) {
-            if (GlobalIndexEvaluator.isRangeBound(term)
-                    && arms.stream().anyMatch(arm -> complementaryBounds(term, arm))) {
-                // Keep a closed outer range intact. Only the complementary arm
-                // needs a copy of this bound to form its own bounded scan.
-                if (terms.stream().anyMatch(other -> complementaryBounds(term, other))) {
-                    arms.replaceAll(
-                            arm ->
-                                    complementaryBounds(term, arm)
-                                            ? PredicateBuilder.and(term, arm)
-                                            : arm);
-                } else {
-                    bounds.add(term);
-                }
+            if (!GlobalIndexEvaluator.isRangeBound(term)) {
+                continue;
             }
-        }
-        if (!bounds.isEmpty()) {
-            distributed.addAll(bounds);
-            Predicate constraint = PredicateBuilder.and(bounds);
-            // Keep unrelated arms together so expanded IN values share a single lookup.
-            List<Predicate> paired = new ArrayList<>();
-            List<Predicate> remaining = new ArrayList<>();
+            boolean closed = terms.stream().anyMatch(other -> complementaryBounds(term, other));
             for (Predicate arm : arms) {
-                if (bounds.stream().anyMatch(bound -> complementaryBounds(bound, arm))) {
-                    paired.add(PredicateBuilder.and(constraint, arm));
-                } else {
-                    remaining.add(arm);
+                if (complementaryBounds(term, arm)) {
+                    RoaringNavigableMap64 rows = lookup.apply(PredicateBuilder.and(term, arm));
+                    paired.merge(arm, rows, (a, b) -> RoaringNavigableMap64.or(a, b));
+                    if (!closed) {
+                        bounds.merge(term, rows, (a, b) -> RoaringNavigableMap64.or(a, b));
+                    }
                 }
             }
-            if (!remaining.isEmpty()) {
-                paired.add(PredicateBuilder.and(constraint, PredicateBuilder.or(remaining)));
-            }
-            arms = paired;
         }
-        return PredicateBuilder.or(arms);
+        return leaf -> {
+            RoaringNavigableMap64 known = paired.get(leaf);
+            return known == null ? lookup.apply(leaf) : known;
+        };
     }
 
     private static boolean complementaryBounds(Predicate bound, Predicate other) {

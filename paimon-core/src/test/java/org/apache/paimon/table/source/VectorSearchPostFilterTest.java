@@ -195,6 +195,41 @@ class VectorSearchPostFilterTest {
         assertThat(exactMatches(reader, "bitmap", 0, filter)).containsExactly(1L);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharedBoundKeepsIndependentBTreeMatches(boolean reverse) {
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(3)))
+                .thenReturn(rows(2));
+        Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(2)))
+                .thenReturn(rows());
+        Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(0, 2));
+
+        Predicate lower = builder.greaterOrEqual(0, 1);
+        Predicate first = PredicateBuilder.or(builder.lessOrEqual(0, 3), builder.isNull(2));
+        Predicate name = builder.equal(1, BinaryString.fromString("x"));
+        Predicate second = PredicateBuilder.or(builder.lessOrEqual(0, 2), name);
+        Predicate filter =
+                reverse
+                        ? PredicateBuilder.and(lower, second, first)
+                        : PredicateBuilder.and(lower, first, second);
+        assertThat(exactMatches(reader, "bitmap", 0, filter, indexFile("btree", 1)))
+                .containsExactly(2L);
+        Mockito.verify(reader, Mockito.never()).visitGreaterOrEqual(Mockito.any(), Mockito.any());
+
+        // Row 0 matches the name in both disjunctions but has no proof of the outer bound.
+        Predicate both =
+                PredicateBuilder.and(
+                        lower, PredicateBuilder.or(builder.lessOrEqual(0, 3), name), second);
+        assertThat(exactMatches(reader, "bitmap", 0, both, indexFile("btree", 1)))
+                .containsExactly(2L);
+    }
+
     @Test
     void outerBoundPreservesInBatch() {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
