@@ -25,6 +25,7 @@ import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFi
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueBitmapIndexReader;
 import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
@@ -150,6 +151,11 @@ class GlobalIndexQuery {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf =
                     GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate, rowType);
+            if (leaf.transform() instanceof ArrayFieldTransform
+                    && !MultiValueBitmapIndexReader.supportsArrayField(
+                            leaf.function(), leaf.literals())) {
+                return null;
+            }
             Optional<FieldRef> field = GlobalIndexEvaluator.indexField(leaf);
             if (!field.isPresent()) {
                 return null;
@@ -398,7 +404,7 @@ class GlobalIndexQuery {
                 : children.stream().anyMatch(child -> child.isEmpty(ranges));
     }
 
-    boolean hasArrayFieldQuery() {
+    private boolean hasArrayFieldQuery() {
         return predicate == null
                 ? children.stream().anyMatch(GlobalIndexQuery::hasArrayFieldQuery)
                 : DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(predicate);
@@ -560,6 +566,18 @@ class GlobalIndexQuery {
     /** Retain candidates wherever a child predicate cannot be evaluated by an index. */
     Optional<GlobalIndexResult> evaluateCandidates(
             FileIO fileIO, Options options, List<Range> ranges) throws IOException {
+        boolean fast =
+                new CoreOptions(options).scalarIndexSearchMode()
+                        == CoreOptions.GlobalIndexSearchMode.FAST;
+        // FAST must not fill gaps in one array child's coverage with rows indexed for another.
+        if (fast && hasArrayFieldQuery()) {
+            return evaluateWithCoverage(fileIO, options, ranges).map(Evaluation::result);
+        }
+        return evaluateCandidates(fileIO, options, ranges, fast);
+    }
+
+    private Optional<GlobalIndexResult> evaluateCandidates(
+            FileIO fileIO, Options options, List<Range> ranges, boolean fast) throws IOException {
         // Deferred splits must reopen the planned files on recovery. A catalog cache hit
         // could otherwise hide a missing index before the reader skips checkpointed records.
         if (ranges.isEmpty()) {
@@ -569,7 +587,7 @@ class GlobalIndexQuery {
             GlobalIndexResult result = null;
             for (GlobalIndexQuery child : children) {
                 Optional<GlobalIndexResult> candidates =
-                        child.evaluateCandidates(fileIO, options, ranges);
+                        child.evaluateCandidates(fileIO, options, ranges, fast);
                 if (!candidates.isPresent()) {
                     if (union) {
                         return Optional.empty();
@@ -587,8 +605,7 @@ class GlobalIndexQuery {
         }
         if (predicate instanceof LeafPredicate
                 && ((LeafPredicate) predicate).function() instanceof BBoxIntersects
-                && new CoreOptions(options).scalarIndexSearchMode()
-                        == CoreOptions.GlobalIndexSearchMode.FAST) {
+                && fast) {
             return Optional.of(
                     evaluateWithCoverage(fileIO, options, ranges)
                             .map(Evaluation::result)

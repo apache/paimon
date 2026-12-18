@@ -248,24 +248,23 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             @Nullable Snapshot pinnedSnapshot,
             @Nullable PartitionPredicate partitionFilter,
             Collection<IndexFileMeta> indexFiles) {
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
         return create(
                 table,
                 pinnedSnapshot,
                 partitionFilter,
-                indexFiles,
+                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList()),
                 table.coreOptions().scalarIndexSearchMode(),
-                new DataEvolutionIndexSchema(table));
+                schema);
     }
 
     private static Optional<DataEvolutionGlobalIndexScanner> create(
             FileStoreTable table,
             @Nullable Snapshot pinnedSnapshot,
             @Nullable PartitionPredicate partitionFilter,
-            Collection<IndexFileMeta> indexFiles,
+            List<IndexFileMeta> globalIndexFiles,
             GlobalIndexSearchMode searchMode,
             DataEvolutionIndexSchema schema) {
-        List<IndexFileMeta> globalIndexFiles =
-                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList());
         if (globalIndexFiles.isEmpty()) {
             return Optional.empty();
         }

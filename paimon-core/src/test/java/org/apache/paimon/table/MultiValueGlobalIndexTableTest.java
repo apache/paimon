@@ -141,13 +141,16 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
     }
 
     private FileStoreTable createArrayTable(String children) throws Exception {
-        RowType item =
-                RowType.of(
-                        new DataField(10, "key", DataTypes.INT()),
-                        new DataField(11, "value", DataTypes.INT()));
+        return createArrayTable(
+                children,
+                new DataField(10, "key", DataTypes.INT()),
+                new DataField(11, "value", DataTypes.INT()));
+    }
+
+    private FileStoreTable createArrayTable(String children, DataField... fields) throws Exception {
         Schema schema =
                 indexSchema()
-                        .column("tags", DataTypes.ARRAY(item))
+                        .column("tags", DataTypes.ARRAY(RowType.of(fields)))
                         .option("fields.tags.index-options", "{\"fields\":\"" + children + "\"}")
                         .build();
         catalog.createTable(identifier(), schema, false);
@@ -242,6 +245,7 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
         Predicate key = builder.arrayContains("tags.key", 1);
         Predicate otherKey = builder.arrayContains("tags.key", 99);
         Predicate value = builder.arrayContains("tags.value", 7);
+        Predicate emptyAll = builder.arrayContainsAll("tags.value", Collections.emptyList());
         for (boolean deferred : new boolean[] {false, true}) {
             FileStoreTable source = withDeferredLookup(table, deferred);
             checkFastLookup(source, key, deferred, 0, 1);
@@ -249,6 +253,7 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
             checkFastLookup(source, value, deferred, 1);
             checkFastLookup(source, PredicateBuilder.and(key, value), deferred, 1);
             checkFastLookup(source, PredicateBuilder.or(otherKey, value), deferred, 1);
+            assertThat(projectedIds(source, emptyAll)).containsExactlyInAnyOrder(0, 1);
         }
     }
 
@@ -339,12 +344,7 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
                         builder.arrayContainsAll("tags.key", Collections.singletonList(1)))) {
             saved.add(JsonSerdeUtil.toJson(filter));
         }
-        catalog.alterTable(
-                identifier(),
-                SchemaChange.updateColumnType(
-                        new String[] {"tags", "element", "key"}, DataTypes.BIGINT(), false),
-                false);
-        table = getTableDefault();
+        table = widenTagKey();
         write(table, GenericRow.of(1, array(GenericRow.of(1L, 8))));
         buildIndex(table);
         FileStoreTable source = withDeferredLookup(table, deferred);
@@ -363,17 +363,21 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
         }
     }
 
-    @Test
-    void changedIndexedChildTypeInvalidatesIndex() throws Exception {
-        FileStoreTable table = createArrayTable("key,value");
-        write(table, GenericRow.of(1, array(GenericRow.of(1, 7))));
-        buildIndex(table);
+    private FileStoreTable widenTagKey() throws Exception {
         catalog.alterTable(
                 identifier(),
                 SchemaChange.updateColumnType(
                         new String[] {"tags", "element", "key"}, DataTypes.BIGINT(), false),
                 false);
-        table = getTableDefault();
+        return getTableDefault();
+    }
+
+    @Test
+    void changedIndexedChildTypeInvalidatesIndex() throws Exception {
+        FileStoreTable table = createArrayTable("key,value");
+        write(table, GenericRow.of(1, array(GenericRow.of(1, 7))));
+        buildIndex(table);
+        table = widenTagKey();
         DataEvolutionIndexSchema compatibility = new DataEvolutionIndexSchema(table);
         assertThat(table.store().newIndexFileHandler().scanEntries())
                 .isNotEmpty()
@@ -598,15 +602,7 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
     @MethodSource("literalEqualityCases")
     void literalEqualityBeforeAndAfterIndex(
             DataType type, Object stored, Object literal, boolean matches) throws Exception {
-        Schema schema =
-                indexSchema()
-                        .column(
-                                "tags",
-                                DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
-                        .option("fields.tags.index-options", "{\"fields\":\"value\"}")
-                        .build();
-        catalog.createTable(identifier(), schema, false);
-        FileStoreTable table = getTableDefault();
+        FileStoreTable table = createArrayTable("value", new DataField(10, "value", type));
         write(table, GenericRow.of(1, array(GenericRow.of(stored))), GenericRow.of(2, null));
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
         List<Integer> expected = matches ? Collections.singletonList(1) : Collections.emptyList();

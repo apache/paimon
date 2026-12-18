@@ -94,7 +94,7 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                         fileReader, files, keySerializer, 0, totalRowCount, executor, sharedCache);
     }
 
-    private static boolean supportsArrayField(LeafFunction function, List<Object> literals) {
+    public static boolean supportsArrayField(LeafFunction function, List<Object> literals) {
         return function instanceof ArrayContains
                 || function instanceof ArraysOverlap
                 || (function instanceof ArrayContainsAll && !literals.isEmpty());
