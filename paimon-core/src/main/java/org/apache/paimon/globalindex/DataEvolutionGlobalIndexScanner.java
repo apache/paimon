@@ -413,7 +413,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         return indexFileFilter;
     }
 
-    private static boolean isMultiFieldIndex(IndexFileMeta file) {
+    public static boolean isMultiFieldIndex(IndexFileMeta file) {
         GlobalIndexMeta meta = file.globalIndexMeta();
         return meta != null && meta.extraFieldIds() != null && meta.extraFieldIds().length > 0;
     }

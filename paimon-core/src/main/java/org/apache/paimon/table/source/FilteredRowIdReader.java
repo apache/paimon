@@ -33,17 +33,14 @@ import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.ArrayContains;
 import org.apache.paimon.predicate.ArrayContainsAll;
 import org.apache.paimon.predicate.ArraysOverlap;
-import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
 import org.apache.paimon.predicate.IsNotNull;
-import org.apache.paimon.predicate.IsNull;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Like;
-import org.apache.paimon.predicate.NotBetween;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -52,9 +49,6 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.ArrayType;
-import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeFamily;
-import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -289,18 +283,13 @@ class FilteredRowIdReader {
         Map<Integer, Set<String>> indexTypes = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
             GlobalIndexMeta meta = file.globalIndexMeta();
-            // ES can evaluate an individual field of a multi-field index.
-            if ((meta.extraFieldIds() == null
-                            || meta.extraFieldIds().length == 0
-                            || "es-index".equals(file.indexType()))
+            if (!DataEvolutionGlobalIndexScanner.isMultiFieldIndex(file)
                     && (matches.contains(meta.rowRangeEnd())
                             || matches.intersects(meta.rowRangeStart(), meta.rowRangeEnd()))
                     && schema.isCompatible(file)) {
-                for (int fieldId : meta.getIndexedFieldIds()) {
-                    indexTypes
-                            .computeIfAbsent(fieldId, id -> new HashSet<>())
-                            .add(file.indexType());
-                }
+                indexTypes
+                        .computeIfAbsent(meta.indexFieldId(), id -> new HashSet<>())
+                        .add(file.indexType());
             }
         }
         return evaluation.evaluatedPredicates().stream()
@@ -309,34 +298,18 @@ class FilteredRowIdReader {
 
     static boolean shouldRefine(
             FileStoreTable table, Predicate predicate, Collection<IndexFileMeta> files) {
-        return table.coreOptions().globalIndexFilterRefineFromData()
-                || hasSpatialFilter(predicate)
-                || hasEsArrayNullCheck(predicate, table.rowType(), files);
-    }
-
-    // Core cannot tell which ES shards stored array presence. Verify their null checks
-    // against the data so valid matches survive even when optional refinement is disabled.
-    private static boolean hasEsArrayNullCheck(
-            Predicate predicate, RowType type, Collection<IndexFileMeta> files) {
-        if (predicate instanceof CompoundPredicate) {
-            return ((CompoundPredicate) predicate)
-                    .children().stream().anyMatch(child -> hasEsArrayNullCheck(child, type, files));
+        if (table.coreOptions().globalIndexFilterRefineFromData() || hasSpatialFilter(predicate)) {
+            return true;
         }
-        if (!(predicate instanceof LeafPredicate) || !isArrayNullCheck((LeafPredicate) predicate)) {
-            return false;
-        }
-        Set<Integer> ids = collectFieldIds(type, predicate);
+        // ES may return an entire shard even for equality. The result carries no exactness
+        // flag, so verify candidates from ES instead of dropping them or accepting them as hits.
+        Set<Integer> ids = collectFieldIds(table.rowType(), predicate);
         return files.stream()
                 .anyMatch(
                         file ->
                                 "es-index".equals(file.indexType())
-                                        && !Collections.disjoint(
-                                                file.globalIndexMeta().getIndexedFieldIds(), ids));
-    }
-
-    private static boolean isArrayNullCheck(LeafPredicate leaf) {
-        return (leaf.function() instanceof IsNull || leaf.function() instanceof IsNotNull)
-                && leaf.transform().outputType() instanceof ArrayType;
+                                        && !DataEvolutionGlobalIndexScanner.isMultiFieldIndex(file)
+                                        && ids.contains(file.globalIndexMeta().indexFieldId()));
     }
 
     private static boolean hasSpatialFilter(Predicate predicate) {
@@ -378,7 +351,7 @@ class FilteredRowIdReader {
             }
             for (int id : collectFieldIds(rowType, leaf)) {
                 Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
-                if (types.contains("es-index") && isEsCandidateOnly(leaf)) {
+                if (types.contains("es-index")) {
                     return true;
                 }
                 if (types.contains(RTreeGlobalIndexerFactory.IDENTIFIER)
@@ -389,25 +362,6 @@ class FilteredRowIdReader {
             }
         }
         return false;
-    }
-
-    // ES retains the whole shard for unsupported comparisons. Existence checks
-    // do not depend on the millisecond precision of the indexed timestamp.
-    private static boolean isEsCandidateOnly(LeafPredicate leaf) {
-        DataType type = leaf.transform().outputType();
-        LeafFunction function = leaf.function();
-        if (isArrayNullCheck(leaf)) {
-            return true;
-        }
-        if (type.is(DataTypeFamily.TIMESTAMP)) {
-            return DataTypes.getPrecision(type).getAsInt() > 3
-                    && !(function instanceof IsNull)
-                    && !(function instanceof IsNotNull);
-        }
-        return type.is(DataTypeFamily.CHARACTER_STRING)
-                && (GlobalIndexEvaluator.isRangeBound(leaf)
-                        || function instanceof Between
-                        || function instanceof NotBetween);
     }
 
     private static boolean isExactStringMatch(String type, LeafFunction function) {

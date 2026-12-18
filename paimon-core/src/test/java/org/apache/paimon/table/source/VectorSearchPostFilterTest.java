@@ -50,9 +50,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -77,6 +79,34 @@ class VectorSearchPostFilterTest {
     }
 
     @Test
+    void esEqualityFallbackRequiresPostFilter() throws Exception {
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(0, 1, 2));
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        Predicate filter =
+                PredicateBuilder.or(
+                        builder.equal(1, BinaryString.fromString("b")), builder.isNull(0));
+        assertRequiresPostFilter(proven(reader, "es-index", 1, filter));
+    }
+
+    @Test
+    void multiFieldEsDoesNotInvalidateBTreeRange() {
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any())).thenReturn(rows(1));
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        Predicate filter =
+                PredicateBuilder.or(
+                        builder.greaterOrEqual(1, BinaryString.fromString("b")), builder.isNull(0));
+        IndexFileMeta es = multiFieldEs();
+        assertThat(proven(reader, "btree", 1, filter, es)).containsExactly(1L);
+    }
+
+    private static IndexFileMeta multiFieldEs() {
+        return new IndexFileMeta(
+                "es-index", "multi", 1, 3, new GlobalIndexMeta(0, 2, 1, new int[] {0}, null), null);
+    }
+
+    @Test
     void exactOrMatchesKeepsOnlyVerifiedEsRows() throws Exception {
         GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
         // Unsupported keyword ranges return every row in the shard.
@@ -84,7 +114,6 @@ class VectorSearchPostFilterTest {
         // Legacy ES indexes have no array presence field and return the entire shard.
         Mockito.when(reader.visitIsNotNull(Mockito.any())).thenReturn(rows(0, 1, 2));
         Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(0, 1, 2));
-        Mockito.when(reader.visitArrayContains(Mockito.any(), Mockito.any())).thenReturn(rows(2));
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         Predicate missing = builder.isNull(0);
         assertThat(
@@ -101,10 +130,15 @@ class VectorSearchPostFilterTest {
                 proven(reader, "es-index", 2, PredicateBuilder.or(guard, missing)));
         assertRequiresPostFilter(
                 proven(reader, "es-index", 2, PredicateBuilder.or(builder.isNull(2), missing)));
+        GlobalIndexReader multivalue = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(multivalue.visitIsNotNull(Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        Mockito.when(multivalue.visitArrayContains(Mockito.any(), Mockito.any()))
+                .thenReturn(rows(2));
         assertThat(
                         proven(
-                                reader,
-                                "es-index",
+                                multivalue,
+                                "multivalue",
                                 2,
                                 PredicateBuilder.and(
                                         guard,
@@ -113,7 +147,7 @@ class VectorSearchPostFilterTest {
     }
 
     @Test
-    void verifyArrayNullChecksOnlyForEsOnTheSameField() {
+    void verifyOnlySingleFieldEsOnFilterColumns() {
         FileStoreTable table = Mockito.mock(FileStoreTable.class);
         Mockito.when(table.rowType()).thenReturn(FILTER_TYPE);
         Mockito.when(table.coreOptions()).thenReturn(new CoreOptions(Collections.emptyMap()));
@@ -128,7 +162,9 @@ class VectorSearchPostFilterTest {
                                 table,
                                 filter,
                                 Arrays.asList(
-                                        indexFile("es-index", 0), indexFile("multivalue", 2))))
+                                        multiFieldEs(),
+                                        indexFile("es-index", 1),
+                                        indexFile("multivalue", 2))))
                 .isFalse();
     }
 
@@ -137,40 +173,35 @@ class VectorSearchPostFilterTest {
     void esSubMillisecondCandidatesRequirePostFilter(boolean localZone) throws Exception {
         GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
         Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(0, 1));
-        Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(2));
-        Mockito.when(reader.visitIsNotNull(Mockito.any())).thenReturn(rows(0, 1));
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         int field = localZone ? 4 : 3;
         Predicate missing = builder.isNull(0);
         Predicate filter =
                 PredicateBuilder.or(
                         builder.equal(field, Timestamp.fromEpochMillis(1000, 2000)), missing);
-        RoaringNavigableMap64 confirmed = proven(reader, "es-index", field, filter);
-        assertRequiresPostFilter(confirmed);
+        assertRequiresPostFilter(proven(reader, "es-index", field, filter));
+        Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(2));
+        Mockito.when(reader.visitIsNotNull(Mockito.any())).thenReturn(rows(0, 1));
+        assertRequiresPostFilter(
+                proven(
+                        reader,
+                        "es-index",
+                        field,
+                        PredicateBuilder.or(builder.isNull(field), missing)));
+        assertRequiresPostFilter(
+                proven(
+                        reader,
+                        "es-index",
+                        field,
+                        PredicateBuilder.or(builder.isNotNull(field), missing)));
 
-        assertThat(
-                        proven(
-                                reader,
-                                "es-index",
-                                field,
-                                PredicateBuilder.or(builder.isNull(field), missing)))
-                .containsExactly(2L);
-        assertThat(
-                        proven(
-                                reader,
-                                "es-index",
-                                field,
-                                PredicateBuilder.or(builder.isNotNull(field), missing)))
-                .containsExactly(0L, 1L);
-        assertThat(
-                        proven(
-                                reader,
-                                "es-index",
-                                5,
-                                PredicateBuilder.or(
-                                        builder.equal(5, Timestamp.fromEpochMillis(1000)),
-                                        missing)))
-                .containsExactly(0L, 1L);
+        assertRequiresPostFilter(
+                proven(
+                        reader,
+                        "es-index",
+                        5,
+                        PredicateBuilder.or(
+                                builder.equal(5, Timestamp.fromEpochMillis(1000)), missing)));
     }
 
     private static void assertRequiresPostFilter(RoaringNavigableMap64 confirmed) throws Exception {
@@ -240,11 +271,16 @@ class VectorSearchPostFilterTest {
     }
 
     private static RoaringNavigableMap64 proven(
-            GlobalIndexReader reader, String type, int field, Predicate filter) {
+            GlobalIndexReader reader,
+            String type,
+            int field,
+            Predicate filter,
+            IndexFileMeta... extraFiles) {
         FileStoreTable table = Mockito.mock(FileStoreTable.class);
         Mockito.when(table.rowType()).thenReturn(FILTER_TYPE);
         Mockito.when(table.coreOptions()).thenReturn(new CoreOptions(Collections.emptyMap()));
-        IndexFileMeta file = indexFile(type, field);
+        Set<IndexFileMeta> files = new HashSet<>(Arrays.asList(extraFiles));
+        files.add(indexFile(type, field));
         GlobalIndexEvaluator evaluator =
                 new GlobalIndexEvaluator(
                         FILTER_TYPE,
@@ -260,7 +296,7 @@ class VectorSearchPostFilterTest {
                 scanner,
                 FILTER_TYPE,
                 filter,
-                Collections.singleton(file),
+                files,
                 ids(0, 1, 2),
                 new DataEvolutionIndexSchema(table));
     }
