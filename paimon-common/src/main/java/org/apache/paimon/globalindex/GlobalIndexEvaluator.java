@@ -272,7 +272,7 @@ public class GlobalIndexEvaluator implements Closeable {
 
     /** Recover a run of same-field comparisons expanded from IN or NOT IN by PredicateBuilder. */
     @Nullable
-    private static LeafPredicate sameColumnIn(
+    public static LeafPredicate sameColumnIn(
             CompoundFunction function, List<Predicate> children, int start) {
         if (start + 1 >= children.size() || !(children.get(start) instanceof LeafPredicate)) {
             return null;
@@ -440,7 +440,7 @@ public class GlobalIndexEvaluator implements Closeable {
                                 fallback.combineResults(Arrays.asList(left, right), range));
     }
 
-    static boolean isRangeBound(Predicate predicate) {
+    public static boolean isRangeBound(Predicate predicate) {
         if (!(predicate instanceof LeafPredicate)) {
             return false;
         }
@@ -452,7 +452,7 @@ public class GlobalIndexEvaluator implements Closeable {
                 && leaf.literals().get(0) != null;
     }
 
-    static boolean isLowerBound(LeafPredicate leaf) {
+    public static boolean isLowerBound(LeafPredicate leaf) {
         return leaf.function() instanceof GreaterThan || leaf.function() instanceof GreaterOrEqual;
     }
 
