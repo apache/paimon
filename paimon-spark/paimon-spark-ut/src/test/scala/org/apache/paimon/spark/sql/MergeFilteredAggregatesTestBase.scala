@@ -19,11 +19,12 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.read.PaimonLocalScan
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{avg, col, count, lit}
 
 abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf =
@@ -33,7 +34,7 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
 
   private def check(query: String, expected: Int): Unit = checkPlan(spark.sql(query), expected)
 
-  private def checkPlan(query: => DataFrame, expected: Int): Unit = {
+  private def checkPlan(query: => DataFrame, expected: Int, local: Boolean = false): Unit = {
     val enabled = "spark.paimon.aggregate.merge-filtered.enabled"
     withSparkSQLConf(enabled -> "false") {
       val reference = query
@@ -42,7 +43,8 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
         val result = query
         val plan = result.queryExecution.optimizedPlan
         val scans = plan.collect { case scan: DataSourceV2ScanRelation => scan }
-        assert(scans.size == expected, result.queryExecution.analyzed.treeString)
+        assert(scans.size == expected, plan)
+        if (local) assert(scans.forall(_.scan.isInstanceOf[PaimonLocalScan]), plan)
         assert(result.schema == reference.schema)
         assert(result.collect().toList == rows)
       }
@@ -69,6 +71,38 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       }
       check(query.replace("COUNT(v)", "SUM(v)"), 3)
       check(query.replace("k=1", "rand() > 2"), 3)
+    }
+  }
+
+  test("give each filter its own aggregate state when a Column is reused") {
+    withTable("t") {
+      sql("CREATE TABLE t (k INT, v DECIMAL(9,2)) USING paimon")
+      sql("INSERT INTO t VALUES (1,1), (1,2), (2,7)")
+      val t = spark.table("t")
+      val n = count(lit(1))
+      val mean = avg(t("v"))
+      def branch(k: Int) = t.where(s"k=$k").agg(n.as("n"), mean.as("mean"))
+      checkPlan(branch(1).crossJoin(branch(2)), 1)
+    }
+  }
+
+  test("keep partition count pushdown and respect the full scan policy") {
+    withTable("t") {
+      sql("CREATE TABLE t (k INT, v DECIMAL(9,2) NOT NULL, p INT) USING paimon PARTITIONED BY (p)")
+      sql("INSERT INTO t VALUES (1,10,1), (2,20,2)")
+      def query(agg: String, key: String) =
+        s"SELECT * FROM (SELECT $agg FROM t WHERE $key=1) a, (SELECT $agg FROM t WHERE $key=2) b"
+      val samePartition = query("AVG(v)", "k").replace("WHERE k", "WHERE p=1 AND k")
+      withSparkSQLConf("spark.paimon.read.allow.fullScan" -> "false") {
+        check(query("AVG(v)", "p"), 2)
+        check(samePartition, 2)
+      }
+      withSparkSQLConf("spark.paimon.read.allow.fullScan" -> "true") {
+        check(samePartition, 1)
+        Seq("COUNT(*)", "COUNT(v)").foreach {
+          agg => checkPlan(spark.sql(query(agg, "p")), 2, local = gteqSpark3_3)
+        }
+      }
     }
   }
 

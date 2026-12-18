@@ -30,13 +30,14 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
 
   test("handle missing keys, duplicate dimension keys and nullable facts") {
     withTable("fact", "dim", "dates") {
-      sql("CREATE TABLE fact (k INT, dt INT, qty INT, amount DECIMAL(7,2)) USING paimon")
+      sql(
+        "CREATE TABLE fact (k INT, dt INT, qty INT, amount DECIMAL(7,2)) USING paimon PARTITIONED BY (dt)")
       sql("CREATE TABLE dim (id INT, name STRING) USING paimon")
       sql("CREATE TABLE dates (d INT, year INT) USING paimon")
       sql(
         "INSERT INTO fact VALUES (1,1,3,1.23),(1,1,2,4),(1,2,1,NULL),(2,1,1,NULL),(3,1,1,9),(NULL,1,1,4)")
       sql("INSERT INTO dim VALUES (1,'A'),(1,'A'),(1,'B'),(2,'C'),(NULL,'D')")
-      sql("INSERT INTO dates VALUES (1,1998),(1,1998),(2,1999)")
+      sql("INSERT INTO dates VALUES (1,1998),(2,1999)")
       val count =
         """SELECT id AS item_id, COUNT(*) AS n FROM fact, dates, dim
           |WHERE dt=d AND k=id AND year IN (1998, 1999)
@@ -57,8 +58,25 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       }
       withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
         check(sum, true)
+        check(sum.replace("k=id", "k=id AND name='A'"), false)
+        val lookups = sum.replace("dim WHERE", "dim, dates WHERE dt=d AND")
+        check(lookups, false)
+        val pruned = lookups.replace("dt=d", "dt=d AND year=1998")
+        check(pruned, false)
+        sql("ANALYZE TABLE dates COMPUTE STATISTICS FOR COLUMNS d")
+        check(pruned, true)
+        val byKey = pruned.replace("SUM(qty*amount)", "COUNT(*)")
+        check(byKey, true)
+        check(byKey.replace("dt=d", "dt=d AND name='A'"), false)
+        val nonNull = pruned.replace("dt=d", "dt=d AND name IS NOT NULL")
+        check(nonNull, false)
+        sql("ANALYZE TABLE dim COMPUTE STATISTICS FOR COLUMNS name")
+        check(nonNull, true)
+        sql("INSERT INTO dates VALUES (1,1998)")
+        check(pruned, false)
+        sql("ANALYZE TABLE dates COMPUTE STATISTICS FOR COLUMNS d")
+        check(pruned, false)
         check(count, true)
-        check(sum.replace("dim WHERE", "dim, dates WHERE dt=d AND year=1998 AND"), true)
         check(count.replace("COUNT(*)", "COUNT(DISTINCT qty)"), false)
         check(sum.replace("SUM", "AVG"), false)
         if (gteqSpark3_3) {
@@ -85,7 +103,8 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       sql(
         """INSERT INTO labels VALUES (1,'same','x'),(1,'same','x'),(2,'same','x'),
           |(2,'same','x'),(2,'other','x'),(3,NULL,'z'),(5,'missing',NULL),(NULL,'null','z')""".stripMargin)
-      sql("INSERT INTO days VALUES (1,2001),(1,2001),(2,2002),(3,2001)")
+      sql("INSERT INTO days VALUES (1,2001),(2,2002),(3,2001)")
+      sql("ANALYZE TABLE days COMPUTE STATISTICS FOR COLUMNS d")
       val base =
         """SELECT name AS customer, city, yr, SUM(v) AS total
           |FROM labels JOIN sales ON id=fk JOIN days ON dt=d
@@ -116,6 +135,7 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
         check(base.replace("SUM(v)", "SUM(CAST(v AS DECIMAL(25,2)))"), false)
         check(base.replace("SUM(v)", "SUM(IF(v>0,v,NULL))"), false)
         check(base.replace("WHERE yr", "WHERE city='z' AND yr"), false)
+        check(base.replace("WHERE yr", "WHERE name IS NOT NULL AND yr"), false)
         check(
           base.replace("JOIN days", "LEFT JOIN days").replace("WHERE yr BETWEEN 2001 AND 2002", ""),
           false)
@@ -133,12 +153,18 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
     }
   }
 
-  test("preserve an ANSI cast inside a legacy lookup aggregate") {
+  test("do not evaluate potentially throwing casts on unmatched rows") {
     withTable("facts", "dim") {
       sql("CREATE TABLE facts (k INT, raw STRING) USING paimon")
       sql("CREATE TABLE dim (id INT) USING paimon")
       sql("INSERT INTO facts VALUES (1, '1.23'), (2, 'bad')")
       sql("INSERT INTO dim VALUES (1)")
+      if (gteqSpark3_4) {
+        val df = spark.sql("""SELECT id, SUM(CAST(CAST(raw AS INTERVAL SECOND) AS DECIMAL(10,2)))
+                             |FROM facts JOIN dim ON k=id GROUP BY id""".stripMargin)
+        assert(!df.queryExecution.optimizedPlan.treeString.contains("_paimon_partial"))
+        assert(df.collect().map(_.toString).toList == List("[1,1.23]"))
+      }
       // Parse the cast under ANSI as a view can do. Resolve the enclosing SUM
       // after changing the session to legacy mode.
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {

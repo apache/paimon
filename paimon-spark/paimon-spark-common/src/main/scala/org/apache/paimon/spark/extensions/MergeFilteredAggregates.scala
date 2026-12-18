@@ -92,18 +92,27 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     val common = normalized.map(_.predicates).reduceLeft(_.intersect(_))
     // Never introduce a Cartesian product below the aggregate.
     if (!connected(input, common)) return None
-    val residuals = normalized.map(_.predicates.diff(common).reduceLeftOption(And))
-    if (residuals.exists(_.isEmpty) || residuals.distinct.size != branches.size) return None
+    val residuals = normalized.flatMap(_.predicates.diff(common).reduceLeftOption(And))
+    if (residuals.exists(_.references.isEmpty) || residuals.distinct.size != branches.size)
+      return None
+    val keys = AttributeSet(residuals)
+    // Spark can prune unused aggregate outputs. Count only columns used in every
+    // branch predicate as shared, even when the aggregate lists are identical.
+    val shared = normalized.map(b => AttributeSet(b.predicates)).reduceLeft(_ intersect _)
+    val extra = (keys ++ AttributeSet(normalized.flatMap(_.fields))) -- shared
+    if (!sources(input).forall(PaimonAppendRelation.canMergeScans(_, keys, extra))) return None
 
     val fields = normalized.zip(residuals).flatMap {
       case (b, filter) =>
         b.fields.map {
           alias =>
             val agg = alias.child.asInstanceOf[AggregateExpression]
-            alias.withNewChildren(Seq(agg.copy(filter = filter))).asInstanceOf[NamedExpression]
+            alias
+              .withNewChildren(Seq(GlobalAppendAggregate.filtered(agg, filter)))
+              .asInstanceOf[NamedExpression]
         }
     }
-    val predicate = (common :+ residuals.flatten.reduceLeft(Or)).reduceLeft(And)
+    val predicate = (common :+ residuals.reduceLeft(Or)).reduceLeft(And)
     val result = Aggregate(Nil, fields, Filter(predicate, input))
     if (result.resolved && result.schema == join.schema) {
       // Later DataFrame operations may reference qualifiers stripped by flatten.
@@ -111,8 +120,10 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     } else None
   }
 
+  private def sources(p: LogicalPlan): Seq[DataSourceV2Relation] =
+    p.collect { case r: DataSourceV2Relation => r }
+
   private def sameInputs(a: LogicalPlan, b: LogicalPlan): Boolean = {
-    def sources(p: LogicalPlan) = p.collect { case r: DataSourceV2Relation => r }
     val left = sources(a)
     val right = sources(b)
     a.schema == b.schema && a.sameResult(b) && left.size == right.size &&

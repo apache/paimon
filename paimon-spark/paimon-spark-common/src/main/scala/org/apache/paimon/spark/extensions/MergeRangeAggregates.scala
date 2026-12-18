@@ -22,7 +22,7 @@ import org.apache.paimon.spark.SparkConnectorOptions
 import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Complete, Count}
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -35,6 +35,12 @@ private[spark] object GlobalAppendAggregate {
     case a: Aggregate if a.groupingExpressions.isEmpty && !PaimonAggregateSupport.hasHint(a) =>
       Some(a.aggregateExpressions -> a.child)
     case _ => None
+  }
+
+  // Reused Columns can share both a result ID and the function's partial buffer attributes.
+  def filtered(a: AggregateExpression, filter: Expression): AggregateExpression = {
+    val fresh = a.aggregateFunction.clone().asInstanceOf[AggregateFunction]
+    fresh.toAggregateExpression(a.isDistinct, Some(filter))
   }
 }
 
@@ -69,13 +75,13 @@ private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
           val attrs = AttributeMap(i.source.output.zip(base.output))
           def rebind(e: Expression): Expression = e.transform { case a: Attribute => attrs(a) }
           val agg = rebind(i.aggregate).asInstanceOf[AggregateExpression]
-          agg.copy(filter = Some(rebind(i.condition)))
+          GlobalAppendAggregate.filtered(agg, rebind(i.condition))
       }
       val predicates = mapped.flatMap(_.filter).distinct
-      // Keep the original filter for pruning. Only widen the projection when ranges are reused.
+      val keys = AttributeSet(predicates)
       if (
-        predicates.map(_.references).distinct.size != 1 ||
-        mapped.groupBy(_.filter).values.exists(_.size < 2)
+        keys.size != 1 || mapped.groupBy(_.filter).values.exists(_.size < 2) ||
+        !PaimonAppendRelation.canMergeScans(base, keys, AttributeSet(mapped) -- keys)
       ) return p
       val aliases = mapped.zipWithIndex.map { case (a, i) => Alias(a, s"range_$i")() }
       val aggregate = Aggregate(Nil, aliases, Filter(predicates.reduceLeft(Or), base))

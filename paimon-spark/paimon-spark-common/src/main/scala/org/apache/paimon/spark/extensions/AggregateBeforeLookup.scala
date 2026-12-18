@@ -20,6 +20,7 @@ package org.apache.paimon.spark.extensions
 
 import org.apache.paimon.spark.SparkConnectorOptions
 import org.apache.paimon.spark.catalyst.Compatibility
+import org.apache.paimon.spark.extensions.PaimonAppendRelation.ordinaryAppend
 import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.catalyst.expressions._
@@ -27,7 +28,6 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, NumericType, StringType}
 
 /** Opt in to partial aggregation before a many-to-one or many-to-many dimension join. */
@@ -45,14 +45,6 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
     }
   }
 
-  private def input(p: LogicalPlan): Boolean = p match {
-    case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => input(child)
-    case Filter(cond, child) if cond.deterministic && !SubqueryExpression.hasSubquery(cond) =>
-      input(child)
-    case r: DataSourceV2Relation => PaimonAppendRelation.ordinaryAppend(r)
-    case _ => false
-  }
-
   private def rewrite(a: Aggregate): Option[LogicalPlan] = {
     val (root, computed) = a.child match {
       case Project(cols, j: Join) =>
@@ -68,7 +60,8 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       case j: Join => (j, Nil)
       case _ => return None
     }
-    if (root.joinType != Inner || root.hint != JoinHint.NONE || !input(root.right)) return None
+    if (root.joinType != Inner || root.hint != JoinHint.NONE || !ordinaryAppend(root.right))
+      return None
     val keys = a.groupingExpressions
     if (!keys.forall(_.isInstanceOf[Attribute])) return None
     val labels = keys.collect { case k: Attribute if k.dataType == StringType => k }
@@ -89,9 +82,10 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       (key.dataType != IntegerType && key.dataType != LongType)
     ) return None
     val byKey = keys.exists(_.semanticEquals(key))
-    // Moving an independent lookup after the subtotal can keep wide labels out of the
-    // first exchange. Avoid delaying selective lookup predicates or arbitrary expressions.
-    if (!byKey && !groupedLabels(join, root, labels, keys)) return None
+    val groupedLabels = (join ne root) && labels.size >= 2 &&
+      labels.forall(right.outputSet.contains) && keys.exists(
+        _.references.subsetOf(root.right.outputSet))
+    if (!byKey && !groupedLabels) return None
     val measures = a.aggregateExpressions.collect {
       case field @ Alias(agg: AggregateExpression, _) => (field, agg)
     }
@@ -114,7 +108,8 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       case s: Sum if s != new Sum(s.child) => return None
       case Count(Seq(Literal(1, IntegerType))) if byKey && star(left) =>
         agg.copy(resultId = NamedExpression.newExprId)
-      case s: Sum if byKey && keys.size == 1 && (input(left) || star(left)) && compact(s.child) =>
+      case s: Sum
+          if byKey && keys.size == 1 && (ordinaryAppend(left) || star(left)) && compact(s.child) =>
         agg.copy(resultId = NamedExpression.newExprId)
       case s: Sum
           if !byKey && star(left) &&
@@ -134,6 +129,7 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
         }
       case _ => return None
     }
+    if (!shouldPreAggregate(join, root)) return None
     val partial = Alias(subtotal, "_paimon_partial")()
     val total = new Sum(partial.toAttribute).toAggregateExpression()
     val result = agg.dataType match {
@@ -158,25 +154,38 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
     if (upper.resolved && upper.schema == a.schema) Some(upper) else None
   }
 
-  private def groupedLabels(
-      join: Join,
-      root: Join,
-      labels: Seq[Attribute],
-      keys: Seq[Expression]): Boolean = {
-    (join ne root) && labels.size >= 2 && labels.forall(join.right.outputSet.contains) &&
-    keys.exists(_.references.subsetOf(root.right.outputSet)) &&
-    join.right.find {
-      case Filter(c, _) =>
-        splitConjunctivePredicates(c).exists {
-          case IsNotNull(_: Attribute) => false
-          case _ => true
-        }
+  // An inferred null check on an equality key is redundant. Other filters can remove
+  // almost all matches, even IS NOT NULL on a grouping column.
+  private def filters(join: Join): Seq[Expression] =
+    join.right.collect { case Filter(c, _) => splitConjunctivePredicates(c) }.flatten.filterNot {
+      case IsNotNull(a: Attribute) => join.references.contains(a)
       case _ => false
-    }.isEmpty
+    }
+
+  private def shouldPreAggregate(lookup: Join, root: Join): Boolean = {
+    lazy val stats = PaimonAppendRelation.lookupStats(lookup.right)
+    if (
+      filters(lookup).exists {
+        case IsNotNull(a: Attribute) =>
+          !stats.exists {
+            s => Option(s.colStats().get(a.name)).exists(_.nullCount().orElse(-1L) == 0L)
+          }
+        case _ => true
+      }
+    ) return false
+
+    if (lookup eq root) return true
+    // Only move a filtered lookup with an estimated unique key ahead of the
+    // subtotal. Both joins still run, so duplicates are never discarded.
+    val key = root.references.intersect(root.right.outputSet).head
+    filters(root).nonEmpty && PaimonAppendRelation.lookupStats(root.right).exists {
+      s =>
+        val rows = s.mergedRecordCount().orElse(0L)
+        rows > 0 && Option(s.colStats().get(key.name)).exists(_.distinctCount().orElse(0L) >= rows)
+    }
   }
 
-  // When the grouping key belongs to the first lookup, apply any independent
-  // second lookup before aggregating, including its row filters and duplicate keys.
+  // Only consider reordering a lookup on a fact partition key.
   private def lookupLast(root: Join, key: Attribute): Join = {
     val first = root.left match {
       case Project(cols, j: Join) if cols.forall(_.isInstanceOf[Attribute]) => j
@@ -189,13 +198,13 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       else first
     if (
       pair.joinType != Inner || pair.hint != JoinHint.NONE ||
-      !pair.right.outputSet.contains(key) || !input(pair.right)
+      !pair.right.outputSet.contains(key) || !ordinaryAppend(pair.right)
     ) return root
     root.condition match {
       case Some(eq: EqualTo)
           if eq.left.isInstanceOf[Attribute] && eq.right.isInstanceOf[Attribute] &&
             eq.references.intersect(pair.right.outputSet).isEmpty &&
-            eq.references.intersect(pair.left.outputSet).nonEmpty &&
+            PaimonAppendRelation.partitionedOn(pair.left, eq.references) &&
             eq.references.intersect(root.right.outputSet).nonEmpty =>
         pair.copy(left = root.copy(left = pair.left))
       case _ => root
@@ -212,7 +221,9 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       s.children.forall(simple(_, wide))
     case d: Divide if wide && d == new Divide(d.left, d.right) => d.children.forall(simple(_, wide))
     case m: Multiply if m == new Multiply(m.left, m.right) => m.children.forall(simple(_, wide))
-    case c: Cast if !c.ansiEnabled => simple(c.child, wide)
+    case c: Cast =>
+      !c.ansiEnabled && c.dataType.isInstanceOf[NumericType] &&
+      c.child.dataType.isInstanceOf[NumericType] && simple(c.child, wide)
     case c: CheckOverflow if c.nullOnOverflow => simple(c.child, wide)
     case m: MakeDecimal if m.nullOnOverflow => simple(m.child, wide)
     case u: UnscaledValue => simple(u.child, wide)
@@ -229,7 +240,8 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
 
   private def star(p: LogicalPlan): Boolean = p match {
     case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => star(child)
-    case Join(l, r, Inner, Some(_: EqualTo), JoinHint.NONE) => input(l) && input(r)
+    case Join(l, r, Inner, Some(_: EqualTo), JoinHint.NONE) =>
+      ordinaryAppend(l) && ordinaryAppend(r)
     case _ => false
   }
 }

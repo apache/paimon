@@ -215,14 +215,21 @@ SET `spark.paimon.aggregate.merge-ranges.enabled`=true;
 * `spark.paimon.aggregate.merge-filtered.enabled` combines cross joins of
   single-row aggregates over identical inputs. Common predicates stay below the aggregate.
   Each aggregate has its own filter for the remaining predicates. Both merge rules require
-  subquery reuse. Check scan counts and bytes read, as separate predicates may allow
-  better pruning.
+  subquery reuse. Use them on tables containing only Parquet or ORC data files. Changing
+  `file.format` does not convert existing files. The rules keep scans separate if projection
+  can change the rows read, full scans are forbidden on a partitioned table, or
+  branch-specific filters use partition or bucket keys. This preserves metadata-only
+  partition counts. With file-index reads enabled, a wider scan also requires the
+  original table schema and no configured file indexes. Dropping an index option
+  does not remove indexes from existing files.
 * `spark.paimon.aggregate.before-lookup.enabled` computes subtotals by fact key before
   an inner equality join. It handles a single `COUNT(*)` in a three-table join or a compact decimal `SUM`
   grouped by the lookup key. A sum grouped by multiple string labels from one lookup
-  and a column from another lookup can also qualify. The rule applies the other lookup
-  first and avoids moving a selective label filter. A final aggregation after the join
-  accounts for duplicate matches, missing keys and labels shared by multiple keys.
+  and a column from another lookup can also qualify. The rule only considers changing
+  the join order to apply a filtered lookup on a fact partition key first.
+  This requires current column statistics suggesting that the key is unique.
+  A final aggregation accounts for duplicate matches, missing keys and labels
+  shared by multiple keys.
   Join hints and CBO join reordering take precedence. High-cardinality keys can make
   the extra aggregation more expensive.
 * `spark.paimon.decimal.compact-arithmetic.enabled` uses unscaled integers for exact compact

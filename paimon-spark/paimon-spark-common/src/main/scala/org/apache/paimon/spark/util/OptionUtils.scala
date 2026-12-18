@@ -20,9 +20,11 @@ package org.apache.paimon.spark.util
 
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.catalog.{CatalogUtils, Identifier}
+import org.apache.paimon.format.csv.CsvOptions
+import org.apache.paimon.format.json.JsonOptions
 import org.apache.paimon.options.ConfigOption
 import org.apache.paimon.spark.{SparkCatalogOptions, SparkConnectorOptions}
-import org.apache.paimon.table.Table
+import org.apache.paimon.table.{FallbackReadFileStoreTable, Table}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
@@ -33,6 +35,7 @@ import java.util.{Collections, HashMap => JHashMap, Map => JMap}
 import java.util.regex.Pattern
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 object OptionUtils extends SQLConfHelper with Logging {
 
@@ -121,6 +124,30 @@ object OptionUtils extends SQLConfHelper with Logging {
 
   def readAllowFullScan(): Boolean = {
     getOptionString(SparkConnectorOptions.READ_ALLOW_FULL_SCAN).toBoolean
+  }
+
+  /**
+   * Projecting more columns must not change row visibility in either branch of a fallback table.
+   * With different filters, even a fail-fast reader can expose an invalid field in a file that only
+   * one branch read. Require permissive CSV parsing in that case.
+   */
+  private[spark] def readsSameRowsForAnyColumns(
+      table: Table,
+      differentFilters: Boolean = false): Boolean = {
+    val ownOptions = Try {
+      val options = CoreOptions.fromMap(table.options())
+      val mode = Try(options.toConfiguration.get(CsvOptions.MODE)).toOption
+      !options.queryAuthEnabled() &&
+      (if (differentFilters) mode.contains(CsvOptions.Mode.PERMISSIVE)
+       else !mode.contains(CsvOptions.Mode.DROPMALFORMED)) &&
+      !options.scanIgnoreCorruptFile() &&
+      !options.scanIgnoreLostFile() &&
+      !options.toConfiguration.get(JsonOptions.JSON_IGNORE_PARSE_ERRORS)
+    }.getOrElse(false)
+    ownOptions && (table match {
+      case t: FallbackReadFileStoreTable => readsSameRowsForAnyColumns(t.other(), differentFilters)
+      case _ => true
+    })
   }
 
   def sourceSplitTargetSizeWithColumnPruning(): Boolean = {

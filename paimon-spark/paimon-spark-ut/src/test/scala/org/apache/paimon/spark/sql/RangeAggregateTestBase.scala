@@ -22,6 +22,7 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.extensions.PaimonAppendRelation
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
@@ -85,6 +86,13 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
         check(query, merge = false)
       }
+      sql("ALTER TABLE sales SET TBLPROPERTIES ('file-index.range-bitmap.columns'='qty')")
+      sql("INSERT INTO sales VALUES (25, 1, 2)")
+      sql("ALTER TABLE sales UNSET TBLPROPERTIES ('file-index.range-bitmap.columns')")
+      check(query, merge = false)
+      withSparkSQLConf("spark.paimon.file-index.read.enabled" -> "false") {
+        check(query, merge = true)
+      }
     }
   }
 
@@ -111,6 +119,30 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
           assert(merged.collect().toList == baseline.collect().toList)
         }
         assert(spark.sql(query).queryExecution.analyzed.subqueries.nonEmpty)
+      }
+    }
+  }
+
+  test("keep scans separate when reading another column can drop a row") {
+    withTable("t") {
+      sql("""CREATE TABLE t (a INT, b DECIMAL(9,2), p INT) USING paimon
+            |TBLPROPERTIES ('file.format'='csv','file.compression'='none','csv.null-literal'='BAD',
+            |  'file-index.range-bitmap.columns'='p', 'write-only'='true')""".stripMargin)
+      sql("INSERT INTO t VALUES (1,10,1), (2,NULL,1)")
+      sql("INSERT INTO t VALUES (3,30,2)")
+      sql("ALTER TABLE t UNSET TBLPROPERTIES ('csv.null-literal')")
+      sql("ALTER TABLE t SET TBLPROPERTIES ('csv.mode'='dropmalformed')")
+      val from = "FROM t WHERE a BETWEEN 1 AND 3"
+      check(s"SELECT IF((SELECT COUNT(*) $from)=3, (SELECT AVG(b) $from), 0)", merge = false)
+      withSparkSQLConf("spark.paimon.aggregate.merge-filtered.enabled" -> "true") {
+        val result = sql("""SELECT * FROM (SELECT COUNT(*) FROM t WHERE a>=1) x,
+                           |(SELECT COUNT(b) FROM t WHERE a<=2) y""".stripMargin)
+        checkAnswer(result, Row(3L, 1L))
+        sql("ALTER TABLE t SET TBLPROPERTIES ('file.format'='parquet', 'csv.mode'='failfast')")
+        val pruned = sql("""SELECT x.ca, y.cb FROM
+                           |(SELECT COUNT(a) ca, COUNT(b) cb FROM t WHERE p=1) x,
+                           |(SELECT COUNT(a) ca, COUNT(b) cb FROM t WHERE p=2) y""".stripMargin)
+        checkAnswer(pruned, Row(2L, 1L))
       }
     }
   }
