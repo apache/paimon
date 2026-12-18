@@ -33,8 +33,6 @@ class VectorSearchSplit:
     ``isinstance``.
     """
 
-    _native_vector_layout = False
-
     def __new__(
         cls,
         row_range_start=None,

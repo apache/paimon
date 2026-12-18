@@ -723,7 +723,7 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
             raise ValueError("Custom vector readers must define their own distributed execution.")
         if not self._table.options.data_evolution_enabled():
             raise ValueError("Ray vector search supports only data-evolution tables for this reader.")
-        from pypaimon.execution.python.read.search.distributed_search import validate_query_vectors
+        from pypaimon.table.source.search_execution import validate_query_vectors
         from pypaimon.execution.python.read.search.distributed_vector_search import DistributedVectorSearchRead
         validate_query_vectors([self._query_vector])
         return DistributedVectorSearchRead(self, executor)
@@ -787,7 +787,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
             raise ValueError("Custom vector readers must define their own distributed execution.")
         if not self._table.options.data_evolution_enabled():
             raise ValueError("Ray vector search supports only data-evolution tables for this reader.")
-        from pypaimon.execution.python.read.search.distributed_search import validate_query_vectors
+        from pypaimon.table.source.search_execution import validate_query_vectors
         from pypaimon.execution.python.read.search.distributed_vector_search import DistributedBatchVectorSearchRead
         validate_query_vectors(self._query_vectors)
         return DistributedBatchVectorSearchRead(self, executor)

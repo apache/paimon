@@ -43,7 +43,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
     def _new_distributed_reader(self, executor):
         if type(self) is not PrimaryKeyVectorRead:
             raise ValueError("Custom vector readers must define their own distributed execution.")
-        from pypaimon.execution.python.read.search.distributed_search import validate_query_vectors
+        from pypaimon.table.source.search_execution import validate_query_vectors
         from pypaimon.execution.python.read.search.distributed_primary_key_vector_search import (
             DistributedPrimaryKeyVectorRead,
         )

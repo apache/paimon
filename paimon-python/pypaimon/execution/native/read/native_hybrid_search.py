@@ -108,9 +108,6 @@ def try_native_hybrid_routes(builder):
         execution._table = builder._table._copy_with_snapshot(snapshot)
         search = (execution._new_vector_search_builder(route) if route.is_vector() else
                   execution._new_full_text_search_builder(route))
-        # Capture the execution engine for separately executed routes, including
-        # range vector and full-text routes of a filesystem hybrid search.
-        search._native_hybrid_route = True
         routes.append(HybridSearchRouteBuilder(route, search))
     return routes
 

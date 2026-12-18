@@ -91,10 +91,6 @@ def _plan_from_native(table, native, full_text, primary_key):
         return cls(0 if snapshot is None else snapshot.id, splits, snapshot)
     if full_text:
         return FullTextScanPlan(splits, snapshot)
-    # Preserve the candidate filtering chosen by the native planner when a
-    # local reader consumes the captured plan or receives only its splits.
-    for split in splits:
-        split._native_vector_layout = True
     raw_splits = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
     if (raw_splits and hasattr(native, '_from_json')
             and any(file.global_index_meta is not None and file.global_index_meta.has_centroid_bitmap_fields()
@@ -295,6 +291,12 @@ class NativeSearchRead:
     def _validate_task_execution(self):
         if self._primary_key or not self._table.options.data_evolution_enabled():
             raise ValueError('Distributed search supports only data-evolution tables')
+        if not self._full_text:
+            from pypaimon.table.source.search_execution import validate_query_vectors
+            if self._batch:
+                validate_query_vectors(self._builder._query_vectors)
+            elif self._builder._multi_vector is None:
+                validate_query_vectors([self._builder._query_vector])
 
     def read(self, splits):
         return self.read_plan(self._split_plan(splits))

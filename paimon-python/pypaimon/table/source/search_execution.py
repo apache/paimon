@@ -17,10 +17,16 @@
 
 """Transport and scheduling contracts for backend-owned search tasks."""
 
+import math
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Tuple
+
+
+def validate_query_vectors(queries):
+    if not all(math.isfinite(float(value)) for query in queries for value in query):
+        raise ValueError("Ray vector search requires a finite query vector.")
 
 
 @dataclass(frozen=True, eq=False)
