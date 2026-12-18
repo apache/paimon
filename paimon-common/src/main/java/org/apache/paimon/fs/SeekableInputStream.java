@@ -20,6 +20,7 @@ package org.apache.paimon.fs;
 
 import org.apache.paimon.annotation.Public;
 
+import org.apache.paimon.shade.guava30.com.google.common.io.ByteStreams;
 import org.apache.paimon.shade.guava30.com.google.common.io.CountingInputStream;
 
 import java.io.IOException;
@@ -67,17 +68,18 @@ public abstract class SeekableInputStream extends InputStream {
      */
     public abstract void close() throws IOException;
 
-    /**
-     * Wrap a normal {@link InputStream} to a {@link SeekableInputStream}. The returned {@link
-     * SeekableInputStream} does not support seek operations.
-     */
+    /** Wraps a sequential stream with position tracking and forward-only seeking. */
     public static SeekableInputStream wrap(InputStream inputStream) {
         // Bounded BLOB descriptors need the position even on sequential HTTP streams.
         CountingInputStream in = new CountingInputStream(inputStream);
         return new SeekableInputStream() {
             @Override
-            public void seek(long desired) {
-                throw new UnsupportedOperationException("Seek not supported");
+            public void seek(long desired) throws IOException {
+                long current = getPos();
+                if (desired < current) {
+                    throw new UnsupportedOperationException("Cannot seek backwards");
+                }
+                ByteStreams.skipFully(in, desired - current);
             }
 
             @Override
