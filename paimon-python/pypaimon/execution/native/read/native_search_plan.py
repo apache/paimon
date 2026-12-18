@@ -288,9 +288,12 @@ class NativeSearchRead:
         return [_result(self._table, result, self._primary_key) for result in results]
 
     def _validate_task_execution(self):
-        if (self._full_text and self._primary_key) or (
-                not self._primary_key and not self._table.options.data_evolution_enabled()):
-            raise ValueError('Distributed search supports only data-evolution tables')
+        if self._primary_key:
+            if self._full_text:
+                raise ValueError('Distributed full-text search supports only data-evolution tables')
+        elif not self._table.options.data_evolution_enabled():
+            raise ValueError('Distributed search supports only data-evolution tables '
+                             'and vector search on indexed primary-key tables')
         if not self._full_text:
             from pypaimon.table.source.search_execution import validate_query_vectors
             if self._batch:

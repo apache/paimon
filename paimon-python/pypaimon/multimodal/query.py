@@ -764,9 +764,8 @@ class VectorQuery(_PreFilterQuery):
         """Execute a vector query locally or on Ray workers, returning an Arrow table.
 
         Ray execution supports data-evolution tables and vector search on
-        primary-key tables. ``concurrency`` bounds
-        in-flight tasks (defaults to 4); ``ray_remote_args`` configures their
-        resources and retries. Result lookup runs on the driver.
+        primary-key tables. ``concurrency`` bounds in-flight tasks (default 4).
+        ``ray_remote_args`` configures resources and retries. Result lookup runs on the driver.
         """
         if execution == "local":
             if concurrency is not None or ray_remote_args is not None:
@@ -954,9 +953,8 @@ class BatchVectorQuery(_PreFilterQuery):
         """Return one Arrow table per query, optionally searching splits on Ray.
 
         Ray execution supports data-evolution tables and vector search on
-        primary-key tables. ``concurrency`` bounds
-        in-flight tasks (defaults to 4); ``ray_remote_args`` configures their
-        resources and retries. Result lookup runs on the driver,
+        primary-key tables. ``concurrency`` bounds in-flight tasks (default 4).
+        ``ray_remote_args`` configures resources and retries. Result lookup runs on the driver,
         using the same snapshot as all workers, including refinement tasks.
         """
         if execution == "local":
@@ -1006,7 +1004,8 @@ class BatchVectorQuery(_PreFilterQuery):
         from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
         projection = self._effective_projection()
-        if len(results) > 1 and self._table.is_primary_key_table:
+        if (len(results) > 1 and self._table.is_primary_key_table
+                and not self._table.options.native_read_enabled()):
             from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
             shared = read_primary_key_batch(self, results)
             if shared is not None:
