@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 
@@ -265,6 +266,30 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertTrue(os.path.exists(marker))
         self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
         self.assertTrue(os.path.exists(os.path.join(self.warehouse, "test_db.db", "test_table")))
+
+    def test_rename_table_reports_lost_rename_race(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        other = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+
+        original_rename = catalog.file_io.rename
+
+        def rename_after_other_client(src, dst):
+            # Both clients pass the existence checks before either moves the table.
+            other.rename_table("test_db.test_table", "test_db.winner")
+            return original_rename(src, dst)
+
+        with patch.object(catalog.file_io, "rename", side_effect=rename_after_other_client):
+            with self.assertRaisesRegex(RuntimeError, "Failed to rename table"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["winner"])
+        self.assertIsNotNone(catalog.get_table("test_db.winner"))
+
+        catalog.rename_table("test_db.winner", "test_db.renamed_table")
+        self.assertEqual(other.list_tables("test_db"), ["renamed_table"])
 
     def test_drop_database_requires_cascade_for_non_empty_database(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]

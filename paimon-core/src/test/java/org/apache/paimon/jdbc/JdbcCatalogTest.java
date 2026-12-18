@@ -26,6 +26,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogTestBase;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
@@ -39,6 +40,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.TraceableFileIO;
 import org.apache.paimon.view.View;
 import org.apache.paimon.view.ViewChange;
 import org.apache.paimon.view.ViewImpl;
@@ -51,6 +53,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -68,6 +71,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -92,6 +96,10 @@ public class JdbcCatalogTest extends CatalogTestBase {
     }
 
     private JdbcCatalog initCatalog(Map<String, String> props, String uri) {
+        return initCatalog(props, uri, fileIO);
+    }
+
+    private JdbcCatalog initCatalog(Map<String, String> props, String uri, FileIO fileIO) {
         Map<String, String> properties = Maps.newHashMap();
         properties.put(CatalogOptions.URI.key(), uri);
 
@@ -1079,6 +1087,54 @@ public class JdbcCatalogTest extends CatalogTestBase {
                 .isInstanceOf(Catalog.TableNotExistException.class);
         assertThat(fileIO.exists(((JdbcCatalog) syncCatalog).getTableLocation(source))).isTrue();
         assertThat(fileIO.exists(((JdbcCatalog) syncCatalog).getTableLocation(target))).isFalse();
+    }
+
+    @Test
+    public void testRenameTableHandlesConcurrentRenameRace() throws Exception {
+        String database = "rename_race_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier winner = Identifier.create(database, "winner_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri =
+                "jdbc:sqlite:file:"
+                        + UUID.randomUUID().toString().replace("-", "")
+                        + "?mode=memory&cache=shared";
+
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog other = initCatalog(props, uri);
+        other.createDatabase(database, false);
+        other.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        AtomicBoolean raced = new AtomicBoolean();
+        FileIO racingFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        if (raced.compareAndSet(false, true)) {
+                            // The competing client moves the table after our destination check
+                            // but before our move.
+                            try {
+                                other.renameTable(source, winner, false);
+                            } catch (Exception e) {
+                                throw new IOException("Competing rename failed", e);
+                            }
+                        }
+                        return super.rename(src, dst);
+                    }
+                };
+        JdbcCatalog losing = initCatalog(props, uri, racingFileIO);
+
+        assertThatThrownBy(() -> losing.renameTable(source, target, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to rename table");
+
+        assertThat(losing.listTables(database)).containsExactly("winner_table");
+        assertDoesNotThrow(() -> losing.getTable(winner));
+        assertThat(fileIO.exists(((JdbcCatalog) losing).getTableLocation(target))).isFalse();
+
+        losing.renameTable(winner, target, false);
+        assertThat(other.listTables(database)).containsExactly("target_table");
     }
 
     @Test
