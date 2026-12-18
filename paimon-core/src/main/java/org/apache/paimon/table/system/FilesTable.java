@@ -43,6 +43,7 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStatsEvolution;
 import org.apache.paimon.stats.SimpleStatsEvolutions;
+import org.apache.paimon.table.ChainTableFileStoreTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.ReadonlyTable;
@@ -216,7 +217,8 @@ public class FilesTable implements ReadonlyTable {
         }
 
         private List<BinaryRow> listPartitions(SnapshotReader latest) {
-            if (fileStoreTable instanceof FallbackReadFileStoreTable) {
+            if (fileStoreTable instanceof FallbackReadFileStoreTable
+                    && !(fileStoreTable instanceof ChainTableFileStoreTable)) {
                 InnerTableScan scan = fileStoreTable.newScan();
                 PartitionPredicate filter = latest.manifestsReader().partitionFilter();
                 if (filter != null) {
