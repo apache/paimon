@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (5a69af57)
+    name: Build paimon-rust main (5a69af57) with metadata bindings
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -45,6 +45,20 @@ jobs:
           repository: apache/paimon-rust
           ref: 5a69af57deb283542e03ef323dffffdf362dae6e
           persist-credentials: false
+      - name: Apply pending paimon-rust metadata bindings
+        shell: bash
+        run: |
+          fixes=(
+            2045c3c6ba708a49ebd32e2ca24a03cfc8178c2e  # apache/paimon-rust#1730
+            7ab65dc74a6d7285048a6c8e739c75a58fe960ca  # apache/paimon-rust#1731
+            627af35cc5ae91463914733f6d228288ad5fbf2d  # apache/paimon-rust#1732
+            9640dc10e1764861137f61fe7a70f4c08fd4aceb  # apache/paimon-rust#1733
+          )
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --no-tags --depth=1 origin "${fixes[@]}"
+          for fix in "${fixes[@]}"; do
+            git diff HEAD "$fix" | git apply --index
+          done
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
