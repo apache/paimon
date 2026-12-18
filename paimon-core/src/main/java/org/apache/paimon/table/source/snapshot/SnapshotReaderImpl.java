@@ -748,9 +748,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 previous =
                         current.id() == before.id() + 1
                                 ? before
-                                : SnapshotManager.tryFromPath(
-                                        snapshotManager.fileIO(),
-                                        snapshotManager.snapshotPath(current.id() - 1));
+                                : snapshotManager.tryGetSnapshot(current.id() - 1);
             } catch (FileNotFoundException e) {
                 throw new IllegalStateException(error, e);
             }
