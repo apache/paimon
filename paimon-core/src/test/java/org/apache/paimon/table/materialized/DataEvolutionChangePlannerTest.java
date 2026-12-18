@@ -59,16 +59,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for planning changed row ranges from Data Evolution snapshots. */
 public class DataEvolutionChangePlannerTest extends TableTestBase {
@@ -188,7 +185,6 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
     public void testPlansNoChangesForCompaction() throws Exception {
         FileStoreTable source = createUnpartitionedSource();
         append(source, GenericRow.of(10, 100));
-        Snapshot initial = append(source, GenericRow.of(11, 110));
         Snapshot before = update(source, 0, "value", GenericRow.of(20));
         DataSplit split = onlySplit(source);
         DataEvolutionNormalCompactTask task =
@@ -203,10 +199,6 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         Snapshot compacted = latest(source);
         assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
         assertThat(plan(source, before, compacted, "value")).hasValue(Collections.emptyList());
-        assertThat(read(diff(source, before, compacted))).isEmpty();
-        assertThat(read(diff(source, initial, compacted)))
-                .extracting(row -> row.getInt(0))
-                .containsExactly(20);
     }
 
     @Test
@@ -251,22 +243,8 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         append(source, GenericRow.of(9, 20));
         Snapshot before = append(source, GenericRow.of(7, 11));
         assertThat(new DataEvolutionRowIdReassigner(source).reassign().reassigned).isTrue();
-        Snapshot end = append(source, GenericRow.of(9, 21));
-        assertThat(plan(source, before, end, "value")).isEmpty();
-        assertThatThrownBy(() -> diff(source, before, end).newReadBuilder().newScan().plan())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("row ID reassignment");
-        source.snapshotManager().deleteSnapshot(end.id() - 1);
-        assertThatThrownBy(() -> diff(source, before, end).newReadBuilder().newScan().plan())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("row ID reassignment");
-    }
 
-    private static FileStoreTable diff(FileStoreTable source, Snapshot before, Snapshot end) {
-        Map<String, String> options = new HashMap<>();
-        options.put("incremental-between", before.id() + "," + end.id());
-        options.put("incremental-between-scan-mode", "diff");
-        return source.copy(options);
+        assertThat(plan(source, before, latest(source), "value")).isEmpty();
     }
 
     private FileStoreTable createUnpartitionedSource() throws Exception {

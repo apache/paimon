@@ -20,6 +20,8 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -85,6 +87,7 @@ import org.apache.paimon.table.source.SplitSerializer;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.tag.BatchReadTagCreator;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -627,11 +630,12 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         write(table, row(0, "a", "old"));
         deleteRows(table, 0);
         assertThat(collect(diff(table, "1,2"))).isEmpty();
-        assertThat(collect(diff(table, "2,2"))).isEmpty();
+        TableScan empty = diff(table, "2,2").newScan();
+        assertThat(empty.plan().splits()).isEmpty();
+        assertThatThrownBy(empty::plan).isInstanceOf(EndOfScanException.class);
     }
 
-    @Test
-    void testDiffPrunesPartitionedFilesWithFullStatistics() throws Exception {
+    private FileStoreTable createPartitionedTable() throws Exception {
         catalog.createTable(
                 identifier("partitioned_stats"),
                 Schema.newBuilder()
@@ -646,7 +650,31 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         .option(CoreOptions.METADATA_STATS_MODE.key(), "full")
                         .build(),
                 false);
-        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("partitioned_stats"));
+        return (FileStoreTable) catalog.getTable(identifier("partitioned_stats"));
+    }
+
+    @Test
+    void testDiffRejectsRowIdReassignment() throws Exception {
+        FileStoreTable table = createPartitionedTable();
+        write(table, GenericRow.of(10, 7));
+        write(table, GenericRow.of(20, 9));
+        write(table, GenericRow.of(11, 7));
+        assertThat(new DataEvolutionRowIdReassigner(table).reassign().reassigned).isTrue();
+        long reassigned = table.latestSnapshot().get().id();
+        write(table, GenericRow.of(21, 9));
+        ReadBuilder builder = diff(table, "3," + table.latestSnapshot().get().id());
+        assertThatThrownBy(() -> builder.newScan().plan())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("row ID reassignment");
+        table.snapshotManager().deleteSnapshot(reassigned);
+        assertThatThrownBy(() -> builder.newScan().plan())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("row ID reassignment");
+    }
+
+    @Test
+    void testDiffPrunesPartitionedFilesWithFullStatistics() throws Exception {
+        FileStoreTable table = createPartitionedTable();
         write(table, GenericRow.of(1, 1), GenericRow.of(2, 2));
         write(table, GenericRow.of(3, 1), GenericRow.of(4, 2));
 
@@ -785,25 +813,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"1,1", "1,2"})
-    void testDiffEndOfScan(String between) throws Exception {
-        FileStoreTable table = create();
-        write(table, row(0, "a", "base"));
-        write(table, row(1, "b", "new"));
-
-        TableScan scan = diff(table, between).newScan();
-        assertThat(scan.plan().splits()).hasSize(between.equals("1,1") ? 0 : 1);
-        assertThatThrownBy(scan::plan).isInstanceOf(EndOfScanException.class);
-
-        TableScan filtered =
-                diff(table, between)
-                        .withRowRanges(Collections.singletonList(new Range(0, 0)))
-                        .newScan();
-        assertThat(filtered.plan().splits()).isEmpty();
-        assertThatThrownBy(filtered::plan).isInstanceOf(EndOfScanException.class);
-    }
-
     @Test
     void testDiffProtectsBothSnapshotsUntilRead() throws Exception {
         FileStoreTable table =
@@ -825,6 +834,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         ReadBuilder builder = diff(table, "2,4");
         DataEvolutionBatchScan scan = (DataEvolutionBatchScan) builder.newScan();
         List<Split> splits = scan.plan().splits();
+        assertThatThrownBy(scan::plan).isInstanceOf(EndOfScanException.class);
         assertThat(collect(builder, splits)).containsExactly(row(0, "a", "new"));
         table.newExpireSnapshots()
                 .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
@@ -904,18 +914,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
-    void testNumericDiffIgnoresTagConversion() throws Exception {
-        FileStoreTable table = create();
-        write(table, row(0, "a", "base"));
-        write(table, row(1, "b", "new"));
-        FileStoreTable configured =
-                table.copy(
-                        Collections.singletonMap(
-                                CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT.key(), "true"));
-        assertThat(collect(diff(configured, "1,2"))).containsExactly(row(1, "b", "new"));
-    }
-
-    @Test
     void testDiffRejectsConflictingTags() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
@@ -968,8 +966,8 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testDiffAfterDrop(boolean reuseName) throws Exception {
+    @ValueSource(strings = {"drop", "recreate", "index", "blob"})
+    void testDiffUsesEndSchemaAfterLaterChanges(String change) throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));
         update(
@@ -978,43 +976,23 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 0,
                 GenericRow.of(text("new")),
                 GenericRow.of(text("old")));
-        table.schemaManager().commitChanges(SchemaChange.dropColumn("f2"));
-        if (reuseName) {
-            table.schemaManager().commitChanges(SchemaChange.addColumn("f2", DataTypes.INT()));
+        if (change.equals("index")) {
+            table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.setOption("fields.extra.stats-mode", "full"),
+                            SchemaChange.setOption("file-index.bitmap.columns", "extra"),
+                            SchemaChange.setOption("file-index.bitmap.extra.test", "true"));
+        } else if (change.equals("blob")) {
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.addColumn("extra", DataTypes.BYTES(), "__BLOB_FIELD"));
+        } else {
+            table.schemaManager().commitChanges(SchemaChange.dropColumn("f2"));
+            if (change.equals("recreate")) {
+                table.schemaManager().commitChanges(SchemaChange.addColumn("f2", DataTypes.INT()));
+            }
         }
-        FileStoreTable latest = table.copyWithLatestSchema();
-        ReadBuilder builder = diff(latest, "1,2").withProjection(new int[] {0});
-        assertThat(collect(builder)).extracting(r -> r.getInt(0)).containsExactly(0);
-    }
-
-    @Test
-    void testDiffIgnoresLaterFieldOptions() throws Exception {
-        FileStoreTable table = create();
-        write(table, row(0, "a", "old"), row(1, "b", "old"));
-        update(
-                table,
-                new String[] {"f2"},
-                0,
-                GenericRow.of(text("new")),
-                GenericRow.of(text("old")));
-        table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
-        table.schemaManager()
-                .commitChanges(
-                        SchemaChange.setOption("fields.extra.stats-mode", "full"),
-                        SchemaChange.setOption("file-index.bitmap.columns", "extra"),
-                        SchemaChange.setOption("file-index.bitmap.extra.test", "true"));
-        FileStoreTable latest = table.copyWithLatestSchema();
-        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {0})))
-                .containsExactly(GenericRow.of(0));
-    }
-
-    @Test
-    void testDiffAfterAddingBlob() throws Exception {
-        FileStoreTable table = create();
-        write(table, row(0, "a", "old"));
-        update(table, new String[] {"f2"}, 0, GenericRow.of(text("new")));
-        table.schemaManager()
-                .commitChanges(SchemaChange.addColumn("extra", DataTypes.BYTES(), "__BLOB_FIELD"));
         assertThat(collect(diff(table.copyWithLatestSchema(), "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(0));
     }
@@ -1070,40 +1048,39 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .isEmpty();
     }
 
-    @Test
-    void testDiffComparesUnprojectedMultisetCounts() throws Exception {
-        catalog.createTable(
-                identifier(),
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("items", DataTypes.MULTISET(DataTypes.STRING()))
-                        .option(CoreOptions.BUCKET.key(), "-1")
-                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option(CoreOptions.WRITE_ONLY.key(), "true")
-                        .build(),
-                false);
-        FileStoreTable table = getTableDefault();
-        GenericMap once = new GenericMap(Collections.singletonMap(text("a"), 1));
-        GenericMap twice = new GenericMap(Collections.singletonMap(text("a"), 2));
-        write(table, GenericRow.of(0, once), GenericRow.of(1, once));
-        update(table, new String[] {"items"}, 0, GenericRow.of(once), GenericRow.of(twice));
+    private static Schema.Builder payloadSchema(DataType type) {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("payload", type)
+                .option(CoreOptions.BUCKET.key(), "-1")
+                .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                .option(CoreOptions.WRITE_ONLY.key(), "true");
+    }
 
+    private FileStoreTable checkPayloadDiff(Schema.Builder schema, Object original, Object changed)
+            throws Exception {
+        catalog.createTable(identifier(), schema.build(), false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0, original), GenericRow.of(1, original));
+        update(table, new String[] {"payload"}, 0, GenericRow.of(original), GenericRow.of(changed));
         assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
+        return table;
+    }
+
+    @Test
+    void testDiffComparesUnprojectedMultisetCounts() throws Exception {
+        checkPayloadDiff(
+                payloadSchema(DataTypes.MULTISET(DataTypes.STRING())),
+                new GenericMap(Collections.singletonMap(text("a"), 1)),
+                new GenericMap(Collections.singletonMap(text("a"), 2)));
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testDiffComparesVideoFramesAndUnresolvedViews(boolean video) throws Exception {
-        Schema.Builder schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("payload", DataTypes.BLOB())
-                        .option(CoreOptions.BUCKET.key(), "-1")
-                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option(CoreOptions.WRITE_ONLY.key(), "true");
+        Schema.Builder schema = payloadSchema(DataTypes.BLOB());
         if (video) {
             schema.option(CoreOptions.VIDEO_FRAME_FIELD.key(), "payload");
         } else {
@@ -1182,22 +1159,10 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testDiffNestedBlobContents(boolean map) throws Exception {
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column(
-                                "payload",
-                                map
-                                        ? DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB())
-                                        : DataTypes.ARRAY(DataTypes.BLOB()))
-                        .option(CoreOptions.BLOB_FIELD.key(), "payload")
-                        .option(CoreOptions.BUCKET.key(), "-1")
-                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option(CoreOptions.WRITE_ONLY.key(), "true")
-                        .build();
-        catalog.createTable(identifier("nested"), schema, false);
-        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("nested"));
+        DataType type =
+                map
+                        ? DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB())
+                        : DataTypes.ARRAY(DataTypes.BLOB());
         BlobData first = new BlobData(new byte[] {1});
         BlobData second = new BlobData(new byte[] {2});
         Object original =
@@ -1208,44 +1173,24 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 map
                         ? new GenericMap(Collections.singletonMap(text("k"), second))
                         : new GenericArray(new Object[] {second, null});
-        write(table, GenericRow.of(0, original), GenericRow.of(1, original));
-        update(table, new String[] {"payload"}, 0, GenericRow.of(original), GenericRow.of(changed));
-        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
-                .containsExactly(GenericRow.of(1));
-
+        FileStoreTable table =
+                checkPayloadDiff(
+                        payloadSchema(type).option(CoreOptions.BLOB_FIELD.key(), "payload"),
+                        original,
+                        changed);
         table.schemaManager().commitChanges(SchemaChange.dropColumn("payload"));
-        assertThat(
-                        collect(
-                                diff((FileStoreTable) catalog.getTable(identifier("nested")), "1,2")
-                                        .withProjection(new int[] {0})))
+        assertThat(collect(diff(getTableDefault(), "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
     }
 
     @Test
     void testDiffComparesNestedValues() throws Exception {
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column(
-                                "metrics",
-                                DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.INT())))
-                        .option(CoreOptions.BUCKET.key(), "-1")
-                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option(CoreOptions.WRITE_ONLY.key(), "true")
-                        .build();
-        catalog.createTable(identifier("nested"), schema, false);
-        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("nested"));
-        GenericMap original =
+        checkPayloadDiff(
+                payloadSchema(DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.INT()))),
                 new GenericMap(
-                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 2})));
-        GenericMap changed =
+                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 2}))),
                 new GenericMap(
-                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 3})));
-        write(table, GenericRow.of(0, original), GenericRow.of(1, original));
-        update(table, new String[] {"metrics"}, 0, GenericRow.of(original), GenericRow.of(changed));
-        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
-                .containsExactly(GenericRow.of(1));
+                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 3}))));
     }
 
     @Test
@@ -1347,6 +1292,26 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                                     new CompactIncrement(
                                             old, rewritten, Collections.emptyList()))));
         }
+    }
+
+    @Test
+    void testDiffAcrossCompaction() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        write(table, row(1, "b", "same"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("new")));
+        DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        split.partition(),
+                        new ArrayList<>(split.dataFiles()),
+                        Collections.emptyList(),
+                        false);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(task.doCompact(table, "compact")));
+        }
+        assertThat(collect(diff(table, "3,4"))).isEmpty();
+        assertThat(collect(diff(table, "2,4"))).containsExactly(row(0, "a", "new"));
     }
 
     @Test

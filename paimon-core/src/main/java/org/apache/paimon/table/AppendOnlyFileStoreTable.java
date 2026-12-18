@@ -21,12 +21,14 @@ package org.apache.paimon.table;
 import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.operation.AppendOnlyFileStoreScan;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
@@ -49,7 +51,9 @@ import org.apache.paimon.utils.RowKindFilter;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 
@@ -144,9 +148,39 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
                 ? new DataEvolutionTableRead(
                         providerFactories,
                         this,
+                        this::comparisonTable,
                         catalogEnvironment.dependencyReadContext(),
                         () -> new AppendTableRead(providerFactories, schema()))
                 : new AppendTableRead(providerFactories, schema());
+    }
+
+    /** Reuse runtime read options with the column storage declarations of a historical schema. */
+    private FileStoreTable comparisonTable(long schemaId) {
+        if (schema().id() == schemaId) {
+            return this;
+        }
+        TableSchema historical = schemaManager().schema(schemaId);
+        Map<String, String> merged =
+                excludeCurrentSchemaFieldOptions(
+                        historical, Options.fromMap(options()), Collections.emptySet());
+        // File index declarations and per-column settings follow the historical schema.
+        // Runtime switches such as file-index.read.enabled still apply.
+        java.util.function.Predicate<String> fieldOption =
+                key ->
+                        key.startsWith(CoreOptions.FIELDS_PREFIX + ".")
+                                || (key.startsWith(FileIndexOptions.FILE_INDEX + ".")
+                                        && (key.endsWith("." + FileIndexOptions.COLUMNS)
+                                                || key.split("\\.").length == 4));
+        merged.keySet().removeIf(fieldOption);
+        historical
+                .options()
+                .forEach(
+                        (key, value) -> {
+                            if (fieldOption.test(key)) {
+                                merged.put(key, value);
+                            }
+                        });
+        return copy(historical.copy(merged));
     }
 
     @Override

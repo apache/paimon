@@ -66,6 +66,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
 /** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
@@ -212,12 +213,12 @@ public final class RowDiffSplit extends IndexedSplit {
 
     IndexedSplit refine(
             FileStoreTable table,
+            LongFunction<FileStoreTable> comparisonTable,
             @Nullable TableQueryAuthResult auth,
             @Nullable ReadBatchSizer sizer) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        FileStoreTable comparison =
-                table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
+        FileStoreTable comparison = comparisonTable.apply(schemaId);
         RowType columns = comparison.rowType().project(projection);
         RowType readType = SpecialFields.rowTypeWithRowId(columns);
         FileStoreTable historical = comparison;

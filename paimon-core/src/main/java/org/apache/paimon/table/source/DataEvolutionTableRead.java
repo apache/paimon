@@ -34,22 +34,26 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 /** A {@link TableRead} for data-evolution enabled append-only tables. */
 public class DataEvolutionTableRead extends AppendTableRead {
 
     private final FileStoreTable table;
+    private final LongFunction<FileStoreTable> comparisonTable;
     @Nullable private final CatalogContext catalogContext;
     @Nullable private final Supplier<InnerTableRead> readFactory;
 
     public DataEvolutionTableRead(
             List<Function<SplitReadConfig, SplitReadProvider>> providerFactories,
             FileStoreTable table,
+            LongFunction<FileStoreTable> comparisonTable,
             @Nullable CatalogContext catalogContext,
             @Nullable Supplier<InnerTableRead> readFactory) {
         super(providerFactories, table.schema());
         this.table = table;
+        this.comparisonTable = comparisonTable;
         this.catalogContext = catalogContext;
         this.readFactory = readFactory;
     }
@@ -60,7 +64,11 @@ public class DataEvolutionTableRead extends AppendTableRead {
         if (queryAuthContext.split() instanceof RowDiffSplit) {
             RowDiffSplit diff = (RowDiffSplit) queryAuthContext.split();
             IndexedSplit selected =
-                    diff.refine(table, queryAuthContext.authResult(), readBatchSizer());
+                    diff.refine(
+                            table,
+                            comparisonTable,
+                            queryAuthContext.authResult(),
+                            readBatchSizer());
             return selected.rowRanges().isEmpty()
                     ? new EmptyRecordReader<>()
                     : createSelectedReader(selected, queryAuthContext, executeFilter);

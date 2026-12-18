@@ -170,7 +170,7 @@ class DataEvolutionTableReadTest {
                         Collections.emptySet());
         ReadBatchSizer sizer = new ReadBatchSizer();
         sizer.setBatchSize(1);
-        diff.refine(table, null, sizer);
+        diff.refine(table, id -> table, null, sizer);
         verify(left).withReadBatchSizer(sizer);
         verify(right).withReadBatchSizer(sizer);
     }
@@ -192,6 +192,7 @@ class DataEvolutionTableReadTest {
                 new DataEvolutionTableRead(
                         Collections.emptyList(),
                         table,
+                        id -> table,
                         CatalogContext.create(new Options()),
                         () -> prescanRead);
         ReadBatchSizer sizer = new ReadBatchSizer();
