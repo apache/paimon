@@ -196,32 +196,17 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
 
-      case ARRAY_MEMBERSHIP =>
+      case ARRAY_MEMBERSHIP | STRING_CONTAINS =>
         sparkPredicate match {
           case ArrayLiteralPredicate(transform, literals)
-              if !exceedsSparkArrayTimestampPrecision(transform) &&
-                !literals.exists(isFloatingPointZero) =>
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arraysOverlap(transform, literals.asJava)
           case ArrayElementPredicate(transform, literal)
-              if !exceedsSparkArrayTimestampPrecision(transform) &&
-                !isFloatingPointZero(literal) =>
-            builder.arrayContains(transform, literal)
-          case _ =>
-            throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
-        }
-
-      case STRING_CONTAINS =>
-        sparkPredicate match {
-          case ArrayLiteralPredicate(transform, literals)
-              if !exceedsSparkArrayTimestampPrecision(transform) &&
-                !literals.exists(isFloatingPointZero) =>
-            builder.arraysOverlap(transform, literals.asJava)
-          case ArrayElementPredicate(transform, literal)
-              if !exceedsSparkArrayTimestampPrecision(transform) &&
-                !isFloatingPointZero(literal) =>
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arrayContains(transform, literal)
           case BinaryPredicate(transform, literal)
-              if !transform.outputType().isInstanceOf[ArrayType] =>
+              if sparkPredicate.name() == STRING_CONTAINS &&
+                !transform.outputType().isInstanceOf[ArrayType] =>
             builder.contains(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -401,12 +386,6 @@ object SparkV2FilterConverter extends Logging {
     case array: ArrayType => containsVariant(array.getElementType())
     case map: MapType => containsVariant(map.getKeyType()) || containsVariant(map.getValueType())
     case row: RowType => row.getFields.asScala.exists(field => containsVariant(field.`type`()))
-    case _ => false
-  }
-
-  private def isFloatingPointZero(value: Object): Boolean = value match {
-    case f: java.lang.Float => f == 0.0f
-    case d: java.lang.Double => d == 0.0d
     case _ => false
   }
 
