@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (9bed4907) with PR 1727
+    name: Build paimon-rust main (1f779850) with PR 1728
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 12991f1c23c56b15c8f489db1451213e2885f78d  # apache/paimon-rust#1727
+          ref: 1aa6aeb11aac269e5e4603a3a05400e22486cb87  # apache/paimon-rust#1728 test merge with 1f779850
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
