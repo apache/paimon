@@ -247,6 +247,25 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertFalse(
             os.path.exists(os.path.join(self.warehouse, "test_db.db", "renamed_table")))
 
+    def test_rename_table_rejects_existing_target_directory(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+        os.makedirs(target_path)
+        marker = os.path.join(target_path, "marker")
+        with open(marker, "w") as f:
+            f.write("preexisting")
+
+        with self.assertRaisesRegex(RuntimeError, "target path already exists"):
+            catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertTrue(os.path.exists(os.path.join(self.warehouse, "test_db.db", "test_table")))
+
     def test_drop_database_requires_cascade_for_non_empty_database(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
         catalog = CatalogFactory.create(self.options)
