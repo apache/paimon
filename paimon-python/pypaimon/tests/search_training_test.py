@@ -337,23 +337,22 @@ def test_training_validates_search_execution_options(frames, target):
 
 @pytest.mark.parametrize("target", ["to_torch", "to_contiguous_window_dataset"])
 def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
-    from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
-
     schema = pa.schema([("episode_index", pa.int64()), ("frame_index", pa.int64()),
                         ("state", pa.int64()), ("embedding", pa.list_(pa.float32(), 2))])
     table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
         "empty", schema=schema, options={
             "file.format": "parquet", "vector.file.format": "parquet", "vector-index.search-mode": "full"})
     query = table.search([0., 0.]).select(["state"])
-    scan = DataEvolutionVectorScan.scan
+    search_rows = VectorQuery.to_arrow
 
-    def append_before_search(execution, **kwargs):
+    def append_before_search(self, **kwargs):
+        # Append after capturing the empty snapshot, before either backend scans.
         table.add(pa.Table.from_pylist([
             {"episode_index": 0, "frame_index": 0, "state": 10, "embedding": [0., 0.]}], schema=schema))
-        return scan(execution, **kwargs)
+        return search_rows(self, **kwargs)
 
     options = {"streaming": False} if target == "to_torch" else {}
-    with patch.object(DataEvolutionVectorScan, "scan", append_before_search):
+    with patch.object(VectorQuery, "to_arrow", append_before_search):
         dataset = getattr(query, target)(**options)
     assert len(dataset) == 0
     assert list(torch.utils.data.DataLoader(dataset)) == []
