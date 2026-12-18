@@ -353,10 +353,9 @@ The coordinator merges the filtered results from the shards.
 The candidate count is `max(original Top-K * factor, required reranking limit)`,
 capped by the shard size and the backend integer limit. Top-K 10 normally requests
 100 candidates. Batch execution can split large inputs into memory-bounded chunks.
-On single-vector columns, each query runs ANN once per shard. Post-filtering
-can return fewer than `top_k` rows, even zero, when matches fall outside the
-candidates. Increasing the factor adds candidates and increases ANN and scalar
-filter work.
+Post-filtering can return fewer than `top_k` rows, even zero, when matches fall
+outside the candidates. Increasing the factor adds candidates and increases
+ANN and scalar filter work.
 
 Raw searches outside vector index coverage follow the configured index search
 modes. When a scalar index can evaluate the predicate and covers only some
