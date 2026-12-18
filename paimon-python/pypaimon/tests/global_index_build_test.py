@@ -540,6 +540,19 @@ class GlobalIndexBuildTest(
                 result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
                 self.assertEqual(expected, sorted(result.column('id').to_pylist()))
 
+    def test_btree_all_match_from_split_index_manifest(self):
+        schema = pa.schema([('name', pa.string())])
+        table = self._create_table(pa_schema=schema)
+        self._write_arrow(table, pa.table({'name': ['match'] * 4}, schema=schema))
+        added = table.create_global_index('name', options={'sorted-index.records-per-range': '2'})
+        self.assertEqual(2, added)
+        predicate = table.new_read_builder().new_predicate_builder().equal('name', 'match')
+        with DataEvolutionGlobalIndexScanner.create(table, predicate=predicate) as scanner:
+            with patch.object(table.file_io, 'new_input_stream', side_effect=AssertionError('Unexpected index IO')):
+                result = scanner.scan(predicate)
+        self.assertTrue(result.is_exact())
+        self.assertEqual([0, 1, 2, 3], result.results().to_list())
+
     def test_create_btree_global_index_from_python(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(

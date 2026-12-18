@@ -80,6 +80,8 @@ class GlobalIndexIOMeta:
     # index_path with file_name (Java FileStorePathFactory#toPath prefers
     # externalPath over indexPath/fileName).
     external_path: Optional[str] = None
+    # Number of indexed rows, or -1 when the count is unknown.
+    row_count: int = -1
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, GlobalIndexIOMeta):
@@ -88,11 +90,12 @@ class GlobalIndexIOMeta:
             self.file_name == other.file_name and
             self.file_size == other.file_size and
             self.metadata == other.metadata and
-            self.external_path == other.external_path
+            self.external_path == other.external_path and
+            self.row_count == other.row_count
         )
 
     def __hash__(self) -> int:
-        return hash((self.file_name, self.file_size, self.external_path))
+        return hash((self.file_name, self.file_size, self.external_path, self.row_count))
 
 
 def _is_centroid_index(metadata: Optional[bytes]) -> bool:

@@ -28,7 +28,7 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
 from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -534,6 +534,13 @@ class NativePlanTest(unittest.TestCase):
                     lambda candidate, key=key: candidate == key)
 
                 self.assertIsNone(NativeTableScan(scan).plan_files(False, False))
+
+    def test_latest_delta_uses_the_python_scanner(self):
+        fs = Mock(partition_key_predicate=None)
+        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan.table.options.startup_mode.return_value = StartupMode.LATEST_DELTA
+
+        self.assertFalse(NativeTableScan(scan)._native_plan_supported())
 
     def test_plan_native_empty_preserves_snapshot_without_fallback(self):
         for snapshot_id in (None, 7):

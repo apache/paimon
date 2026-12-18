@@ -1342,6 +1342,73 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(('snapshot_id', '1'), (header.split()[0], line.split()[0]))
         self.assertIn(str(start), output)
 
+    def test_cli_table_list_file_indexes(self):
+        from pypaimon.tests.system.file_indexes_table_test import V1, V2
+
+        identifier, table, entry = self._create_manifest_table()
+        embedded = replace(entry, file=replace(entry.file, embedded_index=V1))
+        external = replace(entry, file=replace(entry.file, file_name='data-new.parquet',
+                                               extra_files=['data-new.index']))
+        manifests = ManifestFileManager(table)
+        manifests.write('manifest-base', [embedded])
+        manifests.write('manifest-delta', [replace(embedded, kind=1), external])
+        bucket = Path(table.table_path) / 'bucket-0'
+        bucket.mkdir()
+        (bucket / 'data-new.index').write_bytes(V2)
+
+        snapshot = table.snapshot_manager().get_latest_snapshot()
+        with patch.object(SnapshotManager, 'get_latest_snapshot',
+                          side_effect=[snapshot, AssertionError('resolved twice')]):
+            latest = json.loads(self._run_table_command_success('list-file-indexes', identifier, '-f', 'json'))
+        path = bucket.as_posix() + '/'
+        expected = [
+            dict(snapshot_id=2, partition='{}', bucket=0, file_path=path + 'data-new.parquet',
+                 file_size_in_bytes=1024, record_count=2, schema_id=0, column_name=column, index_type=kind,
+                 storage_type='FILE', index_file_path=path + 'data-new.index', index_size_in_bytes=size,
+                 index_container_size_in_bytes=len(V2), is_empty=empty)
+            for column, kind, size, empty in [
+                ('id', 'bitmap', 3, False), ('id', 'bloom-filter', 2, False),
+                ('列🙂', 'bitmap', 0, True), ('列🙂', 'custom', 0, False)]]
+        self.assertEqual(dict(table=identifier, snapshot_id=2, indexes=expected), latest)
+        limited = json.loads(self._run_table_command_success('list-file-indexes', identifier, '-l', '1', '-f', 'json'))
+        self.assertEqual(expected[:1], limited['indexes'])
+
+        with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=AssertionError('latest lookup')):
+            history = json.loads(self._run_table_command_success('list-file-indexes', identifier, '--snapshot-id', '1',
+                                                                 '--format', 'json'))
+        self.assertEqual(1, history['snapshot_id'])
+        self.assertEqual([dict(row, snapshot_id=1, file_path=path + 'data-test.parquet', storage_type='EMBEDDED',
+                               index_file_path=None, index_container_size_in_bytes=len(V1)) for row in expected],
+                         history['indexes'])
+        output = self._run_table_command_success('list-file-indexes', identifier, '--snapshot-id', '1', '--limit', '1')
+        header, line = output.splitlines()
+        self.assertEqual(list(expected[0]), header.split())
+        self.assertEqual('1', line.split()[0])
+        self.assertEqual(['EMBEDDED', '-', '3', str(len(V1)), 'False'], line.split()[-5:])
+
+    def test_cli_table_list_file_indexes_empty_and_unreadable(self):
+        identifier, table, entry = self._create_manifest_table()
+        result = json.loads(self._run_table_command_success('list-file-indexes', identifier, '--snapshot-id', '1',
+                                                            '-f', 'json'))
+        self.assertEqual(dict(table=identifier, snapshot_id=1, indexes=[]), result)
+        self.assertEqual(f"No indexes found for table '{identifier}' (snapshot 1).\n",
+                         self._run_table_command_success('list-file-indexes', identifier, '--snapshot-id', '1'))
+
+        indexed = replace(entry, file=replace(entry.file, file_name='data-new.parquet',
+                                              extra_files=['data-new.index']))
+        ManifestFileManager(table).write('manifest-delta', [indexed])
+        index = Path(table.table_path) / 'bucket-0' / 'data-new.index'
+        index.parent.mkdir()
+        for content in (None, b'broken'):
+            with self.subTest(content=content):
+                if content is not None:
+                    index.write_bytes(content)
+                out, err, code = self._run_table_command('list-file-indexes', identifier, '-f', 'json')
+                self.assertEqual(('', 1), (out, code))
+                self.assertIn('data-new.index', err)
+                if content is not None:
+                    self.assertIn('Truncated file index metadata', err)
+
     def test_cli_table_list_file_key_ranges(self):
         identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
         replacement = replace(entry, file=replace(entry.file, file_name='data-new.parquet'))
@@ -1402,7 +1469,8 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_index_inspection_empty_and_invalid_arguments(self):
         identifier, _ = self._create_snapshot_table(snapshots=[])
-        for command, key in (('list-indexes', 'indexes'), ('list-file-key-ranges', 'file_key_ranges')):
+        for command, key in (('list-indexes', 'indexes'), ('list-file-indexes', 'indexes'),
+                             ('list-file-key-ranges', 'file_key_ranges')):
             with self.subTest(command=command):
                 with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=[None, AssertionError()]):
                     result = json.loads(self._run_table_command_success(command, identifier, '-f', 'json'))
@@ -1424,7 +1492,8 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(dict(table=identifier, snapshot_id=1, indexes=[]), history)
         self.assertEqual(f"No indexes found for table '{identifier}' (snapshot 1).\n",
                          self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1'))
-        for command, missing in (('list-indexes', 'missing-index-manifest'), ('list-file-key-ranges', 'base-2')):
+        for command, missing in (('list-indexes', 'missing-index-manifest'), ('list-file-indexes', 'base-2'),
+                                 ('list-file-key-ranges', 'base-2')):
             for target, message in ((identifier, missing), (identifier + '$snapshots', 'expected a FileStoreTable')):
                 with self.subTest(command=command, table=target):
                     out, err, code = self._run_table_command(command, target)
@@ -1440,11 +1509,12 @@ class CliTableTest(unittest.TestCase):
         result = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
         self.assertEqual([], result['indexes'])
         with patch.object(type(table), 'snapshot_manager', side_effect=AssertionError('snapshot accessed')) as manager:
-            for selector in ((), ('--snapshot-id', '1')):
-                with self.subTest(selector=selector):
-                    out, err, code = self._run_table_command('list-file-key-ranges', identifier, *selector)
-                    self.assertEqual(('', 1), (out, code))
-                    self.assertIn('query-auth', err)
+            for command in ('list-file-indexes', 'list-file-key-ranges'):
+                for selector in ((), ('--snapshot-id', '1')):
+                    with self.subTest(command=command, selector=selector):
+                        out, err, code = self._run_table_command(command, identifier, *selector)
+                        self.assertEqual(('', 1), (out, code))
+                        self.assertIn('query-auth', err)
             manager.assert_not_called()
 
     def test_cli_table_file_rejects_query_auth(self):
@@ -2779,6 +2849,88 @@ class CliTableTest(unittest.TestCase):
         self.assertCountEqual([order, {'id': None, 'ordered_on': None, 'amount': None}], read())
         self.assertEqual([{'amount': order['amount']}], read('-s', 'amount', '-w', 'id IS NOT NULL', '-l', '1'))
         self.assertEqual([], read('-s', 'amount', '-w', 'id = 0'))
+
+    def test_cli_table_read_format_json_nullable_values(self):
+        identifier = 'test_db.nullable_values'
+        tags = pa.list_(pa.int32())
+        schema = pa.schema([('id', pa.int64()), ('tags', tags)])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema), False)
+        empty = self._run_table_command_success('read', identifier, '--select', 'tags,id')
+        self.assertIn('Columns: [tags, id]', empty)
+        self.assertEqual([], json.loads(self._run_table_command_success('read', identifier, '--format', 'json')))
+
+        self._append_table_row(identifier, id=9007199254740993, tags=pa.scalar([1, None], type=tags))
+        self._append_table_row(identifier, id=pa.scalar(None, type=pa.int64()), tags=pa.scalar(None, type=tags))
+
+        for limit in ('0', '2'):
+            with self.subTest(limit=limit):
+                output = self._run_table_command_success('read', identifier, '--limit', limit, '--format', 'json')
+                self.assertCountEqual(json.loads(output), [
+                    {'id': 9007199254740993, 'tags': [1, None]}, {'id': None, 'tags': None}])
+        self.assertIn('9007199254740993', self._run_table_command_success('read', identifier, '--select', 'id'))
+
+    def test_cli_table_read_format_json_values(self):
+        from pypaimon.common.file_io import FileIO
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.table.format import Format, FormatTable
+
+        schema = Schema.from_pyarrow_schema(pa.schema([
+            ('id', pa.int64()), ('tags', pa.list_(pa.int32())), ('price', pa.decimal128(18, 2)),
+            ('d', pa.date32()), ('t', pa.time32('ms')), ('v', pa.float64()), ('samples', pa.list_(pa.float64()))]))
+        location = Path(self.tempdir) / 'format_json'
+        location.mkdir()
+        (location / 'a.json').write_text(
+            '{"id":1}\n{"id":2,"tags":[1,null],"price":1000000000000000.01,"d":"2024-01-01","t":"01:02:03"}\n')
+        (location / 'b.json').write_text('{"id":3,"v":"NaN","samples":[1.5,"Infinity","-Infinity",null]}\n')
+        table = FormatTable(FileIO.get(str(location)), Identifier('test_db', 'format_json'),
+                            TableSchema.from_schema(0, schema), str(location), Format.JSON)
+        with patch('pypaimon.cli.cli.create_catalog') as create_catalog:
+            create_catalog.return_value.get_table.return_value = table
+            output = self._run_table_command_success(
+                'read', 'test_db.format_json', '--where', 'id = 2', '--select', 'tags,price,d,t',
+                '--limit', '1', '--format', 'json')
+            self.assertEqual(json.loads(output), [
+                {'tags': [1, None], 'price': '1000000000000000.01', 'd': '2024-01-01', 't': '01:02:03'}])
+            output = self._run_table_command_success(
+                'read', 'test_db.format_json', '--where', 'id = 3', '--select', 'v,samples', '--format', 'json')
+            self.assertEqual(json.loads(output, parse_constant=self.fail), [
+                {'v': 'NaN', 'samples': [1.5, 'Infinity', '-Infinity', None]}])
+            rows = self._run_table_command_success(
+                'read', 'test_db.format_json', '--select', 'id,tags', '--limit', '0', '--format', 'json')
+            self.assertEqual(sorted(json.loads(rows), key=lambda r: r['id']), [
+                {'id': 1, 'tags': None}, {'id': 2, 'tags': [1, None]}, {'id': 3, 'tags': None}])
+
+    def test_cli_table_read_format_split_limit(self):
+        from pypaimon.common.file_io import FileIO
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.table.format import Format, FormatTable, FormatTableScan
+
+        schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('v', pa.float64())]))
+        location = Path(self.tempdir) / 'format_csv'
+        location.mkdir()
+        # The first split is filtered out. Without the declared DOUBLE type the next splits infer int64 and double.
+        for name, rows in [('a', '0,0'), ('b', '1,1'), ('c', '2,2.5\n3,3.5'), ('d', '4,4.5')]:
+            (location / f'{name}.csv').write_text(f'id,v\n{rows}\n')
+        table = FormatTable(FileIO.get(str(location)), Identifier('test_db', 'format_csv'),
+                            TableSchema.from_schema(0, schema), str(location), Format.CSV)
+        plan = table.new_read_builder().new_scan().plan()
+        plan.splits().sort(key=lambda split: split.file_path)
+        args = ['read', 'test_db.format_csv', '--where', 'id > 0', '--select', 'v']
+        with patch('pypaimon.cli.cli.create_catalog') as create_catalog, \
+                patch.object(FormatTableScan, 'plan', return_value=plan), \
+                patch.object(table.file_io, 'new_input_stream', wraps=table.file_io.new_input_stream) as stream:
+            create_catalog.return_value.get_table.return_value = table
+            rows = self._run_table_command_success(*args, '--limit', '2', '--format', 'json')
+            values = json.loads(rows)
+            self.assertEqual(values, [{'v': 1.0}, {'v': 2.5}])
+            self.assertIsInstance(values[0]['v'], float)
+            self.assertEqual(stream.call_count, 3)
+            rows = self._run_table_command_success(*args, '--limit', '0', '--format', 'json')
+            self.assertEqual(json.loads(rows), [{'v': 1.0}, {'v': 2.5}, {'v': 3.5}, {'v': 4.5}])
+            output = self._run_table_command_success(*args, '--limit', '0')
+            header, *values = output.split()
+            self.assertEqual(header, 'v')
+            self.assertEqual([float(v) for v in values], [1.0, 2.5, 3.5, 4.5])
 
     def test_cli_table_read_format_json_with_select(self):
         """Test table read with --format json and --select."""

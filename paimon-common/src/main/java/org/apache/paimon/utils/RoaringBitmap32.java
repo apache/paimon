@@ -20,6 +20,7 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 
+import org.roaringbitmap.ContainerPointer;
 import org.roaringbitmap.RoaringBitmap;
 
 import java.io.DataInput;
@@ -157,6 +158,24 @@ public class RoaringBitmap32 {
 
     public void clear() {
         roaringBitmap.clear();
+    }
+
+    /**
+     * Estimates the retained heap size of this bitmap, including per-container object and array
+     * overhead for sparse bitmaps.
+     */
+    public long estimatedMemoryBytes() {
+        return estimatedMemoryBytes(roaringBitmap);
+    }
+
+    static long estimatedMemoryBytes(RoaringBitmap bitmap) {
+        long size = 128L + bitmap.getLongSizeInBytes();
+        ContainerPointer pointer = bitmap.getContainerPointer();
+        while (pointer.getContainer() != null) {
+            size += 64L;
+            pointer.advance();
+        }
+        return size;
     }
 
     public void flip(final long rangeStart, final long rangeEnd) {

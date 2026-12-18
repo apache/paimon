@@ -439,6 +439,9 @@ class GlobalIndexQueryTest {
                                     Optional.of(GlobalIndexResult.fromRange(new Range(1, 8)))));
             GlobalIndexEvaluator.Evaluation emptyRange =
                     rangeLeaf.evaluateWithCoverage(mock(FileIO.class), options, scope).get();
+            // Each evaluation should try the combined range only once, even if it is declined.
+            verify(reader, times(2))
+                    .visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive));
             assertThat(emptyRange.result().results()).isEmpty();
             assertThat(emptyRange.coveredRanges()).containsExactly(new Range(rowOffset, rowOffset));
             assertThat(emptyRange.allPredicatesEvaluated()).isTrue();
@@ -914,6 +917,48 @@ class GlobalIndexQueryTest {
                             any(),
                             any());
         }
+    }
+
+    @Test
+    void testMergesClippedBitmapShardsAcross32BitBoundary() throws Exception {
+        long boundary = 1L << 32;
+        RowType type = RowType.of(DataTypes.INT());
+        byte[] key = KeySerializer.create(DataTypes.INT()).serialize(1);
+        // IS NOT NULL matches each entire shard, including their overlapping rows.
+        byte[] meta = new SortedIndexFileMeta(key, key, false).serialize();
+        List<IndexFileMeta> files = new ArrayList<>();
+        for (long start : new long[] {boundary - 4, boundary + 1}) {
+            files.add(
+                    new IndexFileMeta(
+                            "bitmap",
+                            "shard-" + start,
+                            1,
+                            7,
+                            new GlobalIndexMeta(start, start + 6, 0, null, meta),
+                            null));
+        }
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(call -> new Path(call.<IndexFileMeta>getArgument(0).fileName()));
+        Options options = new Options();
+        GlobalIndexQuery plan =
+                GlobalIndexQuery.create(
+                        type, new PredicateBuilder(type).isNotNull(0), files, paths, options);
+        List<Range> ranges =
+                Arrays.asList(
+                        new Range(boundary - 2, boundary + 1),
+                        new Range(boundary + 3, boundary + 4));
+        GlobalIndexEvaluator.Evaluation evaluation =
+                plan.evaluateWithCoverage(mock(FileIO.class), options, ranges).get();
+        assertThat(evaluation.result().results())
+                .containsExactly(
+                        boundary - 2,
+                        boundary - 1,
+                        boundary,
+                        boundary + 1,
+                        boundary + 3,
+                        boundary + 4);
+        assertThat(evaluation.coveredRanges()).containsExactlyElementsOf(ranges);
     }
 
     @ParameterizedTest

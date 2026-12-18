@@ -925,6 +925,179 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
     }
   }
 
+  private def createPrimaryKeyVectors(): Unit = {
+    spark.sql("""
+                |CREATE TABLE range_pk (id INT, tag STRING, v ARRAY<FLOAT>, pt INT)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id,pt',
+                |  'bucket' = '2',
+                |  'deletion-vectors.enabled' = 'true',
+                |  'vector-field' = 'v',
+                |  'field.v.vector-dim' = '2',
+                |  'global-index.ivf-flat.index-columns' = 'v',
+                |  'ivf-flat.distance.metric' = 'l2',
+                |  'ivf-flat.nlist' = '1',
+                |  'vector-search.lateral-join.batch-size' = '2')
+                |""".stripMargin)
+  }
+
+  test("primary-key range search streams live positions and ranks after filtering") {
+    withTable("range_pk") {
+      createPrimaryKeyVectors()
+      spark.sql("""
+                  |INSERT INTO range_pk VALUES
+                  |  (0, 'keep', array(0.0F, 0.0F), 0),
+                  |  (1, 'drop', array(1.0F, 0.0F), 0),
+                  |  (2, 'keep', array(2.0F, 0.0F), 1),
+                  |  (3, 'keep', array(3.0F, 0.0F), 1),
+                  |  (4, 'keep', array(1.0F, 0.0F), 0),
+                  |  (5, 'keep', array(1.0F, 0.0F), 1)
+                  |""".stripMargin)
+      val snapshot = loadTable("range_pk").latestSnapshot().get().id()
+      spark.sql("INSERT INTO range_pk VALUES (4, 'keep', array(4.0F, 0.0F), 0)")
+      spark.sql("DELETE FROM range_pk WHERE id = 5")
+
+      def search(k: Int, options: String = ""): String =
+        s"vector_search('range_pk', 'v', array(0.0F, 0.0F), $k, " +
+          s"'min_distance=1;max_distance=9$options')"
+
+      val expected = List((1, 0.5f), (2, 0.2f), (3, 0.1f))
+      assert(
+        spark.sql(s"SELECT id FROM ${search(0)} WHERE pt = 0 AND tag = 'keep'").collect().isEmpty)
+
+      for (k <- Seq(0, 2)) {
+        val count = if (k == 0) 3 else k
+        assert(spark.sql(s"SELECT count(*) FROM ${search(k)}").head().getLong(0) == count)
+        val projected = spark
+          .sql(s"SELECT id, _ROW_ID, __paimon_search_score FROM ${search(k)}")
+          .collect()
+        assert(
+          projected.map(r => (r.getInt(0), r.getFloat(2))).sorted.toList == expected.take(count))
+        val metadata =
+          spark.sql(s"SELECT _ROW_ID, __paimon_search_score FROM ${search(k)}").collect()
+        assert(
+          metadata.map(r => (r.getLong(0), r.getFloat(1))).sorted.toList ==
+            projected.map(r => (r.getLong(1), r.getFloat(2))).sorted.toList)
+        val filtered = spark.sql(s"SELECT id FROM ${search(k)} WHERE tag = 'keep'").collect()
+        assert(filtered.map(_.getInt(0)).sorted.toList == List(2, 3))
+        val historical = search(k, s";scan.snapshot-id=$snapshot")
+        val old = spark.sql(s"SELECT id FROM $historical WHERE tag = 'keep'").collect()
+        val ids = if (k == 0) List(2, 3, 4, 5) else List(4, 5)
+        assert(old.map(_.getInt(0)).sorted.toList == ids)
+      }
+    }
+  }
+
+  test("primary-key range search requires a configured vector index") {
+    withTable("pk_no_index") {
+      spark.sql("""
+                  |CREATE TABLE pk_no_index (id INT, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES (
+                  |  'primary-key' = 'id', 'bucket' = '1',
+                  |  'vector-field' = 'v', 'field.v.vector-dim' = '2')
+                  |""".stripMargin)
+      for (k <- Seq(0, 1)) {
+        val error = intercept[IllegalArgumentException] {
+          spark
+            .sql(s"""
+                    |SELECT id FROM vector_search(
+                    |  'pk_no_index', 'v', array(0.0F, 0.0F), $k, 'max_distance=1')
+                    |""".stripMargin)
+            .collect()
+        }
+        assert(error.getMessage.contains("configured vector index"))
+      }
+    }
+  }
+
+  test("distributed primary-key range top-k preserves distances and physical tie breaks") {
+    withTable("range_pk") {
+      createPrimaryKeyVectors()
+      // Both tiny squared distances score 1.0F. The nearer position is in the later partition.
+      spark.sql("""
+                  |INSERT INTO range_pk VALUES
+                  |  (1, 'far', array(0.0002F, 0.0F), 0),
+                  |  (4, 'tie', array(1.0F, 0.0F), 0),
+                  |  (2, 'near', array(0.0001F, 0.0F), 1),
+                  |  (3, 'tie', array(1.0F, 0.0F), 1)
+                  |""".stripMargin)
+      val tasks = loadTable("range_pk")
+        .newVectorSearchBuilder()
+        .withVectorColumn("v")
+        .newVectorRangeRead(VectorDistanceRange.atMost(1))
+        .plan()
+        .size()
+      assert(tasks > 2)
+
+      def search(k: Int, bounds: String): List[(Int, Float)] =
+        spark
+          .sql(s"""
+                  |SELECT id, __paimon_search_score
+                  |FROM vector_search('range_pk', 'v', array(0.0F, 0.0F), $k, $bounds)
+                  |""".stripMargin)
+          .collect()
+          .map(r => (r.getInt(0), r.getFloat(1)))
+          .sorted
+          .toList
+
+      for (distributed <- Seq(false, true)) {
+        spark.sql(
+          s"ALTER TABLE range_pk SET TBLPROPERTIES ('vector-search.distribute.enabled' = '$distributed')")
+        val (nearest, stages) = runAndCollectStages(search(1, "map('max_distance', '1')"))
+        assert(nearest == List((2, 1.0f)))
+        val searches = rangeSearchStages(stages)
+        assert(searches.nonEmpty == distributed)
+        assert(searches.forall(_.numTasks == tasks))
+        assert(search(1, "'min_distance=1'") == List((4, 0.5f)))
+        assert(search(3, "'max_distance=1'") == List((1, 1.0f), (2, 1.0f), (4, 0.5f)))
+        assert(search(1, "'min_distance=2'").isEmpty)
+      }
+    }
+  }
+
+  test("lateral primary-key range search keeps each query's positions and scores") {
+    withTable("range_pk") {
+      createPrimaryKeyVectors()
+      // Each file has a match at position zero. The two queries score the same rows differently.
+      spark.sql("""
+                  |INSERT INTO range_pk VALUES
+                  |  (1, 'keep', array(1.0F, 0.0F), 0),
+                  |  (2, 'keep', array(2.0F, 0.0F), 1),
+                  |  (3, 'drop', array(0.0F, 0.0F), 2)
+                  |""".stripMargin)
+
+      def search(k: Int, columns: String) =
+        spark
+          .sql(s"""
+                  |SELECT q.qid, r.*
+                  |FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES
+                  |  (10, array(0.0F, 0.0F)), (20, array(3.0F, 0.0F)),
+                  |  (30, CAST(NULL AS ARRAY<FLOAT>)), (40, array(9.0F, 0.0F))
+                  |AS input(qid, qv)) q,
+                  |LATERAL (
+                  |  SELECT $columns
+                  |  FROM vector_search('range_pk', 'v', q.qv, $k, map('max_distance', '4'))
+                  |  WHERE tag = 'keep'
+                  |) r
+                  |""".stripMargin)
+          .collect()
+
+      for (k <- Seq(0, 1, 2)) {
+        val rows = search(k, "id, _ROW_ID, __paimon_search_score")
+        val expected = List((10, 1, 0.5f), (10, 2, 0.2f), (20, 1, 0.2f), (20, 2, 0.5f))
+          .filter(r => k != 1 || r._3 == 0.5f)
+        assert(rows.forall(_.getLong(2) == 0L))
+        assert(rows.map(r => (r.getInt(0), r.getInt(1), r.getFloat(3))).sorted.toList == expected)
+        val meta = search(k, "_ROW_ID, __paimon_search_score")
+        assert(meta.forall(_.getLong(1) == 0L))
+        assert(
+          meta.map(r => (r.getInt(0), r.getFloat(2))).sorted.toList ==
+            expected.map(r => (r._1, r._3)).sorted)
+      }
+    }
+  }
+
   test("distance-range searches obey the full-scan restriction for every projection") {
     withTable("range_partitioned") {
       spark.sql("""

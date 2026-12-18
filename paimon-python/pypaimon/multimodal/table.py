@@ -679,7 +679,8 @@ class MultimodalTable:
         ``columns`` defaults to all table columns; include ``_ROW_ID``
         explicitly to return it. Missing, deleted, or filtered-out IDs raise
         KeyError instead of shortening the batch. An empty input returns an
-        empty table with the projected schema.
+        empty table with the projected schema. Repeated columns and nested
+        selectors retain their requested names and order.
 
         Requires row tracking. IDs are table row handles, not Dataset position
         indices. Pass the source snapshot or tag when sampling a saved manifest.
@@ -695,19 +696,19 @@ class MultimodalTable:
         else:
             columns = list(columns)
 
-        # The final select restores repeated top-level columns. Nested aliases
-        # depend on earlier duplicates in the projection.
-        read_columns = columns
-        unique_columns = list(dict.fromkeys(columns))
-        if len(unique_columns) < len(columns):
-            paths = query._table.new_read_builder()._resolve_projection_paths(unique_columns)
-            if len(paths) == len(unique_columns) and all(len(path) == 1 for path in paths):
-                read_columns = unique_columns
+        row_id_name = SpecialFields.ROW_ID.name
+        read_columns = list(dict.fromkeys(columns + [row_id_name]))
+        batch = query.select(read_columns).to_arrow()
 
-        batch = query.select(read_columns).with_row_id().to_arrow()
+        # Scans flatten nested paths and may omit unknown selectors. Restore
+        # names by position before looking up _ROW_ID or repeating columns.
+        if batch.num_columns != len(read_columns):
+            raise KeyError("Could not resolve all requested columns: %s" % columns)
+        if batch.column_names != read_columns:
+            batch = batch.rename_columns(read_columns)
+
         requested = pa.array(row_ids, type=pa.int64())
-        positions = pc.index_in(
-            requested, value_set=batch.column(SpecialFields.ROW_ID.name))
+        positions = pc.index_in(requested, value_set=batch.column(row_id_name))
         if positions.null_count:
             missing = requested.filter(pc.is_null(positions)).to_pylist()
             raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))

@@ -34,17 +34,26 @@ import com.aliyun.oss.ClientConfiguration;
 import com.aliyun.oss.HttpMethod;
 import com.aliyun.oss.OSSClient;
 import com.aliyun.oss.model.ObjectMetadata;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataOutputStream;
+import org.apache.hadoop.security.alias.AbstractJavaKeyStoreProvider;
+import org.apache.hadoop.security.alias.CredentialProvider;
+import org.apache.hadoop.security.alias.CredentialProviderFactory;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Date;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -86,6 +95,190 @@ public class JindoFileIOTest {
                         fileIO.hadoopOptions(new Path("oss://bucket/table"), "meta")
                                 .get(SHOW_DIR_TIMESTAMP))
                 .isEqualTo("true");
+    }
+
+    @Test
+    public void testFilterHadoopConfExcludesUnrelatedKeysAndPreservesJindoKeys() {
+        Configuration hadoopConf = new Configuration();
+        // Jindo-relevant configs
+        hadoopConf.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        hadoopConf.set(
+                "fs.oss.credentials.provider",
+                "com.aliyun.jindodata.oss.auth.EcsStsCredentialsProvider");
+        hadoopConf.set("fs.dls.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com");
+        hadoopConf.set("fs.xengine", "jindocache");
+        hadoopConf.set("jindo.common.accessKeyId", "common-ak");
+        hadoopConf.set("assume.role.roleArn", "acs:ram::123456:role/test");
+        hadoopConf.set("aliyun.oss.provider.url", "http://127.0.0.1/oss-sts");
+        hadoopConf.set("dlf.catalog.clg-1.endpoint", "dlf.example.com");
+        hadoopConf.set("hadoop.security.credential.provider.path", "jceks://file/tmp/creds.jceks");
+        hadoopConf.set(
+                AbstractJavaKeyStoreProvider.CREDENTIAL_PASSWORD_FILE_KEY,
+                "/tmp/jceks-password.txt");
+        hadoopConf.set("hadoop.security.credential.clear-text-fallback", "false");
+
+        // Unrelated engine / session configs
+        hadoopConf.set("hive.query.id", "query-12345");
+        hadoopConf.set("hive.session.id", "session-67890");
+        hadoopConf.set("mapreduce.job.name", "job-1");
+        hadoopConf.set("yarn.resourcemanager.address", "rm:8032");
+        hadoopConf.set("spark.app.id", "app-1");
+
+        JindoFileIO fileIO = new JindoFileIO();
+        fileIO.configure(CatalogContext.create(new Options(), hadoopConf));
+
+        Options actual = fileIO.hadoopOptions(new Path("oss://bucket/table"), "meta");
+        assertThat(actual.get("fs.oss.endpoint")).isEqualTo("oss-cn-hangzhou.aliyuncs.com");
+        assertThat(actual.get("fs.oss.credentials.provider"))
+                .isEqualTo("com.aliyun.jindodata.oss.auth.EcsStsCredentialsProvider");
+        assertThat(actual.get("fs.dls.endpoint")).isEqualTo("cn-hangzhou.oss-dls.aliyuncs.com");
+        assertThat(actual.get("fs.xengine")).isEqualTo("jindocache");
+        assertThat(actual.get("jindo.common.accessKeyId")).isEqualTo("common-ak");
+        assertThat(actual.get("assume.role.roleArn")).isEqualTo("acs:ram::123456:role/test");
+        assertThat(actual.get("aliyun.oss.provider.url")).isEqualTo("http://127.0.0.1/oss-sts");
+        assertThat(actual.get("dlf.catalog.clg-1.endpoint")).isEqualTo("dlf.example.com");
+        assertThat(actual.get("hadoop.security.credential.provider.path"))
+                .isEqualTo("jceks://file/tmp/creds.jceks");
+        assertThat(actual.get(AbstractJavaKeyStoreProvider.CREDENTIAL_PASSWORD_FILE_KEY))
+                .isEqualTo("/tmp/jceks-password.txt");
+        assertThat(actual.get("hadoop.security.credential.clear-text-fallback")).isEqualTo("false");
+
+        assertThat(actual.containsKey("hive.query.id")).isFalse();
+        assertThat(actual.containsKey("hive.session.id")).isFalse();
+        assertThat(actual.containsKey("mapreduce.job.name")).isFalse();
+        assertThat(actual.containsKey("yarn.resourcemanager.address")).isFalse();
+        assertThat(actual.containsKey("spark.app.id")).isFalse();
+        assertThat(actual.containsKey("hadoop.tmp.dir")).isFalse();
+    }
+
+    @Test
+    public void testHadoopConfVariableSubstitutionResolvedBeforeFiltering() {
+        Configuration hadoopConf = new Configuration(false);
+        hadoopConf.set("hadoop.tmp.dir", "/var/tmp/hadoop");
+        hadoopConf.set("fs.oss.tmp.data.dirs", "${hadoop.tmp.dir}/oss");
+
+        JindoFileIO fileIO = new JindoFileIO();
+        fileIO.configure(CatalogContext.create(new Options(), hadoopConf));
+
+        Options actual = fileIO.hadoopOptions(new Path("oss://bucket/table"), "meta");
+        assertThat(actual.get("fs.oss.tmp.data.dirs")).isEqualTo("/var/tmp/hadoop/oss");
+        assertThat(actual.containsKey("hadoop.tmp.dir")).isFalse();
+    }
+
+    @Test
+    public void testCatalogOptionsTakePrecedenceOverHadoopConf() {
+        Options options = new Options();
+        options.set("fs.oss.endpoint", "catalog-endpoint.oss.aliyuncs.com");
+        options.set(SHOW_DIR_TIMESTAMP, "true");
+
+        Configuration hadoopConf = new Configuration(false);
+        hadoopConf.set("fs.oss.endpoint", "hadoop-endpoint.oss.aliyuncs.com");
+        hadoopConf.set(SHOW_DIR_TIMESTAMP, "false");
+        hadoopConf.set("fs.oss.accesskeyid", "hadoop-ak");
+        hadoopConf.set(
+                "fs.oss.credentials.provider",
+                "com.aliyun.jindodata.oss.auth.EcsStsCredentialsProvider");
+
+        JindoFileIO fileIO = new JindoFileIO();
+        fileIO.configure(CatalogContext.create(options, hadoopConf));
+
+        Options actual = fileIO.hadoopOptions(new Path("oss://bucket/table"), "meta");
+        assertThat(actual.get("fs.oss.endpoint")).isEqualTo("catalog-endpoint.oss.aliyuncs.com");
+        assertThat(actual.get(SHOW_DIR_TIMESTAMP)).isEqualTo("true");
+        assertThat(actual.get("fs.oss.accessKeyId")).isEqualTo("hadoop-ak");
+        assertThat(actual.get("fs.oss.credentials.provider"))
+                .isEqualTo("com.aliyun.jindodata.oss.auth.EcsStsCredentialsProvider");
+    }
+
+    @Test
+    public void testUnrelatedHadoopConfDifferencesShareSameCacheKey() {
+        Configuration conf1 = new Configuration();
+        conf1.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        conf1.set("hive.query.id", "query-1");
+        conf1.set("hive.session.id", "session-1");
+        conf1.set("mapreduce.job.id", "job-1");
+
+        Configuration conf2 = new Configuration();
+        conf2.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        conf2.set("hive.query.id", "query-2");
+        conf2.set("hive.session.id", "session-2");
+        conf2.set("mapreduce.job.id", "job-2");
+
+        Configuration conf3 = new Configuration();
+        conf3.set("fs.oss.endpoint", "oss-cn-shanghai.aliyuncs.com");
+
+        JindoFileIO io1 = new JindoFileIO();
+        io1.configure(CatalogContext.create(new Options(), conf1));
+        JindoFileIO io2 = new JindoFileIO();
+        io2.configure(CatalogContext.create(new Options(), conf2));
+        JindoFileIO io3 = new JindoFileIO();
+        io3.configure(CatalogContext.create(new Options(), conf3));
+
+        Path path = new Path("oss://bucket/table");
+        JindoFileIO.CacheKey key1 =
+                new JindoFileIO.CacheKey(io1.hadoopOptions(path, "meta"), "oss", "bucket");
+        JindoFileIO.CacheKey key2 =
+                new JindoFileIO.CacheKey(io2.hadoopOptions(path, "meta"), "oss", "bucket");
+        JindoFileIO.CacheKey key3 =
+                new JindoFileIO.CacheKey(io3.hadoopOptions(path, "meta"), "oss", "bucket");
+
+        assertThat(key1).isEqualTo(key2);
+        assertThat(key1.hashCode()).isEqualTo(key2.hashCode());
+        assertThat(key1).isNotEqualTo(key3);
+    }
+
+    @Test
+    public void testNonDefaultPasswordJceksWorksAfterHadoopConfFiltering(
+            @TempDir java.nio.file.Path tempDir) throws Exception {
+        String passwordFileName = "jceks.pass";
+        Files.write(
+                tempDir.resolve(passwordFileName),
+                "custom-keystore-password".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Path keystoreFile = tempDir.resolve("creds.jceks");
+        String providerPath = "localjceks://file" + keystoreFile.toAbsolutePath().toUri().getPath();
+
+        ClassLoader previousCl = Thread.currentThread().getContextClassLoader();
+        try (URLClassLoader testCl =
+                new URLClassLoader(new URL[] {tempDir.toUri().toURL()}, previousCl)) {
+            Thread.currentThread().setContextClassLoader(testCl);
+
+            Configuration writerConf = new Configuration(false);
+            writerConf.set(CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH, providerPath);
+            writerConf.set(
+                    AbstractJavaKeyStoreProvider.CREDENTIAL_PASSWORD_FILE_KEY, passwordFileName);
+            List<CredentialProvider> providers = CredentialProviderFactory.getProviders(writerConf);
+            assertThat(providers).hasSize(1);
+            providers
+                    .get(0)
+                    .createCredentialEntry("fs.oss.accessKeySecret", "secret-val".toCharArray());
+            providers.get(0).flush();
+
+            // Verify opening without password-file fails (non-default password is required).
+            Configuration missingPassConf = new Configuration(false);
+            missingPassConf.set(CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH, providerPath);
+            assertThatThrownBy(() -> missingPassConf.getPassword("fs.oss.accessKeySecret"))
+                    .isInstanceOf(IOException.class);
+
+            Configuration hadoopConf = new Configuration();
+            hadoopConf.set(CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH, providerPath);
+            hadoopConf.set(
+                    AbstractJavaKeyStoreProvider.CREDENTIAL_PASSWORD_FILE_KEY, passwordFileName);
+            hadoopConf.set("hive.query.id", "query-jceks");
+
+            JindoFileIO fileIO = new JindoFileIO();
+            fileIO.configure(CatalogContext.create(new Options(), hadoopConf));
+
+            Options filtered = fileIO.hadoopOptions(new Path("oss://bucket/table"), "meta");
+            Configuration rebuilt = new Configuration(false);
+            filtered.toMap().forEach(rebuilt::set);
+
+            char[] secret = rebuilt.getPassword("fs.oss.accessKeySecret");
+            assertThat(secret).isNotNull();
+            assertThat(new String(secret)).isEqualTo("secret-val");
+            assertThat(rebuilt.get("hive.query.id")).isNull();
+        } finally {
+            Thread.currentThread().setContextClassLoader(previousCl);
+        }
     }
 
     @Test

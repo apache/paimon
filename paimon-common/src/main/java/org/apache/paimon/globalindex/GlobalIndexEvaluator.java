@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundFunction;
@@ -64,7 +65,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -193,10 +193,15 @@ public class GlobalIndexEvaluator implements Closeable {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         FieldRef fieldRef = fieldRefOptional.get();
-        return visitFieldAsync(
-                predicate,
-                fieldRef,
-                reader -> lookup.function().visit(reader, fieldRef, lookup.literals()));
+        int fieldId = rowType.getField(fieldRef.name()).id();
+        Collection<GlobalIndexReader> readers =
+                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply);
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
+                new ArrayList<>(readers.size());
+        for (GlobalIndexReader reader : readers) {
+            futures.add(lookup.function().visit(reader, fieldRef, lookup.literals()));
+        }
+        return combineFieldResults(predicate, fieldId, futures);
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf) {
@@ -208,20 +213,10 @@ public class GlobalIndexEvaluator implements Closeable {
         return leaf;
     }
 
-    private CompletableFuture<Optional<Evaluation>> visitFieldAsync(
+    private static CompletableFuture<Optional<Evaluation>> combineFieldResults(
             Predicate predicate,
-            FieldRef fieldRef,
-            Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> visitor) {
-        int fieldId = rowType.getField(fieldRef.name()).id();
-        Collection<GlobalIndexReader> readers =
-                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply);
-
-        List<CompletableFuture<Optional<GlobalIndexResult>>> readerFutures =
-                new ArrayList<>(readers.size());
-        for (GlobalIndexReader reader : readers) {
-            readerFutures.add(visitor.apply(reader));
-        }
-
+            int fieldId,
+            List<CompletableFuture<Optional<GlobalIndexResult>>> readerFutures) {
         return CompletableFuture.allOf(readerFutures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         v -> {
@@ -277,7 +272,7 @@ public class GlobalIndexEvaluator implements Closeable {
 
     /** Recover a run of same-field comparisons expanded from IN or NOT IN by PredicateBuilder. */
     @Nullable
-    private static LeafPredicate sameColumnIn(
+    public static LeafPredicate sameColumnIn(
             CompoundFunction function, List<Predicate> children, int start) {
         if (start + 1 >= children.size() || !(children.get(start) instanceof LeafPredicate)) {
             return null;
@@ -389,17 +384,23 @@ public class GlobalIndexEvaluator implements Closeable {
     private CompletableFuture<Optional<Evaluation>> visitRangeAsync(
             LeafPredicate lower, LeafPredicate upper) {
         CompoundPredicate range = new CompoundPredicate(And.INSTANCE, Arrays.asList(lower, upper));
-        FieldRef field = lower.fieldRefOptional().get();
-        return visitFieldAsync(
-                        range,
-                        field,
-                        reader ->
-                                reader.visitRange(
-                                        field,
-                                        lower.literals().get(0),
-                                        upper.literals().get(0),
-                                        lower.function() instanceof GreaterOrEqual,
-                                        upper.function() instanceof LessOrEqual))
+        int fieldId = rowType.getField(lower.fieldRefOptional().get().name()).id();
+        Collection<GlobalIndexReader> readers =
+                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply);
+        List<GlobalIndexReader> fallbackReaders = new ArrayList<>(readers.size());
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
+                new ArrayList<>(readers.size());
+        for (GlobalIndexReader reader : readers) {
+            Optional<RangeScan> scan = planRange(reader, range);
+            if (scan.isPresent()) {
+                fallbackReaders.add(reader);
+                futures.add(scan.get().execute());
+            }
+        }
+        if (futures.isEmpty()) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        return combineFieldResults(range, fieldId, futures)
                 .thenComposeAsync(
                         result -> {
                             if (result.isPresent()) {
@@ -408,16 +409,38 @@ public class GlobalIndexEvaluator implements Closeable {
                                                 ? result
                                                 : result.map(this::restrictToEligibleRows));
                             }
-                            return visitAsync(lower)
-                                    .thenCombine(
-                                            visitAsync(upper),
-                                            (left, right) ->
-                                                    combineResults(
-                                                            Arrays.asList(left, right), range));
+                            return evaluateBounds(rowType, fallbackReaders, range, eligibleRows);
                         });
     }
 
-    static boolean isRangeBound(Predicate predicate) {
+    static Optional<RangeScan> planRange(GlobalIndexReader reader, CompoundPredicate range) {
+        LeafPredicate lower = (LeafPredicate) range.children().get(0);
+        LeafPredicate upper = (LeafPredicate) range.children().get(1);
+        return RangePlanningGlobalIndexReader.planRange(
+                reader,
+                lower.fieldRefOptional().get(),
+                lower.literals().get(0),
+                upper.literals().get(0),
+                lower.function() instanceof GreaterOrEqual,
+                upper.function() instanceof LessOrEqual);
+    }
+
+    /** Retry only the individual bounds on readers that may still evaluate them. */
+    static CompletableFuture<Optional<Evaluation>> evaluateBounds(
+            RowType rowType,
+            Collection<GlobalIndexReader> readers,
+            CompoundPredicate range,
+            @Nullable GlobalIndexResult eligibleRows) {
+        GlobalIndexEvaluator fallback =
+                new GlobalIndexEvaluator(rowType, id -> readers, eligibleRows);
+        return fallback.visitAsync(range.children().get(0))
+                .thenCombine(
+                        fallback.visitAsync(range.children().get(1)),
+                        (left, right) ->
+                                fallback.combineResults(Arrays.asList(left, right), range));
+    }
+
+    public static boolean isRangeBound(Predicate predicate) {
         if (!(predicate instanceof LeafPredicate)) {
             return false;
         }
@@ -429,7 +452,7 @@ public class GlobalIndexEvaluator implements Closeable {
                 && leaf.literals().get(0) != null;
     }
 
-    static boolean isLowerBound(LeafPredicate leaf) {
+    public static boolean isLowerBound(LeafPredicate leaf) {
         return leaf.function() instanceof GreaterThan || leaf.function() instanceof GreaterOrEqual;
     }
 

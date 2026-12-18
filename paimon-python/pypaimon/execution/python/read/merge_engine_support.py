@@ -27,8 +27,7 @@ where keys don't overlap). The unsupported-engine and
 unsupported-options checks need to fire regardless of which dispatch
 branch is picked — otherwise a single fresh snapshot whose splits are
 all raw-convertible would silently bypass the guard and produce wrong
-results when the table configures, e.g.,
-``partial-update.remove-record-on-delete=true``.
+results when the table configures, e.g., ``ignore-delete=true``.
 """
 
 from typing import Set
@@ -44,7 +43,6 @@ _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = (
     "partial-update.ignore-delete",
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
-    "partial-update.remove-record-on-delete",
     "partial-update.remove-record-on-sequence-group",
 )
 # Boolean-valued options that, when truthy, opt the table into the
@@ -114,7 +112,7 @@ def check_supported(table) -> None:
                 "supported subset is per-key last-non-null merge with "
                 "no sequence-group, no per-field aggregator override, "
                 "no ignore-delete and no partial-update.remove-record-"
-                "on-* flags. These options are not yet supported; open "
+                "on-sequence-group flag. These options are not yet supported; open "
                 "an issue to track support.".format(
                     ", ".join(sorted(unsupported))
                 )
@@ -143,6 +141,12 @@ def check_supported(table) -> None:
         "(supported: deduplicate, first-row, partial-update, sparse-update, aggregation). "
         "Open an issue to track support.".format(engine.value)
     )
+
+
+def raw_read_allowed(split) -> bool:
+    """The PK raw reader cannot filter deletes when legacy files lack counts."""
+    return split.raw_convertible and all(
+        file.delete_row_count is not None for file in split.files)
 
 
 def partial_update_unsupported_options(table) -> Set[str]:

@@ -334,8 +334,10 @@ class TableRead:
         raise ValueError("Predicate field %r with path %r is not in the reader projection"
                          % (predicate.field, path))
 
-    def _output_arrow_schema(self, splits=None):
-        schema = read_arrow_schema(self.read_type)
+    def _output_arrow_schema(self, splits=None, *, schema=None):
+        """Apply authorization and projection to the supplied or default read schema."""
+        if schema is None:
+            schema = read_arrow_schema(self.read_type)
         masks = set()
         if splits:
             for split in splits:
