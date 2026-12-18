@@ -197,7 +197,7 @@ def test_data_filter_does_not_project_vectors_or_text(docs):
     assert all("embedding" not in fields and "text" not in fields for fields in projections)
 
 
-def test_primary_key_row_filter_is_explicitly_unsupported(docs):
-    docs.raw_table = docs.raw_table.copy({"data-evolution.enabled": "false"})
+def test_python_reader_rejects_append_row_filters(docs):
+    docs.raw_table = docs.raw_table.copy({"data-evolution.enabled": "false", "read.native.enabled": "false"})
     with pytest.raises(NotImplementedError, match="data-evolution"):
         builder(docs, "id = 2").new_full_text_read()

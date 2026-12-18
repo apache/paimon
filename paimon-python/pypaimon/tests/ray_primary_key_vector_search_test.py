@@ -311,7 +311,8 @@ def _append_vector(table, key, level=0):
 def test_empty_index_ranges_skip_bucket_dispatch(table, batch, append_level):
     predicate = table.new_read_builder().new_predicate_builder()
     if append_level is not None:
-        _append_vector(table, 5, level=append_level)
+        # The fixture assigns levels explicitly. Compaction would replace the APPEND file.
+        _append_vector(table.copy({"write-only": "true"}), 5, level=append_level)
         table = table.copy({"deletion-vectors.merge-on-read": "true", "vector-index.search-mode": "fast"})
         condition = predicate.is_not_in("id", [1, 2, 3, 4])
     else:
