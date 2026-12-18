@@ -370,7 +370,8 @@ def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tm
 
 @pytest.mark.parametrize('target', ['snapshot', 'tag', 'time'])
 def test_filesystem_rollback_reuses_table_and_snapshot_ids(tmp_path, target):
-    cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true', 'local-cache.dir': str(tmp_path / 'cache')})
+    cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true',
+                                 'local-cache.dir': str(tmp_path / 'cache')})
     cat.create_database('default', True)
     _create(cat)
     table = cat.get_table('default.t')
