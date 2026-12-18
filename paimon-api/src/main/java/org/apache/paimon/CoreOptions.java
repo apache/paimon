@@ -2866,6 +2866,26 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to compact blob files when compacting a data evolution table.");
 
+    public static final ConfigOption<Boolean> BLOB_COMPACTION_DV_RECLAIM_ENABLED =
+            key("blob-compaction.dv-reclaim.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether blob compaction reclaims deletion-vector-deleted blob payloads "
+                                    + "by replacing deleted rows with NULL placeholders while "
+                                    + "preserving row IDs and deletion vectors. Requires "
+                                    + "blob-compaction.enabled and deletion-vectors.enabled.");
+
+    public static final ConfigOption<Double> BLOB_COMPACTION_DV_RECLAIM_RATIO =
+            key("blob-compaction.dv-reclaim.ratio")
+                    .doubleType()
+                    .defaultValue(0.3d)
+                    .withDescription(
+                            "Minimum unpurged deletion-vector ratio of remaining live rows "
+                                    + "required to trigger single-file blob compaction when "
+                                    + "blob-compaction.dv-reclaim.enabled is true. "
+                                    + "Must be finite and in (0.0, 1.0].");
+
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =
             key("snapshot.ignore-empty-commit")
                     .booleanType()
@@ -4937,6 +4957,19 @@ public class CoreOptions implements Serializable {
 
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
+    }
+
+    public boolean blobCompactionDvReclaimEnabled() {
+        return options.get(BLOB_COMPACTION_DV_RECLAIM_ENABLED);
+    }
+
+    public double blobCompactionDvReclaimRatio() {
+        double ratio = options.get(BLOB_COMPACTION_DV_RECLAIM_RATIO);
+        checkArgument(
+                Double.isFinite(ratio) && ratio > 0.0d && ratio <= 1.0d,
+                "The option %s must be finite and in (0.0, 1.0].",
+                BLOB_COMPACTION_DV_RECLAIM_RATIO.key());
+        return ratio;
     }
 
     public boolean prepareCommitWaitCompaction() {

@@ -63,6 +63,18 @@ under the License.
             <td>Write blob field using blob descriptor rather than blob bytes.</td>
         </tr>
         <tr>
+            <td><h5>blob-compaction.dv-reclaim.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether blob compaction reclaims deletion-vector-deleted blob payloads by replacing deleted rows with NULL placeholders while preserving row IDs and deletion vectors. Requires blob-compaction.enabled and deletion-vectors.enabled.</td>
+        </tr>
+        <tr>
+            <td><h5>blob-compaction.dv-reclaim.ratio</h5></td>
+            <td style="word-wrap: break-word;">0.3</td>
+            <td>Double</td>
+            <td>Minimum unpurged deletion-vector ratio of remaining live rows required to trigger single-file blob compaction when blob-compaction.dv-reclaim.enabled is true. Must be finite and in (0.0, 1.0].</td>
+        </tr>
+        <tr>
             <td><h5>blob-compaction.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
