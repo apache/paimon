@@ -1434,6 +1434,28 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                         actual = rb.new_read().to_arrow(splits)
                     self.assertEqual(actual.to_pydict(), {col: expected[col] for col in columns})
 
+        # A transported batch split has neither incremental options nor a
+        # streaming flag. The dedicated files still define the row-ID range.
+        from pypaimon.execution.native.runtime import native_runtime_available
+        from pypaimon.read.split import DataSplit
+
+        if table.options.native_read_enabled() and native_runtime_available():
+            delta = table.copy({'incremental-between': '2,3'})
+            source, = delta.new_read_builder().new_scan().plan().splits()
+            for fields in (['embedding'], ['image'], ['embedding', 'image']):
+                files = [f for f in source.files if set(f.write_cols).intersection(fields)]
+                split = DataSplit(files, source.partition, source.bucket, snapshot_id=source.snapshot_id,
+                                  bucket_path=source.bucket_path, total_buckets=source.total_buckets)
+                read = table.new_read_builder().with_projection(['_ROW_ID', '_SEQUENCE_NUMBER', 'id'] + fields)
+                with patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+                           side_effect=AssertionError('unexpected Python column merge')):
+                    result = read.new_read().to_arrow([split]).to_pydict()
+                self.assertEqual(result['_ROW_ID'], [1, 2])
+                self.assertEqual(result['_SEQUENCE_NUMBER'], [3, 3])
+                self.assertEqual(result['id'], [None, None])
+                for field in fields:
+                    self.assertEqual(result[field], data[field].to_pylist())
+
         check('2,3', {'_ROW_ID': [1, 2], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b']})
         commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
         check('3,4', {'_ROW_ID': [0], 'embedding': [[1., 2.]], 'v2': [None]})

@@ -28,12 +28,9 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import DataField
-from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
 
 _NATIVE_READ_FILE_FORMATS = frozenset({
     CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
@@ -124,18 +121,6 @@ class NativeTableRead:
             return self._fallback(str(e), e, log=True)
         rust_splits = []
         for split in splits:
-            # Incremental and creation-time scans can select dedicated column
-            # files without the normal file covering their row IDs.
-            if (read.table.options.data_evolution_enabled() and not getattr(split, 'is_streaming', False)
-                    and any(map(is_dedicated, split.files))):
-                if len(split.files) == 1:
-                    needs_merge = (DataFileMeta.is_vector_file(split.files[0].file_name)
-                                   or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read._scan_read_type))
-                else:
-                    needs_merge = any(all(map(is_dedicated, group)) for group in row_id_groups(split.files))
-                if (needs_merge and read.table.options.scan_file_creation_time_millis() is None
-                        and read.table.options.scan_creation_time_millis() is None):
-                    return self._fallback("unanchored BLOB or vector updates require the Python reader")
             if not self._split_files_supported(split):
                 return self._fallback(
                     "a split contains a file unsupported by the native reader")
