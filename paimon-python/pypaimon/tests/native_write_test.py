@@ -632,8 +632,69 @@ def test_native_vortex_write_edition(tmp_path, options, layout):
 
 
 @requires_native
+@pytest.mark.parametrize("codec", ["none", "zlib", "snappy", "lz4", "zstd", "lzo"])
+def test_native_orc_nested_columns(tmp_path, codec):
+    schema = pa.schema([
+        ('id', pa.int64()),
+        ('items', pa.list_(pa.int32())),
+        ('attributes', pa.map_(pa.string(), pa.int32())),
+        ('nested', pa.struct([('name', pa.string()), ('numbers', pa.list_(pa.int32()))])),
+    ])
+    batch = pa.record_batch([
+        [0, 1, 2, 3], [[0], [7, None, 8], [], None],
+        [[('zero', 0)], [('x', 1), ('y', None)], [], None],
+        [None, {'name': 'foo', 'numbers': [2, 3]}, None, {'name': None, 'numbers': []}],
+    ], schema=schema).slice(1)
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'file.format': 'orc', 'orc.compress': codec,
+        'write.native.enabled': 'true', 'read.native.enabled': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python ORC writer')):
+            writer.write_arrow_batch(batch)
+            commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    with patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+               side_effect=AssertionError('Python ORC reader')):
+        assert _rows(table) == batch.to_pylist()
+    if codec != 'lzo':
+        import pyarrow.orc as orc
+        path, = tmp_path.rglob('*.orc')
+        assert orc.ORCFile(str(path)).read().to_pylist() == batch.to_pylist()
+
+
+@requires_native
+def test_native_orc_lzo_input_changelog(tmp_path):
+    table = _table(tmp_path, primary_key=True, table_options={
+        'changelog-producer': 'input', 'changelog-file.format': 'orc', 'changelog-file.compression': 'lzo'})
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python ORC changelog')):
+            writer.write_arrow_batch(_batch(range(1000), ['a'] * 1000))
+            messages = writer.prepare_commit()
+        assert messages[0].changelog_files[0].file_name.endswith('.orc')
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert len(_rows(table)) == 1000
+
+
+@requires_native
 @pytest.mark.parametrize('options', [
-    {'changelog-file.format': 'orc', 'changelog-file.compression': 'lzo'},
+    {'changelog-file.format': 'orc', 'changelog-file.compression': 'invalid-codec'},
     {'changelog-file.format': 'lance'},
 ])
 def test_unsupported_input_changelog_chooses_python_before_writing(tmp_path, options):
