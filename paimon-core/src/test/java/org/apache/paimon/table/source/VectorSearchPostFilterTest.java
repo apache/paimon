@@ -194,6 +194,32 @@ class VectorSearchPostFilterTest {
         Mockito.verify(reader, Mockito.never()).visitLessOrEqual(Mockito.any(), Mockito.any());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void siblingDisjunctionsShareOuterBound(boolean reverse) {
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        // Only the narrower upper bound fits on its own.
+        Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.eq(2))).thenReturn(rows(0, 1));
+        Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(2)))
+                .thenReturn(rows(1));
+        Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(3)))
+                .thenReturn(rows(1, 2));
+
+        Predicate lower = builder.greaterOrEqual(0, 1);
+        Predicate first = PredicateBuilder.or(builder.lessOrEqual(0, 2), builder.isNull(1));
+        Predicate second = PredicateBuilder.or(builder.lessOrEqual(0, 3), builder.isNull(2));
+        Predicate filter =
+                reverse
+                        ? PredicateBuilder.and(lower, second, first)
+                        : PredicateBuilder.and(lower, first, second);
+        assertThat(exactMatches(reader, "bitmap", 0, filter)).containsExactly(1L);
+    }
+
     @Test
     void outerBoundPreservesInBatch() {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);

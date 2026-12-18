@@ -234,13 +234,16 @@ class FilteredRowIdReader {
             }
             // Pair bounds before lookup. A one-sided scan can exceed the bitmap budget
             // even when the bounded range fits. Never distribute OR over another OR.
+            // Sibling ORs can share a bound. Remove it only after pairing all branches.
+            Set<Predicate> distributed = new HashSet<>();
             for (int i = 0; i < branches.size() && !terms.isEmpty(); i++) {
                 Predicate branch = branches.get(i);
                 if (!(branch instanceof CompoundPredicate)) {
                     continue;
                 }
-                branches.set(i, pairRangeBounds(terms, branch));
+                branches.set(i, pairRangeBounds(terms, branch, distributed));
             }
+            terms.removeAll(distributed);
             children = branches;
             if (!terms.isEmpty()) {
                 children.add(0, PredicateBuilder.and(terms));
@@ -273,7 +276,8 @@ class FilteredRowIdReader {
         return result;
     }
 
-    private static Predicate pairRangeBounds(List<Predicate> terms, Predicate branch) {
+    private static Predicate pairRangeBounds(
+            List<Predicate> terms, Predicate branch, Set<Predicate> distributed) {
         List<Predicate> arms = PredicateBuilder.splitOr(branch);
         List<Predicate> bounds = new ArrayList<>();
         for (Predicate term : terms) {
@@ -293,7 +297,7 @@ class FilteredRowIdReader {
             }
         }
         if (!bounds.isEmpty()) {
-            terms.removeAll(bounds);
+            distributed.addAll(bounds);
             Predicate constraint = PredicateBuilder.and(bounds);
             // Keep unrelated arms together so expanded IN values share a single lookup.
             List<Predicate> paired = new ArrayList<>();
