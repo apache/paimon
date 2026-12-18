@@ -23,7 +23,6 @@ import pyarrow
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
@@ -32,12 +31,7 @@ from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extr
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import DataField
 
-_NATIVE_READ_FILE_FORMATS = frozenset({
-    CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
-    CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
-    CoreOptions.FILE_FORMAT_MOSAIC, CoreOptions.FILE_FORMAT_VORTEX,
-})
-_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
+_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in native_table.NATIVE_READ_FILE_FORMATS)
 _NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
 
 
@@ -106,7 +100,7 @@ class NativeTableRead:
         read = self._read
         if not read.table.options.native_read_enabled():
             return self._fallback("read.native.enabled is false")
-        if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
+        if read.table.options.file_format() not in native_table.NATIVE_READ_FILE_FORMATS:
             return self._fallback(
                 "the table file format is not supported")
         if not splits:

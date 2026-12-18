@@ -26,7 +26,14 @@ from urllib.parse import urlsplit
 
 from pypaimon.catalog.native_catalog import _option_value_to_string, _options_to_native, native_filesystem_path
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
+
+NATIVE_READ_FILE_FORMATS = frozenset({
+    CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
+    CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
+    CoreOptions.FILE_FORMAT_MOSAIC, CoreOptions.FILE_FORMAT_VORTEX,
+})
 
 
 def _native_blob_view_supported(table, read_names) -> bool:
@@ -80,7 +87,8 @@ def _filesystem_table_supported(table):
 
 
 def _filesystem_vector_table_supported(table):
-    return _filesystem_table_supported(table) and table.options.data_evolution_enabled()
+    return (_filesystem_table_supported(table) and not table.is_primary_key_table
+            and table.options.row_tracking_enabled())
 
 
 def _catalog_options(table) -> dict:

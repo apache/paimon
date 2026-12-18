@@ -19,7 +19,7 @@
 
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.execution.native.table import (_native_table, _options_to_native)
+from pypaimon.execution.native.table import NATIVE_READ_FILE_FORMATS, _native_table, _options_to_native
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
@@ -37,7 +37,7 @@ def _native_builder(builder, executor=None):
     if (not table.options.native_read_enabled()
             or not table.options.row_tracking_enabled()
             or table.is_primary_key_table
-            or (not table.options.data_evolution_enabled() and table.options.file_format() != 'parquet')
+            or table.options.file_format() not in NATIVE_READ_FILE_FORMATS
             or not native_runtime_available()
             or not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table))):
         return None

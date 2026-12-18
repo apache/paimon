@@ -91,6 +91,8 @@ def new_full_text_scan(request):
 
 
 def new_full_text_read(request):
+    if request._filter is not None and not request._table.options.data_evolution_enabled():
+        raise NotImplementedError("Full-text row filters require a data-evolution table.")
     definition = request._primary_key_full_text_definition()
     if definition is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead

@@ -153,8 +153,6 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         reject_search_under_query_auth(self._table)
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
-        if self._filter is not None and not self._table.options.data_evolution_enabled():
-            raise NotImplementedError("Full-text row filters require a data-evolution table.")
         definition = self._primary_key_full_text_definition()
         if definition is not None:
             from pypaimon.common.options.core_options import GlobalIndexSearchMode
