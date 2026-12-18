@@ -1014,6 +1014,74 @@ public class JdbcCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testRenameTableRejectsUnregisteredDestinationDirectory() throws Exception {
+        String database = "rename_existing_dest_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        catalog.createDatabase(database, false);
+        catalog.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        Path targetPath = ((JdbcCatalog) catalog).getTableLocation(target);
+        fileIO.mkdirs(targetPath);
+        Path marker = new Path(targetPath, "marker");
+        fileIO.newOutputStream(marker, false).close();
+
+        assertThatThrownBy(() -> catalog.renameTable(source, target, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to rename table")
+                .hasStackTraceContaining("destination already exists");
+
+        assertThat(fileIO.exists(marker)).isTrue();
+        assertDoesNotThrow(() -> catalog.getTable(source));
+        assertThatThrownBy(() -> catalog.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+    }
+
+    @Test
+    public void testRenameTableRollsBackMetadataWhenPropertySyncFails() throws Exception {
+        String database = "rename_sync_failure_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+
+        Map<String, String> props = new HashMap<>();
+        props.put(CatalogOptions.SYNC_ALL_PROPERTIES.key(), "true");
+        JdbcCatalog syncCatalog = initCatalog(props);
+        syncCatalog.createDatabase(database, false);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .build();
+        syncCatalog.createTable(source, schema, false);
+
+        syncCatalog
+                .getConnections()
+                .run(
+                        conn -> {
+                            try (Statement statement = conn.createStatement()) {
+                                statement.execute(
+                                        "CREATE TRIGGER reject_properties BEFORE UPDATE ON "
+                                                + "paimon_table_properties BEGIN SELECT "
+                                                + "RAISE(ABORT, 'test refusal'); END");
+                            }
+                            return null;
+                        });
+
+        assertThatThrownBy(() -> syncCatalog.renameTable(source, target, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to rename table")
+                .hasStackTraceContaining("test refusal");
+
+        assertThat(syncCatalog.listTables(database)).containsExactly("source_table");
+        assertDoesNotThrow(() -> syncCatalog.getTable(source));
+        assertThatThrownBy(() -> syncCatalog.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(((JdbcCatalog) syncCatalog).getTableLocation(source))).isTrue();
+        assertThat(fileIO.exists(((JdbcCatalog) syncCatalog).getTableLocation(target))).isFalse();
+    }
+
+    @Test
     public void testRenameTableRejectsMissingTargetDatabase() throws Exception {
         String sourceDatabase = "source_rename_table_db";
         Identifier source = Identifier.create(sourceDatabase, "table_name");
