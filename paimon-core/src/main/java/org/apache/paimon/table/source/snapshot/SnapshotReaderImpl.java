@@ -431,25 +431,15 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     .forEach(entry -> sorted.put(entry.getKey(), entry.getValue()));
             grouped = sorted;
         }
+        boolean isStreaming = scanMode != ScanMode.ALL;
+        Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> deletionFilesMap =
+                !isStreaming && deletionVectors && snapshot != null
+                        ? scanDvIndex(snapshot, toPartBuckets(grouped))
+                        : null;
         List<DataSplit> splits =
-                generateSplits(snapshot, scanMode != ScanMode.ALL, splitGenerator, grouped);
+                generateSplits(snapshot, isStreaming, splitGenerator, grouped, deletionFilesMap);
         return new PlanImpl(
                 plan.watermark(), snapshot == null ? null : snapshot.id(), snapshot, (List) splits);
-    }
-
-    private List<DataSplit> generateSplits(
-            @Nullable Snapshot snapshot,
-            boolean isStreaming,
-            SplitGenerator splitGenerator,
-            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> entries) {
-        return generateSplits(
-                snapshot,
-                isStreaming,
-                splitGenerator,
-                entries,
-                !isStreaming && deletionVectors && snapshot != null
-                        ? scanDvIndex(snapshot, toPartBuckets(entries))
-                        : null);
     }
 
     private List<DataSplit> generateSplits(
