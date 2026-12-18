@@ -794,6 +794,35 @@ public class FilesTableTest extends TableTestBase {
         assertThat(rows).isEmpty();
     }
 
+    @Test
+    public void testFreshReaderWithExplicitSnapshotIdAndExpiredSnapshotFile() throws Exception {
+        FilesTable snapshot2FilesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2"));
+        TableScan.Plan plan = snapshot2FilesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        // Advance to snapshot 3 and remove snapshot-2 while keeping its manifests intact.
+        write(table, GenericRow.of(3, 1, 10, 10), GenericRow.of(3, 2, 20, 20));
+        table.fileIO().deleteQuietly(snapshotManager.snapshotPath(2));
+
+        // A fresh reader without cached snapshot-2 must still read via the pinned Snapshot object.
+        FilesTable freshFilesTable =
+                new FilesTable(
+                        FileStoreTableFactory.create(
+                                        table.fileIO(), table.location(), table.schema())
+                                .copy(
+                                        Collections.singletonMap(
+                                                CoreOptions.SCAN_SNAPSHOT_ID.key(), "2")));
+        List<InternalRow> rows = new ArrayList<>();
+        for (Split split : splits) {
+            rows.addAll(readSplit(freshFilesTable, split));
+        }
+        assertThat(rows).hasSize(4);
+    }
+
     private List<InternalRow> readSplit(FilesTable targetTable, Split split) throws IOException {
         List<InternalRow> rows = new ArrayList<>();
         targetTable.newReadBuilder().newRead().createReader(split).forEachRemaining(rows::add);

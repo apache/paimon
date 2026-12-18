@@ -39,6 +39,11 @@ public abstract class ReadPlanStartingScanner extends AbstractStartingScanner {
     @Nullable
     protected abstract SnapshotReader configure(SnapshotReader snapshotReader);
 
+    /** Applies startup-specific reader filters without resolving the snapshot again. */
+    public SnapshotReader configureReaderFilters(SnapshotReader snapshotReader) {
+        return snapshotReader;
+    }
+
     /** Configures the reader once for callers that need the snapshot before reading. */
     @Nullable
     public SnapshotReader prepareRead(SnapshotReader snapshotReader) {

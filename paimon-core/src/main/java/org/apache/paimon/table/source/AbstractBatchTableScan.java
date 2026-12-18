@@ -130,12 +130,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     public void withStartingSnapshot(Snapshot snapshot) {
         StartingScanner scanner = startingScanner();
         if (scanner instanceof ReadPlanStartingScanner) {
-            SnapshotReader configured =
-                    ((ReadPlanStartingScanner) scanner).prepareRead(snapshotReader);
-            if (configured != null) {
-                configured.withSnapshot(snapshot);
-                return;
-            }
+            ((ReadPlanStartingScanner) scanner).configureReaderFilters(snapshotReader);
         }
         startingScanner = new FullStartingScanner(snapshotReader.snapshotManager(), snapshot);
     }
