@@ -66,7 +66,8 @@ def test_row_id_update_reads_original_files_at_the_planned_snapshot(tmp_path):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, stream):
+@pytest.mark.parametrize('format_', ['parquet', 'avro', 'row', 'orc', 'mosaic', 'vortex'])
+def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, stream, format_):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
     from pypaimon.table.row.generic_row import GenericRow
 
@@ -75,7 +76,7 @@ def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, 
     schema = pa.schema([('id', pa.int32()), ('name', pa.string()), ('age', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
+        'write.native.enabled': 'true', 'file.format': format_,
     }), False)
     table = catalog.get_table('default.t')
     seed = table.new_batch_write_builder()

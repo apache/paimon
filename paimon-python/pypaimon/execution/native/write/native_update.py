@@ -38,7 +38,7 @@ from pypaimon.write.row_utils import _contains_blob_value, value_for_arrow
 
 
 def _native_update_formats_supported(table):
-    return (table.options.file_format() == 'parquet'
+    return (table.options.file_format() in ('parquet', 'row', 'avro', 'mosaic', 'vortex', 'orc')
             and (not table.options.with_vector_format() or table.options.vector_file_format() in ('parquet', 'vortex')
                  or not any(isinstance(field.type, VectorType) for field in table.table_schema.fields)))
 

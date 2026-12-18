@@ -18,7 +18,7 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
+from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
@@ -35,7 +35,7 @@ from pypaimon.write.row_utils import (
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
                         *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
-    """Return a native writer if the table can use the filesystem write path."""
+    """Prepare a catalog-backed writer before accepting any data."""
     # DV tables flush normal level-0 files using the configured merge engine.
     # Batch visibility is controlled by deletion-vectors.merge-on-read.
     if (not native_runtime_available()
@@ -43,12 +43,6 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
                                            BucketMode.BUCKET_UNAWARE,
                                            BucketMode.CROSS_PARTITION,
                                            BucketMode.POSTPONE_MODE)
-            # The format matters only when this write emits INPUT changelogs.
-            # Batch overwrites suppress them because they cannot be committed.
-            or (table.options.changelog_file_format() not in (None, 'parquet')
-                and table.options.changelog_producer() == ChangelogProducer.INPUT
-                and (stream or static_partition is None))
-            or table.options.file_format() != 'parquet'
             or table.options.video_frame_fields()):
         return None
     native_table = create_native_write_table(table)

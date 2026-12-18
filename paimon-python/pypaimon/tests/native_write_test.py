@@ -590,13 +590,46 @@ def test_external_data_paths_fall_back_before_native_write(tmp_path):
     writer.close()
 
 
-def test_unsupported_primary_key_write_falls_back_before_native_reconstruction(tmp_path):
-    table = _table(tmp_path, primary_key=True).copy({'changelog-file.format': 'orc'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
+@requires_native
+@pytest.mark.parametrize('format_', ['avro', 'row', 'orc', 'mosaic', 'vortex'])
+@pytest.mark.parametrize('mode', ['append', 'pk', 'data-evolution', 'changelog'])
+def test_native_write_uses_configured_formats(tmp_path, format_, mode):
+    options = {'file.format': format_}
+    if mode == 'data-evolution':
+        options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    if mode == 'changelog':
+        options = {'changelog-producer': 'input', 'changelog-file.format': format_}
+    table = _table(tmp_path, primary_key=mode in ('pk', 'changelog'), table_options=options)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    assert isinstance(writer, NativeTableWrite)
+    try:
+        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Python writer')), \
+                patch('pypaimon.write.backend_dispatch.python_commit', side_effect=AssertionError('Python commit')):
+            writer.write_arrow_batch(_batch([2, 1], ['b', 'a']))
+            messages = writer.prepare_commit()
+            files = [f for message in messages for f in (
+                message.changelog_files if mode == 'changelog' else message.new_files)]
+            assert files and all(f.file_name.endswith('.' + format_) for f in files)
+            commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
+
+
+@requires_native
+def test_unsupported_orc_input_changelog_chooses_python_before_writing(tmp_path):
+    table = _table(tmp_path, primary_key=True, table_options={
+        'changelog-producer': 'input', 'changelog-file.format': 'orc', 'changelog-file.compression': 'lzo'})
+    writer = table.new_batch_write_builder().new_write()
     assert not isinstance(writer, NativeTableWrite)
+    writer.close()
+    # An overwrite never writes INPUT changelogs.
+    builder = table.new_batch_write_builder()
+    builder.overwrite({})
+    writer = builder.new_write()
+    assert isinstance(writer, NativeTableWrite)
     writer.close()
 
 
