@@ -247,6 +247,15 @@ class FileStoreTable(Table):
         tag_mgr = self.tag_manager()
         return tag_mgr.list_tags()
 
+    def _native_rollback_table(self):
+        versioned = self.catalog_environment.supports_version_management
+        if versioned:
+            from pypaimon.execution.native.table import _resolved_rest_table_response
+            # Never reload a replacement table or send another branch's UUID.
+            if _resolved_rest_table_response(self) is None:
+                return None
+        return self._native_metadata_table(filesystem_only=not versioned)
+
     def rollback_to(self, target):
         """Rollback table to the given snapshot ID (int) or tag name (str).
 
@@ -263,38 +272,32 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If the target doesn't exist or type is unsupported.
         """
-        from pypaimon.table.instant import Instant
-
         if not isinstance(target, (int, str)):
             raise ValueError("Unsupported rollback target type: {}".format(type(target)))
 
+        native = self._native_rollback_table()
+        if native is not None:
+            from pypaimon_rust.datafusion import Instant
+            from pypaimon.catalog.native_catalog import table_call
+            instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
+            try:
+                return table_call(native.rollback_to, instant)
+            except Exception as exc:
+                if not self.catalog_environment.supports_version_management:
+                    raise
+                raise RuntimeError(f"Failed to rollback table {self.identifier}: {exc}") from exc
+
         table_rollback = self.catalog_environment.catalog_table_rollback()
         if table_rollback is not None:
+            from pypaimon.table.instant import Instant
             instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
-            table_rollback.rollback_to(instant)
-            return
-
-        native = self._native_metadata_table(filesystem_only=True)
-        if native is not None:
-            from pypaimon_rust.datafusion import Instant as NativeInstant
-            from pypaimon.catalog.native_catalog import table_call
-            instant = NativeInstant.snapshot(target) if isinstance(target, int) else NativeInstant.tag(target)
-            self._invalidate_rollback_cache()
-            return table_call(native.rollback_to, instant)
+            return table_rollback.rollback_to(instant)
 
         if isinstance(target, int):
             self._rollback_to_snapshot(target)
         else:
             tag = self.tag_manager().get_or_throw(target)
             self._rollback_to_tagged_snapshot(tag.trim_to_snapshot())
-
-    def _invalidate_rollback_cache(self):
-        from pypaimon.filesystem.caching_file_io import CachingFileIO
-        if isinstance(self.file_io, CachingFileIO):
-            # A later commit may reuse a removed snapshot or changelog ID.
-            for directory in (self.snapshot_manager().snapshot_dir, self.changelog_manager().changelog_directory()):
-                if self.file_io.exists(directory):
-                    self.file_io.invalidate_cache(entry.path for entry in self.file_io.list_status(directory))
 
     def _rollback_to_snapshot(self, snapshot_id):
         snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
@@ -332,12 +335,10 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If no snapshot exists at or before the given timestamp.
         """
-        if self.catalog_environment.catalog_table_rollback() is None:
-            native = self._native_metadata_table(filesystem_only=True)
-            if native is not None:
-                from pypaimon.catalog.native_catalog import table_call
-                self._invalidate_rollback_cache()
-                return table_call(native.rollback_to_timestamp, timestamp_millis)
+        native = self._native_rollback_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.rollback_to_timestamp, timestamp_millis)
 
         snapshot_mgr = self.snapshot_manager()
         snapshot = snapshot_mgr.earlier_or_equal_time_mills(timestamp_millis)

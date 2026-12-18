@@ -199,6 +199,8 @@ def table_call(method, *args):
         return method(*args)
     except CatalogError as err:
         if err.resource_type == 'TAG':
+            if err.code == 404 and method.__name__ == 'rollback_to':
+                raise ValueError(f"Rollback tag '{err.resource_name}' doesn't exist.") from err
             reason = "doesn't exist" if err.code == 404 else "already exists"
             raise ValueError(f"Tag '{err.resource_name}' {reason}.") from err
         if err.resource_type == 'SNAPSHOT':
