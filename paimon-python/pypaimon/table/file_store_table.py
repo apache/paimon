@@ -68,10 +68,14 @@ class FileStoreTable(Table):
 
     def _native_metadata_table(self, *, filesystem_only=False):
         """Use the same native table for metadata operations and reads."""
-        from pypaimon.execution.native.table import _catalog_metastore, _path_table_supported, _table_catalog
-
         if self._path_base is not None:
+            from pypaimon.execution.native.table import _path_table_supported
             return self._native_table() if _path_table_supported(self) else None
+        context = self.catalog_environment.catalog_context()
+        if context is None or not context.native_catalog_enabled():
+            return None
+        from pypaimon.execution.native.table import _catalog_metastore, _table_catalog
+
         loader = self.catalog_environment.catalog_loader
         if filesystem_only and _catalog_metastore(loader) != 'filesystem':
             return None
@@ -84,12 +88,15 @@ class FileStoreTable(Table):
         This is useful for reading tables created by Java without going through a catalog.
         ``file_io_options`` configures storage access; use ``copy`` for table read options.
         """
-        from pypaimon.execution.native.table import _open_path_table
+        from pypaimon.common.options.config import CatalogOptions
 
-        file_io = FileIO.get(table_path, Options(file_io_options or {}))
-        table = _open_path_table(cls, file_io, table_path)
-        if table is not None:
-            return table
+        options = Options(file_io_options or {})
+        file_io = FileIO.get(table_path, options)
+        if options.get(CatalogOptions.NATIVE_ENABLED):
+            from pypaimon.execution.native.table import _open_path_table
+            table = _open_path_table(cls, file_io, table_path)
+            if table is not None:
+                return table
         schema_manager = SchemaManager(file_io, table_path)
         table_schema = schema_manager.latest()
 
