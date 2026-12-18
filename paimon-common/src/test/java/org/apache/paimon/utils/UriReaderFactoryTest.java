@@ -19,6 +19,8 @@
 package org.apache.paimon.utils;
 
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.fs.IsolatedDirectoryFileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -37,6 +39,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -64,6 +67,57 @@ public class UriReaderFactoryTest {
         if (httpServer != null) {
             httpServer.stop(0);
         }
+    }
+
+    @Test
+    public void testHttpBlobRange() throws IOException {
+        AtomicReference<String> range = new AtomicReference<>();
+        registerHttpHandler(
+                "/slice",
+                exchange -> {
+                    range.set(exchange.getRequestHeaders().getFirst("Range"));
+                    exchange.getResponseHeaders()
+                            .set("Content-Range", "bytes 8388608-8388608/9000000");
+                    sendResponse(exchange, 206, new byte[] {42});
+                });
+        try (SeekableInputStream in = httpBlob("/slice", 8388608, 1).newInputStream()) {
+            assertThat(range.get()).isEqualTo("bytes=8388608-8388608");
+            assertThat(in.getPos()).isZero();
+            assertThat(in.read()).isEqualTo(42);
+            assertThat(in.getPos()).isOne();
+            assertThat(in.read()).isEqualTo(-1);
+        }
+    }
+
+    @Test
+    public void testHttpBlobIgnoresRange() throws IOException {
+        registerHttpHandler(
+                "/whole", exchange -> sendResponse(exchange, 200, new byte[] {1, 2, 3, 4}));
+        assertThat(httpBlob("/whole", 1, 1).toData()).containsExactly(2);
+        try (SeekableInputStream in = httpBlob("/whole", 1, 2).newInputStream()) {
+            in.seek(1);
+            assertThat(in.read()).isEqualTo(3);
+            assertThat(in.read()).isEqualTo(-1);
+        }
+        assertThat(httpBlob("/whole", 2, -1).toData()).containsExactly(3, 4);
+    }
+
+    @Test
+    public void testHttpBlobRejectsWrongRange() {
+        registerHttpHandler(
+                "/wrong",
+                exchange -> {
+                    exchange.getResponseHeaders().set("Content-Range", "bytes 0-0/4");
+                    sendResponse(exchange, 206, new byte[] {1});
+                });
+        assertThatThrownBy(() -> httpBlob("/wrong", 1, 1).newInputStream())
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Content-Range");
+    }
+
+    private Blob httpBlob(String path, long offset, long length) {
+        String uri = httpUrl(path);
+        return Blob.fromDescriptor(factory.create(uri), new BlobDescriptor(uri, offset, length));
     }
 
     @Test

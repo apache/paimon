@@ -19,7 +19,6 @@
 package org.apache.paimon.data;
 
 import org.apache.paimon.annotation.Public;
-import org.apache.paimon.fs.OffsetSeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.UriReader;
@@ -76,10 +75,7 @@ public class BlobRef implements Blob {
 
     @Override
     public SeekableInputStream newInputStream() throws IOException {
-        return new OffsetSeekableInputStream(
-                uriReader.newInputStream(descriptor.uri()),
-                descriptor.offset(),
-                descriptor.length());
+        return uriReader.newInputStream(descriptor.uri(), descriptor.offset(), descriptor.length());
     }
 
     /** Package-private, see {@link ReusingBlobRefStreamProvider}. */

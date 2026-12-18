@@ -50,6 +50,8 @@ import org.apache.hc.core5.reactor.ssl.SSLBufferMode;
 import org.apache.hc.core5.ssl.SSLContexts;
 import org.apache.hc.core5.util.Timeout;
 
+import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.MessageDigest;
@@ -140,7 +142,19 @@ public class HttpClientUtils {
     }
 
     public static InputStream getAsInputStream(String uri) throws IOException {
-        return new ResumableHttpInputStream(uri);
+        return getAsInputStream(uri, 0, -1);
+    }
+
+    /** Reads a byte range, or through EOF when length is -1. */
+    public static InputStream getAsInputStream(String uri, long offset, long length)
+            throws IOException {
+        if (offset < 0 || length < -1 || length > Long.MAX_VALUE - offset) {
+            throw new IllegalArgumentException("Invalid HTTP byte range");
+        }
+        if (length == 0) {
+            return new ByteArrayInputStream(new byte[0]);
+        }
+        return new ResumableHttpInputStream(uri, offset, length);
     }
 
     /**
@@ -318,9 +332,26 @@ public class HttpClientUtils {
         private IOException terminalFailure;
         private final MessageDigest deliveredDigest = sha256();
 
-        private ResumableHttpInputStream(String uri) throws IOException {
+        private final long start;
+        private final long endExclusive;
+        private long digestStart;
+
+        private ResumableHttpInputStream(String uri, long offset, long length) throws IOException {
+            this.start = offset;
+            this.endExclusive = length < 0 ? Long.MAX_VALUE : offset + length;
             this.uri = uri;
             openInitialResponse();
+            // A server may ignore Range and send the entire resource.
+            try {
+                while (position < start) {
+                    if (skip(start - position) == 0) {
+                        throw new EOFException("HTTP response ended before the requested offset");
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                discardCurrentResponse();
+                throw e;
+            }
         }
 
         @Override
@@ -349,6 +380,9 @@ public class HttpClientUtils {
 
             while (true) {
                 try {
+                    if (position == endExclusive) {
+                        return -1;
+                    }
                     if (position == currentResponseEndExclusive) {
                         if (contentLength >= 0 && position < contentLength) {
                             resumeOrFail("range response ended before the complete resource");
@@ -357,13 +391,8 @@ public class HttpClientUtils {
                         return -1;
                     }
 
-                    int readLength =
-                            (int)
-                                    Math.min(
-                                            length,
-                                            Math.min(
-                                                    Integer.MAX_VALUE,
-                                                    currentResponseEndExclusive - position));
+                    long limit = Math.min(currentResponseEndExclusive, endExclusive);
+                    int readLength = (int) Math.min(length, limit - position);
                     int bytesRead = stream.read(bytes, offset, readLength);
                     if (bytesRead > 0) {
                         if (strongEtag == null) {
@@ -405,11 +434,53 @@ public class HttpClientUtils {
             }
         }
 
+        private InputStream rangeContent(CloseableHttpResponse response, Range range)
+                throws IOException {
+            HttpEntity entity = requireEntity(response);
+            long rangeLength = range.end - range.start + 1;
+            if (entity instanceof DecompressingEntity || !isIdentityEncoded(response)) {
+                throw readFailure("range response uses a content encoding");
+            }
+            if (entity.getContentLength() >= 0 && entity.getContentLength() != rangeLength) {
+                throw readFailure("range response length does not match Content-Range");
+            }
+
+            return entity.getContent();
+        }
+
         private void openInitialResponse() throws IOException {
             HttpGet request = newBodyGet(uri);
+            // A restart at byte zero while skipping a 200 response must also start at zero.
+            boolean ranged = resumeAttempts == 0 && (start != 0 || endExclusive != Long.MAX_VALUE);
+            if (ranged) {
+                request.addHeader(
+                        HttpHeaders.RANGE,
+                        "bytes="
+                                + start
+                                + "-"
+                                + (endExclusive == Long.MAX_VALUE ? "" : endExclusive - 1));
+            }
             CloseableHttpResponse newResponse = execute(request, uri);
             boolean accepted = false;
             try {
+                if (ranged && newResponse.getCode() == HttpStatus.SC_PARTIAL_CONTENT) {
+                    Range range = parseContentRange(newResponse);
+                    if (range.start != start
+                            || range.end + 1 != Math.min(endExclusive, range.total)) {
+                        throw new IOException(
+                                "Content-Range does not match requested HTTP byte range");
+                    }
+                    stream = rangeContent(newResponse, range);
+                    response = newResponse;
+                    position = start;
+                    digestStart = start;
+                    contentLength = range.total;
+                    currentResponseEndExclusive = range.end + 1;
+                    strongEtag = responseStrongEtag(newResponse);
+                    identityEncoded = true;
+                    accepted = true;
+                    return;
+                }
                 if (newResponse.getCode() == HttpStatus.SC_NOT_ACCEPTABLE) {
                     closeQuietly(newResponse);
                     accepted = true;
@@ -516,21 +587,12 @@ public class HttpClientUtils {
                     contentLength = range.total;
                 }
 
-                HttpEntity entity = requireEntity(newResponse);
-                long rangeLength = range.end - range.start + 1;
-                if (entity instanceof DecompressingEntity || !isIdentityEncoded(newResponse)) {
-                    throw readFailure("range response uses a content encoding");
-                }
-                if (entity.getContentLength() >= 0 && entity.getContentLength() != rangeLength) {
-                    throw readFailure("range response length does not match Content-Range");
-                }
-
                 if (hasDifferentStrongEtag(newResponse, strongEtag)) {
                     throw readFailure("strong ETag changed while resuming");
                 }
 
+                stream = rangeContent(newResponse, range);
                 response = newResponse;
-                stream = entity.getContent();
                 currentResponseEndExclusive = range.end + 1;
                 accepted = true;
             } finally {
@@ -614,7 +676,13 @@ public class HttpClientUtils {
                 if (bytesRead == 0) {
                     throw new IOException("HTTP response returned zero bytes while replaying.");
                 }
-                replayedDigest.update(buffer, 0, bytesRead);
+                // A ranged response delivered no bytes before digestStart.
+                int skip =
+                        (int)
+                                Math.min(
+                                        bytesRead,
+                                        Math.max(0, digestStart - (position - remaining)));
+                replayedDigest.update(buffer, skip, bytesRead - skip);
                 remaining -= bytesRead;
             }
             if (!MessageDigest.isEqual(expectedPrefixDigest, replayedDigest.digest())) {

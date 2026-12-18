@@ -412,6 +412,27 @@ public class HttpClientUtilsTest {
     }
 
     @Test
+    public void testTruncatedRangeReplaysOnlyDeliveredBytes() throws Exception {
+        byte[] payload = payload(4096);
+        byte[] slice = Arrays.copyOfRange(payload, 1000, 2000);
+        AtomicInteger requests = new AtomicInteger();
+        registerHandler(
+                "/slice",
+                exchange -> {
+                    if (requests.incrementAndGet() == 1) {
+                        exchange.getResponseHeaders().set("Content-Range", "bytes 1000-1999/4096");
+                        respondTruncated(exchange, 206, slice.length, slice, 123);
+                    } else {
+                        respond(exchange, 200, payload);
+                    }
+                });
+        try (InputStream in = HttpClientUtils.getAsInputStream(url("/slice"), 1000, 1000)) {
+            assertThat(readAll(in)).isEqualTo(slice);
+        }
+        assertThat(requests).hasValue(2);
+    }
+
+    @Test
     public void testGetAsInputStreamReplaysAndVerifiesWithoutResourceValidator() throws Exception {
         byte[] payload = payload(4096);
         int truncatedLength = 1024;

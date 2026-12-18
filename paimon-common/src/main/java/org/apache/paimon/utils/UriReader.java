@@ -19,9 +19,13 @@
 package org.apache.paimon.utils;
 
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.OffsetSeekableInputStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.rest.HttpClientUtils;
+
+import org.apache.paimon.shade.guava30.com.google.common.io.ByteStreams;
+import org.apache.paimon.shade.guava30.com.google.common.io.CountingInputStream;
 
 import java.io.IOException;
 
@@ -29,6 +33,11 @@ import java.io.IOException;
 public interface UriReader {
 
     SeekableInputStream newInputStream(String uri) throws IOException;
+
+    default SeekableInputStream newInputStream(String uri, long offset, long length)
+            throws IOException {
+        return new OffsetSeekableInputStream(newInputStream(uri), offset, length);
+    }
 
     static UriReader fromFile(FileIO fileIO) {
         return new FileUriReader(fileIO);
@@ -62,7 +71,44 @@ public interface UriReader {
 
         @Override
         public SeekableInputStream newInputStream(String uri) throws IOException {
-            return SeekableInputStream.wrap(HttpClientUtils.getAsInputStream(uri));
+            return newInputStream(uri, 0, -1);
+        }
+
+        @Override
+        public SeekableInputStream newInputStream(String uri, long offset, long length)
+                throws IOException {
+            CountingInputStream in =
+                    new CountingInputStream(HttpClientUtils.getAsInputStream(uri, offset, length));
+            return new SeekableInputStream() {
+                @Override
+                public void seek(long desired) throws IOException {
+                    long current = getPos();
+                    if (desired < current) {
+                        throw new UnsupportedOperationException("Cannot seek backwards");
+                    }
+                    ByteStreams.skipFully(in, desired - current);
+                }
+
+                @Override
+                public long getPos() {
+                    return in.getCount();
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    return in.read(b, off, len);
+                }
+
+                @Override
+                public void close() throws IOException {
+                    in.close();
+                }
+
+                @Override
+                public int read() throws IOException {
+                    return in.read();
+                }
+            };
         }
 
         public boolean exists(String uri) throws IOException {
