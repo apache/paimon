@@ -142,13 +142,174 @@ def _raw_video_time_base(fps):
     return 1 / rate
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Preserve HEVC packets and assign constant-rate presentation timestamps."""
+_MP4_TOP_LEVEL_BOXES = (
+    b"ftyp", b"moov", b"mdat", b"free", b"skip",
+    b"wide", b"styp", b"meta", b"pdin", b"uuid",
+)
+_RAW_VIDEO_FORMATS = ("h264", "hevc")
+_DEFAULT_FRAME_DROP_TOLERANCE = 0.5
+_VIDEO_TIMESTAMP_UNIT_SCALES = {
+    "ns": 1000000000,
+    "us": 1000000,
+    "ms": 1000,
+}
+
+
+class _PrefixedStream:
+    """Prepend already-peeked header bytes to an underlying binary stream."""
+
+    def __init__(self, prefix, stream):
+        self._prefix = bytes(prefix)
+        self._offset = 0
+        self._stream = stream
+
+    def read(self, size=-1):
+        if self._offset >= len(self._prefix):
+            return self._stream.read(size)
+        if size is None or size < 0:
+            head = self._prefix[self._offset:]
+            self._offset = len(self._prefix)
+            return head + self._stream.read()
+        available = len(self._prefix) - self._offset
+        if size <= available:
+            chunk = self._prefix[self._offset:self._offset + size]
+            self._offset += size
+            return chunk
+        head = self._prefix[self._offset:]
+        self._offset = len(self._prefix)
+        return head + self._stream.read(size - available)
+
+
+def _is_raw_annexb_prefix(head):
+    """Return True if leading bytes look like a raw Annex-B H.264/H.265 stream."""
+    if not head or len(head) < 4:
+        return False
+    if len(head) >= 8 and bytes(head[4:8]) in _MP4_TOP_LEVEL_BOXES:
+        return False
+    idx = 0
+    limit = min(len(head), 64)
+    while idx < limit and head[idx] == 0:
+        idx += 1
+    return idx >= 2 and idx + 1 < len(head) and head[idx] == 1
+
+
+def _normalize_relative_timestamps_seconds(timestamps, *, unit="ns"):
+    """Validate strictly increasing timestamps and convert to relative seconds.
+
+    Subtracts the origin before scaling to float seconds so 64-bit nanosecond
+    epoch timestamps do not lose precision.
+    """
+    import math
+    from numbers import Real
+
+    normalized_unit = str(unit).strip().lower() if unit is not None else ""
+    if normalized_unit not in _VIDEO_TIMESTAMP_UNIT_SCALES:
+        raise ValueError(
+            "Timestamp unit must be one of 'ns', 'us', 'ms' "
+            "(seconds 's' is not supported), got %r." % (unit,)
+        )
+    if not timestamps:
+        raise ValueError("Video frame timestamps must not be empty.")
+    scale = _VIDEO_TIMESTAMP_UNIT_SCALES[normalized_unit]
+    raw_values = []
+    previous = None
+    for index, raw in enumerate(timestamps):
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, Real):
+            raise ValueError(
+                "Invalid frame timestamp at index %d: %r." % (index, raw)
+            )
+        if not math.isfinite(float(raw)):
+            raise ValueError(
+                "Frame timestamp at index %d must be finite, got %r." % (index, raw)
+            )
+        if previous is not None and raw <= previous:
+            raise ValueError(
+                "Frame timestamps must be strictly increasing "
+                "(frame %d: %r <= frame %d: %r)."
+                % (index, raw, index - 1, previous)
+            )
+        raw_values.append(raw)
+        previous = raw
+    origin = raw_values[0]
+    return [(value - origin) / scale for value in raw_values]
+
+
+def _validate_frame_drops(
+        timestamps,
+        *,
+        unit="ns",
+        expected_fps=None,
+        tolerance=_DEFAULT_FRAME_DROP_TOLERANCE):
+    """Validate timestamps against FPS-derived relative time points."""
+    import statistics
+
+    rel_seconds = _normalize_relative_timestamps_seconds(timestamps, unit=unit)
+    if len(rel_seconds) <= 1:
+        return rel_seconds
+
+    if expected_fps is not None:
+        fps = float(expected_fps)
+        if fps <= 0:
+            raise ValueError("Expected FPS must be positive, got %r." % (expected_fps,))
+        expected_dt = 1.0 / fps
+    else:
+        deltas = [rel_seconds[i] - rel_seconds[i - 1] for i in range(1, len(rel_seconds))]
+        med = statistics.median(deltas)
+        inliers = [d for d in deltas if d < 1.5 * med]
+        expected_dt = sum(inliers) / len(inliers) if inliers else med
+        fps = 1.0 / expected_dt
+
+    max_error = tolerance * expected_dt
+    for index, actual_rel in enumerate(rel_seconds):
+        expected_rel = index * expected_dt
+        diff = abs(actual_rel - expected_rel)
+        if diff > max_error:
+            raise ValueError(
+                "Frame drop detected at frame %d: relative timestamp %.6fs "
+                "deviates from expected %.6fs (fps=%.6g, diff=%.6fs > "
+                "tolerance %.6fs)."
+                % (index, actual_rel, expected_rel, fps, diff, max_error)
+            )
+    return rel_seconds
+
+
+def _extract_stream_fps(stream, *, allow_fallback=False):
+    candidates = []
+    codec_ctx = getattr(stream, "codec_context", None)
+    if codec_ctx is not None:
+        candidates.append(getattr(codec_ctx, "framerate", None))
+    if allow_fallback:
+        candidates.append(getattr(stream, "guessed_rate", None))
+        candidates.append(getattr(stream, "average_rate", None))
+    for rate in candidates:
+        if rate is not None:
+            try:
+                frac = Fraction(rate)
+                if frac > 0 and max(frac.numerator, frac.denominator) <= 2147483647:
+                    return frac
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+    return None
+
+
+def _remux_raw_video(
+        source,
+        output_path,
+        *,
+        time_base=None,
+        timestamps=None,
+        timestamp_unit="ns",
+        check_frame_drop=False,
+        first_frame=0):
+    """Remux raw Annex-B H.264/H.265 into MP4 with moov without re-encoding."""
     from array import array
     import shutil
+    import statistics
     import tempfile
 
     av = _require_video_av()
+    probe_tb = time_base if time_base is not None else Fraction(1, 1000)
+
     # Snapshot to disk for both passes.
     with tempfile.TemporaryFile() as raw:
         shutil.copyfileobj(source, raw, length=1024 * 1024)
@@ -157,35 +318,170 @@ def _remux_raw_hevc(source, output_path, time_base):
         frame_count = 0
         delay = 0
         with av.open(raw) as container:
-            if container.format.name != "hevc" or len(container.streams) != 1:
-                raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
+            fmt_name = container.format.name
+            if fmt_name not in _RAW_VIDEO_FORMATS or len(container.streams) != 1:
+                raise ValueError(
+                    "source_fps is only supported for a raw H.264/AVC or raw H.265/HEVC stream."
+                )
+            stream_fps = _extract_stream_fps(container.streams.video[0], allow_fallback=False)
+            fallback_fps = stream_fps or _extract_stream_fps(
+                container.streams.video[0], allow_fallback=True
+            )
             for packet in container.demux(video=0):
                 if packet.size:
                     # Track packet IDs through B-frame reordering.
                     packet.pts = len(ordinals)
                     packet.dts = None
-                    packet.time_base = time_base
+                    packet.time_base = probe_tb
                     ordinals.append(-1)
                 for frame in packet.decode():
                     identity = frame.pts
                     if frame.is_corrupt or identity is None or not 0 <= identity < len(ordinals) \
                             or ordinals[identity] != -1:
-                        raise ValueError("Cannot determine raw HEVC frame order.")
+                        raise ValueError("Cannot determine raw %s frame order." % fmt_name.upper())
                     ordinals[identity] = frame_count
                     delay = max(delay, identity - frame_count)
                     frame_count += 1
         if not frame_count or frame_count != len(ordinals):
-            raise ValueError("Raw HEVC must contain one decodable frame per packet.")
+            raise ValueError(
+                "Raw %s must contain one decodable frame per packet." % fmt_name.upper()
+            )
+
+        if timestamps is not None:
+            ts_list = list(timestamps)
+            if first_frame == 0 and len(ts_list) != frame_count:
+                raise ValueError(
+                    "Frame count mismatch: raw %s stream has %d frames, "
+                    "but frames has %d rows."
+                    % (fmt_name.upper(), frame_count, len(ts_list))
+                )
+            if first_frame + len(ts_list) > frame_count:
+                raise ValueError(
+                    "Frame count mismatch: first_frame (%d) + rows (%d) exceeds "
+                    "raw %s stream frame count (%d)."
+                    % (first_frame, len(ts_list), fmt_name.upper(), frame_count)
+                )
+            expected_fps = (1 / time_base) if time_base is not None else stream_fps
+            if check_frame_drop:
+                clean_ts = _validate_frame_drops(
+                    ts_list, unit=timestamp_unit, expected_fps=expected_fps
+                )
+            else:
+                clean_ts = _normalize_relative_timestamps_seconds(
+                    ts_list, unit=timestamp_unit
+                )
+
+            if len(clean_ts) == frame_count and first_frame == 0:
+                full_ts = clean_ts
+            else:
+                if expected_fps is not None:
+                    step_sec = 1.0 / float(expected_fps)
+                elif len(clean_ts) > 1:
+                    step_sec = statistics.median(
+                        clean_ts[i] - clean_ts[i - 1] for i in range(1, len(clean_ts))
+                    )
+                else:
+                    step_sec = 1.0 / 30.0
+                full_ts = [0.0] * frame_count
+                for i in range(first_frame):
+                    full_ts[i] = clean_ts[0] - (first_frame - i) * step_sec
+                for i, value in enumerate(clean_ts):
+                    full_ts[first_frame + i] = value
+                tail_start = first_frame + len(clean_ts)
+                for i in range(tail_start, frame_count):
+                    full_ts[i] = clean_ts[-1] + (i - tail_start + 1) * step_sec
+
+            out_tb = Fraction(1, 1000000)
+            origin = full_ts[0]
+            pres_pts = [int(round((t - origin) * 1000000)) for t in full_ts]
+            for i in range(1, frame_count):
+                if pres_pts[i] <= pres_pts[i - 1]:
+                    raise ValueError(
+                        "Frame timestamps cannot be represented with strictly "
+                        "increasing microsecond precision at frame %d." % i
+                    )
+            if frame_count > 1:
+                step_ticks = pres_pts[1] - pres_pts[0]
+            elif expected_fps is not None:
+                step_ticks = max(1, int(round(1000000 / float(expected_fps))))
+            else:
+                step_ticks = 33333
+            if delay > 0:
+                dts_seq = [(-delay + i) * step_ticks for i in range(delay)] + pres_pts[:-delay]
+            else:
+                dts_seq = pres_pts
+            dts_durations = [
+                (dts_seq[i + 1] - dts_seq[i]) if i + 1 < frame_count else step_ticks
+                for i in range(frame_count)
+            ]
+
+            raw.seek(0)
+            with av.open(raw) as container, av.open(output_path, "w", format="mp4") as output:
+                if hasattr(output, "add_stream_from_template"):
+                    stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
+                else:
+                    stream = output.add_stream(template=container.streams.video[0])
+                stream.time_base = out_tb
+                output.start_encoding()
+                count = 0
+                for packet in container.demux(video=0):
+                    if not packet.size:
+                        continue
+                    pkt_pts = pres_pts[ordinals[count]]
+                    pkt_dts = dts_seq[count]
+                    pkt_dur = dts_durations[count]
+                    try:
+                        packet.duration = pkt_dur
+                        packet.pts = pkt_pts
+                        packet.dts = pkt_dts
+                        packet.time_base = out_tb
+                    except AttributeError:
+                        # PyAV 12 has read-only packet.duration.
+                        duration = packet.duration
+                        if duration is not None and duration > 0:
+                            exact = (out_tb * pkt_dur) / duration
+                            bounded = exact.limit_denominator(2147483647)
+                            if bounded <= 0 or bounded.numerator > 2147483647:
+                                raise ValueError("Cannot represent raw video timestamps in MP4.")
+                            packet.pts = int(round((pkt_pts * out_tb) / bounded))
+                            packet.dts = int(round((pkt_dts * out_tb) / bounded))
+                            packet.time_base = bounded
+                        else:
+                            packet.pts = pkt_pts
+                            packet.dts = pkt_dts
+                            packet.time_base = out_tb
+                    packet.stream = stream
+                    output.mux(packet)
+                    count += 1
+                if count != frame_count:
+                    raise ValueError(
+                        "Raw %s packet count changed during remux." % fmt_name.upper()
+                    )
+            return frame_count
+
+        effective_tb = time_base
+        if effective_tb is None:
+            if fallback_fps is not None:
+                effective_tb = 1 / fallback_fps
+            else:
+                raise ValueError(
+                    "Cannot determine frame rate for raw %s stream; supply "
+                    "source_fps or include a 'timestamp' column in frames."
+                    % fmt_name.upper()
+                )
+
         raw.seek(0)
         with av.open(raw) as container, av.open(output_path, "w", format="mp4") as output:
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
-            stream.time_base = time_base
+            stream.time_base = effective_tb
             output.start_encoding()
-            if (time_base / stream.time_base).denominator != 1:
+            ratio = effective_tb / stream.time_base
+            if ratio.denominator != 1:
                 raise ValueError("MP4 cannot represent source_fps exactly.")
+            tick = int(ratio)
             packet_time_bases = {}
             count = 0
             for packet in container.demux(video=0):
@@ -193,25 +489,39 @@ def _remux_raw_hevc(source, output_path, time_base):
                     continue
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
-                if duration <= 0:
-                    raise ValueError("Raw HEVC packet has no duration.")
-                if duration not in packet_time_bases:
-                    exact = time_base / duration
-                    bounded = exact.limit_denominator(2147483647)
-                    error = abs(bounded - exact) * duration * (frame_count + delay + 1)
-                    # Every PTS/DTS and duration must round to the same MP4 tick.
-                    if bounded <= 0 or bounded.numerator > 2147483647 or error >= stream.time_base / 2:
-                        raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
-                    packet_time_bases[duration] = bounded
-                packet.pts = ordinals[count] * duration
-                packet.dts = (count - delay) * duration
-                packet.time_base = packet_time_bases[duration]
+                if duration is None or duration <= 0:
+                    if fmt_name == "hevc":
+                        raise ValueError("Raw HEVC packet has no duration.")
+                    try:
+                        packet.duration = tick
+                    except AttributeError:
+                        pass
+                    packet.pts = ordinals[count] * tick
+                    packet.dts = (count - delay) * tick
+                    packet.time_base = stream.time_base
+                else:
+                    if duration not in packet_time_bases:
+                        exact = effective_tb / duration
+                        bounded = exact.limit_denominator(2147483647)
+                        error = abs(bounded - exact) * duration * (frame_count + delay + 1)
+                        # Every PTS/DTS and duration must round to the same MP4 tick.
+                        if bounded <= 0 or bounded.numerator > 2147483647 or error >= stream.time_base / 2:
+                            raise ValueError("Cannot represent raw %s timestamps exactly in MP4." % fmt_name.upper())
+                        packet_time_bases[duration] = bounded
+                    packet.pts = ordinals[count] * duration
+                    packet.dts = (count - delay) * duration
+                    packet.time_base = packet_time_bases[duration]
                 packet.stream = stream
                 output.mux(packet)
                 count += 1
             if count != frame_count:
-                raise ValueError("Raw HEVC packet count changed during remux.")
+                raise ValueError("Raw %s packet count changed during remux." % fmt_name.upper())
         return frame_count
+
+
+def _remux_raw_hevc(source, output_path, time_base):
+    """Preserve HEVC/H.264 packets and assign constant-rate presentation timestamps."""
+    return _remux_raw_video(source, output_path, time_base=time_base)
 
 
 def _inspect_video_frames(source):

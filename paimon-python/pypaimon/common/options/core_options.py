@@ -1233,6 +1233,34 @@ class CoreOptions:
             "Ray copies task-exclusive MP4s and remuxes shared files by task.")
     )
 
+    WRITE_VIDEO_TIMESTAMP_FIELD: ConfigOption[str] = (
+        ConfigOptions.key("write.video.timestamp-field")
+        .string_type()
+        .no_default_value()
+        .with_description(
+            "Optional column name in frames providing per-frame timestamps "
+            "when remuxing raw H.264/H.265 video streams into MP4.")
+    )
+
+    WRITE_VIDEO_TIMESTAMP_UNIT: ConfigOption[str] = (
+        ConfigOptions.key("write.video.timestamp-unit")
+        .string_type()
+        .default_value("ns")
+        .with_description(
+            "Time unit for write.video.timestamp-field when writing raw "
+            "H.264/H.265 video streams. Supported values: ns (default), us, ms.")
+    )
+
+    WRITE_VIDEO_CHECK_FRAME_DROP: ConfigOption[bool] = (
+        ConfigOptions.key("write.video.check-frame-drop")
+        .boolean_type()
+        .default_value(False)
+        .with_description(
+            "Validate frame timestamps against expected FPS-derived relative "
+            "timestamps to detect dropped frames when writing raw H.264/H.265 "
+            "video streams. Requires write.video.timestamp-field.")
+    )
+
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
         ConfigOptions.key("read.video.max-open-decoders")
         .int_type()
@@ -2113,6 +2141,26 @@ class CoreOptions:
 
     def read_video_prefetch_max_bytes(self) -> int:
         return self._non_negative_video_option(CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES)
+
+    def write_video_timestamp_field(self) -> Optional[str]:
+        value = self.options.get(CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD)
+        if value is None:
+            return None
+        value = str(value).strip()
+        return value or None
+
+    def write_video_timestamp_unit(self) -> str:
+        value = self.options.get(CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT)
+        unit = str(value).strip().lower() if value is not None else ""
+        if unit not in ("ns", "us", "ms"):
+            raise ValueError(
+                "%s must be one of 'ns', 'us', 'ms' (seconds 's' is not supported), got %r."
+                % (CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key(), value)
+            )
+        return unit
+
+    def write_video_check_frame_drop(self) -> bool:
+        return bool(self.options.get(CoreOptions.WRITE_VIDEO_CHECK_FRAME_DROP))
 
     def _non_negative_video_option(self, option) -> int:
         raw = self.options.to_map().get(option.key())

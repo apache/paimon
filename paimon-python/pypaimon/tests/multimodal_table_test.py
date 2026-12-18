@@ -347,6 +347,313 @@ class MultimodalTableTest(unittest.TestCase):
                 container.mux(packet)
         return path
 
+    def _raw_h264_file(self, b_frames=3, name="source.h264"):
+        av = pytest.importorskip("av")
+        import numpy as np
+        if "libx264" not in av.codecs_available:
+            self.skipTest("libx264 is unavailable")
+        path = os.path.join(self.temp_dir, name)
+        with av.open(path, "w", format="h264") as container:
+            stream = container.add_stream("libx264", rate=24)
+            stream.width = stream.height = 64
+            stream.pix_fmt = "yuv420p"
+            stream.codec_context.gop_size = 8
+            stream.codec_context.max_b_frames = b_frames
+            stream.codec_context.options = {
+                "preset": "ultrafast",
+                "x264-params": "log-level=none:threads=1:scenecut=0",
+            }
+            for i in range(24):
+                frame = av.VideoFrame.from_ndarray(
+                    np.full((64, 64, 3), i * 9, dtype=np.uint8), format="rgb24")
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        return path
+
+    def test_auto_video_raw_h264_remux_and_indexed_read(self):
+        av = pytest.importorskip("av")
+        import numpy as np
+        from fractions import Fraction
+        from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
+        from pypaimon.multimodal.mp4 import ContainerFrameIndex
+
+        for number, (b_frames, fps) in enumerate([(0, 24), (3, Fraction(30000, 1001))]):
+            with self.subTest(b_frames=b_frames, fps=fps):
+                path = self._raw_h264_file(b_frames, name="auto_%d.h264" % number)
+                with av.open(path) as container:
+                    pixels = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+                table = self._auto_video_table("h264_%d" % number)
+                self.assertIs(table, table.add_video(path, source_fps=fps, metadata={"episode_id": 7}))
+                rows = sorted(table.scan().to_list(), key=lambda r: r["frame_index"])
+                self.assertEqual(24, len(rows))
+                descriptor = pmm.VideoFrameDescriptor.deserialize(rows[0]["video"])
+                self.assertGreater(descriptor.moov_length, 0)
+                _, bodies = table.scan().read_blobs("video")
+                payload = bodies["video"][0]
+                index = ContainerFrameIndex(io.BytesIO(payload), len(payload))
+                self.assertEqual(24, len(index.pts))
+                with av.open(io.BytesIO(payload)) as container:
+                    self.assertEqual("h264", container.streams.video[0].codec_context.name)
+                    actual = list(container.decode(video=0))
+                    self.assertEqual(24, len(actual))
+                    for expected, frame in zip(pixels, actual):
+                        np.testing.assert_array_equal(expected, frame.to_ndarray(format="rgb24"))
+                try:
+                    import torch  # noqa: F401
+                except ImportError:
+                    continue
+                decoder = _PyAVVideoDecoder(io.BytesIO(payload), keyframe_index=index)
+                try:
+                    for i in [23, 0, 12, 7, 18, 1]:
+                        np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
+                finally:
+                    decoder.close()
+
+    def test_add_video_raw_h264_and_h265_with_frames_builds_moov(self):
+        av = pytest.importorskip("av")
+        import numpy as np
+        from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
+        from pypaimon.multimodal.mp4 import ContainerFrameIndex
+
+        # (codec, b_frames, unit_or_None)
+        cases = [
+            ("h264", 0, "ns"),
+            ("h264", 3, "us"),
+            ("h264", 3, None),
+            ("hevc", 0, "ns"),
+            ("hevc", 3, "ms"),
+            ("hevc", 3, None),
+        ]
+        unit_scales = {"ns": 1_000_000_000, "us": 1_000_000, "ms": 1_000}
+        for number, (codec, b_frames, unit) in enumerate(cases):
+            with self.subTest(codec=codec, b_frames=b_frames, unit=unit):
+                path = (
+                    self._raw_h264_file(b_frames, name="frames_%d.h264" % number)
+                    if codec == "h264"
+                    else self._raw_hevc_file(b_frames)
+                )
+                with av.open(path) as container:
+                    pixels = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+                if unit is not None:
+                    ts_col = "capture_ts_%s" % unit
+                    table_options = {
+                        "video-frame-field": "video",
+                        "write.video.timestamp-field": ts_col,
+                    }
+                    if unit != "ns":
+                        table_options["write.video.timestamp-unit"] = unit
+                    table = self.conn.create_table(
+                        "raw_frames_%d" % number,
+                        schema=pa.schema([
+                            pa.field("frame_index", pa.int64()),
+                            pa.field(ts_col, pa.int64()),
+                            pa.field("episode_id", pa.int64()),
+                            pa.field("video", pa.large_binary()),
+                        ]),
+                        options=table_options,
+                    )
+                    scale = unit_scales[unit]
+                    base = 1700000000 * scale if unit == "ns" else 10 * scale
+                    frame_rows = [
+                        {
+                            "frame_index": i,
+                            ts_col: base + round(i * scale / 24.0),
+                            "episode_id": number,
+                        }
+                        for i in range(24)
+                    ]
+                else:
+                    table = self.conn.create_table(
+                        "raw_frames_%d" % number,
+                        schema=pa.schema([
+                            pa.field("frame_index", pa.int64()),
+                            pa.field("episode_id", pa.int64()),
+                            pa.field("video", pa.large_binary()),
+                        ]),
+                        options={"video-frame-field": "video"},
+                    )
+                    frame_rows = [
+                        {"frame_index": i, "episode_id": number}
+                        for i in range(24)
+                    ]
+                table.add_video(path, frame_rows)
+                rows = sorted(table.scan().to_list(), key=lambda r: r["frame_index"])
+                self.assertEqual(24, len(rows))
+                descriptor = pmm.VideoFrameDescriptor.deserialize(rows[0]["video"])
+                self.assertTrue(descriptor.uri.endswith(".video"))
+                self.assertGreater(descriptor.moov_length, 0)
+                _, bodies = table.scan().read_blobs("video")
+                payload = bodies["video"][0]
+                index = ContainerFrameIndex(io.BytesIO(payload), len(payload))
+                with av.open(io.BytesIO(payload)) as container:
+                    stream = container.streams.video[0]
+                    self.assertEqual(codec, stream.codec_context.name)
+                    decoded = list(container.decode(video=0))
+                    self.assertEqual(24, len(decoded))
+                    if unit is not None:
+                        actual_pts = [float(f.pts * f.time_base) for f in decoded]
+                        atol = 1e-3 if unit == "ms" else 1e-5
+                        np.testing.assert_allclose(
+                            [i / 24.0 for i in range(24)], actual_pts, rtol=0, atol=atol
+                        )
+                    for expected, frame in zip(pixels, decoded):
+                        np.testing.assert_array_equal(expected, frame.to_ndarray(format="rgb24"))
+                try:
+                    import torch  # noqa: F401
+                except ImportError:
+                    continue
+                decoder = _PyAVVideoDecoder(io.BytesIO(payload), keyframe_index=index)
+                try:
+                    for i in [23, 0, 11, 5, 19, 2]:
+                        np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
+                finally:
+                    decoder.close()
+
+    def test_add_video_raw_frame_drop_check_option(self):
+        pytest.importorskip("av")
+        from pathlib import Path
+
+        h264_path = self._raw_h264_file(b_frames=2, name="drop_check.h264")
+        hevc_path = self._raw_hevc_file(b_frames=2)
+        mp4_path = self._auto_video_file(range(24))
+        original_mp4 = Path(mp4_path).read_bytes()
+
+        base_ns = 1700000000_000_000_000
+        step_ns = round(1_000_000_000 / 24.0)
+        # Timestamps (ns) with a dropped frame at index 5 (skips 1 frame at 24fps).
+        dropped_rows = [
+            {
+                "frame_index": i,
+                "capture_ts": base_ns + (i if i < 5 else i + 1) * step_ns,
+                "episode_id": 1,
+            }
+            for i in range(24)
+        ]
+        # Timestamps (ns) with slight jitter (5ms < 0.5 frame) should pass even when enabled.
+        jitter_rows = [
+            {
+                "frame_index": i,
+                "capture_ts": base_ns + i * step_ns + (5_000_000 if i % 2 else -5_000_000),
+                "episode_id": 2,
+            }
+            for i in range(24)
+        ]
+        schema = pa.schema([
+            pa.field("frame_index", pa.int64()),
+            pa.field("capture_ts", pa.int64()),
+            pa.field("episode_id", pa.int64()),
+            pa.field("video", pa.large_binary()),
+        ])
+
+        # 1. Default option is disabled; default unit is 'ns'.
+        default_table = self.conn.create_table(
+            "drop_default",
+            schema=schema,
+            options={
+                "video-frame-field": "video",
+                "write.video.timestamp-field": "capture_ts",
+            },
+        )
+        self.assertFalse(default_table.raw_table.options.write_video_check_frame_drop())
+        self.assertEqual("ns", default_table.raw_table.options.write_video_timestamp_unit())
+        default_table.add_video(h264_path, dropped_rows)
+        self.assertEqual(24, len(default_table.scan().to_list()))
+
+        # 2. Unit 's' is rejected.
+        bad_unit_table = default_table.copy({"write.video.timestamp-unit": "s"})
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            bad_unit_table.add_video(h264_path, jitter_rows)
+
+        # 3. Enabling check-frame-drop without timestamp-field raises a clear error.
+        missing_field_table = self.conn.create_table(
+            "drop_missing_field",
+            schema=schema,
+            options={
+                "video-frame-field": "video",
+                "write.video.check-frame-drop": "true",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "write.video.timestamp-field"):
+            missing_field_table.add_video(h264_path, jitter_rows)
+
+        # 4. Non-existent timestamp-field raises a clear error.
+        unknown_field_table = default_table.copy({"write.video.timestamp-field": "nonexistent_ts"})
+        with self.assertRaisesRegex(ValueError, "does not exist in frames"):
+            unknown_field_table.add_video(h264_path, jitter_rows)
+
+        # 5. Enabled with explicit timestamp-field: detects dropped frame on H.264 and H.265.
+        strict_table = self.conn.create_table(
+            "drop_strict",
+            schema=schema,
+            options={
+                "video-frame-field": "video",
+                "write.video.timestamp-field": "capture_ts",
+                "write.video.check-frame-drop": "true",
+            },
+        )
+        self.assertTrue(strict_table.raw_table.options.write_video_check_frame_drop())
+        for codec_path in (h264_path, hevc_path):
+            with self.subTest(path=codec_path):
+                with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 5"):
+                    strict_table.add_video(codec_path, dropped_rows)
+                self.assertIsNone(strict_table.raw_table.snapshot_manager().get_latest_snapshot())
+
+        # Frame count mismatch also raises when frames has fewer rows than raw stream.
+        with self.assertRaisesRegex(ValueError, "Frame count mismatch"):
+            strict_table.add_video(h264_path, jitter_rows[:20])
+        self.assertIsNone(strict_table.raw_table.snapshot_manager().get_latest_snapshot())
+
+        # Slight jitter within 0.5 frame passes.
+        strict_table.add_video(h264_path, jitter_rows)
+        self.assertEqual(24, len(strict_table.scan().to_list()))
+
+        # 6. MP4 path remains completely unchanged even when check-frame-drop is enabled.
+        mp4_only = self.conn.create_table(
+            "mp4_strict_unchanged",
+            schema=schema,
+            options={
+                "video-frame-field": "video",
+                "write.video.timestamp-field": "capture_ts",
+                "write.video.check-frame-drop": "true",
+            },
+        )
+        mp4_only.add_video(mp4_path, dropped_rows)
+        _, bodies = mp4_only.scan().read_blobs("video")
+        self.assertEqual(original_mp4, bodies["video"][0])
+
+    def test_add_videos_mixed_mp4_and_raw_and_replace_video(self):
+        pytest.importorskip("av")
+        from pathlib import Path
+
+        h264_path = self._raw_h264_file(b_frames=1, name="mixed.h264")
+        hevc_path = self._raw_hevc_file(b_frames=1)
+        mp4_path = self._auto_video_file(range(5))
+        original_mp4 = Path(mp4_path).read_bytes()
+
+        table = self._auto_video_table("mixed_raw_mp4")
+        table.add_videos([
+            (mp4_path, [{"frame_index": i, "timestamp": i * 0.1, "episode_id": 1} for i in range(5)]),
+            (h264_path, [{"frame_index": i, "timestamp": i / 24.0, "episode_id": 2} for i in range(24)]),
+            (hevc_path, [{"frame_index": i, "timestamp": i / 24.0, "episode_id": 3} for i in range(24)]),
+        ])
+        rows = table.scan().to_list()
+        self.assertEqual(53, len(rows))
+        for ep in (1, 2, 3):
+            ep_rows = [r for r in rows if r["episode_id"] == ep]
+            desc = pmm.VideoFrameDescriptor.deserialize(ep_rows[0]["video"])
+            self.assertGreater(desc.moov_length, 0)
+        _, mp4_bodies = table.scan().where("episode_id = 1").read_blobs("video")
+        self.assertEqual(original_mp4, mp4_bodies["video"][0])
+
+        # replace_video also supports raw H.264 and produces moov.
+        table.replace_video("episode_id = 2", h264_path)
+        ep2_rows = table.scan().where("episode_id = 2").to_list()
+        self.assertEqual(24, len(ep2_rows))
+        desc = pmm.VideoFrameDescriptor.deserialize(ep2_rows[0]["video"])
+        self.assertGreater(desc.moov_length, 0)
+
     def test_auto_video_raw_hevc_remux_and_indexed_read(self):
         av = pytest.importorskip("av")
         import numpy as np

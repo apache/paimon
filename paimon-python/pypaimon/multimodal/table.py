@@ -139,8 +139,13 @@ class MultimodalTable:
         ``first_frame``. Omit it to generate ``frame_index`` (int64) and
         ``timestamp`` (float64 seconds relative to the first frame).
         ``metadata`` supplies constant fields. Auto import requires PyAV
-        and one video stream. For raw HEVC, ``source_fps`` sets fixed-rate
-        timing and remuxes to MP4 without re-encoding.
+        and one video stream. For raw H.264/AVC or H.265/HEVC, ``source_fps``
+        sets fixed-rate timing and remuxes to MP4 without re-encoding. When
+        ``frames`` is supplied with a raw H.264/H.265 stream, the stream is
+        remuxed to MP4 to build ``moov``. Set ``write.video.timestamp-field``
+        (with ``write.video.timestamp-unit`` in ``ns``/``us``/``ms``, default
+        ``ns``) to populate timing from a column in ``frames``, and optionally
+        enable ``write.video.check-frame-drop`` to detect dropped frames.
         """
         if frames is None:
             import os
@@ -296,37 +301,139 @@ class MultimodalTable:
         Keeping one writer open lets a single ``.video`` object pack multiple
         complete encoded videos up to the configured rolling target.
         """
+        from contextlib import ExitStack
+
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
+        non_video_schema = pa.schema([
+            field for field in target_schema if field.name != column
+        ])
 
-        def frame_batches():
-            for item in videos:
-                try:
-                    item = tuple(item)
-                except TypeError as error:
-                    raise ValueError(
-                        "Each videos item must be (video, frames) or "
-                        "(video, frames, first_frame)."
-                    ) from error
-                if len(item) == 2:
-                    video, frames = item
-                    first_frame = 0
-                elif len(item) == 3:
-                    video, frames, first_frame = item
-                else:
-                    raise ValueError(
-                        "Each videos item must be (video, frames) or "
-                        "(video, frames, first_frame)."
+        with ExitStack() as stack:
+            def frame_batches():
+                for item in videos:
+                    try:
+                        item = tuple(item)
+                    except TypeError as error:
+                        raise ValueError(
+                            "Each videos item must be (video, frames) or "
+                            "(video, frames, first_frame)."
+                        ) from error
+                    if len(item) == 2:
+                        video, frames = item
+                        first_frame = 0
+                    elif len(item) == 3:
+                        video, frames, first_frame = item
+                    else:
+                        raise ValueError(
+                            "Each videos item must be (video, frames) or "
+                            "(video, frames, first_frame)."
+                        )
+                    payload, first_frame = _video_payload(video, first_frame)
+                    frame_table = _to_arrow_table(frames, non_video_schema)
+                    if frame_table.num_rows > 0:
+                        payload = self._prepare_raw_video_payload(
+                            payload, frame_table, first_frame, stack
+                        )
+                    yield _video_frame_table_from_prepared(
+                        payload,
+                        frame_table,
+                        column,
+                        first_frame,
+                        target_schema,
                     )
-                yield _video_frame_table(
-                    video,
-                    frames,
-                    column,
-                    first_frame,
-                    target_schema,
-                )
 
-        return self.add_batches(frame_batches())
+            return self.add_batches(frame_batches())
+
+    def _prepare_raw_video_payload(self, payload, frame_table, first_frame, stack):
+        """Remux raw H.264/H.265 into MP4 with moov; leave MP4 untouched."""
+        import os
+        import tempfile
+
+        from pypaimon.multimodal.video import (
+            _PrefixedStream,
+            _is_raw_annexb_prefix,
+            _remux_raw_video,
+        )
+        from pypaimon.table.row.blob import Blob, BlobDescriptor
+
+        reader = self.raw_table.file_io.uri_reader_factory.create(payload.uri)
+        with Blob.from_descriptor(reader, payload).new_input_stream() as stream:
+            head = stream.read(64)
+            if not _is_raw_annexb_prefix(head):
+                return payload
+            options = self.raw_table.options
+            timestamp_field = options.write_video_timestamp_field()
+            check_frame_drop = options.write_video_check_frame_drop()
+            configured_unit = options.write_video_timestamp_unit()
+            unit_explicit = (
+                CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key()
+                in options.options.to_map()
+            )
+            timestamps = None
+            effective_unit = configured_unit
+            if timestamp_field is not None:
+                if frame_table is not None:
+                    if timestamp_field not in frame_table.column_names:
+                        raise ValueError(
+                            "Configured %s %r does not exist in frames."
+                            % (
+                                CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
+                                timestamp_field,
+                            )
+                        )
+                    col = frame_table[timestamp_field]
+                    if col.null_count == frame_table.num_rows:
+                        raise ValueError(
+                            "Configured %s %r contains only NULL values."
+                            % (
+                                CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
+                                timestamp_field,
+                            )
+                        )
+                    if pa.types.is_timestamp(col.type):
+                        arrow_unit = col.type.unit
+                        if arrow_unit not in ("ns", "us", "ms"):
+                            raise ValueError(
+                                "Arrow timestamp column %r uses unsupported unit %r; "
+                                "only 'ns', 'us', 'ms' are supported."
+                                % (timestamp_field, arrow_unit)
+                            )
+                        if unit_explicit and configured_unit != arrow_unit:
+                            raise ValueError(
+                                "Configured %s %r does not match Arrow column %r unit %r."
+                                % (
+                                    CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key(),
+                                    configured_unit,
+                                    timestamp_field,
+                                    arrow_unit,
+                                )
+                            )
+                        timestamps = col.cast(pa.int64()).to_pylist()
+                        effective_unit = arrow_unit
+                    else:
+                        timestamps = col.to_pylist()
+            elif check_frame_drop:
+                raise ValueError(
+                    "%s requires '%s' to be configured."
+                    % (
+                        CoreOptions.WRITE_VIDEO_CHECK_FRAME_DROP.key(),
+                        CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
+                    )
+                )
+            directory = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="paimon_raw_video_")
+            )
+            path = os.path.join(directory, "video.mp4")
+            _remux_raw_video(
+                _PrefixedStream(head, stream),
+                path,
+                timestamps=timestamps,
+                timestamp_unit=effective_unit,
+                check_frame_drop=check_frame_drop,
+                first_frame=first_frame,
+            )
+            return BlobDescriptor(path, 0, os.path.getsize(path))
 
     def _resolve_video_frame_column(self, requested):
         configured = self.raw_table.options.video_frame_fields()
@@ -465,6 +572,8 @@ class MultimodalTable:
         column is updated; ordinary columns and the normal data files remain
         untouched.
         """
+        from contextlib import ExitStack
+
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
         payload, first_frame = _video_payload(
@@ -482,24 +591,28 @@ class MultimodalTable:
         if not row_ids:
             return self
 
-        descriptors = _video_frame_descriptors(
-            payload, len(row_ids), first_frame)
-        update_data = pa.Table.from_arrays(
-            [
-                pa.array(row_ids, type=pa.int64()),
-                pa.array(descriptors, type=target_schema.field(column).type),
-            ],
-            names=[SpecialFields.ROW_ID.name, column],
-        )
+        with ExitStack() as stack:
+            payload = self._prepare_raw_video_payload(
+                payload, None, first_frame, stack
+            )
+            descriptors = _video_frame_descriptors(
+                payload, len(row_ids), first_frame)
+            update_data = pa.Table.from_arrays(
+                [
+                    pa.array(row_ids, type=pa.int64()),
+                    pa.array(descriptors, type=target_schema.field(column).type),
+                ],
+                names=[SpecialFields.ROW_ID.name, column],
+            )
 
-        write_builder = self.raw_table.new_batch_write_builder()
-        table_update = write_builder.new_update().with_update_type([column])
-        table_commit = write_builder.new_commit()
-        try:
-            messages = table_update.update_by_arrow_with_row_id(update_data)
-            table_commit.commit(messages)
-        finally:
-            table_commit.close()
+            write_builder = self.raw_table.new_batch_write_builder()
+            table_update = write_builder.new_update().with_update_type([column])
+            table_commit = write_builder.new_commit()
+            try:
+                messages = table_update.update_by_arrow_with_row_id(update_data)
+                table_commit.commit(messages)
+            finally:
+                table_commit.close()
         return self
 
     def delete(self, where):
@@ -1118,13 +1231,8 @@ def _video_frame_descriptors(payload, count, first_frame):
     ]
 
 
-def _video_frame_table(video, frames, video_column, first_frame, target_schema):
-    payload, first_frame = _video_payload(video, first_frame)
-
-    non_video_schema = pa.schema([
-        field for field in target_schema if field.name != video_column
-    ])
-    frame_table = _to_arrow_table(frames, non_video_schema)
+def _video_frame_table_from_prepared(
+        payload, frame_table, video_column, first_frame, target_schema):
     descriptor_values = _video_frame_descriptors(
         payload, frame_table.num_rows, first_frame)
     arrays = []
@@ -1134,6 +1242,17 @@ def _video_frame_table(video, frames, video_column, first_frame, target_schema):
         else:
             arrays.append(frame_table[field.name])
     return pa.Table.from_arrays(arrays, schema=target_schema)
+
+
+def _video_frame_table(video, frames, video_column, first_frame, target_schema):
+    payload, first_frame = _video_payload(video, first_frame)
+
+    non_video_schema = pa.schema([
+        field for field in target_schema if field.name != video_column
+    ])
+    frame_table = _to_arrow_table(frames, non_video_schema)
+    return _video_frame_table_from_prepared(
+        payload, frame_table, video_column, first_frame, target_schema)
 
 
 def _align_to_schema(

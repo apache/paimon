@@ -212,6 +212,69 @@ class RawVideoRemuxTest(unittest.TestCase):
                             self.assertEqual(Fraction(1, 30), packet.duration * packet.time_base)
                 output.__exit__.assert_called_once()
 
+    def test_is_raw_annexb_prefix(self):
+        from pypaimon.multimodal.video import _is_raw_annexb_prefix
+
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x00\x01\x67\x42\x00\x1e"))
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x01\x40\x01\x0c"))
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x00\x00\x01\x67"))
+        # Standard MP4 boxes must not be detected as raw Annex-B streams.
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x18ftypisom"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x08moov\x00\x00"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x20mdat\x00\x00"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x08free"))
+        self.assertFalse(_is_raw_annexb_prefix(b""))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x01"))
+        self.assertFalse(_is_raw_annexb_prefix(b"not-a-video"))
+
+    def test_validate_frame_drops(self):
+        from pypaimon.multimodal.video import _validate_frame_drops
+
+        # Default unit is 'ns'; test with 19-digit Unix epoch nanosecond timestamps.
+        base_ns = 1700000000_000_000_000
+        step_ns = round(1_000_000_000 / 30.0)
+        jitter_ns = 5_000_000  # 5ms < 0.5 frame (~16.7ms)
+        good_ns = [
+            base_ns + i * step_ns + (jitter_ns if i % 2 else -jitter_ns)
+            for i in range(10)
+        ]
+        rel = _validate_frame_drops(good_ns, expected_fps=30)
+        self.assertAlmostEqual(0.0, rel[0], places=9)
+        self.assertEqual(len(good_ns), len(_validate_frame_drops(good_ns)))
+
+        # 'us' and 'ms' units are supported.
+        good_us = [round(i * 1_000_000 / 30.0) for i in range(10)]
+        self.assertEqual(10, len(_validate_frame_drops(good_us, unit="us", expected_fps=30)))
+        good_ms = [round(i * 1_000 / 25.0) for i in range(10)]
+        self.assertEqual(10, len(_validate_frame_drops(good_ms, unit="ms", expected_fps=25)))
+
+        # 's' and unknown units are rejected.
+        for bad_unit in ("s", "sec", "seconds", ""):
+            with self.subTest(bad_unit=bad_unit), self.assertRaisesRegex(ValueError, "not supported"):
+                _validate_frame_drops([0, 1000], unit=bad_unit)
+
+        # Single frame passes.
+        self.assertEqual([0.0], _validate_frame_drops([base_ns], expected_fps=30))
+
+        # Dropped frame 5 (skips one frame interval) fails with explicit fps and inferred fps.
+        dropped_ns = [base_ns + i * step_ns for i in range(5)] + [
+            base_ns + (i + 1) * step_ns for i in range(5, 10)
+        ]
+        with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 5"):
+            _validate_frame_drops(dropped_ns, expected_fps=30)
+        with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 5"):
+            _validate_frame_drops(dropped_ns)
+
+        # Cumulative drift exceeding 0.5 frame against expected fps fails.
+        drifted_ns = [round(i * step_ns * 1.15) for i in range(10)]
+        with self.assertRaisesRegex(ValueError, "Frame drop detected"):
+            _validate_frame_drops(drifted_ns, expected_fps=30)
+
+        # Invalid timestamps (non-increasing, None, NaN, Inf).
+        for bad in ([0, 0], [100, 50], [0, None], [0.0, float("nan")], [0.0, float("inf")]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _validate_frame_drops(bad, expected_fps=30)
+
 
 class ImageVideoEncoderTest(unittest.TestCase):
 
