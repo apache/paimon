@@ -291,9 +291,11 @@ def test_reused_rest_environment_sees_new_snapshot(rest_source):
 
 @pytest.mark.skipif(not native_runtime_available(),
                     reason='REST response binding required')
-def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path):
+@pytest.mark.parametrize('recorded_sizes', [True, False], ids=['recorded', 'legacy'])
+def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path, recorded_sizes):
     import json
     from collections import Counter
+    from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
     from threading import Thread
@@ -305,8 +307,15 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path):
     from pypaimon.common.options.options import Options
     from pypaimon.execution.native.read.plan import (native_plan)
 
-    table, _, _ = rest_source
+    table, catalog_server, _ = rest_source
     root = Path(urlparse(table.table_path).path)
+    snapshot = table.snapshot_manager().get_latest_snapshot()
+    if recorded_sizes:
+        assert snapshot.base_manifest_list_size > 0 and snapshot.delta_manifest_list_size > 0
+    else:
+        snapshot = replace(snapshot, base_manifest_list_size=None, delta_manifest_list_size=None)
+    reply = GetTableSnapshotResponse(
+        TableSnapshot(snapshot, snapshot.total_record_count, 0, 0, snapshot.time_millis))
     requests = Counter()
 
     class ObjectStore(BaseHTTPRequestHandler):
@@ -355,10 +364,16 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path):
             identifier=table.identifier, uuid=response['id'], supports_version_management=True,
             catalog_loader=RESTCatalogLoader(CatalogContext.create_from_options(Options(options))),
             rest_table_response=json.dumps(response))
-        first = native_plan(table)
-        initial = requests.copy()
-        assert sum(n for (method, _), n in initial.items() if method == 'HEAD') > 0
-        second = native_plan(table.copy({'read.batch-size': '1'}))
+        with patch.object(catalog_server, '_table_snapshot_handle',
+                          return_value=catalog_server._mock_response(reply, 200)):
+            first = native_plan(table)
+            initial = requests.copy()
+            second = native_plan(table.copy({'read.batch-size': '1'}))
+        manifest_lists = ['/bucket/t/manifest/' + name
+                          for name in (snapshot.base_manifest_list, snapshot.delta_manifest_list)]
+        assert all(initial['GET', path] > 0 for path in manifest_lists), initial
+        head_requests = {path: n for (method, path), n in initial.items() if method == 'HEAD'}
+        assert head_requests == ({} if recorded_sizes else dict.fromkeys(manifest_lists, 1))
         assert second.snapshot_id == first.snapshot_id == 2
         assert len(second.splits()) == len(first.splits()) > 0
         assert requests == initial

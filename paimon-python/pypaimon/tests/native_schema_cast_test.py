@@ -154,12 +154,18 @@ _DECIMAL_CONTAINERS = [
 @pytest.mark.parametrize('kind,values,expected', _DECIMAL_CONTAINERS)
 @pytest.mark.parametrize('chunked', [False, True])
 def test_not_null_casts_can_return_java_runtime_nulls(kind, values, expected, chunked):
+    from pypaimon.schema.arrow_schema import runtime_read_type
+
     source, _ = _decimal_container(kind, '6,3')
     target, _ = _decimal_container(kind, '3,2')
     data = pa.array(values, type=PyarrowFieldParser.from_paimon_type(source))
     if chunked:
         data = pa.chunked_array([data.slice(0, 1), data.slice(1)])
-    result = _cast_in_rust(data, source, target)
+    if kind != 'leaf':
+        # The standalone cast follows its explicit target, just like a native read.
+        with pytest.raises(ValueError, match='[Nn]on-nullable'):
+            _cast_in_rust(data, source, target)
+    result = _cast_in_rust(data, source, runtime_read_type(target))
     assert result.to_pylist() == expected
     result.validate(full=True)
 

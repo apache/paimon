@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (7daae7a8)
+    name: Build paimon-rust main (058d61ca)
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 7daae7a830d94e3d007f03fb986dc02f92dd6ce3
+          ref: 058d61caf4986239214ea6807062c5da8888cbbc
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash

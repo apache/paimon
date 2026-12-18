@@ -29,6 +29,7 @@ import tempfile
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pytest
 
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
@@ -1015,6 +1016,7 @@ class GlobalIndexBuildTest(
             table.path_factory().global_index_path_factory().to_path(
                 entry.index_file.file_name)))
 
+    @pytest.mark.python_read
     def test_create_vindex_streaming_failure_cleans_resources(self):
 
         schema = pa.schema([('embedding', pa.list_(pa.float32()))])
