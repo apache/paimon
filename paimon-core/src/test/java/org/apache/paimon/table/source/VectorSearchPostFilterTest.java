@@ -88,7 +88,7 @@ class VectorSearchPostFilterTest {
         Predicate filter =
                 PredicateBuilder.or(
                         builder.equal(1, BinaryString.fromString("b")), builder.isNull(0));
-        assertRequiresPostFilter(proven(reader, "es-index", 1, filter));
+        assertRequiresPostFilter(exactMatches(reader, "es-index", 1, filter));
     }
 
     @Test
@@ -108,8 +108,8 @@ class VectorSearchPostFilterTest {
         Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.of(mixed)))
                 .thenReturn(rows(0, 1, 2));
-        assertThat(proven(reader, "es-index", 1, filter)).containsExactly(1L, 2L);
-        assertThat(proven(reader, "es-index", 1, filter)).containsExactly(0L, 1L, 2L);
+        assertThat(exactMatches(reader, "es-index", 1, filter)).containsExactly(1L, 2L);
+        assertThat(exactMatches(reader, "es-index", 1, filter)).containsExactly(0L, 1L, 2L);
     }
 
     @Test
@@ -121,7 +121,7 @@ class VectorSearchPostFilterTest {
                 PredicateBuilder.or(
                         builder.greaterOrEqual(1, BinaryString.fromString("b")), builder.isNull(0));
         IndexFileMeta es = multiFieldEs();
-        assertThat(proven(reader, "btree", 1, filter, es)).containsExactly(1L);
+        assertThat(exactMatches(reader, "btree", 1, filter, es)).containsExactly(1L);
     }
 
     private static IndexFileMeta multiFieldEs() {
@@ -141,7 +141,7 @@ class VectorSearchPostFilterTest {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         Predicate missing = builder.isNull(0);
         assertThat(
-                        proven(
+                        exactMatches(
                                 reader,
                                 "es-index",
                                 1,
@@ -151,16 +151,17 @@ class VectorSearchPostFilterTest {
                 .isEmpty();
         Predicate guard = builder.isNotNull(2);
         assertRequiresPostFilter(
-                proven(reader, "es-index", 2, PredicateBuilder.or(guard, missing)));
+                exactMatches(reader, "es-index", 2, PredicateBuilder.or(guard, missing)));
         assertRequiresPostFilter(
-                proven(reader, "es-index", 2, PredicateBuilder.or(builder.isNull(2), missing)));
+                exactMatches(
+                        reader, "es-index", 2, PredicateBuilder.or(builder.isNull(2), missing)));
         GlobalIndexReader multivalue = Mockito.mock(GlobalIndexReader.class);
         Mockito.when(multivalue.visitIsNotNull(Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         Mockito.when(multivalue.visitArrayContains(Mockito.any(), Mockito.any()))
                 .thenReturn(rows(2));
         assertThat(
-                        proven(
+                        exactMatches(
                                 multivalue,
                                 "multivalue",
                                 2,
@@ -234,18 +235,18 @@ class VectorSearchPostFilterTest {
         Predicate filter =
                 PredicateBuilder.or(
                         builder.equal(field, Timestamp.fromEpochMillis(1000, 2000)), missing);
-        assertRequiresPostFilter(proven(reader, "es-index", field, filter));
+        assertRequiresPostFilter(exactMatches(reader, "es-index", field, filter));
         Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(2));
         Mockito.when(reader.visitIsNotNull(Mockito.any())).thenReturn(rows(0, 1));
         assertThat(
-                        proven(
+                        exactMatches(
                                 reader,
                                 "es-index",
                                 field,
                                 PredicateBuilder.or(builder.isNull(field), missing)))
                 .containsExactly(2L);
         assertThat(
-                        proven(
+                        exactMatches(
                                 reader,
                                 "es-index",
                                 field,
@@ -253,7 +254,7 @@ class VectorSearchPostFilterTest {
                 .containsExactly(0L, 1L);
         Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(0, 1));
         assertThat(
-                        proven(
+                        exactMatches(
                                 reader,
                                 "es-index",
                                 5,
@@ -304,7 +305,7 @@ class VectorSearchPostFilterTest {
                 .thenReturn(rows(1));
         Predicate missing = builder.isNull(1);
         Predicate in = builder.in(0, Arrays.asList(1, 2, 3));
-        assertThat(proven(reader, "btree", 0, PredicateBuilder.or(in, missing)))
+        assertThat(exactMatches(reader, "btree", 0, PredicateBuilder.or(in, missing)))
                 .containsExactly(1L, 2L);
         Mockito.verify(reader).visitIn(Mockito.any(), Mockito.any());
         Mockito.verify(reader, Mockito.never()).visitEqual(Mockito.any(), Mockito.any());
@@ -312,7 +313,7 @@ class VectorSearchPostFilterTest {
                 PredicateBuilder.and(
                         builder.greaterOrEqual(0, 1),
                         PredicateBuilder.or(builder.lessOrEqual(0, 2), missing));
-        assertThat(proven(reader, "bitmap", 0, range)).containsExactly(1L);
+        assertThat(exactMatches(reader, "bitmap", 0, range)).containsExactly(1L);
 
         // Both bounded scans fit the budget, but neither one-sided scan does.
         Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.any()))
@@ -320,7 +321,7 @@ class VectorSearchPostFilterTest {
         Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(3)))
                 .thenReturn(rows(1, 2));
         Predicate bounded = PredicateBuilder.and(builder.lessOrEqual(0, 3), range);
-        assertThat(proven(reader, "bitmap", 0, bounded)).containsExactly(1L);
+        assertThat(exactMatches(reader, "bitmap", 0, bounded)).containsExactly(1L);
         Mockito.verify(reader, Mockito.never()).visitLessOrEqual(Mockito.any(), Mockito.any());
     }
 
@@ -343,7 +344,7 @@ class VectorSearchPostFilterTest {
                 type, "index", 1, 3, new GlobalIndexMeta(0, 2, field, null, null), null);
     }
 
-    private static RoaringNavigableMap64 proven(
+    private static RoaringNavigableMap64 exactMatches(
             GlobalIndexReader reader,
             String type,
             int field,
@@ -596,9 +597,9 @@ class VectorSearchPostFilterTest {
         Mockito.doReturn(reader)
                 .when(read)
                 .createVectorReader(null, null, 0, 11, files, null, null);
-        RoaringNavigableMap64 proven = postFilter ? ids(11) : null;
+        RoaringNavigableMap64 exactMatches = postFilter ? ids(11) : null;
         CompletableFuture<?> result =
-                read.eval(null, null, 0, 11, files, query, 1, null, proven, null);
+                read.eval(null, null, 0, 11, files, query, 1, null, exactMatches, null);
         assertThat(started.await(10, SECONDS)).isTrue();
         assertThat(result.cancel(false)).isTrue();
         assertThat(closed.getCount()).isEqualTo(1);

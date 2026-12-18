@@ -123,11 +123,11 @@ class FilteredRowIdReader {
             if (leaves.stream().noneMatch(leaf -> leaf.function() instanceof IsNotNull)) {
                 continue;
             }
-            RoaringNavigableMap64 proven = new RoaringNavigableMap64();
+            RoaringNavigableMap64 nonNullRows = new RoaringNavigableMap64();
             for (LeafPredicate leaf : leaves) {
-                proven.or(cache.computeIfAbsent(leaf, lookup));
+                nonNullRows.or(cache.computeIfAbsent(leaf, lookup));
                 if (leaf.function() instanceof IsNotNull) {
-                    cache.put(leaf, proven);
+                    cache.put(leaf, nonNullRows);
                 }
             }
         }

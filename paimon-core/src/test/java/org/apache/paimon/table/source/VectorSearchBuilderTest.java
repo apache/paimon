@@ -1327,11 +1327,11 @@ public class VectorSearchBuilderTest extends TableTestBase {
         RoaringNavigableMap64 hits = new RoaringNavigableMap64();
         for (IndexVectorSearchSplit original : splits) {
             IndexVectorSearchSplit split = InstantiationUtil.clone(original);
-            RoaringNavigableMap64 proven = driver.postFilterMatches(original);
+            RoaringNavigableMap64 exactMatches = driver.postFilterMatches(original);
             if (original.rowRangeStart() == 0) {
-                assertThat(proven).isNull();
+                assertThat(exactMatches).isNull();
             } else {
-                assertThat(proven).containsExactly(2L);
+                assertThat(exactMatches).containsExactly(2L);
             }
             hits.or(
                     worker.eval(
@@ -1343,7 +1343,9 @@ public class VectorSearchBuilderTest extends TableTestBase {
                                     vectors[0],
                                     1,
                                     null,
-                                    proven == null ? null : InstantiationUtil.clone(proven),
+                                    exactMatches == null
+                                            ? null
+                                            : InstantiationUtil.clone(exactMatches),
                                     java.util.concurrent.ForkJoinPool.commonPool())
                             .join()
                             .get()
@@ -1892,7 +1894,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                             float[][] queries,
                             int k,
                             RoaringNavigableMap64 included,
-                            RoaringNavigableMap64 proven,
+                            RoaringNavigableMap64 exactMatches,
                             ExecutorService executor) {
                         // Row 2 is shared. Each other row is a candidate for only its *opposite*
                         // query.
@@ -2827,7 +2829,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                             float[][] queries,
                             int k,
                             RoaringNavigableMap64 included,
-                            RoaringNavigableMap64 proven,
+                            RoaringNavigableMap64 exactMatches,
                             ExecutorService executor) {
                         if (from == 1) {
                             assertThat(scored.get()).isEqualTo(1);

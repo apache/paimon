@@ -407,7 +407,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 }
             } else if (!FilteredRowIdReader.shouldRefine(table, filter)) {
                 // Exclude unverified candidates, but keep independently proven OR matches.
-                RoaringNavigableMap64 proven =
+                RoaringNavigableMap64 exactMatches =
                         FilteredRowIdReader.exactOrMatches(
                                 scanner,
                                 table.rowType(),
@@ -415,10 +415,10 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                                 scalarIndexFiles,
                                 splitRows,
                                 schema);
-                if (!proven.equals(matched)) {
+                if (!exactMatches.equals(matched)) {
                     FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
                 }
-                return proven;
+                return exactMatches;
             }
             RoaringNavigableMap64 candidates = RoaringNavigableMap64.and(matched, splitRows);
             return new FilteredRowIdReader(table, planSnapshot, partitionFilter, filter)
@@ -494,7 +494,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             float[] vector,
             int searchLimit,
             @Nullable RoaringNavigableMap64 includeRowIds,
-            @Nullable RoaringNavigableMap64 proven,
+            @Nullable RoaringNavigableMap64 exactMatches,
             ExecutorService executor) {
         if (queryMatrix != null) {
             return VectorSearchPostFilter.mapBatchResult(
@@ -507,7 +507,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                             queryMatrix,
                             searchLimit,
                             includeRowIds,
-                            proven,
+                            exactMatches,
                             executor),
                     perToken -> {
                         List<ScoredGlobalIndexResult> candidates = new ArrayList<>();
@@ -541,7 +541,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                             new float[][] {vector},
                             searchLimit,
                             includeRowIds,
-                            proven);
+                            exactMatches);
             return VectorSearchPostFilter.mapBatchResult(batch, results -> results.get(0));
         }
         VectorSearch vectorSearch =
@@ -561,7 +561,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             float[][] vectors,
             int searchLimit,
             @Nullable RoaringNavigableMap64 includeRowIds,
-            @Nullable RoaringNavigableMap64 proven,
+            @Nullable RoaringNavigableMap64 exactMatches,
             ExecutorService executor) {
         if (vectorIndexFiles.isEmpty()) {
             return CompletableFuture.completedFuture(emptyOptionalResults(vectors.length));
@@ -586,7 +586,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                     vectors,
                     searchLimit,
                     includeRowIds,
-                    proven);
+                    exactMatches);
         }
         BatchVectorSearch batchVectorSearch =
                 new BatchVectorSearch(vectors, searchLimit, vectorColumn.name(), options)
@@ -630,7 +630,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             float[][] vectors,
             int searchLimit,
             @Nullable RoaringNavigableMap64 include,
-            @Nullable RoaringNavigableMap64 proven) {
+            @Nullable RoaringNavigableMap64 exactMatches) {
         try {
             int candidates =
                     VectorSearchPostFilter.candidateLimit(
@@ -641,7 +641,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                     searchLimit,
                     new Range(from, to),
                     include,
-                    proven,
+                    exactMatches,
                     (queries, count, rows) ->
                             reader.visitBatchVectorSearch(
                                     new BatchVectorSearch(

@@ -75,7 +75,7 @@ final class VectorSearchPostFilter {
             int required,
             Range range,
             @Nullable RoaringNavigableMap64 include,
-            @Nullable RoaringNavigableMap64 proven,
+            @Nullable RoaringNavigableMap64 exactMatches,
             AnnSearch retrieve,
             Function<RoaringNavigableMap64, RoaringNavigableMap64> check,
             Runnable close) {
@@ -102,7 +102,7 @@ final class VectorSearchPostFilter {
                                                     candidates,
                                                     required,
                                                     include,
-                                                    proven,
+                                                    exactMatches,
                                                     retrieve,
                                                     checkCancelled))
                             .thenAcceptAsync(
@@ -114,7 +114,11 @@ final class VectorSearchPostFilter {
                                         }
                                         results.addAll(
                                                 filter(
-                                                        values, required, range, include, proven,
+                                                        values,
+                                                        required,
+                                                        range,
+                                                        include,
+                                                        exactMatches,
                                                         check));
                                     });
         }
@@ -136,22 +140,22 @@ final class VectorSearchPostFilter {
             int candidates,
             int required,
             @Nullable RoaringNavigableMap64 include,
-            @Nullable RoaringNavigableMap64 proven,
+            @Nullable RoaringNavigableMap64 exactMatches,
             AnnSearch retrieve,
             Runnable checkCancelled) {
         checkCancelled.run();
         CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> ann =
                 retrieve.search(batch, candidates, include);
-        if (proven == null || proven.isEmpty()) {
+        if (exactMatches == null || exactMatches.isEmpty()) {
             return ann;
         }
         // The native completion thread may still hold the only search permit.
         return ann.thenComposeAsync(
                 hits -> {
                     for (Optional<ScoredGlobalIndexResult> hit : hits) {
-                        if (!hit.isPresent() || !covers(hit.get().results(), proven)) {
+                        if (!hit.isPresent() || !covers(hit.get().results(), exactMatches)) {
                             checkCancelled.run();
-                            return retrieve.search(batch, required, proven)
+                            return retrieve.search(batch, required, exactMatches)
                                     .thenApply(extra -> mergeCandidates(hits, extra));
                         }
                     }
@@ -159,9 +163,9 @@ final class VectorSearchPostFilter {
                 });
     }
 
-    private static boolean covers(RoaringNavigableMap64 hits, RoaringNavigableMap64 proven) {
-        return hits.getLongCardinality() >= proven.getLongCardinality()
-                && RoaringNavigableMap64.and(hits, proven).equals(proven);
+    private static boolean covers(RoaringNavigableMap64 hits, RoaringNavigableMap64 exactMatches) {
+        return hits.getLongCardinality() >= exactMatches.getLongCardinality()
+                && RoaringNavigableMap64.and(hits, exactMatches).equals(exactMatches);
     }
 
     private static List<Optional<ScoredGlobalIndexResult>> mergeCandidates(
@@ -188,7 +192,7 @@ final class VectorSearchPostFilter {
             int required,
             Range range,
             @Nullable RoaringNavigableMap64 include,
-            @Nullable RoaringNavigableMap64 proven,
+            @Nullable RoaringNavigableMap64 exactMatches,
             Function<RoaringNavigableMap64, RoaringNavigableMap64> check) {
         RoaringNavigableMap64 candidates = new RoaringNavigableMap64();
         for (Optional<ScoredGlobalIndexResult> value : values) {
@@ -205,9 +209,9 @@ final class VectorSearchPostFilter {
         }
         // Only read filter columns for candidates not already confirmed by the scalar index.
         RoaringNavigableMap64 matched = new RoaringNavigableMap64();
-        if (proven != null && !proven.isEmpty()) {
-            matched = RoaringNavigableMap64.and(candidates, proven);
-            candidates.andNot(proven);
+        if (exactMatches != null && !exactMatches.isEmpty()) {
+            matched = RoaringNavigableMap64.and(candidates, exactMatches);
+            candidates.andNot(exactMatches);
         }
         if (!candidates.isEmpty()) {
             matched.or(RoaringNavigableMap64.and(check.apply(candidates), candidates));
