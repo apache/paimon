@@ -92,6 +92,11 @@ public class BitmapDeletionVector implements DeletionVector {
     }
 
     @Override
+    public long estimatedMemoryBytes() {
+        return roaringBitmap.estimatedMemoryBytes();
+    }
+
+    @Override
     public void forEachDeletedPosition(LongConsumer consumer) {
         Iterator<Integer> iterator = roaringBitmap.iterator();
         while (iterator.hasNext()) {
