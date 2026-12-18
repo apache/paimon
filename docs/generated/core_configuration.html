@@ -183,6 +183,12 @@ under the License.
             <td>Whether enabled chain table.</td>
         </tr>
         <tr>
+            <td><h5>chain-table.fallback-last-enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>If true, when a batch read on a chain table matches no partition in either branch, the reader falls back to the latest existing partition that is not later than the queried value of a single partition key. An equality or IN filter on that key is widened to less-or-equal (IN uses its largest value), and a range filter keeps only its upper bound. This lets a query on a partition that has not been written yet return the newest available data instead of no rows. When false (default), the read returns no rows for such partitions.</td>
+        </tr>
+        <tr>
             <td><h5>chain-table.split.key-range-enabled</h5></td>
             <td style="word-wrap: break-word;">true</td>
             <td>Boolean</td>

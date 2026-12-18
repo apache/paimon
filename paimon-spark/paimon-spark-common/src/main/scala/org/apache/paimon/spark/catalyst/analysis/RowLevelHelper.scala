@@ -18,13 +18,18 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
-import org.apache.paimon.table.{FileStoreTable, Table}
+import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable, Table}
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, MergeIntoTable, UpdateTable}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
+
+import java.util.Collections
 
 trait RowLevelHelper extends SQLConfHelper {
 
@@ -32,6 +37,33 @@ trait RowLevelHelper extends SQLConfHelper {
 
   protected def checkPaimonTable(table: Table): Unit = {
     operation.checkValidity(table)
+  }
+
+  /**
+   * Row-level writes must read exactly the partitions they write to. A
+   * [[FallbackReadFileStoreTable]] may widen a missing partition to an older one
+   * (`chain-table.fallback-last-enabled`), so the widening is disabled for the mutation scan while
+   * the exact branch fallback of `scan.fallback-branch` is preserved.
+   */
+  protected def rowLevelWriteTable(table: FileStoreTable): FileStoreTable = table match {
+    case fallback: FallbackReadFileStoreTable =>
+      fallback.copy(
+        Collections.singletonMap(CoreOptions.CHAIN_TABLE_FALLBACK_LAST_ENABLED.key(), "false"))
+    case other => other
+  }
+
+  /** Rewires `relation` to [[rowLevelWriteTable]] so plan reads are not widened. */
+  protected def rowLevelWriteRelation(
+      relation: DataSourceV2Relation,
+      writeTable: FileStoreTable): DataSourceV2Relation = {
+    relation.table match {
+      case sparkTable: SparkTable if sparkTable.getTable eq writeTable => relation
+      case _ =>
+        SparkShimLoader.shim.copyDataSourceV2Relation(
+          relation,
+          SparkTable.of(writeTable),
+          relation.output)
+    }
   }
 
   protected def checkSubquery(condition: Expression): Unit = {
