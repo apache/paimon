@@ -29,28 +29,56 @@ public interface GlobalIndexResult {
     /** Returns the bitmap representing row ids. */
     RoaringNavigableMap64 results();
 
+    /** Whether some rows were retained only because a shard could not evaluate the predicate. */
+    default boolean hasFallback() {
+        return false;
+    }
+
+    /** Rows obtained without a conservative shard fallback. Residual predicates may still apply. */
+    default RoaringNavigableMap64 nonFallbackResults() {
+        return results();
+    }
+
     default GlobalIndexResult offset(long startOffset) {
         if (startOffset == 0) {
             return this;
         }
         RoaringNavigableMap64 shifted = new RoaringNavigableMap64();
         shifted.orWithOffset(results(), startOffset);
-        return create(shifted);
+        if (!hasFallback()) {
+            return create(shifted);
+        }
+        RoaringNavigableMap64 subset = new RoaringNavigableMap64();
+        subset.orWithOffset(nonFallbackResults(), startOffset);
+        return create(shifted, subset);
     }
 
     default GlobalIndexResult and(GlobalIndexResult other) {
-        return create(RoaringNavigableMap64.and(this.results(), other.results()));
+        RoaringNavigableMap64 all = RoaringNavigableMap64.and(results(), other.results());
+        if (!hasFallback() && !other.hasFallback()) {
+            return create(all);
+        }
+        return create(
+                all, RoaringNavigableMap64.and(nonFallbackResults(), other.nonFallbackResults()));
     }
 
     default GlobalIndexResult or(GlobalIndexResult other) {
-        return create(RoaringNavigableMap64.or(this.results(), other.results()));
+        RoaringNavigableMap64 all = RoaringNavigableMap64.or(results(), other.results());
+        if (!hasFallback() && !other.hasFallback()) {
+            return create(all);
+        }
+        return create(
+                all, RoaringNavigableMap64.or(nonFallbackResults(), other.nonFallbackResults()));
     }
 
     default GlobalIndexResult andNot(GlobalIndexResult other) {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         result.or(this.results());
         result.andNot(other.results());
-        return create(result);
+        if (!hasFallback()) {
+            return create(result);
+        }
+        return create(result, RoaringNavigableMap64.and(nonFallbackResults(), result));
     }
 
     /** Returns an empty {@link GlobalIndexResult}. */
@@ -61,6 +89,30 @@ public interface GlobalIndexResult {
     /** Returns a new {@link GlobalIndexResult} from bitmap. */
     static GlobalIndexResult create(RoaringNavigableMap64 bitmap) {
         return () -> bitmap;
+    }
+
+    /** Retain all candidates for pruning and track the subset that did not require a fallback. */
+    static GlobalIndexResult create(
+            RoaringNavigableMap64 bitmap, RoaringNavigableMap64 nonFallback) {
+        if (bitmap.getLongCardinality() == nonFallback.getLongCardinality()) {
+            return create(bitmap);
+        }
+        return new GlobalIndexResult() {
+            @Override
+            public RoaringNavigableMap64 results() {
+                return bitmap;
+            }
+
+            @Override
+            public boolean hasFallback() {
+                return true;
+            }
+
+            @Override
+            public RoaringNavigableMap64 nonFallbackResults() {
+                return nonFallback;
+            }
+        };
     }
 
     /** Returns a new {@link GlobalIndexResult} from {@link Range}. */

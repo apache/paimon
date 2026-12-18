@@ -247,14 +247,23 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                 RoaringNavigableMap64 fromIndex =
                         RoaringNavigableMap64.and(
                                 evaluation.get().result().results(), decidedByIndex);
-                if (!FilteredRowIdReader.isExact(
-                                table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)
-                        && !fromIndex.isEmpty()) {
+                boolean exact =
+                        FilteredRowIdReader.isExactWithoutFallback(
+                                table.rowType(),
+                                filter,
+                                evaluation.get(),
+                                scalarIndexFiles,
+                                schema);
+                if ((!exact || evaluation.get().result().hasFallback()) && !fromIndex.isEmpty()) {
                     if (FilteredRowIdReader.shouldRefine(table, filter)) {
                         fromIndex = filterRows(readTable, planSnapshot, fromIndex);
                     } else {
                         FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
-                        fromIndex = new RoaringNavigableMap64();
+                        if (exact) {
+                            fromIndex.and(evaluation.get().result().nonFallbackResults());
+                        } else {
+                            fromIndex = new RoaringNavigableMap64();
+                        }
                     }
                 }
                 matched.or(fromIndex);

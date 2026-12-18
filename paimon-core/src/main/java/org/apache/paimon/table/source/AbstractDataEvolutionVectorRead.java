@@ -341,7 +341,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
      * indexes, or {@code null} when no index can evaluate the predicate (no scalar index files, or
      * a function the reader does not support); {@code null} means "cannot decide", never "no rows
      * match". The set is exact: an index answer that may be a superset (see {@link
-     * FilteredRowIdReader#isExact}) is refined from the data when {@code
+     * FilteredRowIdReader#isExactWithoutFallback}) is refined from the data when {@code
      * global-index.filter.refine-from-data} allows it and excluded otherwise, because a superset
      * ranked by the ANN would push matching rows out of the top-k where the engine-side filter
      * cannot bring them back.
@@ -396,11 +396,16 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             RoaringNavigableMap64 matched = evaluation.get().result().results();
-            if (FilteredRowIdReader.isExact(
+            if (FilteredRowIdReader.isExactWithoutFallback(
                     table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)) {
-                return matched;
-            }
-            if (!FilteredRowIdReader.shouldRefine(table, filter)) {
+                if (!evaluation.get().result().hasFallback()) {
+                    return matched;
+                }
+                if (!FilteredRowIdReader.shouldRefine(table, filter)) {
+                    FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
+                    return evaluation.get().result().nonFallbackResults();
+                }
+            } else if (!FilteredRowIdReader.shouldRefine(table, filter)) {
                 // Exclude unverified candidates, but keep independently proven OR matches.
                 RoaringNavigableMap64 proven =
                         FilteredRowIdReader.exactOrMatches(

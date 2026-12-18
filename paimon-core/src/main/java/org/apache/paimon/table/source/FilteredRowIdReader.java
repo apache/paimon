@@ -107,8 +107,11 @@ class FilteredRowIdReader {
         Function<Predicate, RoaringNavigableMap64> lookup =
                 term ->
                         scanner.scanWithCoverage(term, eligibleRows)
-                                .filter(e -> isExact(rowType, term, e, indexFiles, schema))
-                                .map(e -> e.result().results())
+                                .filter(
+                                        e ->
+                                                isExactWithoutFallback(
+                                                        rowType, term, e, indexFiles, schema))
+                                .map(e -> e.result().nonFallbackResults())
                                 .orElseGet(RoaringNavigableMap64::new);
 
         // A matching array predicate proves non-nullness for its own rows anywhere in
@@ -260,13 +263,13 @@ class FilteredRowIdReader {
     }
 
     /**
-     * Whether a scalar global index evaluation of {@code filter} is an exact match set. The global
-     * index contract only promises candidates: {@link GlobalIndexEvaluator} drops a conjunct no
-     * index can evaluate, and BTree answers {@code contains} / {@code endsWith} / {@code like} with
-     * every non-null row. A search that ranks rows before the engine filters them must refine a
-     * non-exact answer through {@link #matchingRowIds} first.
+     * Whether the non-fallback rows of this evaluation are exact matches. The global index contract
+     * only promises candidates: {@link GlobalIndexEvaluator} drops a conjunct no index can
+     * evaluate, and BTree answers {@code contains} / {@code endsWith} / {@code like} with every
+     * non-null row. A search that ranks rows before the engine filters them must refine a non-exact
+     * answer through {@link #matchingRowIds} first.
      */
-    static boolean isExact(
+    static boolean isExactWithoutFallback(
             RowType rowType,
             Predicate filter,
             GlobalIndexEvaluator.Evaluation evaluation,
@@ -278,7 +281,7 @@ class FilteredRowIdReader {
         if (!evaluation.allPredicatesEvaluated() || hasSpatialFilter(filter)) {
             return false;
         }
-        RoaringNavigableMap64 matches = evaluation.result().results();
+        RoaringNavigableMap64 matches = evaluation.result().nonFallbackResults();
         Map<Integer, Set<String>> indexTypes = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
             GlobalIndexMeta meta = file.globalIndexMeta();
@@ -339,10 +342,6 @@ class FilteredRowIdReader {
             }
             for (int id : collectFieldIds(rowType, leaf)) {
                 Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
-                // ES can return the whole shard without marking the result as a fallback.
-                if (types.contains("es-index")) {
-                    return true;
-                }
                 if (types.contains(RTreeGlobalIndexerFactory.IDENTIFIER)
                         && !RTreeGlobalIndexerFactory.canEvaluate(
                                 Collections.singletonList(rowType.getField(id)), leaf)) {

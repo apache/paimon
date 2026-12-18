@@ -364,8 +364,8 @@ raw scans for its uncovered rows. See [Coverage and Freshness](./manage-indexes#
 
 Some scalar index answers contain unverified candidates. Examples include
 `contains`, ends-with, or `LIKE` on a BTree index and conjunctions with a
-condition that no index can evaluate. In the Java reader, scalar ES index
-results also count as unverified candidates. By default, pre-filtering excludes
+condition that no index can evaluate. When ES cannot evaluate a filter, it retains the
+whole shard as candidates. By default, pre-filtering excludes
 unverified candidates and logs a warning, so the result may hold fewer than
 `limit` rows.
 Set `global-index.filter.refine-from-data=true` to verify the candidates against
