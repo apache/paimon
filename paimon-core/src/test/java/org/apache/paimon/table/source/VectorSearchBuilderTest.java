@@ -98,6 +98,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.apache.paimon.predicate.VectorDistanceRange.atLeast;
@@ -1283,9 +1284,10 @@ public class VectorSearchBuilderTest extends TableTestBase {
     }
 
     @Test
-    public void testVectorSearchFilterIndexCannotEvaluate() throws Exception {
+    void testPartialOrPostFilterRecall() throws Exception {
+        Identifier id = identifier("partial_or_recall");
         catalog.createTable(
-                identifier("vector_search_unsupported_scalar_predicate"),
+                id,
                 withVectorSchemaOptions(
                                 Schema.newBuilder()
                                         .column("id", DataTypes.INT())
@@ -1293,18 +1295,103 @@ public class VectorSearchBuilderTest extends TableTestBase {
                                         .column(
                                                 VECTOR_FIELD_NAME,
                                                 new ArrayType(DataTypes.FLOAT())))
+                        .option(CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR.key(), "1")
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast")
                         .build(),
                 false);
-        FileStoreTable table = getTable(identifier("vector_search_unsupported_scalar_predicate"));
+        FileStoreTable table = getTable(id);
+        float[][] vectors = {{0f, 1f}, {0.2f, 0.8f}, {1f, 0f}};
+        writeVectorsWithTags(table, vectors, -1);
+        buildAndCommitVectorIndex(table, new float[][] {vectors[0]}, new Range(0, 0));
+        buildAndCommitVectorIndex(table, new float[][] {vectors[1], vectors[2]}, new Range(1, 2));
+        buildAndCommitBTreeIndex(table, new int[] {0, 1, 2}, new Range(0, 2));
 
-        // row 0 has NULL tags and is the closest to the query: dropping the index
-        // pre-filter alone would pollute the top-K with it, and keeping the old empty
-        // bitmap would drop every row — only routing the search through the exact
-        // final-read filter returns the closest *matching* rows
-        float[][] vectors = {{0.0f, 0.0f}, {1.0f, 0.0f}, {2.0f, 0.0f}, {3.0f, 0.0f}};
-        writeVectorsWithTags(table, vectors, 0);
-        buildAndCommitIndex(table, vectors);
-        buildAndCommitMultiValueIndex(table, vectors.length);
+        // The only match is outside the first ANN candidate on the second shard.
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate indexed = builder.equal(0, 2);
+        Predicate filter = PredicateBuilder.or(indexed, builder.isNull(1));
+        Supplier<VectorSearchBuilder> topOne =
+                () ->
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .withVector(vectors[0])
+                                .withLimit(1);
+        VectorSearchBuilder search = topOne.get().withFilter(filter);
+        VectorScan.Plan plan = search.newVectorScan().scan();
+        DataEvolutionVectorRead driver = (DataEvolutionVectorRead) search.newVectorRead();
+        assertThat(driver.read(plan).results()).containsExactly(2L);
+
+        List<IndexVectorSearchSplit> splits = indexVectorSearchSplits(plan.splits());
+        assertThat(splits).hasSize(2);
+        DataEvolutionVectorRead worker = InstantiationUtil.clone(driver);
+        RoaringNavigableMap64 hits = new RoaringNavigableMap64();
+        for (IndexVectorSearchSplit original : splits) {
+            IndexVectorSearchSplit split = InstantiationUtil.clone(original);
+            RoaringNavigableMap64 proven = driver.postFilterMatches(original);
+            if (original.rowRangeStart() == 0) {
+                assertThat(proven).isNull();
+            } else {
+                assertThat(proven).containsExactly(2L);
+            }
+            hits.or(
+                    worker.eval(
+                                    worker.createGlobalIndexer(Collections.singletonList(split)),
+                                    table.store().pathFactory().globalIndexFileFactory(),
+                                    split.rowRangeStart(),
+                                    split.rowRangeEnd(),
+                                    split.vectorIndexFiles(),
+                                    vectors[0],
+                                    1,
+                                    null,
+                                    proven == null ? null : InstantiationUtil.clone(proven),
+                                    java.util.concurrent.ForkJoinPool.commonPool())
+                            .join()
+                            .get()
+                            .results());
+        }
+        assertThat(hits).containsExactly(2L);
+
+        // An indexed conjunct supplies candidates, but cannot prove that tags is null.
+        Predicate partial = PredicateBuilder.and(builder.equal(0, 1), builder.isNull(1));
+        Predicate either = PredicateBuilder.or(indexed, partial);
+        Predicate guard = builder.isNotNull(0);
+        for (Predicate condition :
+                Arrays.asList(
+                        either,
+                        PredicateBuilder.or(
+                                indexed, PredicateBuilder.and(indexed, builder.isNull(1))),
+                        PredicateBuilder.and(guard, either),
+                        PredicateBuilder.and(filter, either),
+                        PredicateBuilder.or(
+                                PredicateBuilder.and(guard, indexed),
+                                PredicateBuilder.and(guard, partial)))) {
+            assertThat(topOne.get().withFilter(condition).executeLocal().results())
+                    .as("%s", condition)
+                    .containsExactly(2L);
+        }
+        // A non-redundant outer condition must still restrict the proven rows.
+        assertThat(
+                        topOne.get()
+                                .withFilter(PredicateBuilder.and(builder.equal(0, 1), either))
+                                .executeLocal()
+                                .results())
+                .isEmpty();
+
+        // When the other arm also matches, keep the closer post-filter candidate.
+        List<GlobalIndexResult> batch =
+                table.newBatchVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVectors(new float[][] {vectors[0], vectors[2]})
+                        .withFilter(PredicateBuilder.or(indexed, builder.isNotNull(1)))
+                        .withLimit(1)
+                        .executeBatchLocal();
+        assertThat(batch.get(0).results()).containsExactly(0L);
+        assertThat(batch.get(1).results()).containsExactly(2L);
+    }
+
+    @Test
+    public void testVectorSearchFilterIndexCannotEvaluate() throws Exception {
+        FileStoreTable table = createVectorTableWithTags();
 
         // IS NOT NULL on the multivalue-indexed array column is a function the reader
         // cannot evaluate; the scalar pre-filter must step aside and let the exact
@@ -1322,6 +1409,60 @@ public class VectorSearchBuilderTest extends TableTestBase {
 
         assertThat(result.results()).containsExactly(1L, 2L);
         assertThat(readIds(table, result)).containsExactly(1, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testArrayGuardRecall(String mode) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode);
+        options.put(CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR.key(), "1");
+        FileStoreTable table = createVectorTableWithTags().copy(options);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate contains = builder.arrayContains(1, BinaryString.fromString("t2"));
+        Predicate guard = builder.isNotNull(1);
+        Predicate either = PredicateBuilder.or(contains, builder.equal(0, 999));
+        // Row 0 is the nearest but has null tags. Only the index can recover row 2.
+        for (Predicate condition :
+                Arrays.asList(
+                        either,
+                        PredicateBuilder.and(guard, either),
+                        PredicateBuilder.and(
+                                PredicateBuilder.or(contains, builder.equal(0, 0)), guard))) {
+            assertThat(
+                            table.newVectorSearchBuilder()
+                                    .withVector(new float[] {0f, 0f})
+                                    .withVectorColumn(VECTOR_FIELD_NAME)
+                                    .withLimit(1)
+                                    .withFilter(condition)
+                                    .executeLocal()
+                                    .results())
+                    .as("%s", condition)
+                    .containsExactly(2L);
+        }
+    }
+
+    private FileStoreTable createVectorTableWithTags() throws Exception {
+        catalog.createTable(
+                identifier("vector_search_unsupported_scalar_predicate"),
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("tags", new ArrayType(DataTypes.STRING()))
+                                        .column(
+                                                VECTOR_FIELD_NAME,
+                                                new ArrayType(DataTypes.FLOAT())))
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier("vector_search_unsupported_scalar_predicate"));
+
+        // Row 0 is nearest to the query but has null tags.
+        float[][] vectors = {{0.0f, 0.0f}, {1.0f, 0.0f}, {2.0f, 0.0f}, {3.0f, 0.0f}};
+        writeVectorsWithTags(table, vectors, 0);
+        buildAndCommitIndex(table, vectors);
+        buildAndCommitMultiValueIndex(table, vectors.length);
+
+        return table;
     }
 
     private void writeVectorsWithTags(FileStoreTable table, float[][] vectors, int nullTagsRow)
@@ -1353,7 +1494,8 @@ public class VectorSearchBuilderTest extends TableTestBase {
                                 MultiValueGlobalIndexerFactory.IDENTIFIER,
                                 Collections.singletonList(tagsField),
                                 options);
-        for (int row = 0; row < rowCount; row++) {
+        // Row 0 has null tags.
+        for (int row = 1; row < rowCount; row++) {
             writer.write(BinaryString.fromString("t" + row), row);
         }
         List<ResultEntry> entries = writer.finish(rowCount);
@@ -1750,6 +1892,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                             float[][] queries,
                             int k,
                             RoaringNavigableMap64 included,
+                            RoaringNavigableMap64 proven,
                             ExecutorService executor) {
                         // Row 2 is shared. Each other row is a candidate for only its *opposite*
                         // query.
@@ -2684,6 +2827,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                             float[][] queries,
                             int k,
                             RoaringNavigableMap64 included,
+                            RoaringNavigableMap64 proven,
                             ExecutorService executor) {
                         if (from == 1) {
                             assertThat(scored.get()).isEqualTo(1);

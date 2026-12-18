@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
@@ -29,18 +30,31 @@ import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArraysOverlap;
+import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
+import org.apache.paimon.predicate.IsNotNull;
+import org.apache.paimon.predicate.IsNull;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Like;
+import org.apache.paimon.predicate.NotBetween;
+import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -51,12 +65,14 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
 
@@ -84,6 +100,172 @@ class FilteredRowIdReader {
         this.filter = filter;
     }
 
+    /** Recover confirmed rows from an OR without treating unverified candidates as hits. */
+    static RoaringNavigableMap64 exactOrMatches(
+            DataEvolutionGlobalIndexScanner scanner,
+            RowType rowType,
+            Predicate filter,
+            Set<IndexFileMeta> indexFiles,
+            RoaringNavigableMap64 eligibleRows,
+            DataEvolutionIndexSchema schema) {
+        if (!containsOr(filter)) {
+            return new RoaringNavigableMap64();
+        }
+        Function<Predicate, RoaringNavigableMap64> lookup =
+                term ->
+                        scanner.scanWithCoverage(term, eligibleRows)
+                                .filter(e -> isExact(rowType, term, e, indexFiles, schema))
+                                .map(e -> e.result().results())
+                                .orElseGet(RoaringNavigableMap64::new);
+
+        // A matching array predicate proves non-nullness for its own rows anywhere in
+        // the filter. Resolve guards before combining branches so their order is irrelevant.
+        Map<Predicate, RoaringNavigableMap64> cache = new HashMap<>();
+        Map<String, Set<LeafPredicate>> arrays = new HashMap<>();
+        collectArrayPredicates(filter, arrays);
+        for (Set<LeafPredicate> leaves : arrays.values()) {
+            if (leaves.stream().noneMatch(leaf -> leaf.function() instanceof IsNotNull)) {
+                continue;
+            }
+            RoaringNavigableMap64 proven = new RoaringNavigableMap64();
+            for (LeafPredicate leaf : leaves) {
+                proven.or(cache.computeIfAbsent(leaf, lookup));
+                if (leaf.function() instanceof IsNotNull) {
+                    cache.put(leaf, proven);
+                }
+            }
+        }
+        RoaringNavigableMap64 matches =
+                exactMatches(
+                        filter,
+                        term -> {
+                            RoaringNavigableMap64 cached = cache.get(term);
+                            return cached == null ? lookup.apply(term) : cached;
+                        });
+        matches.and(eligibleRows);
+        return matches;
+    }
+
+    private static void collectArrayPredicates(
+            Predicate predicate, Map<String, Set<LeafPredicate>> arrays) {
+        if (predicate instanceof CompoundPredicate) {
+            for (Predicate child : ((CompoundPredicate) predicate).children()) {
+                collectArrayPredicates(child, arrays);
+            }
+        } else if (predicate instanceof LeafPredicate) {
+            LeafPredicate leaf = (LeafPredicate) predicate;
+            LeafFunction function = leaf.function();
+            if (leaf.transform().outputType() instanceof ArrayType
+                    && (function instanceof IsNotNull
+                            || function instanceof ArrayContains
+                            || function instanceof ArrayContainsAll
+                            || function instanceof ArraysOverlap)) {
+                leaf.fieldRefOptional()
+                        .ifPresent(
+                                ref ->
+                                        arrays.computeIfAbsent(ref.name(), k -> new HashSet<>())
+                                                .add(leaf));
+            }
+        }
+    }
+
+    private static boolean containsOr(Predicate predicate) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return false;
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        return compound.function() instanceof Or
+                || compound.children().stream().anyMatch(FilteredRowIdReader::containsOr);
+    }
+
+    private static RoaringNavigableMap64 exactMatches(
+            Predicate predicate, Function<Predicate, RoaringNavigableMap64> lookup) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return lookup.apply(predicate);
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        boolean union = compound.function() instanceof Or;
+        List<Predicate> children =
+                union ? PredicateBuilder.splitOr(predicate) : PredicateBuilder.splitAnd(predicate);
+        if (!union) {
+            // Keep range bounds and composite keys together, but consume array guards
+            // separately so their proven rows also apply inside nested conjunctions.
+            List<Predicate> terms = new ArrayList<>();
+            List<Predicate> branches = new ArrayList<>();
+            for (Predicate child : children) {
+                boolean guard =
+                        child instanceof LeafPredicate
+                                && ((LeafPredicate) child).function() instanceof IsNotNull
+                                && ((LeafPredicate) child).transform().outputType()
+                                        instanceof ArrayType;
+                (guard || child instanceof CompoundPredicate ? branches : terms).add(child);
+            }
+            if (branches.isEmpty()) {
+                return lookup.apply(predicate);
+            }
+            // Pair bounds before lookup. A one-sided scan can exceed the bitmap budget
+            // even when the bounded range fits. Never distribute OR over another OR.
+            for (int i = 0; i < branches.size() && !terms.isEmpty(); i++) {
+                Predicate branch = branches.get(i);
+                if (!(branch instanceof CompoundPredicate)) {
+                    continue;
+                }
+                List<Predicate> arms = PredicateBuilder.splitOr(branch);
+                List<Predicate> bounds = new ArrayList<>();
+                for (Predicate term : terms) {
+                    if (GlobalIndexEvaluator.isRangeBound(term)
+                            && arms.stream().anyMatch(arm -> complementaryBounds(term, arm))) {
+                        bounds.add(term);
+                    }
+                }
+                if (!bounds.isEmpty()) {
+                    terms.removeAll(bounds);
+                    Predicate constraint = PredicateBuilder.and(bounds);
+                    arms.replaceAll(arm -> PredicateBuilder.and(constraint, arm));
+                    branches.set(i, PredicateBuilder.or(arms));
+                }
+            }
+            children = branches;
+            if (!terms.isEmpty()) {
+                children.add(0, PredicateBuilder.and(terms));
+            }
+        }
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
+        for (int i = 0; i < children.size(); i++) {
+            // Keep expanded IN lists in one scan, including the evaluator's equality fallback.
+            LeafPredicate in =
+                    union
+                            ? GlobalIndexEvaluator.sameColumnIn(compound.function(), children, i)
+                            : null;
+            RoaringNavigableMap64 rows;
+            if (in != null) {
+                int end = i + in.literals().size();
+                rows = lookup.apply(PredicateBuilder.or(children.subList(i, end)));
+                i = end - 1;
+            } else {
+                rows = exactMatches(children.get(i), lookup);
+            }
+            if (union || i == 0) {
+                result.or(rows);
+            } else {
+                result.and(rows);
+            }
+            if (!union && result.isEmpty()) {
+                break;
+            }
+        }
+        return result;
+    }
+
+    private static boolean complementaryBounds(Predicate bound, Predicate other) {
+        return GlobalIndexEvaluator.isRangeBound(other)
+                && ((LeafPredicate) bound)
+                        .fieldRefOptional()
+                        .equals(((LeafPredicate) other).fieldRefOptional())
+                && GlobalIndexEvaluator.isLowerBound((LeafPredicate) bound)
+                        != GlobalIndexEvaluator.isLowerBound((LeafPredicate) other);
+    }
+
     /**
      * Whether a scalar global index evaluation of {@code filter} is an exact match set. The global
      * index contract only promises candidates: {@link GlobalIndexEvaluator} drops a conjunct no
@@ -107,23 +289,54 @@ class FilteredRowIdReader {
         Map<Integer, Set<String>> indexTypes = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
             GlobalIndexMeta meta = file.globalIndexMeta();
-            // Only single-column indexes covering surviving rows can contribute candidates.
-            if ((meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)
+            // ES can evaluate an individual field of a multi-field index.
+            if ((meta.extraFieldIds() == null
+                            || meta.extraFieldIds().length == 0
+                            || "es-index".equals(file.indexType()))
                     && (matches.contains(meta.rowRangeEnd())
                             || matches.intersects(meta.rowRangeStart(), meta.rowRangeEnd()))
                     && schema.isCompatible(file)) {
-                indexTypes
-                        .computeIfAbsent(meta.indexFieldId(), id -> new HashSet<>())
-                        .add(file.indexType());
+                for (int fieldId : meta.getIndexedFieldIds()) {
+                    indexTypes
+                            .computeIfAbsent(fieldId, id -> new HashSet<>())
+                            .add(file.indexType());
+                }
             }
         }
         return evaluation.evaluatedPredicates().stream()
                 .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, indexTypes));
     }
 
-    /** An envelope can prune spatial matches, but exact geometry must decide ranked slots. */
-    static boolean shouldRefine(FileStoreTable table, Predicate predicate) {
-        return table.coreOptions().globalIndexFilterRefineFromData() || hasSpatialFilter(predicate);
+    static boolean shouldRefine(
+            FileStoreTable table, Predicate predicate, Collection<IndexFileMeta> files) {
+        return table.coreOptions().globalIndexFilterRefineFromData()
+                || hasSpatialFilter(predicate)
+                || hasEsArrayNullCheck(predicate, table.rowType(), files);
+    }
+
+    // Core cannot tell which ES shards stored array presence. Verify their null checks
+    // against the data so valid matches survive even when optional refinement is disabled.
+    private static boolean hasEsArrayNullCheck(
+            Predicate predicate, RowType type, Collection<IndexFileMeta> files) {
+        if (predicate instanceof CompoundPredicate) {
+            return ((CompoundPredicate) predicate)
+                    .children().stream().anyMatch(child -> hasEsArrayNullCheck(child, type, files));
+        }
+        if (!(predicate instanceof LeafPredicate) || !isArrayNullCheck((LeafPredicate) predicate)) {
+            return false;
+        }
+        Set<Integer> ids = collectFieldIds(type, predicate);
+        return files.stream()
+                .anyMatch(
+                        file ->
+                                "es-index".equals(file.indexType())
+                                        && !Collections.disjoint(
+                                                file.globalIndexMeta().getIndexedFieldIds(), ids));
+    }
+
+    private static boolean isArrayNullCheck(LeafPredicate leaf) {
+        return (leaf.function() instanceof IsNull || leaf.function() instanceof IsNotNull)
+                && leaf.transform().outputType() instanceof ArrayType;
     }
 
     private static boolean hasSpatialFilter(Predicate predicate) {
@@ -165,6 +378,9 @@ class FilteredRowIdReader {
             }
             for (int id : collectFieldIds(rowType, leaf)) {
                 Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
+                if (types.contains("es-index") && isEsCandidateOnly(leaf)) {
+                    return true;
+                }
                 if (types.contains(RTreeGlobalIndexerFactory.IDENTIFIER)
                         && !RTreeGlobalIndexerFactory.canEvaluate(
                                 Collections.singletonList(rowType.getField(id)), leaf)) {
@@ -173,6 +389,25 @@ class FilteredRowIdReader {
             }
         }
         return false;
+    }
+
+    // ES retains the whole shard for unsupported comparisons. Existence checks
+    // do not depend on the millisecond precision of the indexed timestamp.
+    private static boolean isEsCandidateOnly(LeafPredicate leaf) {
+        DataType type = leaf.transform().outputType();
+        LeafFunction function = leaf.function();
+        if (isArrayNullCheck(leaf)) {
+            return true;
+        }
+        if (type.is(DataTypeFamily.TIMESTAMP)) {
+            return DataTypes.getPrecision(type).getAsInt() > 3
+                    && !(function instanceof IsNull)
+                    && !(function instanceof IsNotNull);
+        }
+        return type.is(DataTypeFamily.CHARACTER_STRING)
+                && (GlobalIndexEvaluator.isRangeBound(leaf)
+                        || function instanceof Between
+                        || function instanceof NotBetween);
     }
 
     private static boolean isExactStringMatch(String type, LeafFunction function) {

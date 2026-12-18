@@ -162,12 +162,14 @@ public class FlinkDataEvolutionVectorRead extends DataEvolutionVectorRead {
             try {
                 IndexVectorSearchSplit split = splits.get(i);
                 RoaringNavigableMap64 preFilter = preFilters.isEmpty() ? null : preFilters.get(i);
+                RoaringNavigableMap64 proven = postFilterMatches(split);
                 serializedSplits.add(
                         new SerializedSplit(
                                 InstantiationUtil.serializeObject(split),
                                 preFilter == null
                                         ? null
-                                        : InstantiationUtil.serializeObject(preFilter)));
+                                        : InstantiationUtil.serializeObject(preFilter),
+                                proven == null ? null : InstantiationUtil.serializeObject(proven)));
             } catch (IOException e) {
                 throw new RuntimeException("Failed to serialize vector-search split.", e);
             }
@@ -209,7 +211,8 @@ public class FlinkDataEvolutionVectorRead extends DataEvolutionVectorRead {
                                 InstantiationUtil.serializeObject(rangeGroup),
                                 groupPreFilter == null
                                         ? null
-                                        : InstantiationUtil.serializeObject(groupPreFilter)));
+                                        : InstantiationUtil.serializeObject(groupPreFilter),
+                                null));
             } catch (IOException e) {
                 throw new RuntimeException("Failed to serialize raw vector row ranges.", e);
             }
@@ -414,6 +417,7 @@ public class FlinkDataEvolutionVectorRead extends DataEvolutionVectorRead {
                             vector,
                             searchLimit,
                             deserializePreFilter(serializedSplit.preFilter),
+                            deserializePreFilter(serializedSplit.proven),
                             executor));
         }
         CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
@@ -585,10 +589,13 @@ public class FlinkDataEvolutionVectorRead extends DataEvolutionVectorRead {
 
         private final byte[] split;
         @Nullable private final byte[] preFilter;
+        @Nullable private final byte[] proven;
 
-        private SerializedSplit(@Nullable byte[] split, @Nullable byte[] preFilter) {
+        private SerializedSplit(
+                @Nullable byte[] split, @Nullable byte[] preFilter, @Nullable byte[] proven) {
             this.split = split;
             this.preFilter = preFilter;
+            this.proven = proven;
         }
     }
 }

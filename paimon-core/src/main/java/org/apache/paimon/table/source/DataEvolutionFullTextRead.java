@@ -250,7 +250,7 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                 if (!FilteredRowIdReader.isExact(
                                 table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)
                         && !fromIndex.isEmpty()) {
-                    if (FilteredRowIdReader.shouldRefine(table, filter)) {
+                    if (FilteredRowIdReader.shouldRefine(table, filter, scalarIndexFiles)) {
                         fromIndex = filterRows(readTable, planSnapshot, fromIndex);
                     } else {
                         FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);

@@ -458,6 +458,7 @@ public class SparkDataEvolutionVectorReadTest {
                 float[] vector,
                 int searchLimit,
                 @Nullable RoaringNavigableMap64 includeRowIds,
+                @Nullable RoaringNavigableMap64 proven,
                 ExecutorService executor) {
             evaluatedSplits.incrementAndGet();
             if (globalIndexer instanceof SplitAwareVectorIndexer) {

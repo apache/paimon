@@ -18,14 +18,33 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.SemaphoredDelegatingExecutor;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,6 +74,195 @@ class VectorSearchPostFilterTest {
 
     private static Optional<ScoredGlobalIndexResult> hit(long id) {
         return Optional.of(ScoredGlobalIndexResult.create(ids(id), ignored -> 1.0f));
+    }
+
+    @Test
+    void exactOrMatchesKeepsOnlyVerifiedEsRows() throws Exception {
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        // Unsupported keyword ranges return every row in the shard.
+        Mockito.when(reader.visitGreaterThan(Mockito.any(), Mockito.any())).thenReturn(rows(0, 1));
+        // Legacy ES indexes have no array presence field and return the entire shard.
+        Mockito.when(reader.visitIsNotNull(Mockito.any())).thenReturn(rows(0, 1, 2));
+        Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(0, 1, 2));
+        Mockito.when(reader.visitArrayContains(Mockito.any(), Mockito.any())).thenReturn(rows(2));
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        Predicate missing = builder.isNull(0);
+        assertThat(
+                        proven(
+                                reader,
+                                "es-index",
+                                1,
+                                PredicateBuilder.or(
+                                        builder.greaterThan(1, BinaryString.fromString("a")),
+                                        missing)))
+                .isEmpty();
+        Predicate guard = builder.isNotNull(2);
+        assertRequiresPostFilter(
+                proven(reader, "es-index", 2, PredicateBuilder.or(guard, missing)));
+        assertRequiresPostFilter(
+                proven(reader, "es-index", 2, PredicateBuilder.or(builder.isNull(2), missing)));
+        assertThat(
+                        proven(
+                                reader,
+                                "es-index",
+                                2,
+                                PredicateBuilder.and(
+                                        guard,
+                                        PredicateBuilder.or(builder.arrayContains(2, 7), missing))))
+                .containsExactly(2L);
+    }
+
+    @Test
+    void verifyArrayNullChecksOnlyForEsOnTheSameField() {
+        FileStoreTable table = Mockito.mock(FileStoreTable.class);
+        Mockito.when(table.rowType()).thenReturn(FILTER_TYPE);
+        Mockito.when(table.coreOptions()).thenReturn(new CoreOptions(Collections.emptyMap()));
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        Predicate filter = PredicateBuilder.or(builder.isNotNull(2), builder.isNull(0));
+        assertThat(
+                        FilteredRowIdReader.shouldRefine(
+                                table, filter, Collections.singleton(indexFile("es-index", 2))))
+                .isTrue();
+        assertThat(
+                        FilteredRowIdReader.shouldRefine(
+                                table,
+                                filter,
+                                Arrays.asList(
+                                        indexFile("es-index", 0), indexFile("multivalue", 2))))
+                .isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void esSubMillisecondCandidatesRequirePostFilter(boolean localZone) throws Exception {
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(0, 1));
+        Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(2));
+        Mockito.when(reader.visitIsNotNull(Mockito.any())).thenReturn(rows(0, 1));
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        int field = localZone ? 4 : 3;
+        Predicate missing = builder.isNull(0);
+        Predicate filter =
+                PredicateBuilder.or(
+                        builder.equal(field, Timestamp.fromEpochMillis(1000, 2000)), missing);
+        RoaringNavigableMap64 confirmed = proven(reader, "es-index", field, filter);
+        assertRequiresPostFilter(confirmed);
+
+        assertThat(
+                        proven(
+                                reader,
+                                "es-index",
+                                field,
+                                PredicateBuilder.or(builder.isNull(field), missing)))
+                .containsExactly(2L);
+        assertThat(
+                        proven(
+                                reader,
+                                "es-index",
+                                field,
+                                PredicateBuilder.or(builder.isNotNull(field), missing)))
+                .containsExactly(0L, 1L);
+        assertThat(
+                        proven(
+                                reader,
+                                "es-index",
+                                5,
+                                PredicateBuilder.or(
+                                        builder.equal(5, Timestamp.fromEpochMillis(1000)),
+                                        missing)))
+                .containsExactly(0L, 1L);
+    }
+
+    private static void assertRequiresPostFilter(RoaringNavigableMap64 confirmed) throws Exception {
+        assertThat(confirmed).isEmpty();
+        AtomicInteger checks = new AtomicInteger();
+        List<Optional<ScoredGlobalIndexResult>> result =
+                VectorSearchPostFilter.search(
+                                new float[][] {{0}},
+                                1,
+                                1,
+                                new Range(0, 2),
+                                null,
+                                confirmed,
+                                (vectors, limit, include) ->
+                                        CompletableFuture.completedFuture(
+                                                Collections.singletonList(hit(0))),
+                                candidates -> {
+                                    assertThat(candidates).containsExactly(0L);
+                                    checks.incrementAndGet();
+                                    return ids();
+                                },
+                                () -> {})
+                        .get(10, SECONDS);
+        assertThat(checks.get()).isOne();
+        assertThat(result.get(0).get().results()).isEmpty();
+    }
+
+    @Test
+    void exactOrMatchesBatchesEqualitiesAndPairsRangeBounds() {
+        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        Mockito.when(reader.visitIn(Mockito.any(), Mockito.any())).thenReturn(rows(1, 2));
+        Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(2)))
+                .thenReturn(rows(1));
+        Predicate missing = builder.isNull(1);
+        Predicate in = builder.in(0, Arrays.asList(1, 2, 3));
+        assertThat(proven(reader, "btree", 0, PredicateBuilder.or(in, missing)))
+                .containsExactly(1L, 2L);
+        Mockito.verify(reader).visitIn(Mockito.any(), Mockito.any());
+        Mockito.verify(reader, Mockito.never()).visitEqual(Mockito.any(), Mockito.any());
+        Predicate range =
+                PredicateBuilder.and(
+                        builder.greaterOrEqual(0, 1),
+                        PredicateBuilder.or(builder.lessOrEqual(0, 2), missing));
+        assertThat(proven(reader, "bitmap", 0, range)).containsExactly(1L);
+    }
+
+    private static final RowType FILTER_TYPE =
+            RowType.of(
+                    DataTypes.INT(),
+                    DataTypes.STRING(),
+                    DataTypes.ARRAY(DataTypes.INT()),
+                    DataTypes.TIMESTAMP(6),
+                    DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6),
+                    DataTypes.TIMESTAMP(3));
+
+    private static CompletableFuture<Optional<GlobalIndexResult>> rows(long... values) {
+        return CompletableFuture.completedFuture(
+                Optional.of(GlobalIndexResult.create(ids(values))));
+    }
+
+    private static IndexFileMeta indexFile(String type, int field) {
+        return new IndexFileMeta(
+                type, "index", 1, 3, new GlobalIndexMeta(0, 2, field, null, null), null);
+    }
+
+    private static RoaringNavigableMap64 proven(
+            GlobalIndexReader reader, String type, int field, Predicate filter) {
+        FileStoreTable table = Mockito.mock(FileStoreTable.class);
+        Mockito.when(table.rowType()).thenReturn(FILTER_TYPE);
+        Mockito.when(table.coreOptions()).thenReturn(new CoreOptions(Collections.emptyMap()));
+        IndexFileMeta file = indexFile(type, field);
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        FILTER_TYPE,
+                        id ->
+                                id == field
+                                        ? Collections.singletonList(reader)
+                                        : Collections.emptyList());
+        DataEvolutionGlobalIndexScanner scanner =
+                Mockito.mock(DataEvolutionGlobalIndexScanner.class);
+        Mockito.when(scanner.scanWithCoverage(Mockito.any(), Mockito.any()))
+                .thenAnswer(call -> evaluator.evaluateWithContributingFields(call.getArgument(0)));
+        return FilteredRowIdReader.exactOrMatches(
+                scanner,
+                FILTER_TYPE,
+                filter,
+                Collections.singleton(file),
+                ids(0, 1, 2),
+                new DataEvolutionIndexSchema(table));
     }
 
     @Test
@@ -88,13 +296,14 @@ class VectorSearchPostFilterTest {
                                 2,
                                 new Range(100, 110),
                                 ids(101, 102, 103),
-                                vectors -> {
+                                ids(103),
+                                (vectors, limit, include) -> {
                                     searches.incrementAndGet();
                                     return CompletableFuture.completedFuture(
                                             Arrays.asList(candidate, candidate));
                                 },
                                 rows -> {
-                                    assertThat(rows).containsExactly(101L, 102L, 103L);
+                                    assertThat(rows).containsExactly(101L, 102L);
                                     checks.incrementAndGet();
                                     return ids(102, 999);
                                 },
@@ -105,7 +314,7 @@ class VectorSearchPostFilterTest {
         assertThat(checks.get()).isEqualTo(1);
         assertThat(closes.get()).isEqualTo(1);
         for (Optional<ScoredGlobalIndexResult> value : result) {
-            assertThat(value.get().results()).containsExactly(102L);
+            assertThat(value.get().results()).containsExactly(102L, 103L);
             assertThat(value.get().scoreGetter().score(102)).isEqualTo(2.0f);
         }
     }
@@ -126,7 +335,8 @@ class VectorSearchPostFilterTest {
                                     2,
                                     new Range(0, 1000000),
                                     null,
-                                    batch ->
+                                    null,
+                                    (batch, limit, include) ->
                                             CompletableFuture.supplyAsync(
                                                     () -> {
                                                         searches.incrementAndGet();
@@ -170,7 +380,8 @@ class VectorSearchPostFilterTest {
                         2,
                         new Range(0, 100),
                         null,
-                        vectors -> {
+                        null,
+                        (vectors, limit, include) -> {
                             if (failure.equals("sync")) {
                                 throw new IllegalStateException("sync");
                             }
@@ -209,7 +420,8 @@ class VectorSearchPostFilterTest {
                         2,
                         new Range(0, 10000000),
                         null,
-                        vectors -> {
+                        null,
+                        (vectors, limit, include) -> {
                             searches.incrementAndGet();
                             started.countDown();
                             return nativeResult;
@@ -224,5 +436,70 @@ class VectorSearchPostFilterTest {
         nativeResult.complete(Collections.singletonList(hit(0)));
         assertThat(closed.await(10, SECONDS)).isTrue();
         assertThat(searches.get()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void cancellationSkipsFollowUpAndClosesReader(boolean multiVector, boolean postFilter)
+            throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> first =
+                new CompletableFuture<>();
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitVectorSearch(Mockito.any()))
+                .thenAnswer(
+                        call -> {
+                            started.countDown();
+                            return first.thenApply(results -> results.get(0));
+                        });
+        Mockito.when(reader.visitBatchVectorSearch(Mockito.any()))
+                .thenAnswer(
+                        call -> {
+                            started.countDown();
+                            return first;
+                        });
+        Mockito.doAnswer(
+                        call -> {
+                            closed.countDown();
+                            return null;
+                        })
+                .when(reader)
+                .close();
+
+        float[] query = {1f};
+        float[][] matrix = multiVector ? new float[][] {query, new float[] {2f}} : null;
+        FileStoreTable table = Mockito.mock(FileStoreTable.class);
+        Mockito.when(table.coreOptions()).thenReturn(CoreOptions.fromMap(Collections.emptyMap()));
+        DataType vector = DataTypes.ARRAY(DataTypes.FLOAT());
+        DataField column = new DataField(0, "vec", multiVector ? DataTypes.ARRAY(vector) : vector);
+        Predicate filter = postFilter ? Mockito.mock(Predicate.class) : null;
+        DataEvolutionVectorRead read =
+                Mockito.spy(
+                        new DataEvolutionVectorRead(
+                                table, null, filter, 1, column, query, null, matrix));
+        List<IndexFileMeta> files =
+                Collections.singletonList(
+                        Mockito.mock(IndexFileMeta.class, Mockito.RETURNS_DEEP_STUBS));
+        IndexVectorSearchSplit split =
+                new IndexVectorSearchSplit(0, 11, files, Collections.emptyList());
+        read.prepareSplits(Collections.singletonList(split), new ArrayList<>(), new ArrayList<>());
+        Mockito.doReturn(reader)
+                .when(read)
+                .createVectorReader(null, null, 0, 11, files, null, null);
+        RoaringNavigableMap64 proven = postFilter ? ids(11) : null;
+        CompletableFuture<?> result =
+                read.eval(null, null, 0, 11, files, query, 1, null, proven, null);
+        assertThat(started.await(10, SECONDS)).isTrue();
+        assertThat(result.cancel(false)).isTrue();
+        assertThat(closed.getCount()).isEqualTo(1);
+        first.complete(Collections.nCopies(multiVector ? 2 : 1, Optional.empty()));
+        assertThat(closed.await(10, SECONDS)).isTrue();
+        if (multiVector || postFilter) {
+            Mockito.verify(reader).visitBatchVectorSearch(Mockito.any());
+        } else {
+            Mockito.verify(reader).visitVectorSearch(Mockito.any());
+        }
+        Mockito.verify(reader).close();
     }
 }
