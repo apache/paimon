@@ -18,6 +18,7 @@
 
 package org.apache.paimon.hive.objectinspector;
 
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.types.DataTypes;
 
@@ -173,5 +174,23 @@ public class PaimonInternalRowObjectInspectorTest {
         Object inner = outerOi.getStructFieldData(row, outerOi.getStructFieldRef("a"));
         assertThat(innerOi.getStructFieldData(inner, innerOi.getStructFieldRef("b"))).isEqualTo(1);
         assertThat(innerOi.getStructFieldsDataAsList(inner)).containsExactly(1);
+
+        // a NULL row element of an array<row> is handed to the element struct inspector
+        PaimonListObjectInspector listOi =
+                new PaimonListObjectInspector(
+                        DataTypes.ROW(DataTypes.FIELD(0, "b", DataTypes.INT())));
+        StructObjectInspector elementOi =
+                (StructObjectInspector) listOi.getListElementObjectInspector();
+        StructField elementField = elementOi.getStructFieldRef("b");
+        GenericArray array = new GenericArray(new Object[] {null, GenericRow.of(2)});
+
+        Object nullElement = listOi.getListElement(array, 0);
+        assertThat(nullElement).isNull();
+        assertThat(elementOi.getStructFieldData(nullElement, elementField)).isNull();
+        assertThat(elementOi.getStructFieldsDataAsList(nullElement)).isNull();
+
+        Object element = listOi.getListElement(array, 1);
+        assertThat(elementOi.getStructFieldData(element, elementField)).isEqualTo(2);
+        assertThat(elementOi.getStructFieldsDataAsList(element)).containsExactly(2);
     }
 }
