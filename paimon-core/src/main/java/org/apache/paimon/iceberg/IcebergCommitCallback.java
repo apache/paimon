@@ -140,7 +140,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     private final String commitUser;
 
     private final IcebergPathFactory pathFactory;
-    private final @Nullable IcebergMetadataCommitter metadataCommitter;
+    private final @Nullable IcebergMetadataCommitterFactory metadataCommitterFactory;
+    private @Nullable IcebergMetadataCommitter metadataCommitter;
 
     private final FileStorePathFactory fileStorePathFactory;
     private final IcebergManifestFile manifestFile;
@@ -186,8 +187,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         e.getMessage());
             }
         }
-        this.metadataCommitter =
-                metadataCommitterFactory == null ? null : metadataCommitterFactory.create(table);
+        this.metadataCommitterFactory = metadataCommitterFactory;
 
         this.fileStorePathFactory = table.store().pathFactory();
         this.manifestFile = IcebergManifestFile.create(table, pathFactory);
@@ -367,7 +367,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                                                 VERSION_HINT_FILENAME),
                                         String.valueOf(snapshotId));
                     }
-                    if (metadataCommitter != null) {
+                    IcebergMetadataCommitter committer = getOrCreateMetadataCommitter();
+                    if (committer != null) {
                         // recommit the pointer (previous version as base, so a lagging
                         // catalog advances) before retiring files it may still reference
                         Path existingPath = pathFactory.toMetadataPath(snapshotId);
@@ -867,24 +868,33 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
     }
 
+    @Nullable
+    private IcebergMetadataCommitter getOrCreateMetadataCommitter() {
+        if (metadataCommitter == null && metadataCommitterFactory != null) {
+            metadataCommitter = metadataCommitterFactory.create(table);
+        }
+        return metadataCommitter;
+    }
+
     private void commitToExternalCatalog(
             IcebergMetadata metadata,
             Path metadataPath,
             @Nullable IcebergMetadata baseMetadata,
             @Nullable Path baseMetadataPath) {
-        if (metadataCommitter == null) {
+        IcebergMetadataCommitter committer = getOrCreateMetadataCommitter();
+        if (committer == null) {
             return;
         }
-        switch (metadataCommitter.identifier()) {
+        switch (committer.identifier()) {
             case "hive":
-                metadataCommitter.commitMetadata(metadataPath, baseMetadataPath);
+                committer.commitMetadata(metadataPath, baseMetadataPath);
                 break;
             case "rest":
-                metadataCommitter.commitMetadata(metadata, baseMetadata);
+                committer.commitMetadata(metadata, baseMetadata);
                 break;
             default:
                 throw new UnsupportedOperationException(
-                        "Unsupported metadata committer: " + metadataCommitter.identifier());
+                        "Unsupported metadata committer: " + committer.identifier());
         }
     }
 
