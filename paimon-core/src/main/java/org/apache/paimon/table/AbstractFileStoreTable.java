@@ -735,7 +735,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     /** Prevents current column declarations from overriding a historical schema's field options. */
-    static Map<String, String> excludeCurrentSchemaFieldOptions(
+    private static Map<String, String> excludeCurrentSchemaFieldOptions(
             TableSchema historicalSchema, Options options, Set<String> dynamicOptionKeys) {
         // Keep scan and runtime options. These column storage declarations
         // must follow the historical schema, since columns may have been added or dropped.

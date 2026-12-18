@@ -66,7 +66,6 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
 /** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
@@ -213,19 +212,21 @@ public final class RowDiffSplit extends IndexedSplit {
 
     IndexedSplit refine(
             FileStoreTable table,
-            LongFunction<FileStoreTable> comparisonTable,
             @Nullable TableQueryAuthResult auth,
             @Nullable ReadBatchSizer sizer) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        FileStoreTable comparison = comparisonTable.apply(schemaId);
-        RowType columns = comparison.rowType().project(projection);
+        // The projection uses end-snapshot positions. Both readers can use the same table.
+        RowType endpoint =
+                table.schema().id() == schemaId
+                        ? table.rowType()
+                        : table.schemaManager().schema(schemaId).logicalRowType();
+        RowType columns = endpoint.project(projection);
         RowType readType = SpecialFields.rowTypeWithRowId(columns);
-        FileStoreTable historical = comparison;
         List<DataField> recheck = new ArrayList<>();
-        if (auth != null && comparison != table) {
+        if (auth != null && table.schema().id() != schemaId) {
             RowType current = table.rowType();
-            auth.validateReadableWithoutRename(current, comparison.rowType());
+            auth.validateReadableWithoutRename(current, endpoint);
             Set<String> fields = ReadTransform.requiredFields(readType, null, auth);
             Set<String> masked = auth.extractColumnMasking().keySet();
             fields.addAll(masked);
@@ -239,23 +240,9 @@ public final class RowDiffSplit extends IndexedSplit {
                     recheck.add(field);
                 }
             }
-            RowType endpoint = historical.rowType();
-            if (fields.stream()
-                    .anyMatch(
-                            name ->
-                                    current.containsField(name)
-                                            && (!endpoint.containsField(name)
-                                                    || !endpoint.getField(name)
-                                                            .type()
-                                                            .equals(
-                                                                    current.getField(name)
-                                                                            .type())))) {
-                comparison = table;
-                readType = SpecialFields.rowTypeWithRowId(new RowType(projected));
-            }
+            readType = SpecialFields.rowTypeWithRowId(new RowType(projected));
         }
-        RoaringNavigableMap64 same =
-                unchanged(comparison, readType, auth, sizer, before, rowRanges());
+        RoaringNavigableMap64 same = unchanged(table, readType, auth, sizer, before, rowRanges());
         if (!recheck.isEmpty() && !same.isEmpty()) {
             // A rule input cast (e.g. INT to FLOAT) may hide a difference. Recheck only
             // unmasked columns and IDs authorized on both sides, in their original types.
@@ -272,7 +259,7 @@ public final class RowDiffSplit extends IndexedSplit {
                 }
             }
             RowType original = SpecialFields.rowTypeWithRowId(new RowType(recheck));
-            same.and(unchanged(historical, original, null, sizer, start, allowed.ranges()));
+            same.and(unchanged(table, original, null, sizer, start, allowed.ranges()));
         }
         keep.andNot(same);
         return new IndexedSplit(outputSplit(dataSplit(), comparisonOnly), keep.toRangeList(), null);
