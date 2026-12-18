@@ -22,6 +22,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -31,13 +32,21 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SegmentsCache;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.utils.SerializationUtils.deserializeBinaryRow;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -142,6 +151,98 @@ class BinaryIndexManifestEntryTest extends TableTestBase {
         assertThatThrownBy(entry::externalPath)
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining(IndexManifestEntry.EXTERNAL_PATH);
+    }
+
+    @Test
+    void testCachedPointLookupVisitsOneOf1024Buckets() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        table.setManifestCache(
+                new SegmentsCache<>(4096, MemorySize.ofMebiBytes(8), Long.MAX_VALUE));
+        IndexManifestFile manifest = table.store().indexManifestFileFactory().create();
+        List<IndexManifestEntry> entries = new ArrayList<>();
+        for (int i = 0; i < 1024; i++) {
+            entries.add(entry(FileKind.ADD, BinaryRow.EMPTY_ROW, i, "btree", null));
+        }
+        String name = manifest.writeWithoutRolling(entries);
+        assertThat(manifest.read(name)).containsExactlyElementsOf(entries);
+        AtomicInteger visited = new AtomicInteger();
+        assertThat(
+                        table.store()
+                                .indexManifestFileFactory()
+                                .create()
+                                .readBuckets(
+                                        name,
+                                        Collections.singleton(Pair.of(BinaryRow.EMPTY_ROW, 789)),
+                                        row -> {
+                                            visited.incrementAndGet();
+                                            return true;
+                                        },
+                                        Filter.alwaysTrue()))
+                .containsExactly(entries.get(789));
+        assertThat(visited).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1, 0, Long.MAX_VALUE})
+    void testBucketLookupPreservesOrderAndSkipsUnselectedRows(long threshold) throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        SegmentsCache<Path> cache =
+                threshold < 0
+                        ? null
+                        : new SegmentsCache<>(256, MemorySize.ofMebiBytes(8), threshold);
+        table.setManifestCache(cache);
+        IndexManifestFile manifest = table.store().indexManifestFileFactory().create();
+        IndexManifestEntry first = entry(FileKind.ADD, partition(1), 3, "hash", null);
+        IndexManifestEntry other = entry(FileKind.ADD, partition(2), 3, "hash", null);
+        IndexManifestEntry sibling = entry(FileKind.ADD, partition(1), 4, "hash", null);
+        IndexManifestEntry last =
+                entry(
+                        FileKind.ADD,
+                        partition(1),
+                        3,
+                        "btree",
+                        new GlobalIndexMeta(0, 9, 1, null, new byte[1024]));
+        List<IndexManifestEntry> entries = Arrays.asList(first, other, sibling, last);
+        String name = manifest.writeWithoutRolling(entries);
+        Set<Pair<BinaryRow, Integer>> bucket = Collections.singleton(Pair.of(partition(1), 3));
+        assertThat(manifest.readBuckets(name, bucket, Filter.alwaysTrue(), Filter.alwaysTrue()))
+                .containsExactly(first, last);
+        Filter<InternalRow> hashIndex =
+                row -> "hash".equals(IndexManifestEntrySerializer.indexTypeGetter().apply(row));
+        assertThat(manifest.readBuckets(name, bucket, hashIndex, Filter.alwaysTrue(), true))
+                .containsExactlyElementsOf(
+                        threshold > 0
+                                ? Collections.singletonList(first)
+                                : Arrays.asList(first, sibling));
+        if (threshold > 0) {
+            assertThat(cache.estimatedSize()).isOne();
+        } else if (cache != null) {
+            assertThat(cache.estimatedSize()).isZero();
+        }
+        assertThat(manifest.read(name)).containsExactlyElementsOf(entries);
+        Set<Pair<BinaryRow, Integer>> selected = new HashSet<>(bucket);
+        selected.add(Pair.of(partition(2), 3));
+        assertThat(manifest.readBuckets(name, selected, Filter.alwaysTrue(), Filter.alwaysTrue()))
+                .containsExactly(first, other, last);
+        assertThat(manifest.readBuckets(name, selected, Filter.alwaysTrue(), e -> !e.equals(last)))
+                .containsExactly(first, other);
+        selected.add(Pair.of(partition(1), 4));
+        assertThat(
+                        manifest.readBuckets(
+                                name,
+                                selected,
+                                row -> IndexManifestEntrySerializer.bucketGetter().apply(row) == 4,
+                                Filter.alwaysTrue()))
+                .containsExactly(sibling);
+        assertThat(
+                        manifest.readBuckets(
+                                name,
+                                Collections.singleton(Pair.of(partition(2), 4)),
+                                Filter.alwaysTrue(),
+                                Filter.alwaysTrue()))
+                .isEmpty();
     }
 
     @ParameterizedTest

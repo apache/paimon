@@ -830,17 +830,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
             return result;
         }
 
-        // 2. read from file system
         Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> partitionFileMetas =
-                dvMetaCache == null
-                        ? indexFileHandler.scanBuckets(
-                                snapshot, DELETION_VECTORS_INDEX, remainingBuckets)
-                        : indexFileHandler.scan(
-                                snapshot,
-                                DELETION_VECTORS_INDEX,
-                                remainingBuckets.stream()
-                                        .map(Pair::getLeft)
-                                        .collect(Collectors.toSet()));
+                indexFileHandler.scanBuckets(
+                        snapshot, DELETION_VECTORS_INDEX, remainingBuckets, dvMetaCache != null);
         partitionFileMetas.forEach(
                 (entry, indexFileMetas) -> {
                     Pair<BinaryRow, Integer> partitionBucket = entry;
