@@ -555,8 +555,9 @@ longer cover all earlier rows, retain the intermediate snapshot headers even
 when both endpoints are tagged. If DIFF cannot verify RowID stability, rebuild
 the baseline.
 
-Comparing column values also requires matching
-snapshot schemas. With Query Auth, DIFF requires access to the comparison
+When comparing values, DIFF matches columns by field ID and requires their
+types to stay unchanged. New nullable columns without defaults or generation
+expressions read as NULL in the earlier snapshot. With Query Auth, DIFF requires access to the comparison
 columns and compares masked values. Rebuild the baseline after a
 rollback that reuses snapshot IDs or
 [row ID reassignment](./data-evolution-maintenance#row-id-lifetime).

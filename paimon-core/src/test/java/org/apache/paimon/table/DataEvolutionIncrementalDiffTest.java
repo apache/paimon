@@ -1373,6 +1373,82 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testDiffAcrossNullableColumnAdditions() throws Exception {
+        FileStoreTable table = create();
+        write(
+                table,
+                row(0, "a", "old"),
+                row(1, "b", "old"),
+                row(2, "c", "old"),
+                row(3, "d", "old"),
+                row(4, "e", "old"));
+        RowType item = DataTypes.ROW(DataTypes.FIELD(0, "name", DataTypes.STRING()));
+        table.schemaManager()
+                .commitChanges(
+                        SchemaChange.addColumn("items", DataTypes.ARRAY(item)),
+                        SchemaChange.addColumn(
+                                "attrs", DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING())),
+                        SchemaChange.addColumn("item", item),
+                        SchemaChange.addColumn("count", DataTypes.INT()));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        GenericRow value = GenericRow.of(text("a"));
+        update(
+                latest,
+                new String[] {"items", "attrs", "item", "count"},
+                0,
+                GenericRow.of(new GenericArray(new Object[] {value}), null, null, null),
+                GenericRow.of(
+                        null,
+                        new GenericMap(Collections.singletonMap(text("k"), text("v"))),
+                        null,
+                        null),
+                GenericRow.of(null, null, value, null),
+                GenericRow.of(null, null, null, 0),
+                GenericRow.of(null, null, null, null));
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {0})))
+                .containsExactly(
+                        GenericRow.of(0), GenericRow.of(1), GenericRow.of(2), GenericRow.of(3));
+    }
+
+    @Test
+    void testDiffAcrossOptionChange() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        table.schemaManager().commitChanges(SchemaChange.setOption("read.batch-size", "128"));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        update(
+                latest,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("old")),
+                GenericRow.of(text("new")));
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"drop", "recreate", "widen"})
+    void testDiffRejectsIncompatibleSchemas(String change) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        if (change.equals("widen")) {
+            table.schemaManager()
+                    .commitChanges(SchemaChange.updateColumnType("f0", DataTypes.BIGINT()));
+        } else {
+            table.schemaManager().commitChanges(SchemaChange.dropColumn("f1"));
+            if (change.equals("recreate")) {
+                table.schemaManager()
+                        .commitChanges(SchemaChange.addColumn("f1", DataTypes.STRING()));
+            }
+        }
+        FileStoreTable latest = table.copyWithLatestSchema();
+        update(latest, new String[] {"f2"}, 0, GenericRow.of(text("new")));
+        assertThatThrownBy(() -> collect(diff(latest, "1,2")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("incompatible schemas");
+    }
+
+    @Test
     void testDiffVisibilityAcrossSchemas() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));

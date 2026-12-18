@@ -68,6 +68,7 @@ import static org.apache.paimon.utils.DataEvolutionUtils.fileFieldIds;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.InternalRowUtils.compare;
 import static org.apache.paimon.utils.InternalRowUtils.get;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** {@link FileStoreScan} for data-evolution enabled table. */
 public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
@@ -377,11 +378,39 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         return isBlobFile(file.fileName()) || isVectorStoreFile(file.fileName());
     }
 
-    public int[] comparisonProjection(long schemaId, Set<Integer> fields) {
-        List<DataField> schemaFields = scanTableSchema(schemaId).fields();
+    public int[] comparisonProjection(long startSchemaId, long endSchemaId, Set<Integer> fields) {
+        TableSchema end = scanTableSchema(endSchemaId);
+        if (!fields.isEmpty() && startSchemaId != endSchemaId) {
+            checkState(
+                    compatibleForDiff(
+                            scanTableSchema(startSchemaId).logicalRowType(), end.logicalRowType()),
+                    "Data Evolution DIFF cannot compare incompatible schemas %s and %s.",
+                    startSchemaId,
+                    endSchemaId);
+        }
+        List<DataField> schemaFields = end.fields();
         return IntStream.range(0, schemaFields.size())
                 .filter(i -> fields.contains(schemaFields.get(i).id()))
                 .toArray();
+    }
+
+    private static boolean compatibleForDiff(RowType start, RowType end) {
+        for (DataField field : start.getFields()) {
+            if (!end.containsField(field.id())
+                    || !field.type().equals(end.getField(field.id()).type())) {
+                return false;
+            }
+        }
+        // Both snapshots are read with the end schema. Missing columns must read as null.
+        for (DataField field : end.getFields()) {
+            if (!start.containsField(field.id())
+                    && (!field.type().isNullable()
+                            || field.defaultValue() != null
+                            || field.generationExpression() != null)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public Set<Integer> fileFieldIdsForEntry(ManifestEntry entry) {

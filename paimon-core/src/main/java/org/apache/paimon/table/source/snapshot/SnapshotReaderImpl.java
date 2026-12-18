@@ -937,10 +937,8 @@ public class SnapshotReaderImpl implements SnapshotReader {
             }
         }
         if ((!fields.isEmpty() || compareVisibility) && !splits.isEmpty()) {
-            checkState(
-                    fields.isEmpty() || before.schemaId() == end.schemaId(),
-                    "Cannot compare different schemas in Data Evolution DIFF.");
-            int[] projection = evolutionScan.comparisonProjection(end.schemaId(), fields);
+            int[] projection =
+                    evolutionScan.comparisonProjection(before.schemaId(), end.schemaId(), fields);
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> candidates = new HashMap<>();
             changedRanges.forEach(
                     (key, index) -> {
