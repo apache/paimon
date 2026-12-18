@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.globalindex.sorted;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
@@ -95,6 +96,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import scala.Function2;
@@ -159,6 +161,32 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             List<DataField> extraFields,
             Options options)
             throws IOException {
+        return buildIndex(
+                spark,
+                relation,
+                partitionPredicate,
+                table,
+                indexType,
+                readType,
+                indexField,
+                extraFields,
+                options,
+                () -> new SortedGlobalIndexScanner(table, indexType, options));
+    }
+
+    @VisibleForTesting
+    List<CommitMessage> buildIndex(
+            SparkSession spark,
+            DataSourceV2Relation relation,
+            PartitionPredicate partitionPredicate,
+            FileStoreTable table,
+            String indexType,
+            RowType readType,
+            DataField indexField,
+            List<DataField> extraFields,
+            Options options,
+            Supplier<SortedGlobalIndexScanner> indexScannerSupplier)
+            throws IOException {
         extraFields = extraFields == null ? Collections.emptyList() : extraFields;
         List<DataField> indexFields = new ArrayList<>();
         indexFields.add(indexField);
@@ -176,7 +204,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
         checkArgument(maxParallelism > 0, "sorted-index.build.max-parallelism must be positive.");
         SortedGlobalIndexScanner indexScanner =
-                new SortedGlobalIndexScanner(table, indexType, options).withIndexFields(indexNames);
+                indexScannerSupplier.get().withIndexFields(indexNames);
         if (partitionPredicate != null) {
             indexScanner = indexScanner.withPartitionPredicate(partitionPredicate);
         }
@@ -190,13 +218,13 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         long scanSnapshotId = scanResult.scanSnapshotId();
         List<DataSplit> splits = splitByContiguousRowRange(scanResult.entries());
         if (splits.isEmpty()) {
-            return Collections.emptyList();
+            return deletedIndexMessages(scanResult.deletedIndexEntries());
         }
 
         Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits =
                 groupSplitsByRange(scanResult.rowRangeIndex(), splits);
         if (partitionRangeSplits.isEmpty()) {
-            return Collections.emptyList();
+            return deletedIndexMessages(scanResult.deletedIndexEntries());
         }
 
         SortedGlobalIndexWriter indexWriter =
@@ -560,6 +588,16 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                         functions.col(taskIdField),
                         functions.col(indexField),
                         functions.col(SpecialFields.ROW_ID.name()));
+    }
+
+    private static List<CommitMessage> deletedIndexMessages(
+            List<IndexManifestEntry> deletedIndexEntries) {
+        if (deletedIndexEntries.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<CommitMessage> messages = new ArrayList<>(deletedIndexEntries.size());
+        addDeletedIndexMessages(messages, deletedIndexEntries);
+        return messages;
     }
 
     private static void addDeletedIndexMessages(

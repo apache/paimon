@@ -185,8 +185,11 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
-def _cast_literal(value_str: str, type_name: str) -> Any:
+def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     """Cast a literal string to the appropriate Python type based on the field type."""
+    if value_str is None:
+        return None
+
     integer_types = {'TINYINT', 'SMALLINT', 'INT', 'INTEGER', 'BIGINT'}
     float_types = {'FLOAT', 'DOUBLE'}
     decimal_types = {'DECIMAL', 'NUMERIC', 'DEC'}
@@ -361,10 +364,14 @@ def _parse_primary(
             tokens = tokens[1:]  # consume 'AND'
             upper_str, tokens = _consume_literal(tokens)
             upper_value = _cast_literal(upper_str, field_type)
+            # x NOT BETWEEN a AND b is x < a OR x > b. In a WHERE clause
+            # only the comparison with the non-null bound can match a row.
+            if lower_value is None:
+                return builder.greater_than(field_name, upper_value), tokens
+            if upper_value is None:
+                return builder.less_than(field_name, lower_value), tokens
             return builder.not_between(field_name, lower_value, upper_value), tokens
         elif next_keyword == 'LIKE':
-            if len(tokens) > 1 and tokens[1].upper() == 'NULL':
-                return builder.not_like(field_name, None), tokens[2:]
             pattern_str, tokens = _consume_literal(tokens[1:])
             return builder.not_like(field_name, pattern_str), tokens
         else:
@@ -452,16 +459,19 @@ def _parse_in_list(tokens: List[str], field_type: str) -> (List[Any], List[str])
     raise ValueError("Missing closing ')' in IN list")
 
 
-def _consume_literal(tokens: List[str]) -> (str, List[str]):
+def _consume_literal(tokens: List[str]) -> (Optional[str], List[str]):
     """Consume a single literal value from the token stream.
 
-    Handles quoted strings (strips quotes) and unquoted values.
+    Only an unquoted NULL denotes a null value. Quoted 'NULL' remains text.
     """
     if not tokens:
         raise ValueError("Expected a literal value but reached end of expression")
 
     token = tokens[0]
     tokens = tokens[1:]
+
+    if token.upper() == 'NULL':
+        return None, tokens
 
     # Strip surrounding quotes from string literals
     if len(token) >= 2 and token[0] == "'" and token[-1] == "'":

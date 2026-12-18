@@ -100,7 +100,8 @@ def cmd_table_read(args):
     # Build read pipeline
     read_builder = table.new_read_builder()
     
-    available_fields = set(field.name for field in table.table_schema.fields)
+    field_names = [field.name for field in table.table_schema.fields]
+    available_fields = set(field_names)
 
     # Parse select and where options
     select_columns = args.select
@@ -153,56 +154,36 @@ def cmd_table_read(args):
     
         read = read_builder.new_read()
 
-        if getattr(args, 'format', 'table') == 'json':
-            rows = _read_json_rows(read, splits, limit, extra_where_columns)
-            print(json.dumps(_manifest_json_value(rows), ensure_ascii=False, allow_nan=False))
-            return
-
         # Read splits incrementally, stopping early when limit is reached
-        if limit:
-            import pandas as pd
-            collected_rows = 0
-            table_list = []
-            for split in splits:
-                if collected_rows >= limit:
-                    break
-                partial_df = read.to_pandas([split])
-                collected_rows += len(partial_df)
-                table_list.append(partial_df)
-            df = pd.concat(table_list, ignore_index=True) if table_list else read.to_pandas([])
-            if len(df) > limit:
-                df = df.head(limit)
+        rows = []
+        for split in splits:
+            if limit and len(rows) >= limit:
+                break
+            partial = read.to_arrow([split])
+            if limit:
+                partial = partial.slice(0, limit - len(rows))
+
+            # Drop extra columns that were added only for where-clause filtering
+            if extra_where_columns:
+                partial = partial.drop([col for col in extra_where_columns if col in partial.column_names])
+
+            # Table.to_pylist is unavailable in PyArrow 6.
+            columns = partial.to_pydict()
+            rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+
+        output_format = getattr(args, 'format', 'table')
+        if output_format == 'json':
+            print(json.dumps(_manifest_json_value(rows), ensure_ascii=False, allow_nan=False))
         else:
-            df = read.to_pandas(splits)
-
-        # Drop extra columns that were added only for where-clause filtering
-        if extra_where_columns:
-            df = df.drop(columns=extra_where_columns, errors='ignore')
-
-        print(df.to_string(index=False))
+            import pandas as pd
+            # Keep nullable integers exact when formatting the table.
+            df = pd.DataFrame(rows, columns=user_columns or field_names, dtype=object)
+            print(df.to_string(index=False))
     except Exception as e:
         if snapshot_id is None:
             raise
         print(f"Error: Failed to query {target}: {e}", file=sys.stderr)
         sys.exit(1)
-
-
-def _read_json_rows(read, splits, limit, extra_where_columns):
-    """Read Arrow values directly so pandas cannot coerce nullable integers to floats."""
-    rows = []
-    groups = ([split] for split in splits) if limit and splits else [splits]
-    for group in groups:
-        if limit and len(rows) >= limit:
-            break
-        table = read.to_arrow(group)
-        if limit:
-            table = table.slice(0, limit - len(rows))
-        # Convert each split separately. Format tables can infer different types per file.
-        # PyArrow 6 supports column.to_pylist() but not Table.to_pylist().
-        columns = {name: column.to_pylist() for name, column in zip(table.column_names, table.columns)
-                   if name not in extra_where_columns}
-        rows.extend(dict(zip(columns, values)) for values in zip(*columns.values()))
-    return rows
 
 
 def cmd_table_explain(args):

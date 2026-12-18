@@ -185,7 +185,8 @@ public class SchemasTable implements ReadonlyTable {
     private class SchemasRead implements InnerTableRead {
 
         private RowType readType;
-        @Nullable private Predicate rowFilter;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
 
         private @Nullable Long schemaIdMin = null;
         private @Nullable Long schemaIdMax = null;
@@ -193,7 +194,7 @@ public class SchemasTable implements ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
-            this.rowFilter = LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            this.predicate = predicate;
             if (predicate == null) {
                 return this;
             }
@@ -260,6 +261,12 @@ public class SchemasTable implements ReadonlyTable {
         }
 
         @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
+            return this;
+        }
+
+        @Override
         public TableRead withIOManager(IOManager ioManager) {
             return this;
         }
@@ -281,6 +288,10 @@ public class SchemasTable implements ReadonlyTable {
             @SuppressWarnings("DataFlowIssue")
             Iterator<InternalRow> rows =
                     Iterators.transform(tableSchemas.iterator(), SchemasTable::toRow);
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
             if (rowFilter != null) {
                 rows = Iterators.filter(rows, rowFilter::test);
             }

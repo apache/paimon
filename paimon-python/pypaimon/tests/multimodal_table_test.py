@@ -2195,6 +2195,34 @@ class MultimodalTableTest(unittest.TestCase):
 
         self.assertEqual([], docs.take_row_ids([]).select(["id"]).to_list())
 
+    @pytest.mark.execution_defaults
+    def test_repeated_row_ids_keep_blobs_aligned(self):
+        rows = [{"id": 10, "image": b"A"}, {"id": 20, "image": b"B"}]
+        images = self.conn.create_table(
+            "images", data=rows,
+            schema=_schema({"id": pa.int32(), "image": pa.large_binary()}),
+            options=_PARQUET_OPTIONS,
+        )
+        python_images = images.copy({
+            "scan.native-plan.enabled": "false",
+            "read.native.enabled": "false",
+            "blob-as-descriptor": "false",
+        })
+        requested = [0, 1, 0]
+
+        def materialize(batch):
+            result = batch.to_pylist()
+            for row in result:
+                row["image"] = pmm.Blob.from_bytes(row["image"], images.raw_table.file_io).to_data()
+            return result
+
+        for backend, table in (("default", images), ("python", python_images)):
+            with self.subTest(backend=backend):
+                batch = table.take_batch(requested)
+                self.assertEqual([rows[i] for i in requested], materialize(batch))
+                filtered = table.take_row_ids(requested).to_arrow()
+                self.assertCountEqual(rows, materialize(filtered))
+
     def test_row_id_filter_and_ordered_batch_have_distinct_contracts(self):
         docs = self.conn.create_table(
             "docs",
@@ -3692,6 +3720,25 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(snapshot, users.raw_table.snapshot_manager().get_latest_snapshot().id)
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]
                                     for row in users.scan().select(["label"]).with_row_id().to_list()})
+
+    def test_null_literals_in_where_filters(self):
+        rows = [
+            {"id": 1, "name": "Alice"},
+            {"id": 2, "name": "Bob"},
+            {"id": 3, "name": "NULL"},
+            {"id": 4, "name": None},
+        ]
+        users = self.conn.create_table(
+            "users", data=rows, schema=_schema({"id": pa.int32(), "name": pa.string()}),
+            options=_PARQUET_OPTIONS)
+
+        self.assertEqual([rows[2]], users.scan().where("name = 'NULL'").to_list())
+        self.assertEqual([], users.scan().where("name = NULL").to_list())
+        self.assertEqual([rows[3]], users.scan().where("name = NULL OR name IS NULL").to_list())
+        self.assertEqual([rows[0]], users.scan().where("name IN ('Alice', NULL)").to_list())
+        users.update(where="name NOT IN ('Alice', NULL)", values={"name": "unexpected"})
+        users.delete(where="name IN ('Alice', NULL)")
+        self.assertEqual(rows[1:], sorted(users.scan().to_list(), key=lambda row: row["id"]))
 
     def test_delete_by_filter(self):
         users = self.conn.create_table(

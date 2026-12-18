@@ -439,6 +439,9 @@ class GlobalIndexQueryTest {
                                     Optional.of(GlobalIndexResult.fromRange(new Range(1, 8)))));
             GlobalIndexEvaluator.Evaluation emptyRange =
                     rangeLeaf.evaluateWithCoverage(mock(FileIO.class), options, scope).get();
+            // Each evaluation should try the combined range only once, even if it is declined.
+            verify(reader, times(2))
+                    .visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive));
             assertThat(emptyRange.result().results()).isEmpty();
             assertThat(emptyRange.coveredRanges()).containsExactly(new Range(rowOffset, rowOffset));
             assertThat(emptyRange.allPredicatesEvaluated()).isTrue();

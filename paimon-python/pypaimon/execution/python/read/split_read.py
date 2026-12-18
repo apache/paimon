@@ -91,7 +91,7 @@ from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     AggregateMergeFunction, build_field_aggregators)
 from pypaimon.execution.python.read.reader.sort_merge_reader import (
     SortMergeReaderWithMinHeap, builtin_seq_comparator)
-from pypaimon.read.split import Split
+from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
@@ -1415,6 +1415,53 @@ class DataEvolutionSplitRead(SplitRead):
         self._defer_blob_resolution = defer_blob_resolution
         self._eager_blob_fields = set(eager_blob_fields or [])
         self._deferred_blob_fields = self._deferred_blob_field_names()
+
+    @classmethod
+    def video_indexes(cls, table, split, names):
+        """Return per-column row-ID indexes in request order, or None for a regular read.
+
+        Direct lookup must never skip authorization, version merging or column
+        resolution. Only use isolated, non-overlapping video file providers.
+        """
+        from pypaimon.execution.python.read.reader.video_format_reader import VideoColumnIndex
+
+        if (not names or not table.options.data_evolution_enabled() or not table.options.row_tracking_enabled()
+                or table.options.query_auth_enabled or not isinstance(split, (DataSplit, IndexedSplit))
+                or not set(names).issubset(table.options.video_frame_fields())):
+            return None
+        fields = {field.name: field for field in table.fields}
+        if not set(names).issubset(fields):
+            return None
+        ids = {fields[name].id: name for name in names}
+        planner = cls(table, None, [fields[n] for n in names], split, True)
+        by_name = {name: [] for name in names}
+        # Resolve renamed columns by field ID against the file schema.
+        if any(f.first_row_id is None for f in planner.split.files):
+            return None
+        for group in planner._split_by_row_id(planner.split.files):
+            if is_dedicated(group[0]):
+                return None
+            for bunch in planner._split_field_bunches(group, group[0].non_null_row_id_range()):
+                selected = ids.keys() & set(planner._bunch_field_ids(bunch, []))
+                if not selected:
+                    continue
+                if not isinstance(bunch, BlobBunch) or len(selected) != 1:
+                    return None
+                files = bunch.files()
+                if any(not f.file_name.endswith(".video") for f in files):
+                    return None
+                by_name[ids[selected.pop()]].extend(files)
+
+        indexes = []
+        for files in by_name.values():
+            if not files:
+                return None
+            index = VideoColumnIndex(table.file_io, files)
+            # The fallback reader resolves overlapping versions and placeholders.
+            if any(a.first_row_id + a.row_count > b.first_row_id for a, b in zip(index.files, index.files[1:])):
+                return None
+            indexes.append(index)
+        return indexes
 
     def _push_down_predicate(self) -> Optional[Predicate]:
         # Data evolution: files may have different schemas, so we don't push predicate

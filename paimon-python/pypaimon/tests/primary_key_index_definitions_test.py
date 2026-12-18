@@ -37,6 +37,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_read import (
     PrimaryKeyVectorRead,
     _allowed,
     _include_row_ids,
+    _indexed_payloads,
     _localized_candidates,
 )
 from pypaimon.execution.python.read.search.primary_key_vector_scan import (
@@ -298,12 +299,34 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             PrimaryKeyIndexSourceFile("first.parquet", 4),
             PrimaryKeyIndexSourceFile("second.parquet", 3),
         ]
-        deleted = {(id(split), "first.parquet"): {1}}
+        deleted = {"first.parquet": {1}}
 
         include = _include_row_ids(split, sources, deleted)
 
         # first[2] maps to payload row 2; second[0,1] map to rows 4 and 5.
         self.assertEqual([2, 4, 5], list(include))
+
+    def test_deleted_source_preserves_later_payload_offsets(self):
+        from pypaimon.table.source.deletion_file import DeletionFile
+        from pypaimon.table.source.search_types import PrimaryKeyVectorSearchSplit
+
+        first = PrimaryKeyIndexSourceFile("first.parquet", 4)
+        second = PrimaryKeyIndexSourceFile("second.parquet", 3)
+        meta = PrimaryKeyIndexSourceMeta(1, [first, second])
+        payload = SimpleNamespace(global_index_meta=SimpleNamespace(source_meta=meta.serialize()))
+        # The third file is in the split but outside this payload.
+        extra = PrimaryKeyIndexSourceFile("extra.parquet", 2)
+        for count, ranges in [(4, {}), (None, {"first.parquet": ()})]:
+            with self.subTest(count=count):
+                data = DataSplit([first, second, extra], GenericRow([], []), 0, data_deletion_files=[
+                    DeletionFile("excluded.dv", 0, 0, count), DeletionFile("empty.dv", 0, 0, 0),
+                    DeletionFile("unrelated.dv", 0, 0, 1)])
+                ranges["second.parquet"] = (Range(0, 1),)
+                split = PrimaryKeyVectorSearchSplit(data, (payload,), (), ranges)
+                table = mock.Mock()
+                (_, _, include), = _indexed_payloads(table, split)
+                table.file_io.new_input_stream.assert_not_called()
+                self.assertEqual([4, 5], list(include))
 
     def test_empty_pk_vector_ranges_mean_no_candidates(self):
         split = SimpleNamespace(row_ranges_by_file={"data.parquet": tuple()})
@@ -607,7 +630,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             PrimaryKeyIndexSourceFile("first.parquet", 4),
             PrimaryKeyIndexSourceFile("second.parquet", 3),
         ]
-        deleted = {(id(split), "second.parquet"): {1}}
+        deleted = {"second.parquet": {1}}
 
         include = _include_row_ids(split, sources, deleted)
         # first.parquet (local rows 0..3) is pruned; second.parquet[0, 2] map to local rows 4 and 6.
@@ -619,7 +642,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             results=lambda: [1, 4, 5, 6],
             score_getter=lambda: (lambda row_id: float(row_id)))
         source_meta = PrimaryKeyIndexSourceMeta(5, sources)
-        positions = list(_localized_candidates(raw_result, split, source_meta, deleted))
+        positions = list(_localized_candidates(raw_result, split, source_meta, include))
         self.assertEqual(
             [("second.parquet", 0), ("second.parquet", 2)],
             [(p.data_file_name, p.row_position) for p in positions])

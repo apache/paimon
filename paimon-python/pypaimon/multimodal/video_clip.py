@@ -19,6 +19,7 @@
 
 import re
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional
 from urllib.parse import urlsplit
@@ -40,6 +41,70 @@ def _descriptor(value):
     if not isinstance(value, VideoFrameDescriptor):
         raise TypeError("Expected a VideoFrameDescriptor or a serialized video frame.")
     return value
+
+
+def _validate_extent(first):
+    if first.offset < 0 or first.length <= 0:
+        raise VideoClipError("invalid_extent")
+    path = urlsplit(first.uri)
+    if path.query or path.fragment or path.username or path.password:
+        raise ValueError("Expected an unsigned table object URI.")
+
+
+@dataclass(frozen=True)
+class VideoClipDescriptor:
+    """A portable interval in one encoded payload, without a FileIO or a signed URL."""
+
+    first_frame: VideoFrameDescriptor
+    frame_count: int
+
+    def __post_init__(self):
+        if not isinstance(self.first_frame, VideoFrameDescriptor):
+            raise TypeError("Expected a VideoFrameDescriptor.")
+        if type(self.frame_count) is not int or self.frame_count <= 0:
+            raise ValueError("frame_count must be a positive integer.")
+        _validate_extent(self.first_frame)
+
+    @classmethod
+    def from_frames(cls, frames):
+        """Validate ordered frame descriptors and retain only the first one."""
+        return cls._combine((_descriptor(value), 1) for value in frames)
+
+    @classmethod
+    def merge(cls, clips):
+        """Join adjacent ranges, checking both the payload and the physical frame ordinal."""
+        return cls._combine((clip.first_frame, clip.frame_count) for clip in clips)
+
+    @classmethod
+    def _combine(cls, ranges):
+        it = iter(ranges)
+        try:
+            first, count = next(it)
+        except StopIteration:
+            raise VideoClipError("empty_frame_sequence") from None
+        for item, length in it:
+            if (item.uri != first.uri or item.offset != first.offset
+                    or item.length != first.length
+                    or item.frame_index != first.frame_index + count):
+                raise VideoClipError("multiple_or_discontinuous_spans")
+            count += length
+        return cls(first, count)
+
+    @classmethod
+    def from_struct(cls, value):
+        """Restore a clip from an Arrow struct or its Python representation."""
+        if hasattr(value, "as_py"):
+            value = value.as_py()
+        if not isinstance(value, dict):
+            raise TypeError("Expected a video clip struct.")
+        return cls(_descriptor(value["first_frame"]), value["frame_count"])
+
+    def to_struct(self):
+        return {"first_frame": self.first_frame.serialize(), "frame_count": self.frame_count}
+
+    def bind(self, table):
+        """Bind to the owning table in the process that consumes the clip."""
+        return VideoClip(table, self.first_frame, self.frame_count)
 
 
 class VideoStore:
@@ -78,13 +143,9 @@ class VideoClip:
         descriptor = _descriptor(first_frame)
         if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
             raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
-        if descriptor.offset < 0 or descriptor.length <= 0:
-            raise VideoClipError("invalid_extent")
+        _validate_extent(descriptor)
         self.table_root = str(table.table_path)
         self.file_io = table.file_io
-        path = urlsplit(descriptor.uri)
-        if path.query or path.fragment or path.username or path.password:
-            raise ValueError("Expected an unsigned table object URI.")
         table_relative_path(self.table_root, descriptor.uri)
         self.first_frame = descriptor
         self.frame_count = frame_count
@@ -95,20 +156,8 @@ class VideoClip:
     @classmethod
     def from_frames(cls, table, frames):
         """Validate and bind one contiguous, ordered sequence of video frames."""
-        it = iter(frames)
-        try:
-            first = _descriptor(next(it))
-        except StopIteration:
-            raise VideoClipError("empty_frame_sequence") from None
-        count = 1
-        for value in it:
-            item = _descriptor(value)
-            if (item.uri != first.uri or item.offset != first.offset
-                    or item.length != first.length
-                    or item.frame_index != first.frame_index + count):
-                raise VideoClipError("multiple_or_discontinuous_spans")
-            count += 1
-        return cls(table, first, count)
+        descriptor = VideoClipDescriptor.from_frames(frames)
+        return cls(table, descriptor.first_frame, descriptor.frame_count)
 
     @classmethod
     def from_blob(cls, table, blob, *, start_frame=0, frame_count=None):

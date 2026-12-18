@@ -215,6 +215,20 @@ public class OptimizedRoaringBitmap64 {
     }
 
     /**
+     * Estimates the retained heap size of this 64-bit bitmap, including per-bitmap and
+     * per-container overhead for sparse bitmaps.
+     */
+    public long estimatedMemoryBytes() {
+        long size = 64L + (long) bitmaps.length * 64L;
+        for (RoaringBitmap bitmap : bitmaps) {
+            if (bitmap != null) {
+                size += RoaringBitmap32.estimatedMemoryBytes(bitmap);
+            }
+        }
+        return size;
+    }
+
+    /**
      * Serializes the bitmap using the portable serialization format described below.
      *
      * <ul>

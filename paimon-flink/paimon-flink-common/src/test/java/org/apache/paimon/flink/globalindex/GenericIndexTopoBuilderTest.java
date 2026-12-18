@@ -20,6 +20,7 @@ package org.apache.paimon.flink.globalindex;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.FileStore;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
@@ -30,15 +31,28 @@ import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.generic.GenericGlobalIndexScanner;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
+import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.PojoDataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaUtils;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
@@ -211,6 +225,146 @@ class GenericIndexTopoBuilderTest {
                                 null,
                                 new Options()))
                 .isFalse();
+    }
+
+    @Test
+    void testDeleteOnlyCommittedWhenShardTasksEmpty(@TempDir java.nio.file.Path directory)
+            throws Exception {
+        Path tablePath = new Path(directory.toUri());
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "avro")
+                        .build();
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath), schema);
+        FileStoreTable realTable =
+                FileStoreTableFactory.create(LocalFileIO.create(), tablePath, tableSchema);
+
+        // Write two batches creating files for row IDs [0, 1] and [2, 3], then record indexes for
+        // both ranges (one with an incompatible schema id on [0, 1], one valid on [2, 3]).
+        BatchWriteBuilder initialWriterBuilder = realTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = initialWriterBuilder.newWrite();
+                BatchTableCommit commit = initialWriterBuilder.newCommit()) {
+            write.write(GenericRow.of(1));
+            write.write(GenericRow.of(2));
+            commit.commit(write.prepareCommit());
+        }
+        BatchWriteBuilder secondWriterBuilder = realTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = secondWriterBuilder.newWrite();
+                BatchTableCommit commit = secondWriterBuilder.newCommit()) {
+            write.write(GenericRow.of(3));
+            write.write(GenericRow.of(4));
+            commit.commit(write.prepareCommit());
+        }
+
+        Snapshot snapshotBeforeCompact = realTable.snapshotManager().latestSnapshot();
+        long incompatibleSchemaId = tableSchema.id() + 999L;
+        IndexFileMeta staleIndex =
+                new IndexFileMeta(
+                        "bitmap",
+                        "stale-index",
+                        64L,
+                        2L,
+                        new GlobalIndexMeta(
+                                0L,
+                                1L,
+                                0,
+                                null,
+                                null,
+                                new DataEvolutionIndexSourceMeta(
+                                                snapshotBeforeCompact.id(), incompatibleSchemaId)
+                                        .serialize()),
+                        null);
+        IndexFileMeta validIndex =
+                new IndexFileMeta(
+                        "bitmap",
+                        "valid-index",
+                        64L,
+                        2L,
+                        new GlobalIndexMeta(
+                                2L,
+                                3L,
+                                0,
+                                null,
+                                null,
+                                new DataEvolutionIndexSourceMeta(
+                                                snapshotBeforeCompact.id(), tableSchema.id())
+                                        .serialize()),
+                        null);
+        try (BatchTableCommit commit = realTable.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    new DataIncrement(
+                                            Collections.emptyList(),
+                                            Collections.emptyList(),
+                                            Collections.emptyList(),
+                                            Arrays.asList(staleIndex, validIndex),
+                                            Collections.emptyList()),
+                                    CompactIncrement.emptyIncrement())));
+        }
+
+        // Remove the data file covering [0, 1] via compaction so no surviving data files cover
+        // [0, 1], while stale-index still exists in the index manifest.
+        org.apache.paimon.io.DataFileMeta fileZeroToOne =
+                realTable.store().newScan().plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .filter(file -> Long.valueOf(0L).equals(file.firstRowId()))
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        try (BatchTableCommit commit = realTable.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.emptyIncrement(),
+                                    new CompactIncrement(
+                                            Collections.singletonList(fileZeroToOne),
+                                            Collections.emptyList(),
+                                            Collections.emptyList()))));
+        }
+
+        assertThat(realTable.store().newIndexFileHandler().scanEntries())
+                .extracting(entry -> entry.indexFile().fileName())
+                .containsExactlyInAnyOrder("stale-index", "valid-index");
+
+        Optional<ScanResult<ManifestEntry>> scan =
+                new GenericGlobalIndexScanner(realTable)
+                        .withIndex("bitmap", Collections.singletonList("id"), new Options())
+                        .incrementalScan();
+        assertThat(scan).isPresent();
+        assertThat(scan.get().deletedIndexEntries())
+                .extracting(entry -> entry.indexFile().fileName())
+                .containsExactly("stale-index");
+        assertThat(scan.get().rowRangeIndex().ranges()).containsExactly(new Range(0L, 1L));
+        assertThat(
+                        GenericIndexTopoBuilder.computeShardTasks(
+                                realTable,
+                                scan.get().entries(),
+                                100_000L,
+                                scan.get().rowRangeIndex().ranges()))
+                .isEmpty();
+
+        long snapshotBefore = realTable.snapshotManager().latestSnapshotId();
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setRuntimeMode(org.apache.flink.api.common.RuntimeExecutionMode.BATCH);
+        GenericIndexTopoBuilder.buildIndexAndExecute(
+                env, realTable, "id", Collections.emptyList(), "bitmap", null, new Options());
+        assertThat(realTable.snapshotManager().latestSnapshotId()).isGreaterThan(snapshotBefore);
+
+        assertThat(realTable.store().newIndexFileHandler().scanEntries())
+                .extracting(entry -> entry.indexFile().fileName())
+                .containsExactly("valid-index");
     }
 
     @Test
