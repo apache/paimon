@@ -23,7 +23,6 @@ from typing import Dict, List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.format.format_commit_message import (
     FormatTableCommitMessage,
 )
@@ -80,18 +79,6 @@ def _partition_from_row(
     return tuple(out)
 
 
-def _write_arrow(writer, data: pyarrow.Table) -> None:
-    """Fan out through the public batch hook, including caller overrides."""
-    for batch in data.to_batches():
-        writer.write_arrow_batch(batch)
-
-
-def _write_pandas(writer, df) -> None:
-    pa_schema = PyarrowFieldParser.from_paimon_schema(writer.table.fields)
-    batch = pyarrow.RecordBatch.from_pandas(df, schema=pa_schema)
-    writer.write_arrow_batch(batch)
-
-
 class PythonFormatTableWrite:
     """Batch write for format table: Arrow/Pandas to partition dirs."""
 
@@ -141,9 +128,6 @@ class PythonFormatTableWrite:
             "text": ".txt",
         }.get(self._file_format.value, ".parquet")
 
-    def write_arrow(self, data: pyarrow.Table) -> None:
-        return _write_arrow(self, data)
-
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
         partition_keys = self.table.partition_keys
         if not partition_keys:
@@ -160,9 +144,6 @@ class PythonFormatTableWrite:
             part_spec = dict(zip(partition_keys, part_tuple))
             sub = data.take(pyarrow.array(indices))
             self._write_single_batch(sub, part_spec)
-
-    def write_pandas(self, df) -> None:
-        return _write_pandas(self, df)
 
     def _write_single_batch(
         self,

@@ -1316,6 +1316,14 @@ class RESTCatalogServer:
                 return self._branches_handle(method, data, lookup_identifier)
             else:
                 return self._mock_response(ErrorResponse(None, None, "Not Found", 404), 404)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "list-by-names"]:
+            specs = json.loads(data)["specs"]
+            partitions = [p for p in self._list_partitions(lookup_identifier, {}) if p.spec in specs]
+            return self._mock_response(ListPartitionsResponse(partitions=partitions, next_page_token=None), 200)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "list-by-filter"]:
+            # Exercise the catalog's name-pattern fallback when the optional
+            # server-side predicate API is unavailable.
+            return self._mock_response(ErrorResponse(None, None, "Not Implemented", 501), 501)
         elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "drop"]:
             request = json.loads(data)
             store = self.table_partitions_store.setdefault(lookup_identifier.get_full_name(), [])

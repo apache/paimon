@@ -26,7 +26,7 @@ from pypaimon.table.format.format_table import FormatTable
 
 
 class FormatTableRead:
-    """Public format-table reader; file decoding executes lazily in Python."""
+    """Read planned format table files."""
 
     def __init__(
         self,
@@ -40,13 +40,23 @@ class FormatTableRead:
         self.limit = limit
         self.predicate = predicate
 
+    def _use_native(self, splits):
+        from pypaimon.table.format.execution import native_enabled
+        return native_enabled(self.table) and all(s._native_split is not None for s in splits)
+
     def to_arrow(self, splits: List[FormatDataSplit]) -> pyarrow.Table:
-        from pypaimon.execution.python.read.format_table_read import to_arrow
+        if self._use_native(splits):
+            from pypaimon.execution.native.format_table import to_arrow
+        else:
+            from pypaimon.execution.python.read.format_table_read import to_arrow
         return to_arrow(self, splits)
 
     def to_pandas(self, splits: List[FormatDataSplit]) -> pandas.DataFrame:
         return self.to_arrow(splits).to_pandas()
 
     def to_iterator(self, splits: List[FormatDataSplit]) -> Iterator[Any]:
-        from pypaimon.execution.python.read.format_table_read import to_iterator
+        if self._use_native(splits):
+            from pypaimon.execution.native.format_table import to_iterator
+        else:
+            from pypaimon.execution.python.read.format_table_read import to_iterator
         yield from to_iterator(self, splits)

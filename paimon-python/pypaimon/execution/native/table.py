@@ -216,7 +216,14 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
 def _resolved_schema_json(table) -> str:
     """Preserve all effective table options as strings for Rust."""
     from pypaimon.common.json_util import JSON
-    options = _options_to_native(table.table_schema.options)
+    from pypaimon.table.format.format_table import FormatTable
+    if isinstance(table, FormatTable):
+        # Standalone format tables can specify the format and path separately
+        # from their schema. Keep the original schema untouched.
+        options = _options_to_native(table.options())
+        options.update({'type': 'format-table', 'file.format': table.format().value, 'path': table.table_path})
+    else:
+        options = _options_to_native(table.table_schema.options)
     if 'query-auth.enabled' in options:
         # Preserve Python's effective policy. Forwarding an enabled spelling
         # such as "on" unchanged would disable authorization in Rust.

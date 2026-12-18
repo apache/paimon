@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (058d61ca)
+    name: Build paimon-rust main (058d61ca) with format table and ORC support
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -45,6 +45,25 @@ jobs:
           repository: apache/paimon-rust
           ref: 058d61caf4986239214ea6807062c5da8888cbbc
           persist-credentials: false
+      - name: Apply pending paimon-rust format table and ORC changes
+        shell: bash
+        run: |
+          fixes=(
+            6517a0603d244406cf282cff7fd72f1062824c65  # apache/paimon-rust#1737
+            3b29f06864031d466a5f75005fd829d3ce3c50a0  # apache/paimon-rust#1738
+            38ba71fe3aaf87764b019f45e7f75da5c3faa351  # apache/paimon-rust#1739
+            d4114c4ce83049d236978b7e789ee7c2a7690253  # apache/paimon-rust#1740
+            fec56d1cf6f3eeb84efccf3d7c7845ac13fe4c4e  # apache/paimon-rust#1741
+            e1704dadf03ec99f90c676f42accff1bd2f1a280  # apache/paimon-rust#1742
+            4b8f91aed9254a6175b6519cb48b00427d11a7b2  # apache/paimon-rust#1743
+            133e868b15855cc360ff89a061fbf3f03d410637  # apache/paimon-rust#1744
+            fdae1137775f23da6f04b0c43c4aaf886aeadb2b  # apache/paimon-rust#1745
+          )
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --no-tags --depth=1 origin "${fixes[@]}"
+          for fix in "${fixes[@]}"; do
+            git diff HEAD "$fix" | git apply --index
+          done
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |

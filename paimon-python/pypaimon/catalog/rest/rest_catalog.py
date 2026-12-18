@@ -957,8 +957,6 @@ class RESTCatalog(Catalog):
         metadata = metadata_loader(identifier)
         schema = metadata.schema
         table_type = schema.options.get(CoreOptions.TYPE.key(), "").strip().lower()
-        if table_type == FORMAT_TABLE_TYPE:
-            return self._create_format_table(identifier, metadata, internal_file_io, external_file_io)
         data_file_io = external_file_io if metadata.is_external else internal_file_io
         if table_type == ICEBERG_TABLE_TYPE:
             return self._create_iceberg_table(identifier, metadata, data_file_io)
@@ -972,6 +970,10 @@ class RESTCatalog(Catalog):
             rest_table_response=getattr(metadata, 'rest_table_response', None),
             catalog_context=self.context
         )
+        if table_type == FORMAT_TABLE_TYPE:
+            table = self._create_format_table(identifier, metadata, internal_file_io, external_file_io)
+            table.catalog_environment = catalog_env
+            return table
         # Use the path from server response directly (do not trim scheme)
         table_path = schema.options.get(CoreOptions.PATH.key())
         table = self.create(data_file_io(table_path),

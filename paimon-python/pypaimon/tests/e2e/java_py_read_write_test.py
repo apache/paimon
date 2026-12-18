@@ -308,11 +308,11 @@ class JavaPyReadWriteTest(unittest.TestCase):
             ('t', pa.time32('ms'))
         ])
 
-        schema = Schema.from_pyarrow_schema(
-            pa_schema,
-            partition_keys=['category'],
-            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format}
-        )
+        options = {'dynamic-partition-overwrite': 'false', 'file.format': file_format}
+        if file_format == 'orc':
+            # The native writer emits ORC TIMESTAMP_INSTANT for TIMESTAMP_LTZ.
+            options['orc.timestamp-ltz.legacy.type'] = 'false'
+        schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=['category'], options=options)
 
         table_name = f'default.mixed_test_append_tablep_{file_format}'
         self.catalog.create_table(table_name, schema, False)

@@ -180,6 +180,7 @@ def test_parquet_changelog_with_orc_data(tmp_path):
     assert column.has_offset_index
 
 
+@pytest.mark.python_write
 def test_format_overwrite_checks_support_before_deleting(tmp_path):
     table = _table(tmp_path, 'format_table', None)
     _write(table, 'format_table', _data())

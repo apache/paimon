@@ -54,6 +54,8 @@ class FormatTable(Table):
         options: Optional[Dict[str, str]] = None,
         comment: Optional[str] = None,
     ):
+        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        self.catalog_environment = CatalogEnvironment.empty()
         self.file_io = file_io
         self.identifier = identifier
         self._table_schema = table_schema
@@ -82,6 +84,14 @@ class FormatTable(Table):
 
     def location(self) -> str:
         return self._location
+
+    @property
+    def table_path(self) -> str:
+        from pypaimon.catalog.native_catalog import native_filesystem_path
+        return native_filesystem_path(self._location)
+
+    def current_branch(self) -> str:
+        return self.identifier.get_branch_name_or_default()
 
     def format(self) -> Format:
         return self._format

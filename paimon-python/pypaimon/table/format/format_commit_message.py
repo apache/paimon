@@ -15,13 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
-from typing import List
+from dataclasses import dataclass, field
+from typing import Any, List, Optional
 
 
 @dataclass
 class FormatTableCommitMessage:
     written_paths: List[str]
+
+    _native_messages: Optional[List[Any]] = field(default=None, repr=False, compare=False)
 
     def is_empty(self) -> bool:
         return not self.written_paths

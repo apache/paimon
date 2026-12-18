@@ -53,7 +53,10 @@ class FormatReadBuilder:
         return self
 
     def new_scan(self) -> FormatTableScan:
+        from pypaimon.table.format.execution import native_enabled
         partition_filter = self._partition_filter
+        if partition_filter is None and native_enabled(self.table):
+            return FormatTableScan(self.table, predicate=self._predicate)
         if partition_filter is None:
             partition_filter = extract_partition_spec_from_predicate(
                 self._predicate, self.table.partition_keys
