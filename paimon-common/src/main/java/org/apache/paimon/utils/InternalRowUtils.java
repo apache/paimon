@@ -221,7 +221,13 @@ public class InternalRowUtils {
 
             for (int i = 0; i < row.getFieldCount(); ++i) {
                 DataType fieldType = rowType.getTypeAt(i);
-                ret.setField(i, copy(get(row, i, fieldType), fieldType));
+                Object field = get(row, i, fieldType);
+                if (field == null
+                        && row instanceof GenericRow
+                        && ((GenericRow) row).getRawField(i) instanceof WrappedGenericArray) {
+                    field = ((GenericRow) row).getRawField(i);
+                }
+                ret.setField(i, copy(field, fieldType));
             }
 
             return ret;

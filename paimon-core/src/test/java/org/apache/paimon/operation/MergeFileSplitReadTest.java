@@ -379,7 +379,13 @@ public class MergeFileSplitReadTest {
                                 RowKind.INSERT,
                                 false,
                                 GenericRow.of(10, BinaryString.fromString("gone")),
-                                GenericRow.of(30, BinaryString.fromString("keep"))));
+                                GenericRow.of(30, BinaryString.fromString("keep"))),
+                        nestedUpdateKeyValue(
+                                3,
+                                2L,
+                                RowKind.INSERT,
+                                false,
+                                GenericRow.of(10, BinaryString.fromString("base"))));
         store.commitData(realRecords, ignored -> BinaryRow.EMPTY_ROW, ignored -> 0);
 
         long snapshotId = store.snapshotManager().latestSnapshotId();
@@ -397,7 +403,8 @@ public class MergeFileSplitReadTest {
                         .build();
 
         // Postpone input reduces (-D [10], +I [20]) for key 1 before merging with real bucket [10],
-        // and reduces (+I [40], -U [10]) for key 2 before merging with real bucket [10, 30].
+        // reduces (+I [40], -U [10]) for key 2 before merging with real bucket [10, 30], and
+        // reduces (-D [10], +U NULL) for key 3 before merging with real bucket [10].
         List<KeyValue> postponeRecords =
                 Arrays.asList(
                         nestedUpdateKeyValue(
@@ -423,7 +430,19 @@ public class MergeFileSplitReadTest {
                                 KeyValue.UNKNOWN_SEQUENCE,
                                 RowKind.UPDATE_BEFORE,
                                 true,
-                                GenericRow.of(10, BinaryString.fromString("gone"))));
+                                GenericRow.of(10, BinaryString.fromString("gone"))),
+                        nestedUpdateKeyValue(
+                                3,
+                                KeyValue.UNKNOWN_SEQUENCE,
+                                RowKind.DELETE,
+                                true,
+                                GenericRow.of(10, BinaryString.fromString("base"))),
+                        new KeyValue()
+                                .replace(
+                                        GenericRow.of(3),
+                                        KeyValue.UNKNOWN_SEQUENCE,
+                                        RowKind.UPDATE_AFTER,
+                                        GenericRow.of((Object) null)));
 
         RowType projectedValueType = valueType.project("items");
         try (RecordReaderIterator<KeyValue> reader =
@@ -436,6 +455,7 @@ public class MergeFileSplitReadTest {
             Map<Integer, List<String>> actual = new HashMap<>();
             while (reader.hasNext()) {
                 KeyValue kv = reader.next();
+                assertThat(kv.value().isNullAt(0)).isFalse();
                 InternalArray items = kv.value().getArray(0);
                 List<String> formatted = new ArrayList<>(items.size());
                 for (int i = 0; i < items.size(); i++) {
@@ -447,6 +467,7 @@ public class MergeFileSplitReadTest {
             }
             assertThat(actual.get(1)).containsExactly("20:postpone");
             assertThat(actual.get(2)).containsExactly("30:keep", "40:added");
+            assertThat(actual.get(3)).isEmpty();
         }
     }
 

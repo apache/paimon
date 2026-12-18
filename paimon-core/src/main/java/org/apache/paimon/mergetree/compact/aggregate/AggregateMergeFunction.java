@@ -96,10 +96,17 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
         }
 
         boolean isRetract = kv.valueKind().isRetract();
+        InternalRow inputRow = kv.value();
         for (int i = 0; i < getters.length; i++) {
             FieldAggregator fieldAggregator = aggregators[i];
             Object accumulator = getters[i].getFieldOrNull(row);
-            Object inputField = getters[i].getFieldOrNull(kv.value());
+            if (accumulator == null) {
+                accumulator = row.getRawField(i);
+            }
+            Object inputField = getters[i].getFieldOrNull(inputRow);
+            if (inputField == null && inputRow instanceof GenericRow) {
+                inputField = ((GenericRow) inputRow).getRawField(i);
+            }
             Object mergedField =
                     isRetract
                             ? fieldAggregator.retract(accumulator, inputField)

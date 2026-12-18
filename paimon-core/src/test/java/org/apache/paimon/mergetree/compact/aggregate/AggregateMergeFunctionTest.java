@@ -371,7 +371,44 @@ class AggregateMergeFunctionTest {
 
         KeyValue splitNullRetract = mergeNested(factory, nonEmptyRetract, nullUpdate);
         assertThat(splitNullRetract.value().isNullAt(1)).isTrue();
-        assertThat(mergeNested(factory, nullInsert, splitNullRetract).value().isNullAt(1)).isTrue();
+        assertThat(splitNullRetract.value()).isEqualTo(GenericRow.of(1, null));
+        assertThat(splitNullRetract.value().hashCode())
+                .isEqualTo(GenericRow.of(1, null).hashCode());
+        KeyValue mergedNullSplit = mergeNested(factory, nullInsert, splitNullRetract);
+        assertThat(mergedNullSplit.value().isNullAt(1)).isTrue();
+        assertThat(mergedNullSplit.value()).isEqualTo(GenericRow.of(1, null));
+
+        // 7. Delete followed by NULL update (+I [(10, 'a')], -D [(10, 'a')], +U NULL) yields []
+        // across single merge, both split merge orders, and copied intermediate rows.
+        KeyValue baseInsert = nestedKv(1L, RowKind.INSERT, 10, "a");
+        KeyValue baseDelete = nestedKv(2L, RowKind.DELETE, 10, "a");
+        KeyValue singleDeleteThenNull = mergeNested(factory, baseInsert, baseDelete, nullUpdate);
+        KeyValue leftSplitDeleteThenNull =
+                mergeNested(factory, mergeNested(factory, baseInsert, baseDelete), nullUpdate);
+        KeyValue newerDeleteThenNull = mergeNested(factory, baseDelete, nullUpdate);
+        KeyValue rightSplitDeleteThenNull = mergeNested(factory, baseInsert, newerDeleteThenNull);
+        KeyValue copiedDeleteThenNull =
+                mergeNestedWithCopy(singleFn, keySer, valSer, baseDelete, nullUpdate);
+        KeyValue utilsCopiedDeleteThenNull =
+                new KeyValue()
+                        .replace(
+                                InternalRowUtils.copyInternalRow(
+                                        newerDeleteThenNull.key(), DataTypes.ROW(DataTypes.INT())),
+                                newerDeleteThenNull.sequenceNumber(),
+                                newerDeleteThenNull.valueKind(),
+                                InternalRowUtils.copyInternalRow(
+                                        newerDeleteThenNull.value(), valueType));
+        for (KeyValue candidate :
+                Arrays.asList(
+                        singleDeleteThenNull,
+                        leftSplitDeleteThenNull,
+                        rightSplitDeleteThenNull,
+                        mergeNestedWithCopy(
+                                singleFn, keySer, valSer, baseInsert, copiedDeleteThenNull),
+                        mergeNested(factory, baseInsert, utilsCopiedDeleteThenNull))) {
+            assertThat(candidate.value().isNullAt(1)).isFalse();
+            assertThat(readNestedItems(candidate)).isEmpty();
+        }
 
         KeyValue retractNullThenInsert =
                 mergeNested(

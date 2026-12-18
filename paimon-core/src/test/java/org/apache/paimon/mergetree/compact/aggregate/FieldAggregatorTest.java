@@ -29,6 +29,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.WrappedGenericArray;
 import org.apache.paimon.data.serializer.InternalArraySerializer;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldBoolAndAggFactory;
@@ -2249,24 +2250,31 @@ public class FieldAggregatorTest {
         InternalArray.ElementGetter elementGetter =
                 InternalArray.createElementGetter(elementRowType);
 
-        // 1. Retract on null accumulator returns null while retaining pending deletes for the next
-        // non-null agg in the same merge, then deletes older matching keys on outer merge.
+        // 1. Retract on null accumulator produces a null-valued wrapper carrying pending deletes:
+        // merging older directly with it (or after a NULL agg) removes matching keys, and a
+        // subsequent non-null agg in the same merge retains the tombstones too.
         Object retractedOnNull = agg.retract(null, singletonArray(row(0, 1, "old", 10)));
-        assertThat(retractedOnNull).isNull();
-        InternalArray newer =
-                (InternalArray) agg.agg(retractedOnNull, singletonArray(row(0, 2, "new", 1)));
+        assertThat(retractedOnNull).isInstanceOf(WrappedGenericArray.class);
+        assertThat(((WrappedGenericArray) retractedOnNull).isNull()).isTrue();
         InternalArray older =
                 (InternalArray) agg.agg(null, array(row(0, 1, "old", 10), row(0, 3, "keep", 5)));
+        assertThat(
+                        unnest(
+                                (InternalArray) agg.agg(older, agg.agg(retractedOnNull, null)),
+                                elementGetter))
+                .containsExactly(row(0, 3, "keep", 5));
+        InternalArray newer =
+                (InternalArray) agg.agg(retractedOnNull, singletonArray(row(0, 2, "new", 1)));
         assertThat(unnest((InternalArray) agg.agg(older, newer), elementGetter))
                 .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
 
-        // 2. aggReversed applies input summary tombstones to older accumulator, while plain
-        // lower-sequence records are not deleted by accumulator tombstones.
-        assertThat(unnest((InternalArray) agg.aggReversed(older, newer), elementGetter))
+        // 2. aggReversed(newer, older) applies newer summary tombstones to older input, while a
+        // newer plain accumulator is not deleted by older input tombstones.
+        assertThat(unnest((InternalArray) agg.aggReversed(newer, older), elementGetter))
                 .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
         InternalArray laterPlainRecord =
                 (InternalArray)
-                        agg.aggReversed(newer, singletonArray(row(0, 1, "reinserted_later", 1)));
+                        agg.aggReversed(singletonArray(row(0, 1, "reinserted_later", 1)), newer);
         assertThat(unnest(laterPlainRecord, elementGetter))
                 .containsExactlyInAnyOrder(row(0, 1, "reinserted_later", 1), row(0, 2, "new", 1));
 
@@ -2418,10 +2426,12 @@ public class FieldAggregatorTest {
         assertThat(manyTombstones.hashCode()).isEqualTo(plainExpected.hashCode());
 
         producerAgg.reset();
-        assertThat(producerAgg.retract(null, singletonArray(row(0, 1, "deleted", 1)))).isNull();
+        Object nullTombstoneSummary =
+                producerAgg.retract(null, singletonArray(row(0, 1, "deleted", 1)));
+        assertThat(((WrappedGenericArray) nullTombstoneSummary).isNull()).isTrue();
         assertThat(producerAgg.aggReversed(null, null)).isNull();
         Object reversedFromNull =
-                producerAgg.aggReversed(null, singletonArray(row(0, 2, "add", 1)));
+                producerAgg.aggReversed(nullTombstoneSummary, singletonArray(row(0, 2, "add", 1)));
         consumerAgg.reset();
         assertThat(
                         unnest(

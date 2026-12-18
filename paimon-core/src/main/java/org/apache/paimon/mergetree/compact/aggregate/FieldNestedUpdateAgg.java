@@ -76,8 +76,6 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
     private final int countLimit;
 
     @Nullable private transient TombstoneLog activeTombstones;
-    @Nullable private transient TombstoneLog pendingNullTombstones;
-    private transient int pendingNullTombstoneLimit;
 
     public FieldNestedUpdateAgg(
             String name,
@@ -131,8 +129,6 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             activeTombstones.detachOwner();
             activeTombstones = null;
         }
-        pendingNullTombstones = null;
-        pendingNullTombstoneLimit = 0;
     }
 
     @Override
@@ -144,7 +140,10 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         InternalArray input = (InternalArray) inputField;
 
         if (keyProjection == null) {
-            if (accumulator == null) {
+            if (isNullValue(inputField)) {
+                return accumulator;
+            }
+            if (isNullValue(accumulator)) {
                 List<InternalRow> rows = new ArrayList<>(input.size());
                 addNonNullRows(input, rows, countLimit);
                 return new GenericArray(rows.toArray());
@@ -163,44 +162,6 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             return new GenericArray(rows.toArray());
         }
 
-        TombstoneLog accTombstones =
-                accumulator == null ? pendingNullTombstones : tombstonesOf(accumulator);
-        int accTombstoneLimit =
-                accumulator == null ? pendingNullTombstoneLimit : tombstoneLimitOf(accumulator);
-        pendingNullTombstones = null;
-        pendingNullTombstoneLimit = 0;
-
-        TombstoneLog inTombstones = tombstonesOf(inputField);
-        int inTombstoneLimit = tombstoneLimitOf(inputField);
-
-        validateTombstonesNullStrategy(accTombstones, accTombstoneLimit);
-        validateTombstonesNullStrategy(inTombstones, inTombstoneLimit);
-
-        Map<BinaryRow, InternalRow> map = new HashMap<>();
-        if (accumulator != null) {
-            addNestedRows((InternalArray) accumulator, map, false);
-            filterByTombstones(map, inTombstones, inTombstoneLimit);
-        }
-        addNestedRows(input, map, true);
-        GenericArray live = new GenericArray(new ArrayList<>(map.values()).toArray());
-        return wrapWithCombinedTombstones(
-                live, accTombstones, accTombstoneLimit, inTombstones, inTombstoneLimit);
-    }
-
-    @Override
-    public Object aggReversed(Object accumulator, Object inputField) {
-        if (keyProjection == null) {
-            return agg(inputField, accumulator);
-        }
-        if (inputField == null) {
-            return accumulator;
-        }
-        if (accumulator == null) {
-            return agg(null, inputField);
-        }
-        pendingNullTombstones = null;
-        pendingNullTombstoneLimit = 0;
-
         TombstoneLog accTombstones = tombstonesOf(accumulator);
         int accTombstoneLimit = tombstoneLimitOf(accumulator);
         TombstoneLog inTombstones = tombstonesOf(inputField);
@@ -209,19 +170,35 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         validateTombstonesNullStrategy(accTombstones, accTombstoneLimit);
         validateTombstonesNullStrategy(inTombstones, inTombstoneLimit);
 
+        boolean accIsNull = isNullValue(accumulator);
+        boolean inIsNull = isNullValue(inputField);
+        if (accIsNull && inIsNull) {
+            return wrapWithCombinedTombstones(
+                    null, accTombstones, accTombstoneLimit, inTombstones, inTombstoneLimit);
+        }
+
         Map<BinaryRow, InternalRow> map = new HashMap<>();
-        addNestedRows((InternalArray) inputField, map, false);
-        if (inTombstones != null && inTombstoneLimit > 0) {
-            Map<BinaryRow, InternalRow> accMap = new HashMap<>();
-            addNestedRows((InternalArray) accumulator, accMap, false);
-            filterByTombstones(accMap, inTombstones, inTombstoneLimit);
-            addNestedRows(new GenericArray(new ArrayList<>(accMap.values()).toArray()), map, true);
-        } else {
-            addNestedRows((InternalArray) accumulator, map, true);
+        if (!accIsNull) {
+            addNestedRows((InternalArray) accumulator, map, false);
+            filterByTombstones(map, inTombstones, inTombstoneLimit);
+        }
+        if (!inIsNull) {
+            addNestedRows(input, map, true);
         }
         GenericArray live = new GenericArray(new ArrayList<>(map.values()).toArray());
         return wrapWithCombinedTombstones(
                 live, accTombstones, accTombstoneLimit, inTombstones, inTombstoneLimit);
+    }
+
+    @Override
+    public Object aggReversed(Object accumulator, Object inputField) {
+        if (inputField == null) {
+            return accumulator;
+        }
+        if (accumulator == null) {
+            return agg(null, inputField);
+        }
+        return agg(inputField, accumulator);
     }
 
     @Override
@@ -233,8 +210,11 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         InternalArray retract = (InternalArray) retractField;
 
         if (keyProjection == null) {
-            if (accumulator == null) {
+            if (isNullValue(accumulator)) {
                 return null;
+            }
+            if (isNullValue(retractField)) {
+                return accumulator;
             }
             InternalArray acc = (InternalArray) accumulator;
             checkNotNull(elementEqualiser);
@@ -257,63 +237,48 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             return new GenericArray(rows.toArray());
         }
 
-        TombstoneLog inTombstones = tombstonesOf(retractField);
-        int inTombstoneLimit = tombstoneLimitOf(retractField);
-        validateTombstonesNullStrategy(inTombstones, inTombstoneLimit);
-
-        List<BinaryRow> newlyRetracted = new ArrayList<>(retract.size());
-        for (int i = 0; i < retract.size(); i++) {
-            if (retract.isNullAt(i)) {
-                continue;
-            }
-            BinaryRow key = keyProjection.apply(retract.getRow(i, nestedFields)).copy();
-            if (applyNestedKeyNullStrategy(key)) {
-                newlyRetracted.add(key);
-            }
-        }
-
-        if (accumulator == null) {
-            if (inTombstoneLimit > 0 || !newlyRetracted.isEmpty()) {
-                TombstoneLog appended =
-                        appendTombstones(
-                                pendingNullTombstones,
-                                pendingNullTombstoneLimit,
-                                inTombstones,
-                                inTombstoneLimit,
-                                newlyRetracted);
-                if (appended.size() > 0) {
-                    pendingNullTombstones = appended;
-                    pendingNullTombstoneLimit = appended.size();
-                }
-            }
-            return null;
-        }
-
-        pendingNullTombstones = null;
-        pendingNullTombstoneLimit = 0;
-
         TombstoneLog accTombstones = tombstonesOf(accumulator);
         int accTombstoneLimit = tombstoneLimitOf(accumulator);
+        TombstoneLog inTombstones = tombstonesOf(retractField);
+        int inTombstoneLimit = tombstoneLimitOf(retractField);
         validateTombstonesNullStrategy(accTombstones, accTombstoneLimit);
+        validateTombstonesNullStrategy(inTombstones, inTombstoneLimit);
 
-        InternalArray acc = (InternalArray) accumulator;
-        Map<BinaryRow, InternalRow> map = new HashMap<>();
-        for (int i = 0; i < acc.size(); i++) {
-            if (acc.isNullAt(i)) {
-                continue;
-            }
-            InternalRow row = acc.getRow(i, nestedFields);
-            BinaryRow key = keyProjection.apply(row).copy();
-            if (applyNestedKeyNullStrategy(key)) {
-                map.put(key, row);
+        List<BinaryRow> newlyRetracted = Collections.emptyList();
+        if (!isNullValue(retractField)) {
+            newlyRetracted = new ArrayList<>(retract.size());
+            for (int i = 0; i < retract.size(); i++) {
+                if (retract.isNullAt(i)) {
+                    continue;
+                }
+                BinaryRow key = keyProjection.apply(retract.getRow(i, nestedFields)).copy();
+                if (applyNestedKeyNullStrategy(key)) {
+                    newlyRetracted.add(key);
+                }
             }
         }
-        filterByTombstones(map, inTombstones, inTombstoneLimit);
-        for (BinaryRow key : newlyRetracted) {
-            map.remove(key);
+
+        GenericArray live = null;
+        if (!isNullValue(accumulator)) {
+            InternalArray acc = (InternalArray) accumulator;
+            Map<BinaryRow, InternalRow> map = new HashMap<>();
+            for (int i = 0; i < acc.size(); i++) {
+                if (acc.isNullAt(i)) {
+                    continue;
+                }
+                InternalRow row = acc.getRow(i, nestedFields);
+                BinaryRow key = keyProjection.apply(row).copy();
+                if (applyNestedKeyNullStrategy(key)) {
+                    map.put(key, row);
+                }
+            }
+            filterByTombstones(map, inTombstones, inTombstoneLimit);
+            for (BinaryRow key : newlyRetracted) {
+                map.remove(key);
+            }
+            live = new GenericArray(new ArrayList<>(map.values()).toArray());
         }
 
-        GenericArray live = new GenericArray(new ArrayList<>(map.values()).toArray());
         if (inTombstoneLimit == 0 && newlyRetracted.isEmpty()) {
             return wrapWithTombstones(live, accTombstones, accTombstoneLimit);
         }
@@ -325,6 +290,11 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                         inTombstoneLimit,
                         newlyRetracted);
         return wrapWithTombstones(live, appended, appended.size());
+    }
+
+    private static boolean isNullValue(@Nullable Object value) {
+        return value == null
+                || (value instanceof WrappedGenericArray && ((WrappedGenericArray) value).isNull());
     }
 
     private int compareSequence(InternalRow newRow, InternalRow oldRow) {
@@ -463,8 +433,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         }
     }
 
+    @Nullable
     private InternalArray wrapWithCombinedTombstones(
-            GenericArray live,
+            @Nullable GenericArray live,
             @Nullable TombstoneLog accTombstones,
             int accLimit,
             @Nullable TombstoneLog inTombstones,
@@ -484,8 +455,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         return wrapWithTombstones(live, appended, appended.size());
     }
 
+    @Nullable
     private static InternalArray wrapWithTombstones(
-            GenericArray live, @Nullable TombstoneLog tombstones, int limit) {
+            @Nullable GenericArray live, @Nullable TombstoneLog tombstones, int limit) {
         return tombstones == null || limit <= 0
                 ? live
                 : new KeyedNestedUpdateArray(live, tombstones, limit);
@@ -619,18 +591,19 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
         private static final long serialVersionUID = 1L;
 
-        private final GenericArray delegate;
+        @Nullable private final GenericArray delegate;
         private final TombstoneLog tombstones;
         private final int tombstoneLimit;
 
         private KeyedNestedUpdateArray(
-                GenericArray delegate, TombstoneLog tombstones, int tombstoneLimit) {
-            this.delegate = checkNotNull(delegate);
+                @Nullable GenericArray delegate, TombstoneLog tombstones, int tombstoneLimit) {
+            this.delegate = delegate;
             this.tombstones = checkNotNull(tombstones);
             this.tombstoneLimit = tombstoneLimit;
         }
 
         @Override
+        @Nullable
         public GenericArray wrappedArray() {
             return delegate;
         }
@@ -638,137 +611,139 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         @Override
         public InternalArray copy(UnaryOperator<GenericArray> arrayCopier) {
             return new KeyedNestedUpdateArray(
-                    arrayCopier.apply(delegate), tombstones.freeze(tombstoneLimit), tombstoneLimit);
+                    delegate == null ? null : arrayCopier.apply(delegate),
+                    tombstones.freeze(tombstoneLimit),
+                    tombstoneLimit);
         }
 
         @Override
         public int size() {
-            return delegate.size();
+            return delegate == null ? 0 : delegate.size();
         }
 
         @Override
         public boolean isNullAt(int pos) {
-            return delegate.isNullAt(pos);
+            return checkNotNull(delegate).isNullAt(pos);
         }
 
         @Override
         public boolean getBoolean(int pos) {
-            return delegate.getBoolean(pos);
+            return checkNotNull(delegate).getBoolean(pos);
         }
 
         @Override
         public byte getByte(int pos) {
-            return delegate.getByte(pos);
+            return checkNotNull(delegate).getByte(pos);
         }
 
         @Override
         public short getShort(int pos) {
-            return delegate.getShort(pos);
+            return checkNotNull(delegate).getShort(pos);
         }
 
         @Override
         public int getInt(int pos) {
-            return delegate.getInt(pos);
+            return checkNotNull(delegate).getInt(pos);
         }
 
         @Override
         public long getLong(int pos) {
-            return delegate.getLong(pos);
+            return checkNotNull(delegate).getLong(pos);
         }
 
         @Override
         public float getFloat(int pos) {
-            return delegate.getFloat(pos);
+            return checkNotNull(delegate).getFloat(pos);
         }
 
         @Override
         public double getDouble(int pos) {
-            return delegate.getDouble(pos);
+            return checkNotNull(delegate).getDouble(pos);
         }
 
         @Override
         public BinaryString getString(int pos) {
-            return delegate.getString(pos);
+            return checkNotNull(delegate).getString(pos);
         }
 
         @Override
         public Decimal getDecimal(int pos, int precision, int scale) {
-            return delegate.getDecimal(pos, precision, scale);
+            return checkNotNull(delegate).getDecimal(pos, precision, scale);
         }
 
         @Override
         public Timestamp getTimestamp(int pos, int precision) {
-            return delegate.getTimestamp(pos, precision);
+            return checkNotNull(delegate).getTimestamp(pos, precision);
         }
 
         @Override
         public byte[] getBinary(int pos) {
-            return delegate.getBinary(pos);
+            return checkNotNull(delegate).getBinary(pos);
         }
 
         @Override
         public Variant getVariant(int pos) {
-            return delegate.getVariant(pos);
+            return checkNotNull(delegate).getVariant(pos);
         }
 
         @Override
         public Blob getBlob(int pos) {
-            return delegate.getBlob(pos);
+            return checkNotNull(delegate).getBlob(pos);
         }
 
         @Override
         public InternalArray getArray(int pos) {
-            return delegate.getArray(pos);
+            return checkNotNull(delegate).getArray(pos);
         }
 
         @Override
         public InternalVector getVector(int pos) {
-            return delegate.getVector(pos);
+            return checkNotNull(delegate).getVector(pos);
         }
 
         @Override
         public InternalMap getMap(int pos) {
-            return delegate.getMap(pos);
+            return checkNotNull(delegate).getMap(pos);
         }
 
         @Override
         public InternalRow getRow(int pos, int numFields) {
-            return delegate.getRow(pos, numFields);
+            return checkNotNull(delegate).getRow(pos, numFields);
         }
 
         @Override
         public boolean[] toBooleanArray() {
-            return delegate.toBooleanArray();
+            return checkNotNull(delegate).toBooleanArray();
         }
 
         @Override
         public byte[] toByteArray() {
-            return delegate.toByteArray();
+            return checkNotNull(delegate).toByteArray();
         }
 
         @Override
         public short[] toShortArray() {
-            return delegate.toShortArray();
+            return checkNotNull(delegate).toShortArray();
         }
 
         @Override
         public int[] toIntArray() {
-            return delegate.toIntArray();
+            return checkNotNull(delegate).toIntArray();
         }
 
         @Override
         public long[] toLongArray() {
-            return delegate.toLongArray();
+            return checkNotNull(delegate).toLongArray();
         }
 
         @Override
         public float[] toFloatArray() {
-            return delegate.toFloatArray();
+            return checkNotNull(delegate).toFloatArray();
         }
 
         @Override
         public double[] toDoubleArray() {
-            return delegate.toDoubleArray();
+            return checkNotNull(delegate).toDoubleArray();
         }
 
         @Override
@@ -776,20 +751,24 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             if (this == o) {
                 return true;
             }
+            if (delegate == null) {
+                return o instanceof WrappedGenericArray && ((WrappedGenericArray) o).isNull();
+            }
             if (o instanceof WrappedGenericArray) {
-                return delegate.equals(((WrappedGenericArray) o).wrappedArray());
+                GenericArray other = ((WrappedGenericArray) o).wrappedArray();
+                return other != null && delegate.equals(other);
             }
             return delegate.equals(o);
         }
 
         @Override
         public int hashCode() {
-            return delegate.hashCode();
+            return delegate == null ? 0 : delegate.hashCode();
         }
 
         @Override
         public String toString() {
-            return delegate.toString();
+            return delegate == null ? "null" : delegate.toString();
         }
     }
 }
