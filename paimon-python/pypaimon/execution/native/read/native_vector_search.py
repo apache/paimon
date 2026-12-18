@@ -29,6 +29,12 @@ def _filesystem_vector_search_supported(table):
     return native_runtime_available() and _filesystem_vector_table_supported(table)
 
 
+def _requires_lumina(table, options):
+    # Lumina manifests are consumed by the optional Lumina SDK. The Rust
+    # vector reader only recognizes VIndex entries, so FAST would be empty.
+    return 'lumina.index.dimension' in table.table_schema.options or 'lumina.index.dimension' in (options or {})
+
+
 def _native_vector_builder(builder, batch=False):
     """Configure a native builder, or return None before execution.
 
@@ -49,6 +55,8 @@ def _native_vector_builder(builder, batch=False):
         if not (_filesystem_table_supported(table) and builder._is_primary_key_vector_search()
                 and native_runtime_available()):
             return None
+    if _requires_lumina(table, builder._options):
+        return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())

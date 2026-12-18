@@ -76,6 +76,21 @@ def _single(table, query=(1, 0), limit=3):
     return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector(query).with_limit(limit)
 
 
+def test_lumina_search_selects_its_index_reader_before_execution(vector_table):
+    # Java Lumina indexes require the optional Lumina reader. A FAST scan
+    # through VIndex would return an empty result for these files.
+    table = vector_table.copy({'read.native.enabled': 'true', 'vector-index.search-mode': 'fast',
+                               'lumina.index.dimension': '2'})
+    builder = _single(table)
+    with patch('pypaimon.execution.native.read.native_vector_search._native_table',
+               side_effect=AssertionError('VIndex was selected')), \
+            patch('pypaimon.execution.python.read.search.factories.new_vector_scan') as scan, \
+            patch('pypaimon.execution.python.read.search.factories.new_vector_read') as reader:
+        assert builder.execute_local() is reader.return_value.read_plan.return_value
+        reader.return_value.read_plan.assert_called_once_with(scan.return_value.scan.return_value)
+    assert table.options.native_read_enabled()
+
+
 def _scores(result):
     getter = result.score_getter()
     return {row_id: getter(row_id) for row_id in result.results()}

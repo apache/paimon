@@ -28,8 +28,8 @@ from pypaimon.execution.native.write.native_write import NativeTableWrite as Nat
 from pypaimon.write.table_write import BatchTableWrite
 
 
-def _table(tmp_path, options=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, options=None, *, native_catalog=True):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': str(native_catalog).lower()})
     catalog.create_database('default', True)
     catalog.create_table('default.data', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('value', pa.string())]),
@@ -155,7 +155,7 @@ def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
 
 def test_python_delete_matching_respects_independent_read_backend(tmp_path):
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                              'deletion-vectors.enabled': 'true'})
+                              'deletion-vectors.enabled': 'true'}, native_catalog=False)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

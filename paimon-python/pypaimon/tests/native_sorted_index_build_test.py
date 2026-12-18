@@ -73,7 +73,10 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
 
 
 def _append(table, rows, schema=SCHEMA):
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    # The partitioned fixtures assert Python's physical row-id order. Vortex
+    # fixtures use the Rust writer and require no separate vortex Python wheel.
+    native = table.options.file_format() == 'vortex'
+    builder = table.copy({'write.native.enabled': str(native).lower()}).new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
