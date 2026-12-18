@@ -193,16 +193,19 @@ def validate_tag_retention(retention):
             raise ValueError("PyPaimon cannot represent sub-microsecond tag retention")
 
 
-def table_call(method, *args):
+def table_call(method, *args, **kwargs):
     from pypaimon_rust.datafusion import CatalogError
     try:
-        return method(*args)
+        return method(*args, **kwargs)
     except CatalogError as err:
         if err.resource_type == 'TAG':
             if err.code == 404 and method.__name__ == 'rollback_to':
                 raise ValueError(f"Rollback tag '{err.resource_name}' doesn't exist.") from err
             reason = "doesn't exist" if err.code == 404 else "already exists"
             raise ValueError(f"Tag '{err.resource_name}' {reason}.") from err
+        if err.resource_type == 'BRANCH' and err.code in (404, 409):
+            reason = "doesn't exist" if err.code == 404 else "already exists"
+            raise ValueError(f"Branch name '{err.resource_name}' {reason}.") from err
         if err.resource_type == 'SNAPSHOT':
             if method.__name__ == 'rollback_to':
                 raise ValueError(f"Rollback snapshot '{err.resource_name}' doesn't exist.") from err

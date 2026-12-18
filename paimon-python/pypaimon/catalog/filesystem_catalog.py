@@ -670,18 +670,8 @@ class FileSystemCatalog(Catalog):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         native = self._native_catalog()
         if native is not None:
-            if isinstance(self.file_io, CachingFileIO):
-                # Rust invalidates its own FileIO. Python snapshot and schema
-                # readers may also have cached files the fast-forward replaces.
-                from pypaimon.branch.branch_manager import BranchManager
-                root = BranchManager.branch_path(self.get_table_path(identifier),
-                                                 identifier.get_branch_name_or_default())
-                try:
-                    for directory in (f'{root}/snapshot', f'{root}/schema'):
-                        if self.file_io.exists(directory):
-                            self.file_io.invalidate_cache(entry.path for entry in self.file_io.list_status(directory))
-                except OSError as exc:
-                    raise RuntimeError(f"Failed to invalidate cached metadata for {identifier}") from exc
+            FileSystemBranchManager.invalidate_fast_forward_cache(
+                self.file_io, self.get_table_path(identifier), identifier)
             return filesystem_call(native.fast_forward, branch_name, identifier=identifier)
 
         table_path = self.get_table_path(identifier)

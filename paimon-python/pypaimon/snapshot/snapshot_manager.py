@@ -70,10 +70,17 @@ class SnapshotManager:
         return SnapshotManager(
             self.file_io, self.table_path, branch_name, rebranched_loader, table=self._table)
 
-    def _native_table(self, *, filesystem_only=False):
+    def _native_table(self):
         if self._table is None or self._table.file_io is not self.file_io:
             return None
-        return self._table._native_metadata_table(filesystem_only=filesystem_only)
+        return self._table._native_metadata_table()
+
+    def _native_history_table(self):
+        # A custom snapshot loader can supply a different head for the same path.
+        if (self._table is None or type(self.snapshot_loader) is not SnapshotLoader
+                or self.snapshot_loader.catalog_loader is not self._table.catalog_environment.catalog_loader):
+            return None
+        return self._native_table()
 
     @staticmethod
     def _from_native(snapshot):
@@ -90,13 +97,9 @@ class SnapshotManager:
         Returns:
             The latest snapshot JSON string, or None if not found
         """
-        # REST snapshot loaders already use the shared catalog. Filesystem
-        # catalogs store snapshots directly under the resolved table path.
-        if (type(self.snapshot_loader) is SnapshotLoader and self._table is not None
-                and self.snapshot_loader.catalog_loader is self._table.catalog_environment.catalog_loader):
-            native = self._native_table(filesystem_only=True)
-            if native is not None:
-                return self._from_native(native.latest_snapshot(branch=self.branch))
+        native = self._native_history_table()
+        if native is not None:
+            return self._from_native(native.latest_snapshot(branch=self.branch))
         if self.snapshot_loader is not None:
             try:
                 snapshot = self.snapshot_loader.load()
@@ -243,6 +246,9 @@ class SnapshotManager:
     def try_get_earliest_snapshot(
         self, stop_snapshot_id: Optional[int] = None
     ) -> Optional[Snapshot]:
+        native = self._native_history_table()
+        if native is not None:
+            return self._from_native(native.earliest_snapshot(branch=self.branch, stop_id=stop_snapshot_id))
         earliest_file = f"{self.snapshot_dir}/EARLIEST"
         if self.file_io.exists(earliest_file):
             earliest_content = self.file_io.read_file_utf8(earliest_file)
@@ -272,6 +278,9 @@ class SnapshotManager:
         Returns:
             The latest snapshot with time_millis <= timestamp, or None if no such snapshot exists
         """
+        native = self._native_history_table()
+        if native is not None:
+            return self._from_native(native.earlier_or_equal_time_millis(timestamp, branch=self.branch))
         latest_snap = self.get_latest_snapshot()
 
         if latest_snap is None:
@@ -333,6 +342,9 @@ class SnapshotManager:
             The id of the latest snapshot with ``time_millis < timestamp``,
             or ``None`` if no retained snapshot is earlier
         """
+        native = self._native_history_table()
+        if native is not None:
+            return native.earlier_than_time_millis(timestamp, branch=self.branch)
         latest_snap = self.get_latest_snapshot()
 
         if latest_snap is None:
@@ -431,6 +443,9 @@ class SnapshotManager:
             The first snapshot with watermark >= the given value, or None if
             no such snapshot exists
         """
+        native = self._native_history_table()
+        if native is not None:
+            return self._from_native(native.later_or_equal_watermark(watermark, branch=self.branch))
         earliest_snap = self.try_get_earliest_snapshot()
         latest_snap = self.get_latest_snapshot()
 

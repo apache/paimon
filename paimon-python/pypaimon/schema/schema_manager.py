@@ -1035,7 +1035,7 @@ def _external_schema_type_key(data_type: DataType):
 
 class SchemaManager:
 
-    def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH):
+    def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH, *, table=None):
         from pypaimon.branch.branch_manager import BranchManager
         self.schema_prefix = "schema-"
         self.file_io = file_io
@@ -1043,6 +1043,16 @@ class SchemaManager:
         self.branch = BranchManager.normalize_branch(branch)
         self.schema_path = f"{self.branch_path}/schema"
         self.schema_cache = {}
+        self._table = table
+
+    def _native_table(self):
+        if self._table is None or self._table.file_io is not self.file_io:
+            return None
+        return self._table._native_metadata_table()
+
+    @staticmethod
+    def _from_native(schema):
+        return None if schema is None else TableSchema.from_json(schema.to_json())
 
     @property
     def branch_path(self) -> str:
@@ -1052,10 +1062,13 @@ class SchemaManager:
 
     def copy_with_branch(self, branch_name: str) -> 'SchemaManager':
         """Create a copy of SchemaManager for a different branch."""
-        return SchemaManager(self.file_io, self.table_path, branch_name)
+        return SchemaManager(self.file_io, self.table_path, branch_name, table=self._table)
 
     def latest(self) -> Optional['TableSchema']:
         try:
+            native = self._native_table()
+            if native is not None:
+                return self._from_native(native.latest_schema(branch=self.branch))
             versions = self._list_versioned_files()
             if not versions:
                 return None
@@ -1071,6 +1084,9 @@ class SchemaManager:
         Missing IDs (deleted on disk after expiry, for instance) are
         skipped.
         """
+        native = self._native_table()
+        if native is not None:
+            return [self._from_native(schema) for schema in native.list_schemas(branch=self.branch)]
         ids = sorted(self._list_versioned_files())
         schemas: List['TableSchema'] = []
         for schema_id in ids:
@@ -1147,6 +1163,9 @@ class SchemaManager:
         return f"{self.schema_path.rstrip('/')}/{self.schema_prefix}{schema_id}"
 
     def get_schema(self, schema_id: int) -> Optional[TableSchema]:
+        native = self._native_table()
+        if native is not None:
+            return self._from_native(native.get_schema(schema_id, branch=self.branch))
         if schema_id not in self.schema_cache:
             schema_path = self._to_schema_path(schema_id)
             if not self.file_io.exists(schema_path):
@@ -1156,6 +1175,9 @@ class SchemaManager:
         return self.schema_cache[schema_id]
 
     def _list_versioned_files(self) -> List[int]:
+        native = self._native_table()
+        if native is not None:
+            return native.list_schema_ids(branch=self.branch)
         if not self.file_io.exists(self.schema_path):
             return []
 

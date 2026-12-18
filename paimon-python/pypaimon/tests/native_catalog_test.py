@@ -21,6 +21,7 @@
 import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -391,6 +392,23 @@ def test_rollback_reuses_resolved_table(catalog, target):
     assert table.tag_manager().list_tags() == ['base']
 
 
+@contextmanager
+def _no_python_metadata_io(file_io):
+    # The REST test server uses the same FileIO class. Patching the client
+    # instance directly would opt it into the custom FileIO path.
+    with pytest.MonkeyPatch.context() as patcher:
+        for name in ('exists', 'list_status', 'read_file_utf8', 'overwrite_file_utf8', 'delete_quietly', 'rename'):
+            method = getattr(type(file_io), name)
+
+            def guarded(self, *args, _method=method, **kwargs):
+                if self is file_io:
+                    raise AssertionError(f"Python FileIO.{_method.__name__}")
+                return _method(self, *args, **kwargs)
+
+            patcher.setattr(type(file_io), name, guarded)
+        yield
+
+
 def test_snapshot_lookups_share_the_read_handle(catalog):
     from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
 
@@ -406,6 +424,16 @@ def test_snapshot_lookups_share_the_read_handle(catalog):
         table.create_tag('base')
         catalog.create_branch('default.t', 'dev', tag_name='base')
     _write(table, [{'id': 2}])
+    with patch.object(manager.snapshot_loader, 'load', side_effect=AssertionError('Python loader')), \
+            patch.object(manager, 'get_snapshot_by_id', side_effect=AssertionError('Python search')), \
+            _no_python_metadata_io(table.file_io):
+        latest = manager.get_latest_snapshot()
+        assert latest.id == 2
+        assert manager.try_get_earliest_snapshot(2) == first
+        assert manager.earlier_than_time_mills(first.time_millis) == 0
+        assert manager.earlier_than_time_mills(first.time_millis - 1) is None
+        assert manager.earlier_or_equal_time_mills(latest.time_millis) == latest
+        assert manager.later_or_equal_watermark(0) is None
     with patch.object(manager, '_get_latest_snapshot_from_filesystem', side_effect=AssertionError('Python lookup')), \
             patch.object(manager, 'get_snapshot_path', side_effect=AssertionError('Python file lookup')), \
             patch.object(type(table.file_io), 'list_status', side_effect=AssertionError('Python listing')):
@@ -419,6 +447,8 @@ def test_snapshot_lookups_share_the_read_handle(catalog):
         if isinstance(catalog, FileSystemCatalog):
             dev = manager.copy_with_branch('dev')
             assert dev.get_latest_snapshot() == first
+            assert dev.try_get_earliest_snapshot() == first
+            assert dev.earlier_or_equal_time_mills(latest.time_millis) == first
             assert dev.get_snapshot_by_id(2) is None
             assert dev.list_snapshot_ids() == [1]
             assert dev.list_snapshots() == [first]
@@ -442,3 +472,136 @@ def test_table_tag_operations_share_the_read_handle(catalog):
         assert not table.delete_tag('saved')
         assert table.list_tags() == []
     assert table._native_table() is handle
+
+
+def test_consumer_manager_uses_the_table_file_io(catalog):
+    from datetime import datetime, timedelta
+    from pypaimon.consumer.consumer import Consumer
+
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    handle = table._native_table()
+    manager = table.consumer_manager()
+    branch = manager.with_branch('dev')
+    with _no_python_metadata_io(table.file_io):
+        assert manager.consumer('job') is None
+        assert manager.min_next_snapshot() is None
+        manager.reset_consumer('job', Consumer(5))
+        manager.reset_consumer('job-prod', Consumer(2))
+        branch.reset_consumer('job', Consumer(3))
+        assert manager.consumer('job').next_snapshot == 5
+        assert branch.consumers() == {'job': 3}
+        assert manager.min_next_snapshot() == 2
+        manager.clear_consumers('')
+        assert set(manager.list_all_ids()) == {'job', 'job-prod'}
+        manager.clear_consumers('job.*', 'job-p')
+        assert manager.consumers() == {'job-prod': 2}
+        manager.expire(datetime.now() + timedelta(days=1))
+        assert manager.list_all_ids() == []
+        assert branch.consumer('job').next_snapshot == 3
+        branch.delete_consumer('job')
+        assert branch.consumer('job') is None
+    assert pickle.loads(pickle.dumps(manager)).consumers() == {}
+    assert table._native_table() is handle
+
+
+def test_tag_manager_uses_resolved_snapshots_on_the_same_table(catalog):
+    from datetime import timedelta
+
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    _write(table, [{'id': 1}])
+    first = table.snapshot_manager().get_latest_snapshot()
+    _write(table, [{'id': 2}])
+    latest = table.snapshot_manager().get_latest_snapshot()
+    manager = table.tag_manager()
+    handle = table._native_table()
+    with _no_python_metadata_io(table.file_io):
+        assert manager.get('base') is None
+        manager.create_tag(first, 'base', time_retained='1500 microseconds')
+        assert manager.tag_exists('base')
+        manager.create_tag(latest, 'base', ignore_if_exists=True)
+        with pytest.raises(ValueError, match='already exists'):
+            manager.create_tag(latest, 'base')
+        manager.rename_tag('base', 'saved')
+        assert manager.list_tags() == ['saved']
+        saved = manager.get_or_throw('saved')
+        assert saved.id == first.id
+        assert saved.tag_time_retained == timedelta(microseconds=1500)
+        assert saved.tag_create_time is not None
+        manager.replace_tag(latest, 'saved')
+        assert manager.get('saved').id == latest.id
+        assert manager.get('saved').tag_time_retained is None
+        assert manager.delete_tag('saved')
+        assert not manager.delete_tag('saved')
+        with pytest.raises(ValueError, match="doesn't exist"):
+            manager.replace_tag(first, 'saved')
+    assert table._native_table() is handle
+
+
+def test_filesystem_branch_manager_delegates_without_python_file_operations(tmp_path):
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    _create(cat)
+    table = cat.get_table('default.t')
+    _write(table, [{'id': 1}])
+    table.create_tag('base')
+    handle = table._native_table()
+    manager = table.branch_manager()
+    with _no_python_metadata_io(table.file_io):
+        manager.create_branch('dev', 'base')
+        manager.create_branch('dev', ignore_if_exists=True)
+        with pytest.raises(ValueError, match='already exists'):
+            manager.create_branch('dev')
+        assert manager.branch_exists('dev')
+        assert manager.branches() == ['dev']
+        manager.rename_branch('dev', 'next')
+        assert not manager.branch_exists('dev')
+    branch = cat.get_table('default.t$branch_next')
+    _write(branch, [{'id': 2}])
+    with _no_python_metadata_io(table.file_io):
+        manager.fast_forward('next')
+        manager.drop_branch('next')
+        assert manager.branches() == []
+        with pytest.raises(ValueError, match="doesn't exist"):
+            manager.drop_branch('next')
+    assert _read(table) == [1, 2]
+    assert table._native_table() is handle
+
+
+def test_schema_history_and_time_travel_share_the_table_cache(catalog):
+    from pypaimon.schema.data_types import AtomicType
+
+    _create(catalog)
+    first = catalog.get_table('default.t')
+    _write(first, [{'id': 1}])
+    first.create_tag('initial')
+    catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
+    table = catalog.get_table('default.t')
+    handle = table._native_table()
+    manager = table.schema_manager
+    with _no_python_metadata_io(table.file_io):
+        assert manager.get_schema(0).id == 0
+        assert manager.get_schema(9) is None
+        assert manager.latest().id == 1
+        assert [schema.id for schema in manager.list_all()] == [0, 1]
+        assert manager._list_versioned_files() == [0, 1]
+        assert table.copy({'scan.tag-name': 'initial'}).schema().id == 0
+        assert table.copy({'scan.snapshot-id': '1'}).schema().id == 0
+    assert pickle.loads(pickle.dumps(manager)).get_schema(0).id == 0
+    assert table._native_table() is handle
+
+
+def test_time_travel_reports_a_missing_historical_schema(tmp_path):
+    from pypaimon.schema.data_types import AtomicType
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    _create(cat)
+    first = cat.get_table('default.t')
+    _write(first, [{'id': 1}])
+    cat.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
+    table = cat.get_table('default.t')
+    table.file_io.delete(table.schema_manager._to_schema_path(0))
+    with pytest.raises(RuntimeError, match='Missing schema 0 for snapshot 1'):
+        table.copy({'scan.snapshot-id': '1'})

@@ -56,15 +56,16 @@ class FileStoreTable(Table):
         self.total_buckets = self.options.bucket()
 
         self.schema_manager = SchemaManager(
-            file_io, table_path, branch=self.current_branch())
+            file_io, table_path, branch=self.current_branch(),
+            table=self if type(self) is FileStoreTable else None)
 
     def _native_table(self, *, for_write=False):
         """Return this view's process-local Rust table, including resolved read options."""
         from pypaimon.execution.native.table import _native_table
         return _native_table(self, for_write=for_write)
 
-    def _native_metadata_table(self, *, filesystem_only=False):
-        """Use the same native table for metadata operations and reads."""
+    def _native_metadata_catalog(self, *, filesystem_only=False):
+        """Return the built-in catalog only for a compatible loader and FileIO."""
         context = self.catalog_environment.catalog_context()
         if context is None or not context.native_catalog_enabled():
             return None
@@ -73,7 +74,11 @@ class FileStoreTable(Table):
         loader = self.catalog_environment.catalog_loader
         if filesystem_only and _catalog_metastore(loader) != 'filesystem':
             return None
-        if _table_catalog(self, None) is None:
+        return _table_catalog(self, None)
+
+    def _native_metadata_table(self, *, filesystem_only=False):
+        """Use the same native table for metadata operations and reads."""
+        if self._native_metadata_catalog(filesystem_only=filesystem_only) is None:
             return None
         return self._native_table()
 
@@ -111,7 +116,8 @@ class FileStoreTable(Table):
     def consumer_manager(self):
         """Get the consumer manager for this table."""
         from pypaimon.consumer.consumer_manager import ConsumerManager
-        return ConsumerManager(self.file_io, self.table_path, self.current_branch())
+        return ConsumerManager(self.file_io, self.table_path, self.current_branch(),
+                               table=self if type(self) is FileStoreTable else None)
 
     def snapshot_manager(self):
         """Get the snapshot manager for this table."""
@@ -127,7 +133,8 @@ class FileStoreTable(Table):
     def tag_manager(self):
         """Get the tag manager for this table."""
         from pypaimon import TagManager
-        return TagManager(self.file_io, self.table_path, self.current_branch())
+        return TagManager(self.file_io, self.table_path, self.current_branch(),
+                          table=self if type(self) is FileStoreTable else None)
 
     def branch_manager(self):
         """Get the branch manager for this table."""
@@ -150,7 +157,8 @@ class FileStoreTable(Table):
             self.snapshot_manager(),
             self.tag_manager(),
             self.schema_manager,
-            current_branch
+            current_branch,
+            table=self if type(self) is FileStoreTable else None,
         )
 
     def changelog_manager(self):
@@ -669,13 +677,18 @@ class FileStoreTable(Table):
             snapshot = TimeTravelUtil.try_travel_to_snapshot(
                 options, self.tag_manager(), self.snapshot_manager()
             )
-            if snapshot is None:
-                return None
-            historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
-            return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
-                historical_schema, options, dynamic_option_keys))
         except Exception:
             return None
+        if snapshot is None:
+            return None
+
+        # Java catches failures when resolving the selector only. Once it has
+        # resolved a snapshot, loading a different schema would change the read.
+        historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
+        if historical_schema is None:
+            raise RuntimeError(f"Missing schema {snapshot.schema_id} for snapshot {snapshot.id}")
+        return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
+            historical_schema, options, dynamic_option_keys))
 
     @staticmethod
     def _exclude_current_schema_field_options(
