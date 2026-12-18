@@ -37,22 +37,22 @@ public class MultiValueGlobalIndexerFactory implements GlobalIndexerFactory {
 
     @Override
     public GlobalIndexer createForRead(List<DataField> indexFields, Options options) {
-        if (indexFields.size() != 1) {
-            throw new UnsupportedOperationException("Multivalue requires one field");
-        }
         return new MultiValueGlobalIndexer(
-                indexFields.get(0),
+                singleField(indexFields),
                 GlobalIndexer.resolveOptions(identifier(), indexFields, options),
                 true);
     }
 
     @Override
     public GlobalIndexer create(List<DataField> indexFields, Options options) {
+        return new MultiValueGlobalIndexer(singleField(indexFields), options);
+    }
+
+    private DataField singleField(List<DataField> indexFields) {
         if (indexFields.size() != 1) {
             throw new UnsupportedOperationException(
                     "Index type '" + identifier() + "' requires exactly one index field.");
         }
-        DataField indexField = indexFields.get(0);
-        return new MultiValueGlobalIndexer(indexField, options);
+        return indexFields.get(0);
     }
 }

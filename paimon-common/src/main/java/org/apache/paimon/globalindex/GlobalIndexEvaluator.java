@@ -48,7 +48,6 @@ import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateRemapper;
 import org.apache.paimon.predicate.TopN;
-import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
@@ -604,7 +603,7 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     /** Shared normalization for eager evaluation and metadata-only index planning. */
-    public static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
+    static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
         return pruneRedundantIsNotNullForAnd(flattenChildren(predicate), predicate);
     }
 
@@ -652,17 +651,17 @@ public class GlobalIndexEvaluator implements Closeable {
     private static Set<String> requiredNonNullFields(Predicate predicate) {
         if (predicate instanceof CompoundPredicate) {
             CompoundPredicate compound = (CompoundPredicate) predicate;
-            boolean union = compound.function() instanceof Or;
+            boolean isOr = compound.function() instanceof Or;
             Set<String> fields = new HashSet<>();
             boolean first = true;
             for (Predicate child : flattenChildren(compound)) {
                 Set<String> required = requiredNonNullFields(child);
-                if (union && !first) {
+                if (isOr && !first) {
                     fields.retainAll(required);
                 } else {
                     fields.addAll(required);
                 }
-                if (union && fields.isEmpty()) {
+                if (isOr && fields.isEmpty()) {
                     break;
                 }
                 first = false;
@@ -675,14 +674,6 @@ public class GlobalIndexEvaluator implements Closeable {
                         .map(Collections::singleton)
                         .orElse(Collections.emptySet())
                 : Collections.emptySet();
-    }
-
-    /** The array column known to be non-null for every row matching this leaf. */
-    public static Optional<String> nonNullArrayField(LeafPredicate leaf) {
-        return (isIsNotNull(leaf) || isNullRejecting(leaf))
-                        && leaf.transform().outputType() instanceof ArrayType
-                ? nullCheckField(leaf)
-                : Optional.empty();
     }
 
     private static Optional<String> nullCheckField(LeafPredicate leaf) {

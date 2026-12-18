@@ -87,7 +87,7 @@ public class ConstantGlobalIndexReader implements GlobalIndexReader {
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
-            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+            FieldRef fieldRef, int childFieldId, LeafFunction function, List<Object> literals) {
         return result;
     }
 

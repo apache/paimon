@@ -237,7 +237,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 pinnedSnapshot,
                 partitionFilter,
                 indexFiles.stream()
-                        .filter(file -> !isMultiFieldIndex(file))
+                        .filter(file -> !isMultiFieldIndex(file) && schema.isReadable(file))
                         .collect(Collectors.toList()),
                 searchMode,
                 schema);
@@ -438,27 +438,15 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(
             Predicate predicate, @Nullable RoaringNavigableMap64 eligibleRows) {
         boolean arrayField = hasArrayFieldPredicate(predicate);
-        GlobalIndexQuery query =
-                predicate == null
-                                || (!arrayField
-                                        && indexFiles.stream()
-                                                .noneMatch(
-                                                        DataEvolutionGlobalIndexScanner
-                                                                ::isMultiFieldIndex))
-                        ? null
-                        : GlobalIndexQuery.create(
-                                rowType, predicate, indexFiles, indexPathFactory, options);
-        // The planner already checked child coverage. Opening readers for the parent
-        // array cannot recover a missing child index or an unsupported OR branch.
-        if (arrayField && query == null) {
-            return Optional.empty();
-        }
-        if (query != null && (arrayField || query.hasCompositeQuery())) {
-            try {
-                return query.evaluateWithCoverage(
-                        fileIO, options, null, eligibleRows, table.globalIndexCache());
-            } catch (IOException e) {
-                throw new RuntimeException("Failed to evaluate composite global index query", e);
+        if (predicate != null
+                && (arrayField
+                        || indexFiles.stream()
+                                .anyMatch(DataEvolutionGlobalIndexScanner::isMultiFieldIndex))) {
+            GlobalIndexQuery query =
+                    GlobalIndexQuery.create(
+                            rowType, predicate, indexFiles, indexPathFactory, options);
+            if (arrayField || (query != null && query.hasCompositeQuery())) {
+                return evaluateQuery(query, eligibleRows);
             }
         }
         if (eligibleRows == null) {
@@ -466,6 +454,20 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         }
         try (GlobalIndexEvaluator evaluator = createEvaluator(eligibleRows)) {
             return evaluator.evaluateWithContributingFields(predicate, eligibleRows);
+        }
+    }
+
+    private Optional<GlobalIndexEvaluator.Evaluation> evaluateQuery(
+            @Nullable GlobalIndexQuery query, @Nullable RoaringNavigableMap64 eligibleRows) {
+        // Opening parent readers cannot recover a missing array child or unsupported OR branch.
+        if (query == null) {
+            return Optional.empty();
+        }
+        try {
+            return query.evaluateWithCoverage(
+                    fileIO, options, null, eligibleRows, table.globalIndexCache());
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to evaluate global index query", e);
         }
     }
 
@@ -483,7 +485,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         return globalIndexEvaluator.evaluateTopN(topN);
     }
 
-    public static boolean hasArrayFieldPredicate(Predicate predicate) {
+    static boolean hasArrayFieldPredicate(Predicate predicate) {
         if (predicate instanceof LeafPredicate) {
             return ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
         }
@@ -504,7 +506,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 || (query != null && query.hasCompositeQuery() && query.hasScalarQuery())) {
             // Scalar shards can decline a predicate at runtime, so the legacy API must use
             // evaluated coverage as well. Internal callers retain the evaluation directly.
-            Optional<GlobalIndexEvaluator.Evaluation> evaluation = scanWithCoverage(predicate);
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation = evaluateQuery(query, null);
             return evaluation.isPresent()
                     ? unindexedRowsForEvaluation(evaluation.get())
                     : GlobalIndexResult.fromRanges(

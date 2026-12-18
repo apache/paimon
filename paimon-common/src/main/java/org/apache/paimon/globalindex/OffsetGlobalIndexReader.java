@@ -116,8 +116,8 @@ public class OffsetGlobalIndexReader
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
-            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
-        return wrapped.visitArrayField(fieldRef, fieldId, function, literals)
+            FieldRef fieldRef, int childFieldId, LeafFunction function, List<Object> literals) {
+        return wrapped.visitArrayField(fieldRef, childFieldId, function, literals)
                 .thenApply(this::applyOffset);
     }
 

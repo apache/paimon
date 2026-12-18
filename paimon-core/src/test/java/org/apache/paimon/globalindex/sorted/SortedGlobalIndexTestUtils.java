@@ -18,8 +18,6 @@
 
 package org.apache.paimon.globalindex.sorted;
 
-import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
@@ -29,11 +27,9 @@ import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
-import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
-import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.RowType;
@@ -61,29 +57,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class SortedGlobalIndexTestUtils {
 
     private SortedGlobalIndexTestUtils() {}
-
-    public static void buildArrayIndex(
-            FileStoreTable table, GenericArray[] tags, String children, long firstRow)
-            throws Exception {
-        Options options = table.coreOptions().toConfiguration();
-        options.setString("fields.tags.index-options", "{\"fields\":\"" + children + "\"}");
-        SortedGlobalIndexWriter writer =
-                new SortedGlobalIndexWriter(table, "multivalue", options)
-                        .withIndexFields(Collections.singletonList("tags"));
-        List<Pair<Object, Long>> rows = new ArrayList<>();
-        for (int i = 0; i < tags.length; i++) {
-            long rowId = firstRow + i;
-            writer.keyExtractor().extract(tags[i], key -> rows.add(Pair.of(key, rowId)));
-        }
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.commit(
-                    writer.buildForSinglePartition(
-                            new Range(firstRow, firstRow + tags.length - 1),
-                            BinaryRow.EMPTY_ROW,
-                            sortedRows(writer.keyExtractor(), rows).iterator(),
-                            table.snapshotManager().latestSnapshotId()));
-        }
-    }
 
     /** Delete physical index files without changing manifests, and restore them on close. */
     public static Closeable deleteIndexFiles(FileStoreTable table, int fieldCount)
@@ -170,15 +143,6 @@ public final class SortedGlobalIndexTestUtils {
             }
         }
 
-        return writer.buildForSinglePartition(
-                calcRowRange(dataSplit),
-                dataSplit.partition(),
-                sortedRows(keyExtractor, rows).iterator(),
-                scanSnapshotId);
-    }
-
-    private static List<InternalRow> sortedRows(
-            GlobalIndexKeyExtractor keyExtractor, List<Pair<Object, Long>> rows) {
         Comparator<Object> comparator;
         if (keyExtractor.keyType() instanceof VarBinaryType) {
             comparator = (a, b) -> SortUtil.compareBinary((byte[]) a, (byte[]) b);
@@ -208,6 +172,8 @@ public final class SortedGlobalIndexTestUtils {
         for (Pair<Object, Long> row : rows) {
             sortedRows.add(GenericRow.of(row.getKey(), row.getValue()));
         }
-        return sortedRows;
+        Range rowRange = calcRowRange(dataSplit);
+        return writer.buildForSinglePartition(
+                rowRange, dataSplit.partition(), sortedRows.iterator(), scanSnapshotId);
     }
 }

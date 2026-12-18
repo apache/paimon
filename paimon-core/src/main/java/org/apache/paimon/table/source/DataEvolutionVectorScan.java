@@ -26,9 +26,6 @@ import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
-import org.apache.paimon.globalindex.bitmap.MultiValueBitmapIndexReader;
-import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
-import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -36,8 +33,6 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.predicate.ArrayFieldTransform;
-import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
@@ -279,14 +274,10 @@ public class DataEvolutionVectorScan implements VectorScan {
                 new DataEvolutionGlobalIndexCoverage(
                         table, snapshot, partitionFilter, scalarFiles, searchMode, schema);
         List<Range> dataRanges = coverage.unindexedRanges(Collections.emptySet(), null);
-        boolean possiblyPartial = DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(filter);
+        boolean possiblyPartial = false;
         for (int fieldId : filterFieldIds) {
             List<Range> missing =
                     coverage.unindexedRanges(Collections.singleton(fieldId), dataRanges);
-            // Parent coverage is sufficient only when every shard indexes the requested child.
-            if (missing.isEmpty() && allShardsIndexChild(scalarFiles, schema)) {
-                return Collections.emptyList();
-            }
             if (!missing.isEmpty() && !missing.equals(dataRanges)) {
                 possiblyPartial = true;
                 break;
@@ -317,29 +308,6 @@ public class DataEvolutionVectorScan implements VectorScan {
             throw new RuntimeException(
                     "Failed to evaluate scalar index coverage for vector search.", e);
         }
-    }
-
-    private boolean allShardsIndexChild(
-            List<IndexFileMeta> files, DataEvolutionIndexSchema schema) {
-        if (!(filter instanceof LeafPredicate)) {
-            return false;
-        }
-        LeafPredicate leaf = (LeafPredicate) filter;
-        if (!(leaf.transform() instanceof ArrayFieldTransform)
-                || !MultiValueBitmapIndexReader.supportsArrayField(
-                        leaf.function(), leaf.literals())) {
-            return false;
-        }
-        int childId = ((ArrayFieldTransform) leaf.transform()).fieldId();
-        for (IndexFileMeta file : files) {
-            if (!MultiValueGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())
-                    || !schema.isCompatible(file)
-                    || !MultiValueIndexFileMeta.containsChild(
-                            file.globalIndexMeta().indexMeta(), childId)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private CoreOptions effectiveCoreOptions() {

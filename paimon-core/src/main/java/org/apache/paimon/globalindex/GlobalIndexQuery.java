@@ -398,6 +398,12 @@ class GlobalIndexQuery {
                 : children.stream().anyMatch(child -> child.isEmpty(ranges));
     }
 
+    boolean hasArrayFieldQuery() {
+        return predicate == null
+                ? children.stream().anyMatch(GlobalIndexQuery::hasArrayFieldQuery)
+                : DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(predicate);
+    }
+
     boolean hasCompositeQuery() {
         return groups.stream().anyMatch(IndexGroup::isCompositeBTree)
                 || children.stream().anyMatch(GlobalIndexQuery::hasCompositeQuery);

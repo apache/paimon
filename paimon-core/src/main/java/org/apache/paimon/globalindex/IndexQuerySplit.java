@@ -92,11 +92,19 @@ public class IndexQuerySplit implements Split {
         List<Range> ranges =
                 GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(dataSplit));
         Options options = Options.fromMap(indexOptions);
-        if (new CoreOptions(options).scalarIndexSearchMode()
-                == CoreOptions.GlobalIndexSearchMode.FAST) {
+        boolean fast =
+                new CoreOptions(options).scalarIndexSearchMode()
+                        == CoreOptions.GlobalIndexSearchMode.FAST;
+        if (fast) {
             ranges = Range.and(ranges, indexQuery.indexedRanges());
         }
-        Optional<GlobalIndexResult> result = indexQuery.evaluateCandidates(fileIO, options, ranges);
+        // FAST must not fill gaps in one array child's coverage with rows indexed for another.
+        Optional<GlobalIndexResult> result =
+                fast && indexQuery.hasArrayFieldQuery()
+                        ? indexQuery
+                                .evaluateWithCoverage(fileIO, options, ranges)
+                                .map(GlobalIndexEvaluator.Evaluation::result)
+                        : indexQuery.evaluateCandidates(fileIO, options, ranges);
         if (!result.isPresent()) {
             // No safe index query remains, including an OR with an unsupported branch.
             return new IndexedSplit(dataSplit, ranges, null);

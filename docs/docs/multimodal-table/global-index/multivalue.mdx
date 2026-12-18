@@ -43,7 +43,7 @@ serializer. A Multivalue index is single-column.
 
 On Data Evolution tables, Flink and Spark can index scalar fields of `ARRAY<ROW>`. Set
 `fields.tags.index-options = '{"fields":"id,key,value"}'` to select children of `tags`.
-Set the selector separately for each array column. The Java predicates `arrayContains`,
+Set the selector separately for each array column. In batch scans, the Java predicates `arrayContains`,
 `arraysOverlap`, and `arrayContainsAll` support exact matches on indexed fields such as
 `tags.id`. Conditions on different fields can match different array elements.
 

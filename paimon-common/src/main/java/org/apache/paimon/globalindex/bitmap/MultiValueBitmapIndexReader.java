@@ -94,7 +94,7 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                         fileReader, files, keySerializer, 0, totalRowCount, executor, sharedCache);
     }
 
-    public static boolean supportsArrayField(LeafFunction function, List<Object> literals) {
+    private static boolean supportsArrayField(LeafFunction function, List<Object> literals) {
         return function instanceof ArrayContains
                 || function instanceof ArraysOverlap
                 || (function instanceof ArrayContainsAll && !literals.isEmpty());
@@ -102,15 +102,15 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
-            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+            FieldRef fieldRef, int childFieldId, LeafFunction function, List<Object> literals) {
         if (!(elementType instanceof RowType)
-                || !((RowType) elementType).containsField(fieldId)
-                || !indexedChildren.contains(fieldId)
+                || !((RowType) elementType).containsField(childFieldId)
+                || !indexedChildren.contains(childFieldId)
                 || !supportsArrayField(function, literals)) {
             return unsupported();
         }
         boolean all = function instanceof ArrayContainsAll;
-        DataField child = ((RowType) elementType).getField(fieldId);
+        DataField child = ((RowType) elementType).getField(childFieldId);
         KeySerializer serializer = MultiValueGlobalIndexer.childSerializer(child.type());
         Map<BitmapGlobalIndexFormat.SerializedKey, Object> keys = new LinkedHashMap<>();
         for (Object literal : literals) {
@@ -152,11 +152,12 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             }
         }
         // Only return exact matches: encoding must not truncate the query's precision.
-        Object decoded = serializer.deserialize(MemorySlice.wrap(serializer.serialize(key)));
+        byte[] bytes = serializer.serialize(key);
+        Object decoded = serializer.deserialize(MemorySlice.wrap(bytes));
         if (compareLiteral(child.type(), literal, decoded) != 0) {
             return Optional.empty();
         }
-        return Optional.of(MultiValueGlobalIndexer.fieldKey(child.id(), serializer, key));
+        return Optional.of(MultiValueGlobalIndexer.fieldKey(child.id(), bytes));
     }
 
     @Override

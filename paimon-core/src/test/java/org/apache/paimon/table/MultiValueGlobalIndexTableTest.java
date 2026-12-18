@@ -238,14 +238,30 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
     @Test
     void deferredFastUsesIndexedChildCoverage() throws Exception {
         FileStoreTable table = createPartiallyIndexedTable("fast", 2);
-        Predicate predicate = new PredicateBuilder(table.rowType()).arrayContains("tags.value", 7);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate key = builder.arrayContains("tags.key", 1);
+        Predicate otherKey = builder.arrayContains("tags.key", 99);
+        Predicate value = builder.arrayContains("tags.value", 7);
         for (boolean deferred : new boolean[] {false, true}) {
             FileStoreTable source = withDeferredLookup(table, deferred);
-            ReadBuilder read = source.newReadBuilder().withFilter(predicate);
-            TableScan.Plan plan = read.newScan().plan();
-            assertThat(projectedIds(read, plan)).containsExactly(1);
-            assertThat(projectedIds(read, serialized(plan))).containsExactly(1);
+            checkFastLookup(source, key, deferred, 0, 1);
+            checkFastLookup(source, PredicateBuilder.or(key, otherKey), deferred, 0, 1);
+            checkFastLookup(source, value, deferred, 1);
+            checkFastLookup(source, PredicateBuilder.and(key, value), deferred, 1);
+            checkFastLookup(source, PredicateBuilder.or(otherKey, value), deferred, 1);
         }
+    }
+
+    private void checkFastLookup(
+            FileStoreTable table, Predicate filter, boolean deferred, Integer... expected)
+            throws Exception {
+        ReadBuilder read = idProjection(table, filter);
+        TableScan.Plan plan = read.newScan().plan();
+        if (deferred) {
+            assertThat(plan.splits()).isNotEmpty().allMatch(IndexQuerySplit.class::isInstance);
+        }
+        assertThat(projectedIds(read, plan)).containsExactlyInAnyOrder(expected);
+        assertThat(projectedIds(read, serialized(plan))).containsExactlyInAnyOrder(expected);
     }
 
     @Test

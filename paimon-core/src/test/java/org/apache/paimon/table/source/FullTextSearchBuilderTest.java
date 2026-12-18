@@ -23,7 +23,6 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
-import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -71,9 +70,7 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
@@ -86,10 +83,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.stream.Stream;
 
-import static org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils.buildArrayIndex;
-import static org.apache.paimon.table.source.ArrayFieldSearchTestUtils.tag;
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -2869,231 +2863,6 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         CompactIncrement.emptyIncrement());
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(Collections.singletonList(message));
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"key,true", "key,false", "'key,value',true", "'key,value',false"})
-    public void testArrayFieldPartialIndexFiltersBeforeRanking(String children, boolean refine)
-            throws Exception {
-        FileStoreTable table =
-                createArrayTable("full")
-                        .copy(
-                                Collections.singletonMap(
-                                        CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
-                                        Boolean.toString(refine)));
-        String[] documents = {"paimon alpha", "paimon beta"};
-        GenericArray[] tags = {tag(1, 8), tag(1, 7)};
-        writeTaggedDocuments(table, documents, tags);
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        Predicate filter =
-                PredicateBuilder.and(
-                        builder.arrayContains("tags.key", 1),
-                        builder.arrayContains("tags.value", 7));
-        for (int limit : new int[] {1, 10}) {
-            assertThat(searchWithFilter(table, filter, limit).results()).containsExactly(1L);
-        }
-        buildArrayIndex(table, tags, children, 0);
-        for (int limit : new int[] {1, 10}) {
-            RoaringNavigableMap64 rows = searchWithFilter(table, filter, limit).results();
-            if (refine || children.contains("value")) {
-                assertThat(rows).containsExactly(1L);
-            } else {
-                assertThat(rows).isEmpty();
-            }
-        }
-    }
-
-    private void writeTaggedDocuments(
-            FileStoreTable table, String[] documents, GenericArray... tags) throws Exception {
-        GenericRow[] rows = new GenericRow[documents.length];
-        for (int i = 0; i < documents.length; i++) {
-            rows[i] = GenericRow.of(i, BinaryString.fromString(documents[i]), tags[i]);
-        }
-        write(table, rows);
-        buildAndCommitIndex(table, documents);
-    }
-
-    private FileStoreTable createArrayTable(String mode) throws Exception {
-        Identifier identifier = identifier("mixed_array_coverage");
-        catalog.createTable(
-                identifier,
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column(TEXT_FIELD_NAME, DataTypes.STRING())
-                        .column("tags", ArrayFieldSearchTestUtils.tagsType())
-                        .option(CoreOptions.BUCKET.key(), "-1")
-                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
-                        .option(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "false")
-                        .build(),
-                false);
-        return getTable(identifier);
-    }
-
-    @Test
-    void testPartialFullTextArrayDisjunction() throws Exception {
-        FileStoreTable table =
-                createArrayTable("fast")
-                        .copy(
-                                Collections.singletonMap(
-                                        CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "fast"));
-        GenericArray tags =
-                new GenericArray(new Object[] {GenericRow.of(1, 7), GenericRow.of(2, 8)});
-        write(table, GenericRow.of(0, BinaryString.fromString("paimon alpha"), tags));
-        buildAndCommitIndex(table, new String[] {"paimon alpha"});
-        buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
-        write(table, GenericRow.of(1, BinaryString.fromString("paimon beta"), tags));
-        buildArrayIndex(table, new GenericArray[] {tags}, "key,value", 1);
-
-        ArrayFieldSearchTestUtils.assertPartialDisjunction(
-                new PredicateBuilder(table.rowType()),
-                (filter, limit) -> searchWithFilter(table, filter, limit).results());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"full", "detail"})
-    void testUnindexedChildFallback(String mode) throws Exception {
-        FileStoreTable table = createArrayTable(mode);
-        GenericArray tags = tag(1, 7);
-        write(table, GenericRow.of(0, BinaryString.fromString("paimon"), tags));
-        buildAndCommitIndex(table, new String[] {"paimon"});
-        buildAndCommitIdBTreeIndex(table, 1);
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        Predicate id = builder.equal(0, 0);
-        Predicate value = builder.arrayContains("tags.value", 7);
-        Predicate guard = builder.isNotNull(builder.arrayField(2, "key"));
-        Predicate missingKey = builder.arrayContains("tags.key", 99);
-        List<Predicate> filters =
-                Arrays.asList(
-                        PredicateBuilder.or(
-                                builder.arrayContains("tags.key", 1),
-                                builder.arrayContains("tags.value", 99)),
-                        value,
-                        PredicateBuilder.and(guard, value),
-                        PredicateBuilder.or(guard, value),
-                        builder.isNotNull(2),
-                        PredicateBuilder.or(missingKey, value));
-        for (boolean indexed : new boolean[] {false, true}) {
-            if (indexed) {
-                buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
-            }
-            for (Predicate child : filters) {
-                Predicate filter = PredicateBuilder.and(id, child);
-                FullTextSearchBuilder search =
-                        table.newFullTextSearchBuilder()
-                                .withQuery(TEXT_FIELD_NAME, matchQuery("paimon lake"))
-                                .withFilter(filter)
-                                .withLimit(1);
-                FullTextScan.Plan plan = search.newFullTextScan().scan();
-                FullTextRead read = search.newFullTextRead();
-                RoaringNavigableMap64 expected = read.read(plan).results();
-                assertThat(expected).as("%s, indexed=%s", filter, indexed).containsExactly(0L);
-                assertThat(read.read(plan.splits()).results())
-                        .as("splits: %s, indexed=%s", filter, indexed)
-                        .isEqualTo(expected);
-            }
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"fast", "full", "detail"})
-    void testConfirmedArrayMatches(String mode) throws Exception {
-        FileStoreTable table = createArrayTable(mode);
-        GenericArray first = tag(1, 7);
-        GenericArray second = tag(2, 8);
-        String[] documents = {"paimon alpha", "paimon beta", "paimon gamma"};
-        writeTaggedDocuments(table, documents, first, second, null);
-        buildAndCommitIdBTreeIndex(table, documents.length);
-        buildArrayIndex(table, new GenericArray[] {first, second, null}, "key", 0);
-        ArrayFieldSearchTestUtils.assertConfirmedMatches(
-                new PredicateBuilder(table.rowType()),
-                (filter, limit) -> searchWithFilter(table, filter, limit).results());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"fast", "full", "detail"})
-    void testMixedArrayChildCoverage(String mode) throws Exception {
-        FileStoreTable table = createArrayTable(mode);
-        String[] documents = {"paimon alpha", "paimon beta"};
-        GenericArray tags = tag(1, 7);
-        writeTaggedDocuments(table, documents, tags, tags);
-        buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
-        buildArrayIndex(table, new GenericArray[] {tags}, "key,value", 1);
-        ArrayFieldSearchTestUtils.assertMixedCoverage(
-                new PredicateBuilder(table.rowType()),
-                mode,
-                (filter, limit) -> searchWithFilter(table, filter, limit).results());
-    }
-
-    private static Stream<Arguments> emptyAndCases() {
-        return ArrayFieldSearchTestUtils.coverageCases(
-                "array", "id", "contains", "endsWith", "like");
-    }
-
-    @ParameterizedTest
-    @MethodSource("emptyAndCases")
-    void testEmptyAndPreservesOrMatches(String mode, boolean partial, String siblingKind)
-            throws Exception {
-        FileStoreTable table = createArrayTable(mode);
-        String[] documents = {"paimon alpha", "paimon beta"};
-        GenericArray tags = tag(1, 7);
-        writeTaggedDocuments(table, documents, tags, tags);
-        buildArrayIndex(table, new GenericArray[] {tags}, partial ? "key" : "value", 0);
-        buildArrayIndex(table, new GenericArray[] {tags}, "value", 1);
-        if (siblingKind.equals("id")) {
-            buildAndCommitIdBTreeIndex(table, 2);
-        }
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        Predicate value = builder.arrayContains("tags.value", 7);
-        Predicate empty = builder.arrayContains("tags.value", 8);
-        BinaryString beta = BinaryString.fromString("beta");
-        Predicate sibling;
-        switch (siblingKind) {
-            case "id":
-                sibling = builder.equal(0, 0);
-                break;
-            case "contains":
-                sibling = builder.contains(1, beta);
-                break;
-            case "endsWith":
-                sibling = builder.endsWith(1, beta);
-                break;
-            case "like":
-                sibling = builder.like(1, BinaryString.fromString("%beta"));
-                break;
-            default:
-                sibling = builder.arrayContains("tags.key", 1);
-        }
-        boolean candidateOnly = !siblingKind.equals("array") && !siblingKind.equals("id");
-        if (candidateOnly) {
-            buildAndCommitBTreeIndex(table, documents);
-        }
-        ArrayFieldSearchTestUtils.assertEmptyAnd(
-                value,
-                empty,
-                sibling,
-                partial && mode.equals("fast"),
-                (filter, limit) -> searchWithFilter(table, filter, limit).results());
-        if (candidateOnly) {
-            Predicate liveBranch = PredicateBuilder.and(value, sibling);
-            Predicate filter = PredicateBuilder.or(liveBranch, empty);
-            assertThat(searchWithFilter(table, filter, 1).results()).isEmpty();
-            FileStoreTable refined =
-                    table.copy(
-                            Collections.singletonMap(
-                                    CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
-                                    "true"));
-            assertThat(searchWithFilter(refined, filter, 1).results()).containsExactly(1L);
-            if (!partial) {
-                Predicate exact = builder.equal(1, BinaryString.fromString(documents[0]));
-                Predicate deadBranch = PredicateBuilder.and(empty, sibling);
-                assertThat(
-                                searchWithFilter(table, PredicateBuilder.or(deadBranch, exact), 1)
-                                        .results())
-                        .containsExactly(0L);
-            }
         }
     }
 }

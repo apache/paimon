@@ -31,27 +31,15 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
-import org.apache.paimon.globalindex.bitmap.MultiValueBitmapIndexReader;
-import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
-import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.predicate.ArrayFieldTransform;
-import org.apache.paimon.predicate.CompoundPredicate;
-import org.apache.paimon.predicate.FieldRef;
-import org.apache.paimon.predicate.FieldTransform;
 import org.apache.paimon.predicate.FullTextSearch;
-import org.apache.paimon.predicate.LeafPredicate;
-import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
-import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
-import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -234,29 +222,10 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         RoaringNavigableMap64 unindexed = new RoaringNavigableMap64();
         GlobalIndexSearchMode prefilterMode = table.coreOptions().scalarPrefilterSearchMode();
         DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
-        Snapshot coverageSnapshot = planSnapshot;
-        if (prefilterMode != GlobalIndexSearchMode.FAST) {
-            Map<Integer, java.util.function.Predicate<byte[]>> coverage = arrayCoverage(filter);
-            // Split lists carry no snapshot. Resolve one to find uncovered array rows.
-            if (coverageSnapshot == null && !coverage.isEmpty()) {
-                coverageSnapshot = TimeTravelUtil.tryTravelOrLatest(table);
-            }
-            scalarIndexFiles.removeIf(
-                    file -> {
-                        if (!MultiValueGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())) {
-                            return false;
-                        }
-                        GlobalIndexMeta meta = file.globalIndexMeta();
-                        java.util.function.Predicate<byte[]> covers =
-                                coverage.get(meta.indexFieldId());
-                        return covers != null
-                                && (!schema.isCompatible(file) || !covers.test(meta.indexMeta()));
-                    });
-        }
         for (Range range :
                 new DataEvolutionGlobalIndexCoverage(
                                 table,
-                                coverageSnapshot,
+                                planSnapshot,
                                 partitionFilter,
                                 scalarIndexFiles,
                                 prefilterMode,
@@ -271,15 +240,33 @@ public class DataEvolutionFullTextRead implements FullTextRead {
 
         RoaringNavigableMap64 matched = new RoaringNavigableMap64();
         if (!decidedByIndex.isEmpty()) {
-            matched.or(
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation =
                     evaluateWithIndexes(
-                            readTable,
-                            scalarIndexFiles,
-                            planSnapshot,
-                            prefilterMode,
-                            schema,
-                            decidedByIndex,
-                            unindexed));
+                            scalarIndexFiles, planSnapshot, prefilterMode, schema, decidedByIndex);
+            if (evaluation.isPresent()) {
+                RoaringNavigableMap64 fromIndex =
+                        RoaringNavigableMap64.and(
+                                evaluation.get().result().results(), decidedByIndex);
+                if (!FilteredRowIdReader.isExact(
+                                table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)
+                        && !fromIndex.isEmpty()) {
+                    if (FilteredRowIdReader.shouldRefine(table, filter)) {
+                        fromIndex = filterRows(readTable, planSnapshot, fromIndex);
+                    } else {
+                        FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
+                        fromIndex = new RoaringNavigableMap64();
+                    }
+                }
+                matched.or(fromIndex);
+            } else {
+                if (prefilterMode == GlobalIndexSearchMode.FAST) {
+                    warnUnindexedFilter();
+                } else {
+                    // No scalar index could evaluate the filter: decide these rows from the data,
+                    // like rows whose filter columns have no index.
+                    unindexed.or(decidedByIndex);
+                }
+            }
         }
         if (!unindexed.isEmpty()) {
             matched.or(filterRows(readTable, planSnapshot, unindexed));
@@ -302,53 +289,12 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         return reader.matchingRowIds(rows, plan.splits());
     }
 
-    private Map<Integer, java.util.function.Predicate<byte[]>> arrayCoverage(Predicate predicate) {
-        Map<Integer, java.util.function.Predicate<byte[]>> coverage = new HashMap<>();
-        if (predicate instanceof CompoundPredicate) {
-            CompoundPredicate compound = (CompoundPredicate) predicate;
-            boolean union = compound.function() instanceof Or;
-            // For the same array, a partial AND can supply candidates, but OR needs every arm.
-            for (Predicate child : GlobalIndexEvaluator.normalizedChildren(compound)) {
-                arrayCoverage(child)
-                        .forEach(
-                                (id, test) ->
-                                        coverage.merge(
-                                                id, test, (a, b) -> union ? a.and(b) : a.or(b)));
-            }
-        } else if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf = (LeafPredicate) predicate;
-            if (leaf.transform() instanceof ArrayFieldTransform) {
-                ArrayFieldTransform field = (ArrayFieldTransform) leaf.transform();
-                int id = table.rowType().getField(field.fieldRef().name()).id();
-                boolean supported =
-                        MultiValueBitmapIndexReader.supportsArrayField(
-                                leaf.function(), leaf.literals());
-                coverage.put(
-                        id,
-                        metadata ->
-                                supported
-                                        && MultiValueIndexFileMeta.containsChild(
-                                                metadata, field.fieldId()));
-            } else if (leaf.transform() instanceof FieldTransform) {
-                FieldRef field = ((FieldTransform) leaf.transform()).fieldRef();
-                if (field.type() instanceof ArrayType
-                        && ((ArrayType) field.type()).getElementType() instanceof RowType) {
-                    // Child postings cannot establish whether the parent array is null.
-                    coverage.put(table.rowType().getField(field.name()).id(), metadata -> false);
-                }
-            }
-        }
-        return coverage;
-    }
-
-    private RoaringNavigableMap64 evaluateWithIndexes(
-            FileStoreTable readTable,
+    private Optional<GlobalIndexEvaluator.Evaluation> evaluateWithIndexes(
             Set<IndexFileMeta> scalarIndexFiles,
             @Nullable Snapshot planSnapshot,
             GlobalIndexSearchMode prefilterMode,
             DataEvolutionIndexSchema schema,
-            RoaringNavigableMap64 eligibleRows,
-            RoaringNavigableMap64 unindexed) {
+            RoaringNavigableMap64 eligibleRows) {
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
                 DataEvolutionGlobalIndexScanner.createForScalarFilters(
                         table,
@@ -358,80 +304,13 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                         prefilterMode,
                         schema);
         if (!optionalScanner.isPresent()) {
-            return unindexedFilter(prefilterMode, eligibleRows, unindexed);
+            return Optional.empty();
         }
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
-            Optional<GlobalIndexEvaluator.Evaluation> result =
-                    scanner.scanWithCoverage(filter, eligibleRows);
-            if (!result.isPresent()) {
-                if (prefilterMode == GlobalIndexSearchMode.FAST
-                        && DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(filter)) {
-                    RoaringNavigableMap64 exact =
-                            FilteredRowIdReader.exactOrMatches(
-                                    scanner,
-                                    table.rowType(),
-                                    filter,
-                                    scalarIndexFiles,
-                                    eligibleRows,
-                                    schema);
-                    if (!exact.isEmpty()) {
-                        return exact;
-                    }
-                }
-                return unindexedFilter(prefilterMode, eligibleRows, unindexed);
-            }
-            GlobalIndexEvaluator.Evaluation evaluation = result.get();
-            // Only exclude uncovered ranges when the data path will read them.
-            if (prefilterMode != GlobalIndexSearchMode.FAST && evaluation.coveredRanges() != null) {
-                RoaringNavigableMap64 coverage = new RoaringNavigableMap64();
-                for (Range range : evaluation.coveredRanges()) {
-                    coverage.addRange(range);
-                }
-                RoaringNavigableMap64 missing =
-                        RoaringNavigableMap64.or(new RoaringNavigableMap64(), eligibleRows);
-                missing.andNot(coverage);
-                unindexed.or(missing);
-                eligibleRows.and(coverage);
-            }
-            RoaringNavigableMap64 candidates =
-                    RoaringNavigableMap64.and(evaluation.result().results(), eligibleRows);
-            if (candidates.isEmpty()
-                    || FilteredRowIdReader.isExact(
-                            table.rowType(), filter, evaluation, scalarIndexFiles, schema)) {
-                return candidates;
-            }
-            if (FilteredRowIdReader.shouldRefine(table, filter)) {
-                return filterRows(readTable, planSnapshot, candidates);
-            }
-            RoaringNavigableMap64 exact =
-                    DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(filter)
-                            ? FilteredRowIdReader.exactOrMatches(
-                                    scanner,
-                                    table.rowType(),
-                                    filter,
-                                    scalarIndexFiles,
-                                    eligibleRows,
-                                    schema)
-                            : new RoaringNavigableMap64();
-            if (!exact.equals(candidates)) {
-                FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
-            }
-            return exact;
+            return scanner.scanWithCoverage(filter, eligibleRows);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-    }
-
-    private RoaringNavigableMap64 unindexedFilter(
-            GlobalIndexSearchMode mode,
-            RoaringNavigableMap64 eligibleRows,
-            RoaringNavigableMap64 unindexed) {
-        if (mode == GlobalIndexSearchMode.FAST) {
-            warnUnindexedFilter();
-        } else {
-            unindexed.or(eligibleRows);
-        }
-        return new RoaringNavigableMap64();
     }
 
     private void warnUnindexedFilter() {

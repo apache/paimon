@@ -119,8 +119,9 @@ public class UnionGlobalIndexReader
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
-            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
-        return unionAsync(reader -> reader.visitArrayField(fieldRef, fieldId, function, literals));
+            FieldRef fieldRef, int childFieldId, LeafFunction function, List<Object> literals) {
+        return unionAsync(
+                reader -> reader.visitArrayField(fieldRef, childFieldId, function, literals));
     }
 
     @Override
