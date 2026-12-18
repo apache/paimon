@@ -51,7 +51,7 @@ jobs:
           base=d559da29245a2ee564ab9d6610d476c87899ca7f
           orc_base=a81a1a3fa6bc53085bbd812993f36b4f5f553f75
           fixes=(
-            c14ce4806297f8c7a98ca647c24f41beac72657b  # apache/paimon-rust#1720
+            8049ee93d825728778bfb02de3a42cff30a986b9  # apache/paimon-rust#1720
             454291a546db7483b0cd8873bf4300f50b7e5106  # apache/paimon-rust#1721
             649f5fd31e80e9f8d2bfd07bcdc6c20cea5723ab  # apache/paimon-rust#1722
           )
