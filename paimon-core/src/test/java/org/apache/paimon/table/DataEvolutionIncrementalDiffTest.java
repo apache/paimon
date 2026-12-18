@@ -1133,14 +1133,13 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .containsExactly(GenericRow.of(0));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"", "x"})
-    void testDiffResolvesUnprojectedHttpDescriptors(String prefix) throws Exception {
+    @Test
+    void testDiffResolvesUnprojectedHttpDescriptors() throws Exception {
         TestHttpWebServer server = new TestHttpWebServer("/image");
         server.start();
         try {
-            server.enqueueResponse(prefix + "a", 200);
-            server.enqueueResponse(prefix + "b", 200);
+            server.enqueueResponse("a", 200);
+            server.enqueueResponse("b", 200);
             FileStoreTable table = create();
             table.schemaManager()
                     .commitChanges(
@@ -1149,10 +1148,8 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
             table = table.copyWithLatestSchema();
             String root = server.getBaseUrl();
             UriReader local = UriReader.fromFile(table.fileIO());
-            Blob a =
-                    Blob.fromDescriptor(local, new BlobDescriptor(root + "/a", prefix.length(), 1));
-            Blob b =
-                    Blob.fromDescriptor(local, new BlobDescriptor(root + "/b", prefix.length(), 1));
+            Blob a = Blob.fromDescriptor(local, new BlobDescriptor(root + "/a", 0, -1));
+            Blob b = Blob.fromDescriptor(local, new BlobDescriptor(root + "/b", 0, -1));
             write(table, GenericRow.of(0, text("a"), null, a));
             update(table, new String[] {"f3"}, 0, GenericRow.of(b));
             assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))

@@ -310,6 +310,7 @@ public final class RowDiffSplit extends IndexedSplit {
                                 Collections.singletonList(rightSplit),
                                 descriptors,
                                 factory)) {
+            RowComparison comparison = new RowComparison();
             InternalRow old = left.hasNext() ? left.next() : null;
             while (old != null && right.hasNext()) {
                 InternalRow row = right.next();
@@ -317,7 +318,9 @@ public final class RowDiffSplit extends IndexedSplit {
                 while (old != null && old.getLong(id) < rowId) {
                     old = left.hasNext() ? left.next() : null;
                 }
-                if (old != null && old.getLong(id) == rowId && equalValues(old, row, readType)) {
+                if (old != null
+                        && old.getLong(id) == rowId
+                        && comparison.equalValues(old, row, readType)) {
                     same.add(rowId);
                 }
             }
@@ -348,35 +351,54 @@ public final class RowDiffSplit extends IndexedSplit {
         return reader.toCloseableIterator();
     }
 
-    static boolean equalValues(InternalRow a, InternalRow b, RowType type) {
-        for (int i = 0; i < type.getFieldCount() - 1; i++) {
-            Object left = InternalRowUtils.get(a, i, type.getTypeAt(i));
-            Object right = InternalRowUtils.get(b, i, type.getTypeAt(i));
-            if (!InternalRowUtils.equals(
-                    left, right, type.getTypeAt(i), RowDiffSplit::equalBlobs)) {
-                return false;
+    static final class RowComparison {
+        // Adjacent frames often share a payload. Keep only the last pair for this split.
+        private BlobDescriptor lastLeft;
+        private BlobDescriptor lastRight;
+        private boolean lastEqual;
+
+        boolean equalValues(InternalRow a, InternalRow b, RowType type) {
+            for (int i = 0; i < type.getFieldCount() - 1; i++) {
+                Object left = InternalRowUtils.get(a, i, type.getTypeAt(i));
+                Object right = InternalRowUtils.get(b, i, type.getTypeAt(i));
+                if (!InternalRowUtils.equals(left, right, type.getTypeAt(i), this::equalBlobs)) {
+                    return false;
+                }
             }
+            return true;
         }
-        return true;
+
+        private boolean equalBlobs(Blob left, Blob right) {
+            if ((left instanceof BlobView && !((BlobView) left).isResolved())
+                    || (right instanceof BlobView && !((BlobView) right).isResolved())) {
+                return left instanceof BlobView
+                        && right instanceof BlobView
+                        && ((BlobView) left).viewStruct().equals(((BlobView) right).viewStruct());
+            }
+            BlobDescriptor aDesc = descriptor(left);
+            BlobDescriptor bDesc = descriptor(right);
+            if (aDesc instanceof VideoFrameDescriptor || bDesc instanceof VideoFrameDescriptor) {
+                if (!(aDesc instanceof VideoFrameDescriptor)
+                        || !(bDesc instanceof VideoFrameDescriptor)
+                        || ((VideoFrameDescriptor) aDesc).frameIndex()
+                                != ((VideoFrameDescriptor) bDesc).frameIndex()) {
+                    return false;
+                }
+                BlobDescriptor a = ((VideoFrameDescriptor) aDesc).payloadDescriptor();
+                BlobDescriptor b = ((VideoFrameDescriptor) bDesc).payloadDescriptor();
+                if (!a.equals(lastLeft) || !b.equals(lastRight)) {
+                    lastEqual = equalPayloads(left, right, a, b);
+                    lastLeft = a;
+                    lastRight = b;
+                }
+                return lastEqual;
+            }
+            return equalPayloads(left, right, aDesc, bDesc);
+        }
     }
 
-    private static boolean equalBlobs(Blob left, Blob right) {
-        if ((left instanceof BlobView && !((BlobView) left).isResolved())
-                || (right instanceof BlobView && !((BlobView) right).isResolved())) {
-            return left instanceof BlobView
-                    && right instanceof BlobView
-                    && ((BlobView) left).viewStruct().equals(((BlobView) right).viewStruct());
-        }
-        BlobDescriptor aDesc = descriptor(left);
-        BlobDescriptor bDesc = descriptor(right);
-        if (aDesc instanceof VideoFrameDescriptor || bDesc instanceof VideoFrameDescriptor) {
-            if (!(aDesc instanceof VideoFrameDescriptor)
-                    || !(bDesc instanceof VideoFrameDescriptor)
-                    || ((VideoFrameDescriptor) aDesc).frameIndex()
-                            != ((VideoFrameDescriptor) bDesc).frameIndex()) {
-                return false;
-            }
-        }
+    private static boolean equalPayloads(
+            Blob left, Blob right, @Nullable BlobDescriptor aDesc, @Nullable BlobDescriptor bDesc) {
         if (aDesc != null && bDesc != null) {
             if (aDesc.equals(bDesc)) {
                 return true;

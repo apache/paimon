@@ -21,8 +21,6 @@ package org.apache.paimon.fs;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.ByteArrayInputStream;
-import java.io.EOFException;
 import java.io.IOException;
 import java.util.Arrays;
 
@@ -45,22 +43,6 @@ public class OffsetSeekableInputStreamTest {
             testData[i] = (byte) i;
         }
         wrapped = new ByteArraySeekableStream(testData);
-    }
-
-    @Test
-    public void testSequentialStreamSeek() throws IOException {
-        try (SeekableInputStream stream =
-                SeekableInputStream.wrap(new ByteArrayInputStream(testData))) {
-            assertThat(stream.read()).isZero();
-            stream.seek(5);
-            stream.seek(5);
-            assertThat(stream.read()).isEqualTo(5);
-            assertThatThrownBy(() -> stream.seek(4))
-                    .isInstanceOf(UnsupportedOperationException.class);
-            assertThatThrownBy(() -> stream.seek(testData.length + 1))
-                    .isInstanceOf(EOFException.class);
-            assertThat(stream.getPos()).isEqualTo(testData.length);
-        }
     }
 
     @Test

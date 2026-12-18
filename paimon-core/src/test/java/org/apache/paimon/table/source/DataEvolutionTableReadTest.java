@@ -28,6 +28,7 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.VideoFrameDescriptor;
+import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.options.Options;
@@ -47,6 +48,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -59,6 +61,34 @@ import static org.mockito.Mockito.when;
 /** Tests for {@link DataEvolutionTableRead}. */
 class DataEvolutionTableReadTest {
 
+    private final RowDiffSplit.RowComparison comparison = new RowDiffSplit.RowComparison();
+
+    @Test
+    void testRowDiffReadsVideoPayloadsOncePerPair() {
+        AtomicInteger opens = new AtomicInteger();
+        UriReader reader =
+                uri -> {
+                    opens.incrementAndGet();
+                    return new ByteArraySeekableStream(
+                            new byte[] {(byte) ("changed".equals(uri) ? 1 : 0)});
+                };
+        RowType type = DataTypes.ROW(DataTypes.BLOB(), DataTypes.BIGINT());
+        for (String uri : new String[] {"copy", "changed"}) {
+            for (int i = 0; i < 32; i++) {
+                GenericRow left = frame(reader, "original", i);
+                assertThat(comparison.equalValues(left, frame(reader, uri, i), type))
+                        .isEqualTo("copy".equals(uri));
+                assertThat(comparison.equalValues(left, frame(reader, uri, i + 1), type)).isFalse();
+            }
+            assertThat(opens.getAndSet(0)).isEqualTo(2);
+        }
+    }
+
+    private static GenericRow frame(UriReader reader, String uri, int index) {
+        return GenericRow.of(
+                Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri, 0, 1, index)), 0L);
+    }
+
     @Test
     void testRowDiffComparesResolvedVideoViews() {
         BlobViewStruct reference = new BlobViewStruct(Identifier.create("db", "source"), 1, 0L);
@@ -70,11 +100,11 @@ class DataEvolutionTableReadTest {
         RowType type = DataTypes.ROW(DataTypes.BLOB(), DataTypes.BIGINT());
         GenericRow a = GenericRow.of(first, 0L);
         GenericRow b = GenericRow.of(second, 0L);
-        assertThat(RowDiffSplit.equalValues(a, b, type)).isFalse();
+        assertThat(comparison.equalValues(a, b, type)).isFalse();
         second.resolve(reader, new VideoFrameDescriptor("missing", 0, 4, 0));
-        assertThat(RowDiffSplit.equalValues(a, b, type)).isFalse();
+        assertThat(comparison.equalValues(a, b, type)).isFalse();
         second.resolve(reader, first.toDescriptor());
-        assertThat(RowDiffSplit.equalValues(a, b, type)).isTrue();
+        assertThat(comparison.equalValues(a, b, type)).isTrue();
     }
 
     @Test
@@ -82,7 +112,7 @@ class DataEvolutionTableReadTest {
         Blob shortBlob = Blob.fromFile(LocalFileIO.create(), "missing", 0, 1);
         Blob longBlob = Blob.fromFile(LocalFileIO.create(), "missing", 0, 2);
         assertThat(
-                        RowDiffSplit.equalValues(
+                        comparison.equalValues(
                                 GenericRow.of(shortBlob, 0L),
                                 GenericRow.of(longBlob, 0L),
                                 DataTypes.ROW(DataTypes.BLOB(), DataTypes.BIGINT())))
@@ -103,9 +133,9 @@ class DataEvolutionTableReadTest {
                         DataTypes.BIGINT());
         GenericRow row = blobRow(first, first);
         assertThat(first).isNotEqualTo(copy);
-        assertThat(RowDiffSplit.equalValues(row, blobRow(copy, copy), type)).isTrue();
-        assertThat(RowDiffSplit.equalValues(row, blobRow(changed, copy), type)).isFalse();
-        assertThat(RowDiffSplit.equalValues(row, blobRow(copy, changed), type)).isFalse();
+        assertThat(comparison.equalValues(row, blobRow(copy, copy), type)).isTrue();
+        assertThat(comparison.equalValues(row, blobRow(changed, copy), type)).isFalse();
+        assertThat(comparison.equalValues(row, blobRow(copy, changed), type)).isFalse();
     }
 
     private static GenericRow blobRow(Blob element, Blob value) {
