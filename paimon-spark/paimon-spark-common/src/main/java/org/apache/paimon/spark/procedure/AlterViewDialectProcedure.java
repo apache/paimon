@@ -22,11 +22,11 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
+import org.apache.paimon.spark.catalyst.analysis.PaimonViewRelations$;
 import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.utils.StringUtils;
+import org.apache.paimon.view.SparkViewOptions;
 import org.apache.paimon.view.ViewChange;
-
-import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
@@ -35,6 +35,8 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+
+import java.util.Collections;
 
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -130,7 +132,18 @@ public class AlterViewDialectProcedure extends BaseProcedure {
                 }
         }
         try {
-            paimonCatalog.alterView(view, ImmutableList.of(viewChange), false);
+            if (SupportView.DIALECT.equals(dialect)) {
+                SparkViewOptions.alterDialect(
+                        paimonCatalog,
+                        view,
+                        viewChange,
+                        viewChange instanceof ViewChange.DropDialect ? null : query,
+                        () ->
+                                PaimonViewRelations$.MODULE$.bindingsOf(
+                                        spark(), (WithPaimonCatalog) tableCatalog(), ident, query));
+            } else {
+                paimonCatalog.alterView(view, Collections.singletonList(viewChange), false);
+            }
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

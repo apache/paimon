@@ -360,6 +360,44 @@ CREATE OR REPLACE TEMPORARY VIEW temporary_events
 AS SELECT * FROM events WHERE behavior = 'pv';
 ```
 
+Table names in the query of a persistent view resolve in the view's catalog and database,
+whatever the current catalog and database are when the view is read: `events` above is the table
+of the database that holds `event_view`. `CREATE VIEW` records this as the view property
+`'spark.view.resolve-in-view-namespace' = 'true'`, unless `TBLPROPERTIES` sets it. Spark
+resolves some names only later in analysis: the table argument of a Paimon table-valued
+function or late-resolving Paimon scalar function (`sys.max_pt`, `sys.blob_view`,
+`sys.descriptor_to_presigned_url`, `sys.try_descriptor_to_presigned_url`), an `IDENTIFIER(...)` clause (on Spark 4.2 and later, only one whose argument is not a
+string literal), a table in a `VERSION AS OF`, `TIMESTAMP AS OF`, or `CHANGES FROM` clause,
+a relation in Spark's configured global temporary namespace (default `global_temp`) or using
+`session.name` or `system.session.name` on Spark 4.2 and later, and a CTE in a subquery
+expression under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`. For a query with any of these, `CREATE
+VIEW` records `'false'` instead, and fails if `TBLPROPERTIES` sets `'true'`. Otherwise, a view
+with `'true'` does not read temporary views, as Spark's own persistent views do not, and `CREATE
+VIEW` fails if its query reads one. Such a view also records the catalogs its query names, as
+the view property `spark.view.referred-catalogs`, so registering a catalog under the name of a
+database leaves the binding intact. With `spark.sql.runSQLOnFiles` enabled, a direct file read is
+recorded by provider and path in `spark.view.file-relations`. A table created later with the same
+name cannot replace that file, and dropping a bound table cannot turn the reference into a file
+read. A missing file or disabled SQL-on-file setting causes the read to fail. Spark 3 uses the
+setting captured by an enclosing native Spark view, while Spark 4 uses the current session
+setting. `CREATE VIEW` computes both records from the query.
+
+Spark's `sys.alter_view_dialect` validates and records new bindings for changed Spark SQL. Flink clears the
+active records for changed Spark SQL and Spark resolves those references using the reading
+session's catalog registrations. Both preserve the active records for identical SQL and restore
+the saved default records when the default SQL applies again. The dialect and its bindings are committed atomically. REST catalogs
+must support the `assertViewState` action for Spark dialect changes through either procedure.
+
+Reading a namespace-bound view fails if the reader lacks a recorded catalog or Spark resolves
+some names later in analysis, for example under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`.
+
+A view without `spark.view.resolve-in-view-namespace`, or with it set to `'false'`, follows
+Spark's ordinary name resolution in the current session. Paimon 2.1 and earlier views and
+Flink-created views use these rules. A direct read can resolve a relation to a temporary view
+according to Spark's lookup order. Reading such a view from another Paimon view preserves those
+resolution rules. Use `CREATE OR REPLACE VIEW` to recreate an older view with namespace binding
+when its query supports it, or set `'false'` in `TBLPROPERTIES` to keep the previous behavior.
+
 See [Views](../concepts/views) for catalog-specific behavior and
 [`alter_view_dialect`](./procedures/metadata#alter_view_dialect) for dialect management.
 

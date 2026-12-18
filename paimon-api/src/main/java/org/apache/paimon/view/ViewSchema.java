@@ -28,6 +28,7 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 
 import javax.annotation.Nullable;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -63,13 +64,13 @@ public class ViewSchema {
     public ViewSchema(
             @JsonProperty(FIELD_FIELDS) List<DataField> fields,
             @JsonProperty(FIELD_QUERY) String query,
-            @JsonProperty(FIELD_DIALECTS) Map<String, String> dialects,
+            @Nullable @JsonProperty(FIELD_DIALECTS) Map<String, String> dialects,
             @Nullable @JsonProperty(FIELD_COMMENT) String comment,
-            @JsonProperty(FIELD_OPTIONS) Map<String, String> options) {
+            @Nullable @JsonProperty(FIELD_OPTIONS) Map<String, String> options) {
         this.fields = fields;
         this.query = query;
-        this.dialects = dialects;
-        this.options = options;
+        this.dialects = dialects == null ? Collections.emptyMap() : dialects;
+        this.options = options == null ? Collections.emptyMap() : options;
         this.comment = comment;
     }
 

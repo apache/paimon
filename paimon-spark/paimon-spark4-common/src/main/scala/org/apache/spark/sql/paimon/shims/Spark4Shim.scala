@@ -48,7 +48,7 @@ import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, T
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.connector.write.BatchWrite
 import org.apache.spark.sql.execution.{SparkFormatTable, SparkPlan}
-import org.apache.spark.sql.execution.datasources.{PartitioningAwareFileIndex, PartitionSpec}
+import org.apache.spark.sql.execution.datasources.{DataSource, LogicalRelation, PartitioningAwareFileIndex, PartitionSpec}
 import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelectExec, AtomicReplaceTableExec, ReplaceTableAsSelectExec, ReplaceTableExec}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.runtime.MetadataLogFileIndex
@@ -72,6 +72,15 @@ class Spark4Shim extends SparkShim {
     SpatialIntersects.candidate(predicate, rowType, ranked)
 
   override def classicApi: ClassicApi = new Classic4Api
+
+  override def resolveFileRelation(
+      spark: SparkSession,
+      provider: String,
+      path: String,
+      options: Map[String, String]): LogicalPlan = {
+    val source = DataSource(spark, className = provider, paths = Seq(path), options = options)
+    LogicalRelation(source.resolveRelation())
+  }
 
   override def createSparkParser(delegate: ParserInterface): ParserInterface = {
     new PaimonSpark4SqlExtensionsParser(delegate)

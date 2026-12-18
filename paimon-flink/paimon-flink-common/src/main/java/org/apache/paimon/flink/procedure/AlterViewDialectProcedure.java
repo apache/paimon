@@ -21,14 +21,15 @@ package org.apache.paimon.flink.procedure;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.utils.StringUtils;
+import org.apache.paimon.view.SparkViewOptions;
 import org.apache.paimon.view.ViewChange;
-
-import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 
 import org.apache.flink.table.annotation.ArgumentHint;
 import org.apache.flink.table.annotation.DataTypeHint;
 import org.apache.flink.table.annotation.ProcedureHint;
 import org.apache.flink.table.procedure.ProcedureContext;
+
+import java.util.Collections;
 
 import static org.apache.paimon.flink.FlinkCatalog.DIALECT;
 
@@ -53,6 +54,7 @@ import static org.apache.paimon.flink.FlinkCatalog.DIALECT;
  * </code></pre>
  */
 public class AlterViewDialectProcedure extends ProcedureBase {
+
     @ProcedureHint(
             argument = {
                 @ArgumentHint(name = "view", type = @DataTypeHint("STRING")),
@@ -98,7 +100,16 @@ public class AlterViewDialectProcedure extends ProcedureBase {
                     throw new IllegalArgumentException("Unsupported action: " + action);
                 }
         }
-        catalog.alterView(identifier, ImmutableList.of(viewChange), false);
+        if (SparkViewOptions.DIALECT.equals(dialect)) {
+            SparkViewOptions.alterDialect(
+                    catalog,
+                    identifier,
+                    viewChange,
+                    viewChange instanceof ViewChange.DropDialect ? null : query,
+                    Collections::emptyMap);
+        } else {
+            catalog.alterView(identifier, Collections.singletonList(viewChange), false);
+        }
         return new String[] {"Success"};
     }
 

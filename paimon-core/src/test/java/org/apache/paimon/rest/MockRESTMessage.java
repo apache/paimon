@@ -298,6 +298,9 @@ public class MockRESTMessage {
 
     public static AlterViewRequest alterViewRequest() {
         List<ViewChange> viewChanges = new ArrayList<>();
+        viewChanges.add(
+                ViewChange.assertViewState(
+                        "spark", "SELECT 1", null, Collections.singletonMap("key", null)));
         viewChanges.add(ViewChange.setOption("key", "value"));
         viewChanges.add(ViewChange.removeOption("key"));
         viewChanges.add(ViewChange.updateComment("comment"));

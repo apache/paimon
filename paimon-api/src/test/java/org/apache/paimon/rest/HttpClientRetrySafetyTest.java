@@ -20,8 +20,10 @@ package org.apache.paimon.rest;
 
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.rest.exceptions.ServiceUnavailableException;
+import org.apache.paimon.rest.requests.AlterViewRequest;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
 import org.apache.paimon.rest.responses.CreatePartitionsResponse;
+import org.apache.paimon.view.ViewChange;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 
@@ -35,6 +37,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -92,6 +95,19 @@ public class HttpClientRetrySafetyTest {
 
         // Retrying would add the same increment a second time.
         assertThat(requests.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testGuardedAlterViewIsNotRetried() {
+        AlterViewRequest request =
+                new AlterViewRequest(
+                        Arrays.asList(
+                                ViewChange.assertViewState(
+                                        "spark", "SELECT 1", "SELECT 1", Collections.emptyMap()),
+                                ViewChange.updateDialect("spark", "SELECT 2")));
+        assertThatThrownBy(() -> post(request)).isInstanceOf(ServiceUnavailableException.class);
+        assertThat(requests.get()).isEqualTo(1);
+        assertThat(RESTUtil.encodedBody(request)).doesNotContain("retrySafe");
     }
 
     @Test

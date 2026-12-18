@@ -621,11 +621,12 @@ public interface Catalog extends AutoCloseable {
      * Alter a view.
      *
      * @param view identifier of the view to alter
-     * @param viewChanges - changes of view
+     * @param viewChanges changes to apply atomically, including any view state preconditions
      * @param ignoreIfNotExists Flag to specify behavior when the view does not exist
      * @throws ViewNotExistException if the view does not exist
      * @throws DialectAlreadyExistException if the dialect already exists
      * @throws DialectNotExistException if the dialect not exists
+     * @throws ViewChangedException if a view state precondition failed
      */
     default void alterView(Identifier view, List<ViewChange> viewChanges, boolean ignoreIfNotExists)
             throws ViewNotExistException, DialectAlreadyExistException, DialectNotExistException {
@@ -1708,6 +1709,14 @@ public interface Catalog extends AutoCloseable {
 
         public Identifier identifier() {
             return identifier;
+        }
+    }
+
+    /** Exception thrown when an atomic view alteration observes conflicting metadata. */
+    class ViewChangedException extends RuntimeException {
+
+        public ViewChangedException(Identifier identifier) {
+            super("View " + identifier.getFullName() + " changed concurrently.");
         }
     }
 

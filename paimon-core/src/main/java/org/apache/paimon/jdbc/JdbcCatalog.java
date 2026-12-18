@@ -1377,21 +1377,34 @@ public class JdbcCatalog extends AbstractCatalog {
             runWithLock(
                     identifier,
                     () -> {
-                        View existingView;
-                        try {
-                            existingView = getView(identifier);
-                        } catch (ViewNotExistException e) {
+                        String previousSchemaJson =
+                                JdbcUtils.getViewSchema(
+                                        connections,
+                                        catalogKey,
+                                        identifier.getDatabaseName(),
+                                        identifier.getObjectName());
+                        if (previousSchemaJson == null) {
                             if (ignoreIfNotExists) {
                                 return null;
                             }
-                            throw e;
+                            throw new ViewNotExistException(identifier);
                         }
-
+                        ViewSchema existingView =
+                                JsonSerdeUtil.fromJson(previousSchemaJson, ViewSchema.class);
                         Map<String, String> newOptions = new HashMap<>(existingView.options());
-                        String newComment = existingView.comment().orElse(null);
+                        String newComment = existingView.comment();
                         Map<String, String> newDialects = new HashMap<>(existingView.dialects());
                         for (ViewChange change : changes) {
-                            if (change instanceof ViewChange.SetViewOption) {
+                            if (change instanceof ViewChange.AssertViewState) {
+                                ViewChange.AssertViewState expected =
+                                        (ViewChange.AssertViewState) change;
+                                if (!expected.matches(
+                                        existingView.query(),
+                                        existingView.dialects(),
+                                        existingView.options())) {
+                                    throw new ViewChangedException(identifier);
+                                }
+                            } else if (change instanceof ViewChange.SetViewOption) {
                                 ViewChange.SetViewOption setOption =
                                         (ViewChange.SetViewOption) change;
                                 newOptions.put(setOption.key(), setOption.value());
@@ -1431,31 +1444,51 @@ public class JdbcCatalog extends AbstractCatalog {
 
                         ViewSchema updatedSchema =
                                 new ViewSchema(
-                                        existingView.rowType().getFields(),
+                                        existingView.fields(),
                                         existingView.query(),
                                         newDialects,
                                         newComment,
                                         newOptions);
-                        String viewSchemaJson = JsonSerdeUtil.toJson(updatedSchema);
-                        JdbcUtils.updateView(
-                                connections,
-                                catalogKey,
-                                identifier.getDatabaseName(),
-                                identifier.getObjectName(),
-                                viewSchemaJson);
+                        if (!updatedSchema.equals(existingView)
+                                && !updateViewIfUnchanged(
+                                        identifier,
+                                        previousSchemaJson,
+                                        JsonSerdeUtil.toJson(updatedSchema))) {
+                            if (JdbcUtils.getViewSchema(
+                                            connections,
+                                            catalogKey,
+                                            identifier.getDatabaseName(),
+                                            identifier.getObjectName())
+                                    == null) {
+                                if (ignoreIfNotExists) {
+                                    return null;
+                                }
+                                throw new ViewNotExistException(identifier);
+                            }
+                            throw new ViewChangedException(identifier);
+                        }
                         return null;
                     });
         } catch (ViewNotExistException
                 | DialectAlreadyExistException
-                | DialectNotExistException e) {
+                | DialectNotExistException
+                | ViewChangedException e) {
             throw e;
-        } catch (JdbcViewConflictException e) {
-            if (e.kind() == JdbcViewConflictKind.NOT_EXISTS) {
-                throw new ViewNotExistException(identifier, e);
-            }
-            throw viewOperationException("alter", identifier, e);
         } catch (Exception e) {
             throw viewOperationException("alter", identifier, e);
         }
+    }
+
+    @VisibleForTesting
+    boolean updateViewIfUnchanged(
+            Identifier identifier, String expectedSchemaJson, String updatedSchemaJson)
+            throws SQLException, InterruptedException {
+        return JdbcUtils.updateViewIfUnchanged(
+                connections,
+                catalogKey,
+                identifier.getDatabaseName(),
+                identifier.getObjectName(),
+                expectedSchemaJson,
+                updatedSchemaJson);
     }
 }

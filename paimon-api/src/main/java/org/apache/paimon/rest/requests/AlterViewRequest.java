@@ -23,6 +23,7 @@ import org.apache.paimon.view.ViewChange;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnore;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
 
@@ -45,5 +46,13 @@ public class AlterViewRequest implements RESTRequest {
     @JsonGetter(FIELD_CHANGES)
     public List<ViewChange> viewChanges() {
         return viewChanges;
+    }
+
+    @JsonIgnore
+    @Override
+    public boolean isRetrySafe() {
+        // A replay could report a failing assertion for changes that the first POST committed.
+        return viewChanges == null
+                || viewChanges.stream().noneMatch(ViewChange.AssertViewState.class::isInstance);
     }
 }

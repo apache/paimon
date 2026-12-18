@@ -1481,6 +1481,9 @@ public class RESTCatalog implements Catalog {
         try {
             api.alterView(identifier, viewChanges);
         } catch (AlreadyExistsException e) {
+            if (StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_VIEW)) {
+                throw new ViewChangedException(identifier);
+            }
             throw new DialectAlreadyExistException(identifier, e.resourceName());
         } catch (NoSuchResourceException e) {
             if (StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_DIALECT)) {
