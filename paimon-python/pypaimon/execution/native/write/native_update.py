@@ -315,7 +315,13 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
         if any(row[name] != encoded[index].as_py() for index, row in enumerate(rows)):
             return None
         encoded_keys[name] = encoded
-    batches = []
+    batches = _encode_upsert_rows(rows, fields, schema, table, blob_rows, encoded_keys)
+    # A BLOB collection can be a one-shot iterator. Defer consuming it until
+    # the native writer is selected and a Python retry is no longer possible.
+    return batches if blob_rows is not None else list(batches)
+
+
+def _encode_upsert_rows(rows, fields, schema, table, blob_rows, encoded_keys):
     start = 0
     while start < len(rows):
         names = set(rows[start])
@@ -334,9 +340,8 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
                              [value_for_arrow(row[field.name], field) for row in rows[start:end]])
                 for field in selected
             }, schema=batch_schema)
-        batches.append(batch)
+        yield batch
         start = end
-    return batches
 
 
 def create_native_upsert(table, commit_user, data, keys, columns):
@@ -572,9 +577,10 @@ class NativeTableUpsert:
 
     def upsert(self):
         try:
+            data = list(self.data) if self.blob_rows is not None else self.data
             return from_native_commit_messages(
                 self.table,
-                self.writer.upsert_by_arrow_with_key(self.data, self.keys))
+                self.writer.upsert_by_arrow_with_key(data, self.keys))
         finally:
             if self.blob_rows is not None:
                 self.blob_rows.clear()

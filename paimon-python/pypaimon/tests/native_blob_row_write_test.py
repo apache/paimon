@@ -338,11 +338,12 @@ def test_blob_row_missing_partition_is_rejected_without_opening_streams(tmp_path
 @pytest.mark.parametrize('operation', ['write', 'upsert'])
 @pytest.mark.parametrize('entry', ['ab', b'ab', None, {'a': b'value'}])
 def test_blob_map_rows_reject_non_pair_entries(tmp_path, operation, entry):
+    from pypaimon.tests.native_blob_update_test import _native_only
     table = _table(tmp_path, 'map')
     blob = StreamBlob(b'not opened')
     row = GenericRow([0, 'a', [('valid', blob), entry]], table.fields)
     builder = table.new_batch_write_builder()
-    with pytest.raises(ValueError, match='key/value pairs'):
+    with _native_only(), pytest.raises(ValueError, match='key/value pairs'):
         if operation == 'upsert':
             builder.new_update().upsert_by_key([row], ['id'])
         else:
@@ -351,6 +352,17 @@ def test_blob_map_rows_reject_non_pair_entries(tmp_path, operation, entry):
                 writer.write_row(row)
             finally:
                 writer.close()
+    assert blob.opened == 0
+    assert not list(tmp_path.rglob('*.blob'))
+
+
+def test_blob_map_upsert_does_not_retry_a_partially_consumed_input(tmp_path):
+    table = _table(tmp_path, 'map')
+    blob = StreamBlob(b'not opened')
+    entries = iter([('valid', blob), 'invalid'])
+    row = GenericRow([0, 'a', entries], table.fields)
+    with pytest.raises(ValueError, match='key/value pairs'):
+        table.new_batch_write_builder().new_update().upsert_by_key([row], ['id'])
     assert blob.opened == 0
     assert not list(tmp_path.rglob('*.blob'))
 
