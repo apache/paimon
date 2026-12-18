@@ -52,9 +52,10 @@ jobs:
             79c9f1f522eb8a95ac551e9cd6a2ebb334b8f65f  # apache/paimon-rust#1710
             0c14b6cc55a12a0b45f944d11a2003899127504c  # apache/paimon-rust#1711
             c50970c4bdb8fc59ec160d13020fbd949f3512c4  # apache/paimon-rust#1712
-            912c37a0ed1d3d1136c89f190e8224e7b8ad65e3  # apache/paimon-rust#1713
+            7d97ad8d139147b5af516dc20bc18715d654c542  # apache/paimon-rust#1713
             85d52edc85ffb36bc0bec305bc580fc5c2b8d0ce  # apache/paimon-rust#1714
             f34bd63ac1dd7d219b6bd9c7ffded9eb4b92c6ed  # apache/paimon-rust#1715
+            3b3d1fd090d3002b48cc15e7d1fde08391eed7d9  # apache/paimon-rust#1716
           )
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git fetch --no-tags --depth=1 origin "${fixes[@]}"
