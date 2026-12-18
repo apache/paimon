@@ -144,8 +144,6 @@ class GlobalIndexBuilder:
                     % (column, self._table.identifier)
                 )
         self._validate_unaware_bucket_table()
-        if self._index_type in _GENERIC_INDEX_IDENTIFIERS:
-            self._validate_generic_index_table()
         self._multi_vector = (self._index_type in VINDEX_IDENTIFIERS
                               and is_multi_vector_type(self._table.field_dict[column].type))
         if self._user_options.get("extra_fields") is not None and not self._centroid_sharding:
@@ -203,16 +201,6 @@ class GlobalIndexBuilder:
                 "Global index only supports unaware-bucket tables "
                 "(bucket = -1), but table '%s' has bucket = %s."
                 % (self._table.identifier, bucket)
-            )
-
-    def _validate_generic_index_table(self) -> None:
-        if (self._table.options.deletion_vectors_enabled()
-                and not (self._index_type in VINDEX_IDENTIFIERS
-                         and self._table.options.data_evolution_enabled())):
-            raise ValueError(
-                "Global index build with deletion vectors requires a native "
-                "vector index on a data-evolution table. Table '%s', index type '%s'."
-                % (self._table.identifier, self._index_type)
             )
 
     def _resolve_partition_filter(self) -> Optional[Predicate]:

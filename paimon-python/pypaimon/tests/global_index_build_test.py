@@ -1435,7 +1435,7 @@ class GlobalIndexBuildTest(
         # Rejected before building, so no index snapshot is committed.
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
 
-    def test_create_vindex_global_index_rejects_generic_unsupported_tables(self):
+    def test_row_tracking_rejects_fixed_buckets(self):
         schema = pa.schema([
             ('id', pa.int32()),
             ('embedding', pa.list_(pa.float32())),
@@ -1447,31 +1447,18 @@ class GlobalIndexBuildTest(
         with self.assertRaisesRegex(ValueError, 'it only support bucket = -1'):
             self._create_table(pa_schema=schema, options=bucket_options)
 
-        dv_options = dict(self.table_options)
-        dv_options['deletion-vectors.enabled'] = 'true'
-        dv_table = self._create_table(pa_schema=schema, options=dv_options)
-        with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-            dv_table.copy({'data-evolution.enabled': 'false'}).create_global_index(
-                'embedding',
-                index_type='ivf-flat',
-                options={'ivf-flat.dimension': '2'},
-            )
-        with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-            dv_table.create_global_index('embedding', index_type=FULL_TEXT_IDENTIFIER)
-
-    def test_build_options_cannot_change_table_deletion_vector_eligibility(self):
-        for enabled in (False, True):
-            with self.subTest(deletion_vectors=enabled):
-                table_options = dict(self.table_options)
-                table_options['deletion-vectors.enabled'] = str(enabled).lower()
-                table = self._create_table(options=table_options)
-                build_options = {'deletion-vectors.enabled': str(not enabled).lower()}
-                if enabled:
-                    with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options)
-                else:
-                    self.assertEqual([], GlobalIndexBuilder(
-                        table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options).build())
+    def test_row_tracked_generic_build_accepts_deletion_vectors(self):
+        schema = pa.schema([('name', pa.string()), ('embedding', pa.list_(pa.float32()))])
+        for evolution in (False, True):
+            with self.subTest(data_evolution=evolution):
+                options = {**self.table_options, 'deletion-vectors.enabled': 'true',
+                           'data-evolution.enabled': str(evolution).lower()}
+                table = self._create_table(pa_schema=schema, options=options)
+                for column, kind, build_options in [
+                        ('name', FULL_TEXT_IDENTIFIER, {}),
+                        ('embedding', 'ivf-flat', {'ivf-flat.dimension': '2'})]:
+                    builder = GlobalIndexBuilder(table, column, index_type=kind, options=build_options)
+                    self.assertEqual([], builder.build())
 
     def test_vindex_native_options_follow_java_mapping(self):
         data_type = ArrayType(True, AtomicType('FLOAT'))
