@@ -21,16 +21,19 @@ import json
 
 from pypaimon.api.api_request import CreateFunctionRequest
 from pypaimon.api.api_response import (
-    AuthTableQueryResponse, GetDatabaseResponse, GetFunctionResponse,
+    AuthTableQueryResponse, GetDatabaseResponse, GetFunctionResponse, GetSemanticViewResponse,
     GetTableResponse, GetTableTokenResponse, GetTagResponse, ListPermissionsResponse, ListPoliciesResponse,
     PagedList,
 )
+from pypaimon.api.model import GetModelResponse
 from pypaimon.api.rest_api import RESTApi
 from pypaimon.api.rest_exception import (
     AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
     NotAuthorizedException, NotImplementedException, RESTException, ServiceFailureException,
     ServiceUnavailableException,
 )
+from pypaimon.api.semantic_view import UpsertSemanticViewRequest
+from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.catalog.native_catalog import identifier_pair, json_array, partition_rows, schema_json
 from pypaimon.snapshot.table_snapshot import TableSnapshot
@@ -174,11 +177,54 @@ class NativeRESTApi:
         payload = self._call(self.catalog.auth_table_query, identifier_pair(identifier), select)
         return JSON.from_json(payload, AuthTableQueryResponse)
 
+    def upsert_semantic_view(self, identifier, definition):
+        request = UpsertSemanticViewRequest(definition)
+        result = self._call(self.catalog.upsert_semantic_view, identifier_pair(identifier),
+                            JSON.to_json(request.definition))
+        return JSON.from_json(result, GetSemanticViewResponse)
+
+    def get_semantic_view(self, identifier):
+        result = self._call(self.catalog.get_semantic_view, identifier_pair(identifier))
+        return JSON.from_json(result, GetSemanticViewResponse)
+
+    def list_semantic_views_paged(self, database, max_results, page_token):
+        if max_results is not None and (isinstance(max_results, bool) or not isinstance(max_results, int)):
+            raise ValueError("max_results must be an integer between 1 and 1000")
+        return PagedList(*self._call(self.catalog.list_semantic_views_paged, database, max_results, page_token))
+
+    def delete_semantic_view(self, identifier):
+        self._call(self.catalog.delete_semantic_view, identifier_pair(identifier))
+
+    def create_model(self, identifier, request):
+        result = self._call(self.catalog.create_model, identifier_pair(identifier), JSON.to_json(request))
+        return JSON.from_json(result, GetModelResponse)
+
+    def get_model(self, identifier):
+        return JSON.from_json(self._call(self.catalog.get_model, identifier_pair(identifier)), GetModelResponse)
+
+    def list_models(self, database):
+        return [GetModelResponse.from_dict(item) for item in json.loads(self._call(self.catalog.list_models, database))]
+
+    def drop_model(self, identifier):
+        self._call(self.catalog.drop_model, identifier_pair(identifier))
+
     def list_functions(self, database):
         return self._call(self.catalog.list_functions, database)
 
     def list_functions_paged(self, *args):
         return PagedList(*self._call(self.catalog.list_functions_paged, *args))
+
+    def list_functions_paged_globally(self, *args):
+        items, token = self._call(self.catalog.list_functions_paged_globally, *args)
+        return PagedList([Identifier.create(item['database'], item['object']) for item in json.loads(items)], token)
+
+    def list_function_details_paged(self, *args):
+        items, token = self._call(self.catalog.list_function_details_paged, *args)
+        return PagedList([GetFunctionResponse.from_dict(item) for item in json.loads(items)], token)
+
+    def alter_function(self, identifier, changes):
+        RESTApi.check_function_name(identifier.get_object_name())
+        self._call(self.catalog.alter_function, identifier_pair(identifier), json_array(changes))
 
     def get_function(self, identifier):
         if not RESTApi.is_valid_function_name(identifier.get_object_name()):

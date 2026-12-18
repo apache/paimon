@@ -18,6 +18,7 @@
 
 """Catalog lifetime, metadata freshness and Table bindings on real files."""
 
+import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -30,6 +31,7 @@ from pypaimon.common.options.config import CatalogOptions
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.native_plan_resolved_schema_test import _write
 from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
+from pypaimon.tests.rest.rest_branch_transport_test import transport_catalog, transport_server  # noqa: F401
 
 
 pytestmark = pytest.mark.native_plan
@@ -200,6 +202,57 @@ def test_format_metadata_cache_spans_get_table_only_within_catalog(catalog, tmp_
         finally:
             stream.seek(-4, 2)
             stream.write(magic)
+
+
+def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noqa: F811
+    from pypaimon.api.api_response import SemanticViewDefinition
+    from pypaimon.catalog.model import ModelField, ProviderModelDefinition
+    from pypaimon.common.identifier import Identifier
+    from pypaimon.function.function_change import FunctionChange
+
+    pytest.importorskip('pypaimon_rust.datafusion')
+    server = transport_server
+    server.require_v4 = True
+    cat = transport_catalog(server, **{
+        'catalog.native.enabled': 'true', 'token.provider': 'dlf', 'dlf.region': 'cn-hangzhou',
+        'dlf.signing-algorithm': 'openapi-v4', 'dlf.access-key-id': 'test-key',
+        'dlf.access-key-secret': 'test-secret', 'dlf.security-token': 'test-sts',
+    })
+    native = cat.context.native_catalog('rest')
+    assert native is not None
+    server.requests.clear()
+    model = ProviderModelDefinition('vendor', 'v1', [ModelField('photo', 'BLOB')])
+    stored = {'name': 'classifier', 'definition': model.to_wire()}
+    view = {'name': 'saved', 'definition': {'format': 'yaml', 'content': 'stored'}}
+    responses = iter([
+        {'functions': [{'database': 'db', 'object': 'fn'}]},
+        {'functionDetails': [{'name': 'fn', 'deterministic': True, 'definitions': {}}]}, None,
+        stored, stored, {'models': [], 'nextPageToken': 'a+b /'}, {'models': [stored]}, None,
+        view, view, {'semanticViews': ['..']}, None,
+    ])
+    server.respond = lambda *_: (200, json.dumps(next(responses)))
+
+    assert cat.list_functions_paged_globally('db%', 'fn%').elements == [Identifier.create('db', 'fn')]
+    assert cat.list_function_details_paged('db').elements[0].full_name() == 'db.fn'
+    cat.alter_function('db.fn', [FunctionChange.update_comment(None)])
+    assert cat.create_model('db.classifier', model).definition == model
+    assert cat.get_model('db.classifier').definition == model
+    assert [item.name for item in cat.list_models('db')] == ['classifier']
+    cat.drop_model('db.classifier')
+    identifier = Identifier.create('.', '..')
+    assert cat.upsert_semantic_view(identifier, SemanticViewDefinition('yaml', 'input')).definition.content == 'stored'
+    assert cat.get_semantic_view(identifier).name == 'saved'
+    assert cat.list_semantic_views_paged('.', 1).elements == ['..']
+    cat.delete_semantic_view(identifier)
+
+    assert cat._rest_api is None
+    assert cat.context.native_catalog('rest') is native
+    assert [headers['x-acs-action'] for _, _, headers in server.requests] == [
+        'ListFunctionsGlobally', 'ListFunctionDetails', 'AlterFunction', 'CreateModel', 'GetModel',
+        'ListModels', 'ListModels', 'DropModel', 'UpsertSemanticView', 'GetSemanticView',
+        'ListSemanticViews', 'DeleteSemanticView',
+    ]
+    assert server.requests[-1][1] == '/v1/test/databases/%2E/semantic-views/%2E%2E'
 
 
 def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811

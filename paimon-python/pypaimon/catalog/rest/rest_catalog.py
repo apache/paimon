@@ -89,6 +89,7 @@ class RESTCatalog(Catalog):
         if type(self) is RESTCatalog:
             from pypaimon.catalog.native_catalog import configure_rest_catalog
             resolved = configure_rest_catalog(context, config_required)
+        self._rest_api_override = False
         self._rest_api = None
         if resolved is None:
             self._rest_api = RESTApi(context.options, config_required)
@@ -114,12 +115,13 @@ class RESTCatalog(Catalog):
     @rest_api.setter
     def rest_api(self, api):
         self._rest_api = api
+        self._rest_api_override = api is not None
 
     @property
     def _api(self):
         # Keep explicitly supplied transports and overridden Python API methods.
         api = self._rest_api
-        if type(self) is not RESTCatalog:
+        if type(self) is not RESTCatalog or self._rest_api_override:
             return self.rest_api
         if api is not None and (type(api) is not RESTApi or any(
                 name in vars(RESTApi) and callable(value) for name, value in vars(api).items())):
@@ -617,7 +619,7 @@ class RESTCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         try:
-            self.rest_api.alter_function(identifier, changes)
+            self._api.alter_function(identifier, changes)
         except AlreadyExistsException as e:
             raise DefinitionAlreadyExistException(identifier, e.resource_name) from e
         except NoSuchResourceException as e:
@@ -648,10 +650,8 @@ class RESTCatalog(Catalog):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
     ) -> PagedList[Identifier]:
-        result = self.rest_api.list_functions_paged_globally(
+        return self._api.list_functions_paged_globally(
             database_name_pattern, function_name_pattern, max_results, page_token)
-        functions = result.elements if result.elements else []
-        return PagedList(functions, result.next_page_token)
 
     def list_function_details_paged(
             self,
@@ -661,7 +661,7 @@ class RESTCatalog(Catalog):
             function_name_pattern: Optional[str] = None,
     ) -> PagedList['Function']:
         try:
-            result = self.rest_api.list_function_details_paged(
+            result = self._api.list_function_details_paged(
                 database_name, max_results, page_token, function_name_pattern)
             functions = [
                 resp.to_function(Identifier.create(database_name, resp.name))
@@ -677,13 +677,13 @@ class RESTCatalog(Catalog):
         """Create or replace the complete definition and return the stored semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
-        return self.rest_api.upsert_semantic_view(identifier, definition)
+        return self._api.upsert_semantic_view(identifier, definition)
 
     def get_semantic_view(self, identifier: Union[str, Identifier]) -> GetSemanticViewResponse:
         """Read the name and complete stored definition of a semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
-        return self.rest_api.get_semantic_view(identifier)
+        return self._api.get_semantic_view(identifier)
 
     def list_semantic_views_paged(
             self,
@@ -692,13 +692,13 @@ class RESTCatalog(Catalog):
             page_token: Optional[str] = None,
     ) -> PagedList[str]:
         """List one page of visible semantic view names and its continuation token."""
-        return self.rest_api.list_semantic_views_paged(database_name, max_results, page_token)
+        return self._api.list_semantic_views_paged(database_name, max_results, page_token)
 
     def delete_semantic_view(self, identifier: Union[str, Identifier]) -> None:
         """Delete a semantic view. A missing view raises NoSuchResourceException."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
-        self.rest_api.delete_semantic_view(identifier)
+        self._api.delete_semantic_view(identifier)
 
     def create_model(
             self,
@@ -715,7 +715,7 @@ class RESTCatalog(Catalog):
             comment=comment,
         )
         try:
-            response = self.rest_api.create_model(identifier, request)
+            response = self._api.create_model(identifier, request)
             return response.to_model(identifier.get_database_name())
         except AlreadyExistsException as e:
             if ignore_if_exists:
@@ -730,7 +730,7 @@ class RESTCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         try:
-            response = self.rest_api.get_model(identifier)
+            response = self._api.get_model(identifier)
             return response.to_model(identifier.get_database_name())
         except NoSuchResourceException as e:
             if e.resource_type == ErrorResponse.RESOURCE_TYPE_DATABASE:
@@ -743,7 +743,7 @@ class RESTCatalog(Catalog):
         try:
             return [
                 response.to_model(database_name)
-                for response in self.rest_api.list_models(database_name)
+                for response in self._api.list_models(database_name)
             ]
         except NoSuchResourceException as e:
             raise DatabaseNotExistException(database_name) from e
@@ -758,7 +758,7 @@ class RESTCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         try:
-            self.rest_api.drop_model(identifier)
+            self._api.drop_model(identifier)
         except NoSuchResourceException as e:
             if e.resource_type == ErrorResponse.RESOURCE_TYPE_DATABASE:
                 raise DatabaseNotExistException(identifier.get_database_name()) from e
