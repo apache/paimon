@@ -38,6 +38,8 @@ class SnapshotManager:
         table_path: str,
         branch: Optional[str] = None,
         snapshot_loader: Optional[SnapshotLoader] = None,
+        *,
+        table=None,
     ):
         # Lazy import to avoid a cycle: pypaimon.branch.__init__
         # eagerly loads FileSystemBranchManager, which imports
@@ -48,6 +50,8 @@ class SnapshotManager:
         self.table_path: str = table_path.rstrip('/')
         self.branch: str = BranchManager.normalize_branch(branch)
         self.snapshot_loader: Optional[SnapshotLoader] = snapshot_loader
+        # Keep the Python owner so workers can rebuild a process-local handle.
+        self._table = table
 
         branch_root = BranchManager.branch_path(self.table_path, self.branch)
         self.snapshot_dir = f"{branch_root}/snapshot"
@@ -64,7 +68,16 @@ class SnapshotManager:
             else None
         )
         return SnapshotManager(
-            self.file_io, self.table_path, branch_name, rebranched_loader)
+            self.file_io, self.table_path, branch_name, rebranched_loader, table=self._table)
+
+    def _native_table(self, *, filesystem_only=False):
+        if self._table is None or self._table.file_io is not self.file_io:
+            return None
+        return self._table._native_metadata_table(filesystem_only=filesystem_only)
+
+    @staticmethod
+    def _from_native(snapshot):
+        return None if snapshot is None else JSON.from_json(snapshot._to_json(), Snapshot)
 
     def get_latest_snapshot(self) -> Optional[Snapshot]:
         """
@@ -77,7 +90,13 @@ class SnapshotManager:
         Returns:
             The latest snapshot JSON string, or None if not found
         """
-        # Try to load from snapshotLoader if available
+        # REST snapshot loaders already use the shared catalog. Filesystem
+        # catalogs store snapshots directly under the resolved table path.
+        if (type(self.snapshot_loader) is SnapshotLoader and self._table is not None
+                and self.snapshot_loader.catalog_loader is self._table.catalog_environment.catalog_loader):
+            native = self._native_table(filesystem_only=True)
+            if native is not None:
+                return self._from_native(native.latest_snapshot(branch=self.branch))
         if self.snapshot_loader is not None:
             try:
                 snapshot = self.snapshot_loader.load()
@@ -367,6 +386,10 @@ class SnapshotManager:
         cleaned them) are skipped silently, so the result reflects
         only snapshots that can still be inspected.
         """
+        native = self._native_table()
+        if native is not None:
+            # The SDK lists newest first. PyPaimon exposes ascending IDs.
+            return [self._from_native(snap) for snap in reversed(native.list_snapshots(branch=self.branch))]
         snapshots: List[Snapshot] = []
         for snapshot_id in self.list_snapshot_ids():
             snapshot = self.get_snapshot_by_id(snapshot_id)
@@ -376,6 +399,9 @@ class SnapshotManager:
 
     def list_snapshot_ids(self) -> List[int]:
         """List persisted snapshot IDs in ascending order."""
+        native = self._native_table()
+        if native is not None:
+            return native.list_snapshot_ids(branch=self.branch)
         import re
 
         if not self.file_io.exists(self.snapshot_dir):
@@ -454,6 +480,9 @@ class SnapshotManager:
         Returns:
             The snapshot with the specified ID, or None if not found
         """
+        native = self._native_table()
+        if native is not None:
+            return self._from_native(native.snapshots_by_id([snapshot_id], branch=self.branch)[0])
         snapshot_file = self.get_snapshot_path(snapshot_id)
         if not self.file_io.exists(snapshot_file):
             return None
@@ -466,6 +495,11 @@ class SnapshotManager:
         """Fetch multiple snapshots in parallel, returning {id: Snapshot|None}."""
         if not snapshot_ids:
             return {}
+
+        native = self._native_table()
+        if native is not None:
+            snapshots = native.snapshots_by_id(snapshot_ids, branch=self.branch, max_workers=max_workers)
+            return {sid: self._from_native(snap) for sid, snap in zip(snapshot_ids, snapshots)}
 
         # First, batch check which snapshot files exist
         paths = [self.get_snapshot_path(sid) for sid in snapshot_ids]

@@ -121,6 +121,7 @@ class FileStoreTable(Table):
             self.table_path,
             self.current_branch(),
             self.catalog_environment.snapshot_loader(),
+            table=self if type(self) is FileStoreTable else None,
         )
 
     def tag_manager(self):

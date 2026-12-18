@@ -368,6 +368,42 @@ def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tm
         assert sum(p.record_count for p in cat.list_partitions_paged('default.t').elements) == 2
 
 
+def test_snapshot_lookups_share_the_read_handle(catalog):
+    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    handle = table._native_table()
+    manager = table.snapshot_manager()
+    assert manager.get_latest_snapshot() is None
+    _write(table, [{'id': 1}])
+    first = manager.get_latest_snapshot()
+    assert first.id == 1
+    if isinstance(catalog, FileSystemCatalog):
+        table.create_tag('base')
+        catalog.create_branch('default.t', 'dev', tag_name='base')
+    _write(table, [{'id': 2}])
+    with patch.object(manager, '_get_latest_snapshot_from_filesystem', side_effect=AssertionError('Python lookup')), \
+            patch.object(manager, 'get_snapshot_path', side_effect=AssertionError('Python file lookup')), \
+            patch.object(type(table.file_io), 'list_status', side_effect=AssertionError('Python listing')):
+        assert manager.get_latest_snapshot().id == 2
+        assert manager.get_snapshot_by_id(1) == first
+        assert manager.get_snapshot_by_id(3) is None
+        assert manager.list_snapshot_ids() == [1, 2]
+        assert [snapshot.id for snapshot in manager.list_snapshots()] == [1, 2]
+        snapshots = manager.get_snapshots_batch([2, 3, 1, 2], max_workers=2)
+        assert snapshots == {1: first, 2: manager.get_latest_snapshot(), 3: None}
+        if isinstance(catalog, FileSystemCatalog):
+            dev = manager.copy_with_branch('dev')
+            assert dev.get_latest_snapshot() == first
+            assert dev.get_snapshot_by_id(2) is None
+            assert dev.list_snapshot_ids() == [1]
+            assert dev.list_snapshots() == [first]
+    if isinstance(catalog, FileSystemCatalog):
+        assert pickle.loads(pickle.dumps(dev)).get_latest_snapshot() == first
+    assert table._native_table() is handle
+
+
 def test_table_tag_operations_share_the_read_handle(catalog):
     _create(catalog)
     table = catalog.get_table('default.t')
