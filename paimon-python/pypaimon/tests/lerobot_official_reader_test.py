@@ -32,11 +32,13 @@ if sys.version_info < (3, 12):
     pytest.skip("Official Dataset reader integration requires LeRobot 0.7.", allow_module_level=True)
 
 pytest.importorskip("lerobot.datasets.dataset_reader")
+import torch
 from lerobot.datasets.dataset_reader import BaseDatasetReader
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.datasets.compute_stats import aggregate_stats
+from lerobot.utils import constants
 from torch.utils.data import DataLoader
 
 import pypaimon.multimodal as pm
@@ -359,6 +361,50 @@ def test_official_multi_common_features_and_metadata_reads(tmp_path):
                 np.testing.assert_allclose(dataset.stats[name][metric], values)
     finally:
         dataset.close()
+
+
+@pytest.fixture(params=["{}_is_pad", "pad.time.{}"])
+def padding_format(request, monkeypatch):
+    if request.param == "pad.time.{}":
+        monkeypatch.setattr(constants, "PAD_TIME", "pad.time", raising=False)
+    else:
+        monkeypatch.delattr(constants, "PAD_TIME", raising=False)
+    return request.param
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_temporal_padding_keys(tmp_path, combined, padding_format):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / "a", frames=8), source(tmp_path / "b", frames=8)])
+    dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
+    selection = {} if combined else {"dataset_index": 0}
+    windows = {"action": [0, .1, .2], "observation.state": [-.1, 0, .1]}
+    with closing(dataset_type(conn.get_table("robot_frames"), delta_timestamps=windows, **selection)) as dataset:
+        last, first = (7, 8) if combined else (3, 4)
+        samples = dataset.__getitems__([last, first, last])
+        action = padding_format.format("action")
+        state = padding_format.format("observation.state")
+        for sample in (dataset[last], samples[0], samples[2]):
+            assert sample[action].dtype == sample[state].dtype == torch.bool
+            assert sample[action].tolist() == [False, True, True]
+            assert sample[state].tolist() == [False, False, True]
+            assert {k for k in sample if k.endswith("_is_pad") or k.startswith("pad.time.")} == {action, state}
+        assert samples[1][state].tolist() == [True, False, False]
+
+
+def test_temporal_padding_key_conflict(tmp_path, padding_format):
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    mask = padding_format.format("action")
+    uri = source(tmp_path / "input")
+    add_frame_feature(uri, mask, "int64", [99] * 5)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonLeRobotDataset(table)) as dataset:
+        assert dataset[0][mask].item() == 99
+    with pytest.raises(ValueError, match=mask):
+        pm.PaimonLeRobotDataset(table, delta_timestamps={"action": [0]})
 
 
 def test_official_multi_selects_local_episodes_and_uses_source_fps(tmp_path):

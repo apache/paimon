@@ -37,6 +37,7 @@ from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.datasets.compute_stats import aggregate_stats
 from lerobot.datasets.utils import DatasetInfo
 from lerobot.datasets.video_utils import VideoFrame, image_depth_units
+from lerobot.utils import constants
 
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
@@ -159,11 +160,20 @@ class _PaimonDatasetInit:
             else:
                 self.meta = _DatasetMetadata(self.reader.meta, depth_output_unit)
             depth_units = image_depth_units(self.meta)
+            # Newer LeRobot processors and policies expect pad.time.<feature>.
+            padding_format = self.reader._padding_key_format
+            if hasattr(constants, "PAD_TIME"):
+                padding_format = constants.PAD_TIME + ".%s"
+            for key in getattr(self.reader, "delta_timestamps", None) or ():
+                mask = padding_format % key
+                if mask in self.reader.features:
+                    raise ValueError("Temporal padding key conflicts with feature: %s" % mask)
         except BaseException:
             if not external_reader:
                 self.reader.close()
             raise
         self.reader.meta = self.meta
+        self.reader._padding_key_format = padding_format
         self.reader._depth_keys = self.meta.depth_keys
         self.reader._image_depth_units = depth_units
         self.reader._depth_output_unit = depth_output_unit

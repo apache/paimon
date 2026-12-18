@@ -118,6 +118,8 @@ class PaimonDatasetReader(ABC):
     Higher-bit-depth images retain the existing float32 behavior.
     """
 
+    _padding_key_format = "%s_is_pad"
+
     def __init__(
             self,
             meta,
@@ -687,7 +689,7 @@ class PaimonDatasetReader(ABC):
                     min(max(index + delta, begin), end - 1)
                     for delta in deltas
                 ]
-                padding["%s_is_pad" % key] = torch.BoolTensor([
+                padding[self._padding_key_format % key] = torch.BoolTensor([
                     not begin <= index + delta < end for delta in deltas
                 ])
         return {"index": index, "windows": windows, "padding": padding}
