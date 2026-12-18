@@ -27,6 +27,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
@@ -174,6 +175,27 @@ public class PredicateBuilder {
 
     public Predicate contains(int idx, Object patternLiteral) {
         return leaf(Contains.INSTANCE, idx, patternLiteral);
+    }
+
+    public Predicate matchAny(int idx, String query) {
+        return textMatch(idx, query, false, "{}");
+    }
+
+    public Predicate matchAll(int idx, String query) {
+        return textMatch(idx, query, true, "{}");
+    }
+
+    /** Use {@link TextMatch#options} to bind the column's analysis settings before planning. */
+    public Predicate textMatch(int idx, String query, boolean all, String options) {
+        Preconditions.checkArgument(
+                rowType.getTypeAt(idx).is(DataTypeFamily.CHARACTER_STRING),
+                "Text matching requires a character string column.");
+        return leaf(
+                all ? TextMatch.ALL : TextMatch.ANY,
+                idx,
+                Arrays.asList(
+                        BinaryString.fromString(Objects.requireNonNull(query, "query")),
+                        BinaryString.fromString(Objects.requireNonNull(options, "options"))));
     }
 
     /** Tests XY envelope intersection; exact spatial predicates require further refinement. */

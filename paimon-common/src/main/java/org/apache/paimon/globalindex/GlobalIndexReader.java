@@ -74,6 +74,12 @@ public interface GlobalIndexReader
     }
 
     @Override
+    default CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
+    @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
         return CompletableFuture.completedFuture(Optional.empty());

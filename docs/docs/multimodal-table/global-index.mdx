@@ -30,7 +30,7 @@ under the License.
 
 Global indexes map predicates or search requests to row IDs, which Paimon uses to
 read matching table rows. Choose scalar indexes for filtering, vector indexes for
-similarity search, and full-text indexes for scored text retrieval. Hybrid search
+similarity search, and full-text indexes for term filters and scored text retrieval. Hybrid search
 combines scored routes; it is a query API rather than another stored index type.
 
 This guide covers Data Evolution append tables. Primary-key tables have a separate
@@ -46,13 +46,14 @@ This guide covers Data Evolution append tables. Primary-key tables have a separa
 | [FM](./global-index/fm) | Exact substring filters on character columns | Supports needles of any byte length and partitions the indexed text for bounded-memory construction and demand-loaded reads. |
 | [R-tree](./global-index/rtree) | Java XY bounding-box filters on GEOMETRY columns | Uses immutable, paged spatial trees; exact geometry relations require refinement. |
 | [Vector](./global-index/vector) | Top-K similarity search on embeddings | Uses ANN algorithms. Tune build-time and search-time options to balance recall, latency, and index size. |
-| [Full-Text](./global-index/full-text) | Keyword search over text columns | Uses full-text scoring and tokenizer configuration stored with each index file. |
+| [Full-Text](./global-index/full-text) | Term filters and ranked text search | Use `MATCH_ANY` or `MATCH_ALL` for Boolean filters and `full_text_search` for scored top-k results. |
 | [Hybrid Search](./global-index/hybrid-search) | Combining multiple vector routes, multiple full-text routes, or vector and full-text retrieval together | Runs multiple scored routes and merges them with a ranker before reading rows. |
 
 :::caution Index coverage affects results
 
 Ordinary Data Evolution batch scans use `full` by default and read uncovered rows.
-Vector and full-text searches default to `fast` and can omit matches outside index coverage.
+This includes `MATCH_ANY` and `MATCH_ALL` filters. Vector and ranked full-text searches
+default to `fast` and can omit matches outside index coverage.
 Creating a table or appending data does not build a global index. See
 [Coverage and Freshness](./global-index/manage-indexes#coverage-and-freshness).
 

@@ -117,6 +117,12 @@ public class UnionGlobalIndexReader
     }
 
     @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return unionAsync(reader -> reader.visitTextMatch(fieldRef, query, all, options));
+    }
+
+    @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
         return unionAsync(reader -> reader.visitArrayContains(fieldRef, literal));

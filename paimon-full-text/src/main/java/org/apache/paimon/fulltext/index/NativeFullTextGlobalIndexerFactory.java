@@ -20,7 +20,9 @@ package org.apache.paimon.fulltext.index;
 
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
+import org.apache.paimon.index.fulltext.FullTextIndexReader;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.types.DataField;
 
 import java.util.List;
@@ -28,7 +30,7 @@ import java.util.List;
 /** Factory for creating native full-text index. */
 public class NativeFullTextGlobalIndexerFactory implements GlobalIndexerFactory {
 
-    public static final String IDENTIFIER = "full-text";
+    public static final String IDENTIFIER = TextMatch.INDEX_TYPE;
 
     @Override
     public String identifier() {
@@ -38,6 +40,11 @@ public class NativeFullTextGlobalIndexerFactory implements GlobalIndexerFactory 
     @Override
     public boolean supportsFullTextSearch() {
         return true;
+    }
+
+    @Override
+    public boolean matchesText(String text, String query, boolean all, String options) {
+        return FullTextIndexReader.matches(text, query, all, options);
     }
 
     @Override

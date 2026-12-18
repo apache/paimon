@@ -114,6 +114,12 @@ public class OffsetGlobalIndexReader
     }
 
     @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return wrapped.visitTextMatch(fieldRef, query, all, options).thenApply(this::applyOffset);
+    }
+
+    @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
         return wrapped.visitArrayContains(fieldRef, literal).thenApply(this::applyOffset);

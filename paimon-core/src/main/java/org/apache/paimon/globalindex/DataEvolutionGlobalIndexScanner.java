@@ -30,6 +30,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
@@ -47,6 +48,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -434,15 +436,22 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
 
     public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(
             Predicate predicate, @Nullable RoaringNavigableMap64 eligibleRows) {
-        GlobalIndexQuery query =
-                predicate == null
-                                || indexFiles.stream()
-                                        .noneMatch(
-                                                DataEvolutionGlobalIndexScanner::isMultiFieldIndex)
-                        ? null
-                        : GlobalIndexQuery.create(
-                                rowType, predicate, indexFiles, indexPathFactory, options);
-        if (query != null && query.hasCompositeQuery()) {
+        // Preserve concurrent union reads for a uniform full-text index. Other indexes on the
+        // column or shards with different tokenizers can decline a predicate independently.
+        boolean mixedTextIndexes = TextMatch.isPresentIn(predicate) && !uniformFullTextIndex();
+        GlobalIndexQuery query = null;
+        if (predicate != null
+                && (mixedTextIndexes
+                        || indexFiles.stream()
+                                .anyMatch(DataEvolutionGlobalIndexScanner::isMultiFieldIndex))) {
+            query =
+                    GlobalIndexQuery.create(
+                            rowType, predicate, indexFiles, indexPathFactory, options);
+        }
+        if (mixedTextIndexes && query == null) {
+            return Optional.empty();
+        }
+        if (query != null && (mixedTextIndexes || query.hasCompositeQuery())) {
             try {
                 return query.evaluateWithCoverage(
                         fileIO,
@@ -453,7 +462,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         eligibleRows,
                         table.globalIndexCache());
             } catch (IOException e) {
-                throw new RuntimeException("Failed to evaluate composite global index query", e);
+                throw new RuntimeException("Failed to evaluate global index query", e);
             }
         }
         if (eligibleRows == null) {
@@ -462,6 +471,21 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         try (GlobalIndexEvaluator evaluator = createEvaluator(eligibleRows)) {
             return evaluator.evaluateWithContributingFields(predicate, eligibleRows);
         }
+    }
+
+    private boolean uniformFullTextIndex() {
+        if (indexFiles.isEmpty()) {
+            return false;
+        }
+        // Metadata equality only selects the execution path. Each reader still checks the
+        // tokenizer stored in its index against the predicate before returning any matches.
+        byte[] first = indexFiles.get(0).globalIndexMeta().indexMeta();
+        return indexFiles.stream()
+                .allMatch(
+                        file ->
+                                TextMatch.INDEX_TYPE.equals(file.indexType())
+                                        && Arrays.equals(
+                                                first, file.globalIndexMeta().indexMeta()));
     }
 
     public Optional<GlobalIndexResult> scan(TopN topN) {
@@ -485,7 +509,8 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         ? null
                         : GlobalIndexQuery.create(
                                 rowType, predicate, indexFiles, indexPathFactory, options);
-        if (query != null && query.hasCompositeQuery() && query.hasScalarQuery()) {
+        if (TextMatch.isPresentIn(predicate)
+                || (query != null && query.hasCompositeQuery() && query.hasScalarQuery())) {
             // Scalar shards can decline a predicate at runtime, so the legacy API must use
             // evaluated coverage as well. Internal callers retain the evaluation directly.
             Optional<GlobalIndexEvaluator.Evaluation> evaluation = scanWithCoverage(predicate);
