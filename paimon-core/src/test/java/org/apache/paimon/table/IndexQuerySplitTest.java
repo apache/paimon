@@ -109,18 +109,7 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
     @ParameterizedTest
     @ValueSource(strings = {"btree", "bitmap"})
     public void testEmptyIndexResultWithoutDataStats(String indexType) throws Exception {
-        Schema schema = schemaDefault();
-        Map<String, String> options = new HashMap<>(schema.options());
-        options.put(CoreOptions.METADATA_STATS_MODE.key(), "none");
-        catalog.createTable(
-                identifier(),
-                new Schema(
-                        schema.fields(),
-                        schema.partitionKeys(),
-                        schema.primaryKeys(),
-                        options,
-                        schema.comment()),
-                false);
+        createTableWithoutStats();
         appendRows(0, 100);
         createIndex(indexType, "f0");
         FileStoreTable table = distributedTable(smallSplits(getTableDefault()));
@@ -596,15 +585,155 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
     }
 
     @ParameterizedTest
+    @CsvSource({"0,false", "1,false", "1,true", "2,false"})
+    public void testFastBudgetFallbackKeepsIndexedRows(int btreeShards, boolean combined)
+            throws Exception {
+        write(10);
+        appendRows(10, 20);
+        FileStoreTable table = smallSplits(getTableDefault());
+        List<DataSplit> dataSplits = dataSplits(table);
+        createIndex("bitmap", "f0", dataSplits);
+        List<IndexFileMeta> bitmapFiles = indexFiles(table);
+        assertThat(bitmapFiles).hasSize(2);
+        // Each shard fits on its own, but the two together exceed the query budget.
+        long budget = bitmapFiles.stream().mapToLong(IndexFileMeta::fileSize).max().getAsLong();
+        if (btreeShards > 0) {
+            createIndex(
+                    "btree",
+                    "f0",
+                    dataSplits.stream()
+                            .filter(
+                                    split ->
+                                            split.dataFiles().get(0).nonNullRowIdRange().from
+                                                    < btreeShards * 10L)
+                            .collect(Collectors.toList()));
+        }
+        appendRows(20, 30);
+
+        Map<String, String> options = new HashMap<>();
+        options.put("bitmap-index.fallback-scan-max-size", budget + " b");
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast");
+        if (combined) {
+            options.put(CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(), "1 gb");
+        }
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        ReadBuilder read =
+                distributedTable(table.copy(options))
+                        .newReadBuilder()
+                        .withFilter(builder.greaterThan(0, 7));
+        List<Split> splits = read.newScan().plan().splits();
+        assertThat(splits).hasSize(combined ? 1 : 2).allMatch(IndexQuerySplit.class::isInstance);
+        FileIO fileIO = spy(table.fileIO());
+        List<Range> candidates = restoredCandidates(splits, fileIO);
+        for (IndexFileMeta file : bitmapFiles) {
+            Path path = table.store().pathFactory().globalIndexFileFactory().toPath(file);
+            verify(fileIO, never()).newInputStream(path);
+        }
+        if (combined) {
+            assertThat(candidates).containsExactly(new Range(8, 19));
+        } else {
+            assertThat(candidates)
+                    .containsExactlyInAnyOrder(
+                            new Range(btreeShards > 0 ? 8 : 0, 9), new Range(10, 19));
+        }
+        // Apply the residual predicate without admitting matches in the unindexed tail.
+        assertThat(read(read, splits))
+                .containsExactlyInAnyOrder(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"full,true", "full,false", "fast,true", "fast,false"})
+    public void testPairedRangePrunesBeforeSharedBitmapBudget(String mode, boolean fitsBudget)
+            throws Exception {
+        createTableWithoutStats();
+        for (int i = 0; i < 40; i += 10) {
+            appendRows(i, i + 10);
+        }
+        FileStoreTable table = smallSplits(getTableDefault());
+        List<DataSplit> dataSplits = dataSplits(table);
+        createIndex("bitmap", "f0", dataSplits);
+        List<IndexFileMeta> files = indexFiles(table);
+        assertThat(files).hasSize(4);
+        // Each bound alone selects three shards. Only the middle two overlap (15, 24).
+        long budget =
+                files.stream()
+                        .filter(
+                                file ->
+                                        file.globalIndexMeta().rowRangeStart() == 10
+                                                || file.globalIndexMeta().rowRangeStart() == 20)
+                        .mapToLong(IndexFileMeta::fileSize)
+                        .sum();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode);
+        options.put(
+                "bitmap-index.fallback-scan-max-size", (fitsBudget ? budget : budget - 1) + " b");
+        table = distributedTable(table.copy(options));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        ReadBuilder read =
+                table.newReadBuilder()
+                        .withFilter(
+                                PredicateBuilder.and(
+                                        builder.lessThan(0, 24), builder.greaterThan(0, 15)));
+        List<Split> splits = read.newScan().plan().splits();
+        assertThat(splits).hasSize(2).allMatch(IndexQuerySplit.class::isInstance);
+        FileIO fileIO = spy(table.fileIO());
+        List<Range> candidates = restoredCandidates(splits, fileIO);
+        for (IndexFileMeta file : files) {
+            long start = file.globalIndexMeta().rowRangeStart();
+            Path path = table.store().pathFactory().globalIndexFileFactory().toPath(file);
+            verify(fileIO, fitsBudget && (start == 10 || start == 20) ? times(1) : never())
+                    .newInputStream(path);
+        }
+        assertThat(candidates)
+                .containsExactlyInAnyOrder(
+                        new Range(fitsBudget ? 16 : 10, 19), new Range(20, fitsBudget ? 23 : 29));
+        assertThat(read(read, splits)).containsExactlyInAnyOrder(16, 17, 18, 19, 20, 21, 22, 23);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testBudgetFallbackKeepsSiblingLookup(boolean union) throws Exception {
+        write(10);
+        appendRows(10, 20);
+        FileStoreTable table = smallSplits(getTableDefault());
+        createIndex("bitmap", "f1", dataSplits(table));
+        long budget =
+                indexFiles(table).stream().mapToLong(IndexFileMeta::fileSize).max().getAsLong();
+        // A field override applies to the dictionary scan, not to the equality lookup.
+        table =
+                distributedTable(
+                        table.copy(
+                                Collections.singletonMap(
+                                        "fields.f1.index-options",
+                                        "{\"bitmap-index.fallback-scan-max-size\":\""
+                                                + budget
+                                                + " b\"}")));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate contains = builder.contains(1, str("5"));
+        Predicate equal = builder.equal(1, str("a15"));
+        Predicate filter =
+                union
+                        ? PredicateBuilder.or(contains, equal)
+                        : PredicateBuilder.and(contains, equal);
+        ReadBuilder read = table.newReadBuilder().withFilter(filter);
+        List<Split> splits = read.newScan().plan().splits();
+        List<Range> candidates = restoredCandidates(splits, table.fileIO());
+        if (union) {
+            assertThat(candidates).containsExactlyInAnyOrder(new Range(0, 9), new Range(10, 19));
+            assertThat(read(read, splits)).containsExactlyInAnyOrder(5, 15);
+        } else {
+            assertThat(candidates).containsExactly(new Range(15, 15));
+            assertThat(read(read, splits)).containsExactly(15);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"btree", "bitmap"})
     public void testBudgetFallbackIsDeferredToReader(String indexType) throws Exception {
         write(10);
         appendRows(10, 1000);
         FileStoreTable table = smallSplits(getTableDefault());
-        List<DataSplit> dataSplits =
-                table.newScan().plan().splits().stream()
-                        .map(split -> (DataSplit) split)
-                        .collect(Collectors.toList());
+        List<DataSplit> dataSplits = dataSplits(table);
         createIndex(indexType, "f1", dataSplits);
         List<IndexFileMeta> files = indexFiles(getTableDefault());
         Map<Range, Long> sizes = new HashMap<>();
@@ -1157,6 +1286,37 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
 
     private static BinaryString str(String value) {
         return BinaryString.fromString(value);
+    }
+
+    private List<DataSplit> dataSplits(FileStoreTable table) {
+        return table.newScan().plan().splits().stream()
+                .map(split -> (DataSplit) split)
+                .collect(Collectors.toList());
+    }
+
+    private List<Range> restoredCandidates(List<Split> splits, FileIO fileIO) throws IOException {
+        List<Range> candidates = new ArrayList<>();
+        for (Split split : splits) {
+            IndexQuerySplit restored =
+                    (IndexQuerySplit) SplitSerializer.deserialize(SplitSerializer.serialize(split));
+            candidates.addAll(restored.evaluate(fileIO).rowRanges());
+        }
+        return candidates;
+    }
+
+    private void createTableWithoutStats() throws Exception {
+        Schema schema = schemaDefault();
+        Map<String, String> options = new HashMap<>(schema.options());
+        options.put(CoreOptions.METADATA_STATS_MODE.key(), "none");
+        catalog.createTable(
+                identifier(),
+                new Schema(
+                        schema.fields(),
+                        schema.partitionKeys(),
+                        schema.primaryKeys(),
+                        options,
+                        schema.comment()),
+                false);
     }
 
     private void appendRows(int start, int end) throws Exception {

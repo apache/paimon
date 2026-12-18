@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LeafBinaryFunction;
 import org.apache.paimon.predicate.LikeOptimization;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.utils.Pair;
 
@@ -49,6 +50,21 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
         super(files, keySerializer);
         this.files = files;
         this.fallbackScanMaxSize = fallbackScanMaxSize;
+    }
+
+    /** Distinguish dictionary scans from direct lookups without decoding the files again. */
+    static boolean requiresFallbackScan(Predicate predicate, KeySerializer serializer) {
+        List<GlobalIndexIOMeta> noFiles = Collections.emptyList();
+        try {
+            // A direct lookup works with scans disabled. An unsupported predicate fails
+            // even with unlimited budget. Only a fallback scan changes its answer.
+            return !predicate.visit(new SortedFileIndexPlanner(noFiles, serializer, 0)).isPresent()
+                    && predicate
+                            .visit(new SortedFileIndexPlanner(noFiles, serializer, Long.MAX_VALUE))
+                            .isPresent();
+        } catch (UnsupportedOperationException e) {
+            return false;
+        }
     }
 
     // Negative predicates use a complement in the reader; retain null-only files so their rows
