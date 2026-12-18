@@ -70,7 +70,7 @@ import static org.apache.paimon.format.FileFormat.fileFormat;
 import static org.apache.paimon.utils.FileStorePathFactory.createFormatPathFactories;
 
 /** {@link FileStoreWrite} for {@link KeyValueFileStore}. */
-public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
+public class KeyValueFileStoreWrite extends BaseKeyValueFileStoreWrite {
 
     private static final Logger LOG = LoggerFactory.getLogger(KeyValueFileStoreWrite.class);
 
@@ -78,7 +78,6 @@ public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
     private final Supplier<Comparator<InternalRow>> keyComparatorSupplier;
     private final MergeFunctionFactory<KeyValue> mfFactory;
     private final CoreOptions options;
-    private final RowType valueType;
     private final String commitUser;
     private final KvCompactionManagerFactory compactManagerFactory;
 
@@ -109,11 +108,11 @@ public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
                 scan,
                 options,
                 partitionType,
+                valueType,
                 dbMaintainerFactory,
                 dvMaintainerFactory,
                 primaryKeyIndexMaintainerFactory,
                 tableIdentifier);
-        this.valueType = valueType;
         this.commitUser = commitUser;
 
         KeyValueFileReaderFactory.Builder readerFactoryBuilder =

@@ -29,6 +29,7 @@ import org.apache.paimon.index.pk.BucketedPrimaryKeyIndexMaintainer;
 import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
+import org.apache.paimon.operation.BaseKeyValueFileStoreWrite;
 import org.apache.paimon.operation.BucketSelectConverter;
 import org.apache.paimon.operation.KeyValueFileStoreScan;
 import org.apache.paimon.operation.KeyValueFileStoreWrite;
@@ -63,6 +64,8 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
     private final Supplier<RecordEqualiser> logDedupEqualSupplier;
     private final MergeFunctionFactory<KeyValue> mfFactory;
 
+    @Nullable private final Supplier<KeyValueFileStore> writeStoreSupplier;
+
     public KeyValueFileStore(
             FileIO fileIO,
             SchemaManager schemaManager,
@@ -76,6 +79,36 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
             MergeFunctionFactory<KeyValue> mfFactory,
             Identifier tableIdentifier,
             CatalogEnvironment catalogEnvironment) {
+        this(
+                fileIO,
+                schemaManager,
+                schema,
+                crossPartitionUpdate,
+                options,
+                partitionType,
+                keyType,
+                valueType,
+                keyValueFieldsExtractor,
+                mfFactory,
+                tableIdentifier,
+                catalogEnvironment,
+                null);
+    }
+
+    public KeyValueFileStore(
+            FileIO fileIO,
+            SchemaManager schemaManager,
+            TableSchema schema,
+            boolean crossPartitionUpdate,
+            CoreOptions options,
+            RowType partitionType,
+            RowType keyType,
+            RowType valueType,
+            KeyValueFieldsExtractor keyValueFieldsExtractor,
+            MergeFunctionFactory<KeyValue> mfFactory,
+            Identifier tableIdentifier,
+            CatalogEnvironment catalogEnvironment,
+            @Nullable Supplier<KeyValueFileStore> writeStoreSupplier) {
         super(
                 fileIO,
                 schemaManager,
@@ -89,6 +122,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
         this.valueType = valueType;
         this.keyValueFieldsExtractor = keyValueFieldsExtractor;
         this.mfFactory = mfFactory;
+        this.writeStoreSupplier = writeStoreSupplier;
         this.keyComparatorSupplier = new KeyComparatorSupplier(keyType);
         List<String> logDedupIgnoreFields = options.changelogRowDeduplicateIgnoreFields();
         this.logDedupEqualSupplier =
@@ -152,6 +186,11 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
+    // Resolve at writer creation so scans never need to open the current store.
+    private KeyValueFileStore writeStore() {
+        return writeStoreSupplier == null ? this : writeStoreSupplier.get();
+    }
+
     @Override
     public AbstractFileStoreWrite<KeyValue> newWrite(String commitUser) {
         return newWrite(commitUser, null);
@@ -159,6 +198,10 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
 
     @Override
     public AbstractFileStoreWrite<KeyValue> newWrite(String commitUser, @Nullable Integer writeId) {
+        return writeStore().createWrite(commitUser, writeId).withInputValueType(valueType);
+    }
+
+    private BaseKeyValueFileStoreWrite createWrite(String commitUser, @Nullable Integer writeId) {
         if (options.bucket() == BucketMode.POSTPONE_BUCKET) {
             return new PostponeBucketFileStoreWrite(
                     fileIO,
@@ -182,12 +225,14 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
 
     /** Creates a merge-tree writer for fixed-bucket batch writes to a postpone-bucket table. */
     public AbstractFileStoreWrite<KeyValue> newPostponeFixedBucketWrite(String commitUser) {
-        Options writeOptions = new Options(options.toMap());
+        KeyValueFileStore target = writeStore();
+        Options writeOptions = new Options(target.options.toMap());
         writeOptions.set(CoreOptions.WRITE_ONLY, true);
-        return newFixedBucketWrite(commitUser, new CoreOptions(writeOptions));
+        return target.newFixedBucketWrite(commitUser, new CoreOptions(writeOptions))
+                .withInputValueType(valueType);
     }
 
-    private AbstractFileStoreWrite<KeyValue> newFixedBucketWrite(
+    private KeyValueFileStoreWrite newFixedBucketWrite(
             String commitUser, CoreOptions writeOptions) {
         DynamicBucketIndexMaintainer.Factory indexFactory = null;
         if (bucketMode() == BucketMode.HASH_DYNAMIC) {

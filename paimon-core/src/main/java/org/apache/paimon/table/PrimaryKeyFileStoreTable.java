@@ -30,6 +30,7 @@ import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.KeyValueFileStoreScan;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
@@ -127,7 +128,19 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 extractor,
                 mfFactory,
                 identifier(),
-                catalogEnvironment);
+                catalogEnvironment,
+                hasHistoricalSequenceGroups() ? this::createWriteStore : null);
+    }
+
+    private KeyValueFileStore createWriteStore() {
+        // Use the latest merge rules, but keep the bucket count used by the row key extractor.
+        FileStoreTable latest = copyWithLatestSchema();
+        int numBuckets = schema().numBuckets();
+        if (latest.schema().numBuckets() != numBuckets) {
+            Options options = new Options(latest.options()).set(CoreOptions.BUCKET, numBuckets);
+            latest = latest.copy(latest.schema().copy(options.toMap()));
+        }
+        return (KeyValueFileStore) latest.store();
     }
 
     @Override

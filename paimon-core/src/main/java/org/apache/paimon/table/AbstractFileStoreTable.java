@@ -112,6 +112,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     // Track explicit copy() keys, including removals, separately from persisted schema options.
     @Nullable private Set<String> appliedDynamicOptionKeys;
 
+    @Nullable private HistoricalSequenceGroups historicalGroups;
+
     // Runtime option mutations, like the store, do not survive table serialization.
     @Nullable private transient volatile CoreOptions lazyOptions;
     private transient volatile FileStore<?> lazyStore;
@@ -397,12 +399,14 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     CoreOptions options = coreOptions();
                     TableSchema runtimeSchema = tableSchema.copy(options.toMap());
                     Set<String> dynamicOptionKeys =
-                            new HashSet<>(options.toConfiguration().dynamicOptions().keySet());
-                    if (appliedDynamicOptionKeys != null) {
-                        dynamicOptionKeys.addAll(appliedDynamicOptionKeys);
+                            dynamicOptionKeys(options.toConfiguration().dynamicOptions());
+                    if (historicalGroups != null) {
+                        runtimeSchema =
+                                historicalGroups.applyAggregationDefaults(
+                                        runtimeSchema, dynamicOptionKeys);
                     }
                     SchemaValidation.validateTableSchema(
-                            withoutIcebergMirror(runtimeSchema), dynamicOptionKeys);
+                            schemaForValidation(runtimeSchema, options), dynamicOptionKeys);
                     store = createStore(runtimeSchema);
                     if (manifestCache != null) {
                         store.setManifestCache(manifestCache);
@@ -498,18 +502,40 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // set dynamic options with default values
         CoreOptions.setDefaultValues(newOptions);
 
-        // copy a new table schema to contain dynamic options
-        TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
+        Set<String> mergedDynamicOptionKeys = dynamicOptionKeys(dynamicOptions);
 
-        Set<String> mergedDynamicOptionKeys = new HashSet<>(dynamicOptions.keySet());
-        if (appliedDynamicOptionKeys != null) {
-            mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
-        }
-
-        if (tryTimeTravel) {
-            // see if merged options contain time travel option
-            newTableSchema =
-                    tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
+        TableSchema historical = tryTimeTravel ? tryTimeTravel(newOptions).orElse(null) : null;
+        TableSchema newTableSchema;
+        HistoricalSequenceGroups groups = historicalGroups;
+        if (groups != null && tryTimeTravel && !TimeTravelUtil.hasTimeTravelOptions(newOptions)) {
+            // Clearing the snapshot must also undo the field bindings restored for that scan.
+            newTableSchema = currentSchema(newOptions.toMap(), mergedDynamicOptionKeys);
+            groups = null;
+        } else if (historical == null) {
+            newTableSchema = tableSchema.copy(newOptions.toMap());
+        } else {
+            Map<String, String> resolved =
+                    excludeCurrentSchemaFieldOptions(
+                            historical, newOptions, mergedDynamicOptionKeys);
+            // New overrides can invalidate a previous restoration even on the same snapshot.
+            if ((tableSchema.id() != historical.id() || historicalGroups != null)
+                    && !historical.primaryKeys().isEmpty()
+                    && newOptions.get(CoreOptions.MERGE_ENGINE)
+                            == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+                groups =
+                        HistoricalSequenceGroups.restore(
+                                tableSchema,
+                                historical,
+                                resolved,
+                                mergedDynamicOptionKeys,
+                                historicalGroups);
+            }
+            newTableSchema = historical.copy(resolved);
+            if (groups != null
+                    && mergedDynamicOptionKeys.contains(CoreOptions.SCAN_VERSION.key())) {
+                // Keep the resolved selector (ID, tag or watermark) together with scan.mode.
+                mergedDynamicOptionKeys.addAll(newOptions.dynamicOptions().keySet());
+            }
         }
 
         if (new CoreOptions(tableSchema.options())
@@ -522,15 +548,43 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     () -> schemaManager().listAll(), new CoreOptions(newTableSchema.options()));
         }
 
-        FileStoreTable copied = copy(newTableSchema);
-        if (copied instanceof AbstractFileStoreTable) {
-            ((AbstractFileStoreTable) copied).appliedDynamicOptionKeys = mergedDynamicOptionKeys;
+        return copy(newTableSchema, mergedDynamicOptionKeys, groups);
+    }
+
+    private Set<String> dynamicOptionKeys(Map<String, String> overrides) {
+        Set<String> keys = new HashSet<>(overrides.keySet());
+        if (appliedDynamicOptionKeys != null) {
+            keys.addAll(appliedDynamicOptionKeys);
         }
-        return copied;
+        return keys;
+    }
+
+    // Reapply only explicit overrides and removals. The restored options belong to the old schema.
+    private TableSchema currentSchema(Map<String, String> options, Set<String> dynamicOptionKeys) {
+        TableSchema latest =
+                schemaManager().latestOrThrow("Cannot find the current schema for " + path);
+        Map<String, String> resolved = new HashMap<>(latest.options());
+        // The catalog supplies the branch when loading the schema.
+        resolved.compute(CoreOptions.BRANCH.key(), (k, v) -> options.get(k));
+        for (String key : dynamicOptionKeys) {
+            resolved.compute(key, (k, v) -> options.get(k));
+        }
+        return latest.copy(resolved);
+    }
+
+    protected final boolean hasHistoricalSequenceGroups() {
+        return historicalGroups != null;
     }
 
     @Override
     public FileStoreTable copyWithLatestSchema() {
+        if (historicalGroups != null) {
+            // The merge rules may have changed again since the historical scan was created.
+            CoreOptions options = coreOptions();
+            Set<String> keys = dynamicOptionKeys(options.toConfiguration().dynamicOptions());
+            return copy(currentSchema(options.toMap(), keys), keys, null);
+        }
+
         Optional<TableSchema> optionalLatestSchema = schemaManager().latest();
         if (optionalLatestSchema.isPresent()) {
             TableSchema latestSchema = optionalLatestSchema.get();
@@ -543,22 +597,46 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         }
     }
 
-    /** Tables the mirror cannot publish must still load; every commit still checks them. */
-    private static TableSchema withoutIcebergMirror(TableSchema schema) {
+    private TableSchema schemaForValidation(TableSchema schema, CoreOptions configured) {
         Map<String, String> options = new HashMap<>(schema.options());
+        // Tables the mirror cannot publish must still load. Every commit still checks them.
         options.remove(IcebergOptions.METADATA_ICEBERG_STORAGE.key());
+        if (historicalGroups != null) {
+            // A sequence field may inherit a default, but an explicit aggregator is invalid.
+            for (String field : configured.sequenceField()) {
+                if (configured.fieldAggFunc(field) == null) {
+                    options.remove(
+                            CoreOptions.FIELDS_PREFIX
+                                    + "."
+                                    + field
+                                    + "."
+                                    + CoreOptions.AGG_FUNCTION);
+                }
+            }
+        }
         return schema.copy(options);
     }
 
     @Override
     public FileStoreTable copy(TableSchema newTableSchema) {
+        return copy(
+                newTableSchema,
+                appliedDynamicOptionKeys,
+                tableSchema.id() == newTableSchema.id() ? historicalGroups : null);
+    }
+
+    private FileStoreTable copy(
+            TableSchema newTableSchema,
+            @Nullable Set<String> dynamicOptionKeys,
+            @Nullable HistoricalSequenceGroups groups) {
         AbstractFileStoreTable copied =
                 newTableSchema.primaryKeys().isEmpty()
                         ? new AppendOnlyFileStoreTable(
                                 fileIO, path, newTableSchema, catalogEnvironment)
                         : new PrimaryKeyFileStoreTable(
                                 fileIO, path, newTableSchema, catalogEnvironment);
-        copied.appliedDynamicOptionKeys = appliedDynamicOptionKeys;
+        copied.appliedDynamicOptionKeys = dynamicOptionKeys;
+        copied.historicalGroups = groups;
         if (snapshotCache != null) {
             copied.setSnapshotCache(snapshotCache);
         }
@@ -715,7 +793,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return snapshotExpire;
     }
 
-    private Optional<TableSchema> tryTimeTravel(Options options, Set<String> dynamicOptionKeys) {
+    private Optional<TableSchema> tryTimeTravel(Options options) {
         Snapshot snapshot;
         try {
             snapshot =
@@ -727,11 +805,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (snapshot == null) {
             return Optional.empty();
         }
-        TableSchema historicalSchema = schemaManager().schema(snapshot.schemaId());
-        return Optional.of(
-                historicalSchema.copy(
-                        excludeCurrentSchemaFieldOptions(
-                                historicalSchema, options, dynamicOptionKeys)));
+        return Optional.of(schemaManager().schema(snapshot.schemaId()));
     }
 
     /** Prevents current column declarations from overriding a historical schema's field options. */

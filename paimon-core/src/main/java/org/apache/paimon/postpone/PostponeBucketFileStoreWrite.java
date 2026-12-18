@@ -33,9 +33,9 @@ import org.apache.paimon.io.KeyValueFileWriterFactory;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
 import org.apache.paimon.mergetree.compact.LookupMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
+import org.apache.paimon.operation.BaseKeyValueFileStoreWrite;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.FileStoreWrite;
-import org.apache.paimon.operation.MemoryFileStoreWrite;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReaderIterator;
@@ -67,7 +67,7 @@ import static org.apache.paimon.format.FileFormat.fileFormat;
 import static org.apache.paimon.utils.FileStorePathFactory.createFormatPathFactories;
 
 /** {@link FileStoreWrite} for {@code bucket = -2} tables. */
-public class PostponeBucketFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
+public class PostponeBucketFileStoreWrite extends BaseKeyValueFileStoreWrite {
 
     private static final Logger LOG = LoggerFactory.getLogger(PostponeBucketFileStoreWrite.class);
 
@@ -96,7 +96,16 @@ public class PostponeBucketFileStoreWrite extends MemoryFileStoreWrite<KeyValue>
             CoreOptions options,
             Identifier tableIdentifier,
             @Nullable Integer writeId) {
-        super(snapshotManager, scan, options, partitionType, null, null, null, tableIdentifier);
+        super(
+                snapshotManager,
+                scan,
+                options,
+                partitionType,
+                valueType,
+                null,
+                null,
+                null,
+                tableIdentifier);
         this.fileIO = fileIO;
         this.pathFactory = pathFactory;
         this.mfFactory = mfFactory;

@@ -267,7 +267,8 @@ public class SchemaEvolutionUtil {
         }
     }
 
-    private static CastExecutor<InternalRow, InternalRow> createRowCastExecutor(
+    /** Maps a row to the target schema by field ID, including projections and type changes. */
+    public static CastExecutor<InternalRow, InternalRow> createRowCastExecutor(
             RowType inputType, RowType targetType) {
         int[] indexMapping = createIndexMapping(targetType.getFields(), inputType.getFields());
         CastFieldGetter[] castFieldGetters =
