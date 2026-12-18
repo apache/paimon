@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (93451627)
+    name: Build paimon-rust main (38c7a895) with Python fixes
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -43,8 +43,24 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 93451627a296d82e70780bdfa5763cb7cefbf4ee
+          ref: 38c7a89590b33dcac4d24d86a419a05238a3dbf8
           persist-credentials: false
+      - name: Apply pending paimon-rust fixes for the Python matrix
+        shell: bash
+        run: |
+          fixes=(
+            79c9f1f522eb8a95ac551e9cd6a2ebb334b8f65f  # apache/paimon-rust#1710
+            0c14b6cc55a12a0b45f944d11a2003899127504c  # apache/paimon-rust#1711
+            c50970c4bdb8fc59ec160d13020fbd949f3512c4  # apache/paimon-rust#1712
+            912c37a0ed1d3d1136c89f190e8224e7b8ad65e3  # apache/paimon-rust#1713
+            85d52edc85ffb36bc0bec305bc580fc5c2b8d0ce  # apache/paimon-rust#1714
+            f34bd63ac1dd7d219b6bd9c7ffded9eb4b92c6ed  # apache/paimon-rust#1715
+          )
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --no-tags --depth=1 origin "${fixes[@]}"
+          for fix in "${fixes[@]}"; do
+            git diff HEAD "$fix" | git apply --index
+          done
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
