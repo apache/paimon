@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
@@ -216,15 +217,19 @@ public final class RowDiffSplit extends IndexedSplit {
             @Nullable ReadBatchSizer sizer) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        // The projection uses end-snapshot positions. Both readers can use the same table.
-        RowType endpoint =
-                table.schema().id() == schemaId
-                        ? table.rowType()
-                        : table.schemaManager().schema(schemaId).logicalRowType();
+        // Both column positions and descriptor declarations belong to the end snapshot.
+        TableSchema historical =
+                table.schema().id() == schemaId ? null : table.schemaManager().schema(schemaId);
+        RowType endpoint = historical == null ? table.rowType() : historical.logicalRowType();
+        Set<String> descriptorFields =
+                (historical == null
+                                ? table.coreOptions()
+                                : CoreOptions.fromMap(historical.options()))
+                        .blobDescriptorField();
         RowType columns = endpoint.project(projection);
         RowType readType = SpecialFields.rowTypeWithRowId(columns);
         List<DataField> recheck = new ArrayList<>();
-        if (auth != null && table.schema().id() != schemaId) {
+        if (auth != null && historical != null) {
             RowType current = table.rowType();
             auth.validateReadableWithoutRename(current, endpoint);
             Set<String> fields = ReadTransform.requiredFields(readType, null, auth);
@@ -242,7 +247,8 @@ public final class RowDiffSplit extends IndexedSplit {
             }
             readType = SpecialFields.rowTypeWithRowId(new RowType(projected));
         }
-        RoaringNavigableMap64 same = unchanged(table, readType, auth, sizer, before, rowRanges());
+        RoaringNavigableMap64 same =
+                unchanged(table, readType, descriptorFields, auth, sizer, before, rowRanges());
         if (!recheck.isEmpty() && !same.isEmpty()) {
             // A rule input cast (e.g. INT to FLOAT) may hide a difference. Recheck only
             // unmasked columns and IDs authorized on both sides, in their original types.
@@ -259,7 +265,15 @@ public final class RowDiffSplit extends IndexedSplit {
                 }
             }
             RowType original = SpecialFields.rowTypeWithRowId(new RowType(recheck));
-            same.and(unchanged(table, original, null, sizer, start, allowed.ranges()));
+            same.and(
+                    unchanged(
+                            table,
+                            original,
+                            descriptorFields,
+                            null,
+                            sizer,
+                            start,
+                            allowed.ranges()));
         }
         keep.andNot(same);
         return new IndexedSplit(outputSplit(dataSplit(), comparisonOnly), keep.toRangeList(), null);
@@ -268,6 +282,7 @@ public final class RowDiffSplit extends IndexedSplit {
     private RoaringNavigableMap64 unchanged(
             FileStoreTable table,
             RowType readType,
+            Set<String> descriptorFields,
             @Nullable TableQueryAuthResult auth,
             @Nullable ReadBatchSizer sizer,
             List<Split> start,
@@ -284,7 +299,10 @@ public final class RowDiffSplit extends IndexedSplit {
             rightSplit = new QueryAuthSplit(rightSplit, auth);
         }
         int[] descriptors =
-                BlobDescriptorReadUtils.blobDescriptorFieldIndices(table, readType, false);
+                descriptorFields.stream()
+                        .mapToInt(readType::getFieldIndex)
+                        .filter(i -> i >= 0)
+                        .toArray();
         UriReaderFactory factory =
                 BlobDescriptorReadUtils.createUriReaderFactory(table, descriptors);
         // The streams can differ due to inserts and deletion vectors. Compare only matching IDs.

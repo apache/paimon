@@ -100,6 +100,7 @@ import org.apache.paimon.utils.UriReader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -1110,13 +1111,15 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .containsExactly(GenericRow.of(0));
     }
 
-    @Test
-    void testDiffResolvesUnprojectedHttpDescriptors() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false,true", "true,false", "true,true"})
+    void testDiffResolvesUnprojectedHttpDescriptors(boolean dropColumn, boolean changed)
+            throws Exception {
         TestHttpWebServer server = new TestHttpWebServer("/image");
         server.start();
         try {
             server.enqueueResponse("a", 200);
-            server.enqueueResponse("b", 200);
+            server.enqueueResponse(changed ? "b" : "a", 200);
             FileStoreTable table = create();
             table.schemaManager()
                     .commitChanges(
@@ -1129,8 +1132,15 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
             Blob b = Blob.fromDescriptor(local, new BlobDescriptor(root + "/b", 0, -1));
             write(table, GenericRow.of(0, text("a"), null, a));
             update(table, new String[] {"f3"}, 0, GenericRow.of(b));
+            if (dropColumn) {
+                table.schemaManager().commitChanges(SchemaChange.dropColumn("f3"));
+                table = getTableDefault();
+            }
             assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
-                    .containsExactly(GenericRow.of(0));
+                    .containsExactlyElementsOf(
+                            changed
+                                    ? Collections.singletonList(GenericRow.of(0))
+                                    : Collections.emptyList());
         } finally {
             server.stop();
         }
