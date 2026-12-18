@@ -159,6 +159,7 @@ abstract class AbstractDataTableScan implements DataTableScan {
                 && options.startupMode() == CoreOptions.StartupMode.INCREMENTAL) {
             queryAuthResult = authorizeComparison(plan, queryAuthResult);
         }
+        protectDiffSnapshots(plan);
         if (queryAuthResult != null) {
             plan = queryAuthResult.convertPlan(plan);
         }
@@ -185,7 +186,7 @@ abstract class AbstractDataTableScan implements DataTableScan {
             Set<String> added = new HashSet<>(current.extractColumnMasking().keySet());
             added.removeAll(previous.extractColumnMasking().keySet());
             checkArgument(
-                    Objects.equals(previous.extractPredicate(), current.extractPredicate())
+                    previous.hasSameRowFilter(current)
                             && current.extractColumnMasking()
                                     .entrySet()
                                     .containsAll(previous.extractColumnMasking().entrySet())
@@ -201,6 +202,9 @@ abstract class AbstractDataTableScan implements DataTableScan {
     }
 
     protected abstract TableScan.Plan planWithoutAuth();
+
+    /** Create read protection only after all comparison columns have been authorized. */
+    protected void protectDiffSnapshots(Plan plan) {}
 
     private void applyAuthFilter(@Nullable Predicate authPredicate) {
         if (Objects.equals(authPredicate, appliedAuthPredicate)

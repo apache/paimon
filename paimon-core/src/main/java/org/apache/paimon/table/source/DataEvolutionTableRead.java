@@ -59,7 +59,8 @@ public class DataEvolutionTableRead extends AppendTableRead {
         QueryAuthContext queryAuthContext = unwrapQueryAuthSplit(split);
         if (queryAuthContext.split() instanceof RowDiffSplit) {
             RowDiffSplit diff = (RowDiffSplit) queryAuthContext.split();
-            IndexedSplit selected = diff.refine(table, queryAuthContext.authResult());
+            IndexedSplit selected =
+                    diff.refine(table, queryAuthContext.authResult(), readBatchSizer());
             return selected.rowRanges().isEmpty()
                     ? new EmptyRecordReader<>()
                     : createSelectedReader(selected, queryAuthContext, executeFilter);

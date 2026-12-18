@@ -30,16 +30,22 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
+import org.apache.paimon.reader.ReadBatchSizer;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BlobDescriptorReadUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.BlobDescriptorResolvingRow;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
+import org.apache.paimon.utils.UriReaderFactory;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.ByteStreams;
 
@@ -204,63 +210,106 @@ public final class RowDiffSplit extends IndexedSplit {
         return compared.getFieldNames();
     }
 
-    IndexedSplit refine(FileStoreTable table, @Nullable TableQueryAuthResult auth) {
+    IndexedSplit refine(
+            FileStoreTable table,
+            @Nullable TableQueryAuthResult auth,
+            @Nullable ReadBatchSizer sizer) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
         FileStoreTable comparison =
                 table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
         RowType columns = comparison.rowType().project(projection);
         RowType readType = SpecialFields.rowTypeWithRowId(columns);
+        FileStoreTable historical = comparison;
+        List<DataField> recheck = new ArrayList<>();
         if (auth != null && comparison != table) {
             RowType current = table.rowType();
-            RowType historical = comparison.rowType();
-            auth.validateReadableWithoutRename(current, historical);
-            // Masks produce current types even when their inputs have not changed.
+            auth.validateReadableWithoutRename(current, comparison.rowType());
             Set<String> fields = ReadTransform.requiredFields(readType, null, auth);
-            fields.addAll(auth.extractColumnMasking().keySet());
-            for (String name : fields) {
-                if (current.containsField(name)
-                        && (!historical.containsField(name)
-                                || !historical
-                                        .getField(name)
-                                        .type()
-                                        .equals(current.getField(name).type()))) {
-                    comparison = table;
-                    readType =
-                            SpecialFields.rowTypeWithRowId(
-                                    current.project(columns.getFieldNames()));
-                    break;
+            Set<String> masked = auth.extractColumnMasking().keySet();
+            fields.addAll(masked);
+            // Only rule inputs and mask targets require current types.
+            List<DataField> projected = new ArrayList<>();
+            for (DataField field : columns.getFields()) {
+                DataField input =
+                        fields.contains(field.name()) ? current.getField(field.name()) : field;
+                projected.add(input);
+                if (!masked.contains(field.name()) && !input.type().equals(field.type())) {
+                    recheck.add(field);
                 }
             }
+            RowType endpoint = historical.rowType();
+            if (fields.stream()
+                    .anyMatch(
+                            name ->
+                                    current.containsField(name)
+                                            && (!endpoint.containsField(name)
+                                                    || !endpoint.getField(name)
+                                                            .type()
+                                                            .equals(
+                                                                    current.getField(name)
+                                                                            .type())))) {
+                comparison = table;
+                readType = SpecialFields.rowTypeWithRowId(new RowType(projected));
+            }
         }
-        keep.andNot(unchanged(comparison, readType, auth));
+        RoaringNavigableMap64 same =
+                unchanged(comparison, readType, auth, sizer, before, rowRanges());
+        if (!recheck.isEmpty() && !same.isEmpty()) {
+            // A rule input cast (e.g. INT to FLOAT) may hide a difference. Recheck only
+            // unmasked columns and IDs authorized on both sides, in their original types.
+            RowRangeIndex allowed = RowRangeIndex.fromBitmap(same);
+            List<Split> start = new ArrayList<>();
+            for (Split split : before) {
+                IndexedSplit indexed = (IndexedSplit) split;
+                List<Range> ranges = new ArrayList<>();
+                for (Range range : indexed.rowRanges()) {
+                    ranges.addAll(allowed.intersectedRanges(range.from, range.to));
+                }
+                if (!ranges.isEmpty()) {
+                    start.add(new IndexedSplit(indexed.dataSplit(), ranges, null));
+                }
+            }
+            RowType original = SpecialFields.rowTypeWithRowId(new RowType(recheck));
+            same.and(unchanged(historical, original, null, sizer, start, allowed.ranges()));
+        }
+        keep.andNot(same);
         return new IndexedSplit(outputSplit(dataSplit(), comparisonOnly), keep.toRangeList(), null);
     }
 
     private RoaringNavigableMap64 unchanged(
-            FileStoreTable table, RowType readType, @Nullable TableQueryAuthResult auth) {
+            FileStoreTable table,
+            RowType readType,
+            @Nullable TableQueryAuthResult auth,
+            @Nullable ReadBatchSizer sizer,
+            List<Split> start,
+            List<Range> ranges) {
         int id = readType.getFieldCount() - 1;
         RoaringNavigableMap64 same = new RoaringNavigableMap64();
-        List<Split> leftSplits = before;
-        Split rightSplit = new IndexedSplit(dataSplit(), rowRanges(), null);
+        List<Split> leftSplits = start;
+        Split rightSplit = new IndexedSplit(dataSplit(), ranges, null);
         if (auth != null) {
             if (auth.extractColumnMasking().containsKey(SpecialFields.ROW_ID.name())) {
                 throw new IllegalArgumentException("DIFF requires an unmasked _ROW_ID.");
             }
-            leftSplits = auth.convertPlan(() -> before).splits();
+            leftSplits = auth.convertPlan(() -> start).splits();
             rightSplit = new QueryAuthSplit(rightSplit, auth);
         }
+        int[] descriptors =
+                BlobDescriptorReadUtils.blobDescriptorFieldIndices(table, readType, false);
+        UriReaderFactory factory =
+                BlobDescriptorReadUtils.createUriReaderFactory(table, descriptors);
         // The streams can differ due to inserts and deletion vectors. Compare only matching IDs.
         try (CloseableIterator<InternalRow> left =
-                        table.newRead()
-                                .withReadType(readType)
-                                .createReader(leftSplits)
-                                .toCloseableIterator();
+                        comparisonRows(table, readType, sizer, leftSplits, descriptors, factory);
                 CloseableIterator<InternalRow> right =
-                        table.newRead()
-                                .withReadType(readType)
-                                .createReader(rightSplit)
-                                .toCloseableIterator()) {
+                        comparisonRows(
+                                table,
+                                readType,
+                                sizer,
+                                Collections.singletonList(rightSplit),
+                                descriptors,
+                                factory)) {
             InternalRow old = left.hasNext() ? left.next() : null;
             while (old != null && right.hasNext()) {
                 InternalRow row = right.next();
@@ -276,6 +325,27 @@ public final class RowDiffSplit extends IndexedSplit {
             throw new RuntimeException("Failed to compare Data Evolution snapshot rows", e);
         }
         return same;
+    }
+
+    private static CloseableIterator<InternalRow> comparisonRows(
+            FileStoreTable table,
+            RowType readType,
+            @Nullable ReadBatchSizer sizer,
+            List<Split> splits,
+            int[] descriptors,
+            @Nullable UriReaderFactory factory)
+            throws IOException {
+        InnerTableRead read = table.newRead().withReadType(readType);
+        if (sizer != null) {
+            read.withReadBatchSizer(sizer);
+        }
+        RecordReader<InternalRow> reader = read.createReader(splits);
+        if (factory != null) {
+            BlobDescriptorResolvingRow resolved =
+                    new BlobDescriptorResolvingRow(factory, descriptors);
+            reader = reader.transform(resolved::replace);
+        }
+        return reader.toCloseableIterator();
     }
 
     static boolean equalValues(InternalRow a, InternalRow b, RowType type) {

@@ -149,22 +149,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         StartingScanner.Result result;
         // A DE comparison can discard whole candidate splits, even with no user filter.
         if (options().dataEvolutionEnabled() && scanner instanceof IncrementalDiffStartingScanner) {
-            IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
-            result = diff.scan(snapshotReader);
-            Duration retention = options().scanPlanAutoTagTimeRetained();
-            if (retention != null && result instanceof ScannedResult) {
-                SnapshotManager sm = snapshotReader.snapshotManager();
-                BatchReadTagCreator creator =
-                        new BatchReadTagCreator(
-                                new TagManager(sm.fileIO(), sm.tablePath(), sm.branch()),
-                                sm,
-                                retention);
-                readProtectionTagName = creator.createReadTag(diff.end());
-                if (((ScannedResult) result)
-                        .plan().splits().stream().anyMatch(RowDiffSplit.class::isInstance)) {
-                    startReadProtectionTag = creator.createReadTag(diff.start());
-                }
-            }
+            result = scanner.scan(snapshotReader);
             return postProcessPlan(DataFilePlan.fromResult(result));
         }
 
@@ -181,6 +166,29 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         }
 
         return postProcessPlan(DataFilePlan.fromResult(result));
+    }
+
+    @Override
+    protected void protectDiffSnapshots(Plan plan) {
+        if (!(startingScanner instanceof IncrementalDiffStartingScanner)
+                || !options().dataEvolutionEnabled()
+                || !(plan instanceof SnapshotReader.Plan)) {
+            return;
+        }
+        Duration retention = options().scanPlanAutoTagTimeRetained();
+        if (retention != null) {
+            IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) startingScanner;
+            SnapshotManager sm = snapshotReader.snapshotManager();
+            BatchReadTagCreator creator =
+                    new BatchReadTagCreator(
+                            new TagManager(sm.fileIO(), sm.tablePath(), sm.branch()),
+                            sm,
+                            retention);
+            readProtectionTagName = creator.createReadTag(diff.end());
+            if (plan.splits().stream().anyMatch(RowDiffSplit.class::isInstance)) {
+                startReadProtectionTag = creator.createReadTag(diff.start());
+            }
+        }
     }
 
     @Nullable

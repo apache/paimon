@@ -20,6 +20,8 @@ package org.apache.paimon.fs;
 
 import org.apache.paimon.annotation.Public;
 
+import org.apache.paimon.shade.guava30.com.google.common.io.CountingInputStream;
+
 import java.io.IOException;
 import java.io.InputStream;
 
@@ -70,7 +72,8 @@ public abstract class SeekableInputStream extends InputStream {
      * SeekableInputStream} does not support seek operations.
      */
     public static SeekableInputStream wrap(InputStream inputStream) {
-        final InputStream in = inputStream;
+        // Bounded BLOB descriptors need the position even on sequential HTTP streams.
+        CountingInputStream in = new CountingInputStream(inputStream);
         return new SeekableInputStream() {
             @Override
             public void seek(long desired) {
@@ -79,7 +82,7 @@ public abstract class SeekableInputStream extends InputStream {
 
             @Override
             public long getPos() {
-                throw new UnsupportedOperationException("getPos not supported");
+                return in.getCount();
             }
 
             @Override

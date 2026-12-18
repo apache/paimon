@@ -29,12 +29,15 @@ import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.UriReader;
 
 import org.junit.jupiter.api.Test;
@@ -48,6 +51,7 @@ import java.util.Collections;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -109,6 +113,36 @@ class DataEvolutionTableReadTest {
                 new GenericArray(new Object[] {element, null}),
                 new GenericMap(Collections.singletonMap(1, value)),
                 0L);
+    }
+
+    @Test
+    void testDiffSharesReadBatchSizer() throws IOException {
+        FileStoreTable table = mock(FileStoreTable.class);
+        when(table.schema()).thenReturn(mock(TableSchema.class));
+        when(table.rowType()).thenReturn(RowType.of(DataTypes.INT()));
+        when(table.coreOptions()).thenReturn(new CoreOptions(new Options()));
+        InnerTableRead left = mock(InnerTableRead.class);
+        InnerTableRead right = mock(InnerTableRead.class);
+        when(table.newRead()).thenReturn(left, right);
+        when(left.withReadType(any())).thenReturn(left);
+        when(right.withReadType(any())).thenReturn(right);
+        when(left.createReader(anyList())).thenReturn(new EmptyRecordReader<>());
+        when(right.createReader(anyList())).thenReturn(new EmptyRecordReader<>());
+        IndexedSplit split =
+                new IndexedSplit(
+                        mock(DataSplit.class), Collections.singletonList(new Range(0, 0)), null);
+        RowDiffSplit diff =
+                new RowDiffSplit(
+                        split,
+                        Collections.singletonList(split),
+                        0,
+                        new int[] {0},
+                        Collections.emptySet());
+        ReadBatchSizer sizer = new ReadBatchSizer();
+        sizer.setBatchSize(1);
+        diff.refine(table, null, sizer);
+        verify(left).withReadBatchSizer(sizer);
+        verify(right).withReadBatchSizer(sizer);
     }
 
     @Test

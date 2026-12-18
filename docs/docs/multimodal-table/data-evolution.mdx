@@ -550,7 +550,12 @@ even when the changed column is outside the projection. Deleted rows, unchanged
 copies and updates reverted by snapshot 105 are excluded.
 
 Specify two snapshot IDs or two tags, or use `incremental-between-timestamp`.
-DIFF requires stable RowIDs. Comparing column values also requires matching
+DIFF requires stable RowIDs. If the RowID counter advances and shared files no
+longer cover all earlier rows, retain the intermediate snapshot headers even
+when both endpoints are tagged. If DIFF cannot verify RowID stability, rebuild
+the baseline.
+
+Comparing column values also requires matching
 snapshot schemas. With Query Auth, DIFF requires access to the comparison
 columns and compares masked values. Rebuild the baseline after a
 rollback that reuses snapshot IDs or

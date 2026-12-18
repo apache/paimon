@@ -862,11 +862,22 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 }
                 if (!dependencies.isEmpty()) {
                     RowRangeIndex candidates = RowRangeIndex.create(addedRanges);
-                    // Only authorize and compare columns that can affect surviving candidates.
-                    for (ManifestEntry entry : comparisonFiles) {
-                        Range range = entry.file().nonNullRowIdRange();
-                        if (candidates.intersects(range.from, range.to)) {
-                            fields.addAll(evolutionScan.fileFieldIdsForEntry(entry));
+                    if (!comparisonFiles.isEmpty()) {
+                        // Compaction may combine old and new rows in a single file.
+                        List<Range> oldRanges =
+                                oldFiles.stream()
+                                        .map(entry -> entry.file().nonNullRowIdRange())
+                                        .collect(Collectors.toList());
+                        RowRangeIndex comparable =
+                                RowRangeIndex.create(
+                                        Range.and(
+                                                candidates.ranges(),
+                                                Range.sortAndMergeOverlap(oldRanges)));
+                        for (ManifestEntry entry : comparisonFiles) {
+                            Range range = entry.file().nonNullRowIdRange();
+                            if (comparable.intersects(range.from, range.to)) {
+                                fields.addAll(evolutionScan.fileFieldIdsForEntry(entry));
+                            }
                         }
                     }
                     groups.put(key, dependencies);
