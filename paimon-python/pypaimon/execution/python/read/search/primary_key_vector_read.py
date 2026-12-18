@@ -40,6 +40,12 @@ _UNSET = object()
 class PrimaryKeyVectorRead(DataEvolutionVectorRead):
     """Search PK vector payloads and localize payload row ids to data files."""
 
+    def _search_metric(self, index_type=None):
+        # Java's PrimaryKeyVectorRead uses the table metric for raw rows and
+        # refinement. The persisted index metric only applies to ANN search.
+        return VectorIndexOptions.resolve(
+            self._table.options.options, index_type, self._vector_column.name).metric
+
     def _new_distributed_reader(self, executor):
         if type(self) is not PrimaryKeyVectorRead:
             raise ValueError("Custom vector readers must define their own distributed execution.")
