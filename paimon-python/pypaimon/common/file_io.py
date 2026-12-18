@@ -625,6 +625,14 @@ class FileIO(ABC):
     def to_filesystem_path(self, path: str) -> str:
         return path
 
+    def for_path(self, path: str, operation: str):
+        """Select the concrete backend for native format readers and writers."""
+        return self
+
+    def execute_with_fallback(self, path: str, operation: str, action, retry: bool = True):
+        """Run a native format operation on the backend selected for a path."""
+        return action(self.for_path(path, operation))
+
     def parse_location(self, location: str):
         import os
         from urllib.parse import urlparse

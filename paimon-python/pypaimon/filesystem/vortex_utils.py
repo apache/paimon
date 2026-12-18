@@ -49,7 +49,8 @@ def _hdfs_location(file_io: FileIO, file_path: str) -> Optional[Tuple[str, str, 
     return None
 
 
-def to_vortex_specified(file_io: FileIO, file_path: str) -> Tuple[str, Optional[Dict[str, str]]]:
+def to_vortex_specified(file_io: FileIO, file_path: str,
+                        operation: str = "read") -> Tuple[str, Optional[Dict[str, str]]]:
     """Convert path and extract storage options for Vortex store.from_url().
 
     Returns (url, store_kwargs) where store_kwargs can be passed as
@@ -58,6 +59,7 @@ def to_vortex_specified(file_io: FileIO, file_path: str) -> Tuple[str, Optional[
     """
     if hasattr(file_io, 'file_io'):
         file_io = file_io.file_io()
+    file_io = file_io.for_path(file_path, operation)
 
     if hasattr(file_io, 'get_merged_properties'):
         properties = file_io.get_merged_properties()
@@ -171,24 +173,8 @@ if hasattr(os, 'register_at_fork'):
                         after_in_child=_after_fork_in_child)
 
 
-@contextmanager
-def open_vortex_file(file_io: FileIO, file_path: str) -> Iterator[Any]:
-    """Open a Vortex data file of a Paimon table for reading.
-
-    Local files are memory-mapped, HDFS files use FileIO, and object store files use a Vortex
-    store. Keep the context open for the lifetime of any scans created from the file.
-    """
+def _open_vortex_file(file_io: FileIO, file_path: str) -> Any:
     import vortex
-
-    hdfs_location = _hdfs_location(file_io, file_path)
-    if hdfs_location is not None:
-        footer = _cached_footer(hdfs_location)
-        with file_io.new_input_stream(file_path) as stream:
-            vortex_file = vortex.open_readable(stream, footer=footer)
-            if footer is None:
-                _cache_footer(hdfs_location, vortex_file.footer)
-            yield vortex_file
-        return
 
     file_path_for_vortex, store_kwargs = to_vortex_specified(file_io, file_path)
     footer = _cached_footer(file_path_for_vortex)
@@ -203,7 +189,42 @@ def open_vortex_file(file_io: FileIO, file_path: str) -> Iterator[Any]:
 
     if footer is None:
         _cache_footer(file_path_for_vortex, vortex_file.footer)
+    return vortex_file
+
+
+@contextmanager
+def open_vortex_file(file_io: FileIO, file_path: str) -> Iterator[Any]:
+    """Open a Vortex data file of a Paimon table for reading.
+
+    Local files are memory-mapped, HDFS files use FileIO, and object store files use a Vortex
+    store. Keep the context open for the lifetime of any scans created from the file.
+    """
+    hdfs_location = _hdfs_location(file_io, file_path)
+    if hdfs_location is not None:
+        import vortex
+
+        footer = _cached_footer(hdfs_location)
+        with file_io.new_input_stream(file_path) as stream:
+            vortex_file = vortex.open_readable(stream, footer=footer)
+            if footer is None:
+                _cache_footer(hdfs_location, vortex_file.footer)
+            yield vortex_file
+        return
+
+    vortex_file = file_io.execute_with_fallback(
+        file_path, "read", lambda delegate: _open_vortex_file(delegate, file_path))
     yield vortex_file
+
+
+def _write_vortex_data(file_io: FileIO, path: str, data: Any, options: Any) -> None:
+    file_path_for_vortex, store_kwargs = to_vortex_specified(file_io, path, "write")
+    if store_kwargs:
+        vortex_store, key = _store_for(file_path_for_vortex, store_kwargs)
+        options.write(data, key, store=vortex_store)
+    else:
+        if not urlparse(file_path_for_vortex).scheme:
+            os.makedirs(os.path.dirname(file_path_for_vortex), exist_ok=True)
+        options.write(data, file_path_for_vortex)
 
 
 def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,
@@ -233,11 +254,8 @@ def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = Fal
             raise
         return
 
-    file_path_for_vortex, store_kwargs = to_vortex_specified(file_io, path)
-    if store_kwargs:
-        vortex_store, key = _store_for(file_path_for_vortex, store_kwargs)
-        options.write(data, key, store=vortex_store)
-    else:
-        if not urlparse(file_path_for_vortex).scheme:
-            os.makedirs(os.path.dirname(file_path_for_vortex), exist_ok=True)
-        options.write(data, file_path_for_vortex)
+    file_io.execute_with_fallback(
+        path,
+        "write",
+        lambda delegate: _write_vortex_data(delegate, path, data, options),
+        retry=False)
