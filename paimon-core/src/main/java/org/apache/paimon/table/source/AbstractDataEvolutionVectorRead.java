@@ -400,7 +400,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                     table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)) {
                 return matched;
             }
-            if (!FilteredRowIdReader.shouldRefine(table, filter, scalarIndexFiles)) {
+            if (!FilteredRowIdReader.shouldRefine(table, filter)) {
                 // Exclude unverified candidates, but keep independently proven OR matches.
                 RoaringNavigableMap64 proven =
                         FilteredRowIdReader.exactOrMatches(

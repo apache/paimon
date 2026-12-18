@@ -364,8 +364,10 @@ raw scans for its uncovered rows. See [Coverage and Freshness](./manage-indexes#
 
 Some scalar index answers contain unverified candidates. Examples include
 `contains`, ends-with, or `LIKE` on a BTree index and conjunctions with a
-condition that no index can evaluate. By default, Python excludes these
-candidates and logs a warning, so the result may hold fewer than `limit` rows.
+condition that no index can evaluate. In the Java reader, scalar ES index
+results also count as unverified candidates. By default, pre-filtering excludes
+unverified candidates and logs a warning, so the result may hold fewer than
+`limit` rows.
 Set `global-index.filter.refine-from-data=true` to verify the candidates against
 their filter columns. That read runs on the caller and can cover every candidate row.
 

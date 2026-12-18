@@ -185,21 +185,19 @@ public class DataEvolutionFullTextScan implements FullTextScan {
         FileStoreTable readTable = table;
         if (snapshot != null
                 && table instanceof FallbackReadFileStoreTable
-                && mayReadData(splits, scalarIndexFiles)) {
+                && mayReadData(splits)) {
             readTable = ((FallbackReadFileStoreTable) table).pinBranchSnapshots(snapshot);
         }
         return new PlanImpl(splits, snapshot, readTable);
     }
 
-    private boolean mayReadData(
-            List<FullTextSearchSplit> splits, List<IndexFileMeta> scalarIndexFiles) {
+    private boolean mayReadData(List<FullTextSearchSplit> splits) {
         return !splits.isEmpty()
                 && (splits.stream().anyMatch(RawFullTextSearchSplit.class::isInstance)
                         || (filter != null
                                 && (table.coreOptions().scalarPrefilterSearchMode()
                                                 != GlobalIndexSearchMode.FAST
-                                        || FilteredRowIdReader.shouldRefine(
-                                                table, filter, scalarIndexFiles))));
+                                        || FilteredRowIdReader.shouldRefine(table, filter))));
     }
 
     static final class PlanImpl implements Plan {

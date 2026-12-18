@@ -44,6 +44,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -147,25 +148,53 @@ class VectorSearchPostFilterTest {
     }
 
     @Test
-    void verifyOnlySingleFieldEsOnFilterColumns() {
+    void esCandidatesDoNotReadDataBeforeAnnWhenRefinementIsDisabled() {
         FileStoreTable table = Mockito.mock(FileStoreTable.class);
         Mockito.when(table.rowType()).thenReturn(FILTER_TYPE);
         Mockito.when(table.coreOptions()).thenReturn(new CoreOptions(Collections.emptyMap()));
-        PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
-        Predicate filter = PredicateBuilder.or(builder.isNotNull(2), builder.isNull(0));
-        assertThat(
-                        FilteredRowIdReader.shouldRefine(
-                                table, filter, Collections.singleton(indexFile("es-index", 2))))
-                .isTrue();
-        assertThat(
-                        FilteredRowIdReader.shouldRefine(
-                                table,
-                                filter,
-                                Arrays.asList(
-                                        multiFieldEs(),
-                                        indexFile("es-index", 1),
-                                        indexFile("multivalue", 2))))
-                .isFalse();
+        Mockito.when(table.newReadBuilder())
+                .thenThrow(new AssertionError("Unexpected ES candidate read"));
+        Predicate filter = new PredicateBuilder(FILTER_TYPE).equal(1, BinaryString.fromString("b"));
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(0, 1, 2));
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(FILTER_TYPE, id -> Collections.singletonList(reader));
+        DataEvolutionGlobalIndexScanner scanner =
+                Mockito.mock(DataEvolutionGlobalIndexScanner.class);
+        Mockito.when(scanner.scanWithCoverage(Mockito.eq(filter), Mockito.any()))
+                .thenAnswer(call -> evaluator.evaluateWithContributingFields(filter));
+        IndexVectorSearchSplit split =
+                new IndexVectorSearchSplit(
+                        0,
+                        2,
+                        Collections.singletonList(indexFile("vector", 6)),
+                        Collections.singletonList(indexFile("es-index", 1)));
+        DataEvolutionVectorRead read =
+                new DataEvolutionVectorRead(
+                        table,
+                        null,
+                        filter,
+                        1,
+                        new DataField(6, "vec", DataTypes.ARRAY(DataTypes.FLOAT())),
+                        new float[] {0},
+                        null);
+        try (MockedStatic<DataEvolutionGlobalIndexScanner> factory =
+                Mockito.mockStatic(DataEvolutionGlobalIndexScanner.class)) {
+            factory.when(
+                            () ->
+                                    DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                                            Mockito.eq(table),
+                                            Mockito.isNull(),
+                                            Mockito.isNull(),
+                                            Mockito.any(),
+                                            Mockito.any(),
+                                            Mockito.any()))
+                    .thenReturn(Optional.of(scanner));
+            List<IndexVectorSearchSplit> indexed = new ArrayList<>();
+            read.prepareSplits(Collections.singletonList(split), indexed, new ArrayList<>());
+            assertThat(read.preFilters(indexed).get(0)).isEmpty();
+            Mockito.verify(reader).visitEqual(Mockito.any(), Mockito.any());
+        }
     }
 
     @ParameterizedTest

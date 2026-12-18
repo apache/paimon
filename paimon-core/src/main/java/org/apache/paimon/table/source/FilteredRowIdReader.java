@@ -59,7 +59,6 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -296,20 +295,9 @@ class FilteredRowIdReader {
                 .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, indexTypes));
     }
 
-    static boolean shouldRefine(
-            FileStoreTable table, Predicate predicate, Collection<IndexFileMeta> files) {
-        if (table.coreOptions().globalIndexFilterRefineFromData() || hasSpatialFilter(predicate)) {
-            return true;
-        }
-        // ES may return an entire shard even for equality. The result carries no exactness
-        // flag, so verify candidates from ES instead of dropping them or accepting them as hits.
-        Set<Integer> ids = collectFieldIds(table.rowType(), predicate);
-        return files.stream()
-                .anyMatch(
-                        file ->
-                                "es-index".equals(file.indexType())
-                                        && !DataEvolutionGlobalIndexScanner.isMultiFieldIndex(file)
-                                        && ids.contains(file.globalIndexMeta().indexFieldId()));
+    /** An envelope can prune spatial matches, but exact geometry must decide ranked slots. */
+    static boolean shouldRefine(FileStoreTable table, Predicate predicate) {
+        return table.coreOptions().globalIndexFilterRefineFromData() || hasSpatialFilter(predicate);
     }
 
     private static boolean hasSpatialFilter(Predicate predicate) {
@@ -351,6 +339,7 @@ class FilteredRowIdReader {
             }
             for (int id : collectFieldIds(rowType, leaf)) {
                 Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
+                // ES can return the whole shard without marking the result as a fallback.
                 if (types.contains("es-index")) {
                     return true;
                 }
