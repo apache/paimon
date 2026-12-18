@@ -242,6 +242,8 @@ def test_vector_parquet_indexes_and_round_trip(tmp_path, file_format, setting):
 
 def test_vector_parquet_rejects_unsupported_arrow_before_output(tmp_path):
     table, data = _vector_table(tmp_path, 'orc', 'true')
+    # Only the Python writer depends on the PyArrow page-index API.
+    table = table.copy({'write.native.enabled': 'false'})
     with patch.object(pa, '__version__', '12.0.1'), \
             patch.object(table.file_io, 'write_parquet',
                          wraps=table.file_io.write_parquet) as write_parquet, \

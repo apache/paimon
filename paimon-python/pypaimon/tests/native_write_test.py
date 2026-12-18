@@ -132,17 +132,17 @@ def test_batch_native_write_commits_through_both_committers(
 
 
 @requires_native
-@pytest.mark.parametrize('evolution', [False, True])
+@pytest.mark.parametrize('evolution,file_format', [(False, 'parquet'), (True, 'parquet'), (True, 'orc')])
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('element_type', [pa.float32(), pa.float64()])
 @pytest.mark.parametrize('child_name', ['item', 'element', ''])
 def test_native_vector_write_preserves_slices_and_nulls(
-        native_rest_catalog, evolution, streaming, element_type, child_name):
+        native_rest_catalog, evolution, file_format, streaming, element_type, child_name):
     schema = pa.schema([
         ('id', pa.int32()), ('embedding', pa.list_(pa.field(child_name, element_type), 2)),
     ])
     options = {
-        'file.format': 'parquet',
+        'file.format': file_format,
         'write.native.enabled': 'true', 'commit.native.enabled': 'true',
         'row-tracking.enabled': str(evolution).lower(),
         'data-evolution.enabled': str(evolution).lower(),
@@ -608,9 +608,36 @@ def test_native_write_uses_configured_formats(tmp_path, format_, mode):
 
 
 @requires_native
-def test_unsupported_orc_input_changelog_chooses_python_before_writing(tmp_path):
-    table = _table(tmp_path, primary_key=True, table_options={
-        'changelog-producer': 'input', 'changelog-file.format': 'orc', 'changelog-file.compression': 'lzo'})
+@pytest.mark.parametrize('options,layout', [
+    ({}, b'vortex.stats'),
+    ({'vortex.write.edition': 'core2026.08.3', 'vortex.compact-encodings': 'true'}, b'vortex.zoned'),
+])
+def test_native_vortex_write_edition(tmp_path, options, layout):
+    table = _table(tmp_path, table_options={'file.format': 'vortex', **options})
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        batch = _batch(range(10000), ['a'] * 10000)
+        writer.write_arrow_batch(batch)
+        messages = writer.prepare_commit()
+        # Inspect the physical layout identifier, as in the Rust writer test.
+        with table.file_io.new_input_stream(messages[0].new_files[0].file_path) as stream:
+            assert layout in stream.read()
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == batch.to_pylist()
+
+
+@requires_native
+@pytest.mark.parametrize('options', [
+    {'changelog-file.format': 'orc', 'changelog-file.compression': 'lzo'},
+    {'changelog-file.format': 'lance'},
+])
+def test_unsupported_input_changelog_chooses_python_before_writing(tmp_path, options):
+    table = _table(tmp_path, primary_key=True, table_options={'changelog-producer': 'input', **options})
     writer = table.new_batch_write_builder().new_write()
     assert not isinstance(writer, NativeTableWrite)
     writer.close()
