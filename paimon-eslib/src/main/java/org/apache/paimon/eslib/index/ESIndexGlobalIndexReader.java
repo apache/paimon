@@ -1446,7 +1446,7 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             for (long id : searcher.allRowIds()) {
                 bitmap.add(id);
             }
-            return Optional.of(GlobalIndexResult.create(bitmap, new RoaringNavigableMap64()));
+            return Optional.of(GlobalIndexResult.create(bitmap));
         } catch (IOException e) {
             throw new RuntimeException(
                     "Failed to read conservative ES index rows for field: " + logicalField, e);
@@ -1561,7 +1561,10 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             return Optional.empty();
         }
 
-        return Optional.of(existing.get().andNot(matching.get()));
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
+        result.or(existing.get().results());
+        result.andNot(matching.get().results());
+        return Optional.of(GlobalIndexResult.create(result));
     }
 
     private IndexFilter exactValueFilter(FieldRef fieldRef, Object literal) {

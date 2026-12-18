@@ -33,13 +33,16 @@ import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.ArrayContains;
 import org.apache.paimon.predicate.ArrayContainsAll;
 import org.apache.paimon.predicate.ArraysOverlap;
+import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
+import org.apache.paimon.predicate.GreaterOrEqual;
 import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.LessOrEqual;
 import org.apache.paimon.predicate.Like;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
@@ -104,15 +107,27 @@ class FilteredRowIdReader {
         if (!containsOr(filter)) {
             return new RoaringNavigableMap64();
         }
+        // ES can return a whole shard for unsupported predicates. Leave those branches
+        // to the normal post-filter instead of treating candidates as confirmed matches.
+        Set<Integer> esFields = new HashSet<>();
+        for (IndexFileMeta file : indexFiles) {
+            if ("es-index".equals(file.indexType())
+                    && file.globalIndexMeta().getIndexedFieldIds().size() == 1
+                    && schema.isCompatible(file)) {
+                esFields.add(file.globalIndexMeta().indexFieldId());
+            }
+        }
         Function<Predicate, RoaringNavigableMap64> lookup =
-                term ->
-                        scanner.scanWithCoverage(term, eligibleRows)
-                                .filter(
-                                        e ->
-                                                isExactWithoutFallback(
-                                                        rowType, term, e, indexFiles, schema))
-                                .map(e -> e.result().nonFallbackResults())
-                                .orElseGet(RoaringNavigableMap64::new);
+                term -> {
+                    if (!esFields.isEmpty()
+                            && !Collections.disjoint(esFields, collectFieldIds(rowType, term))) {
+                        return new RoaringNavigableMap64();
+                    }
+                    return scanner.scanWithCoverage(term, eligibleRows)
+                            .filter(e -> isExact(rowType, term, e, indexFiles, schema))
+                            .map(e -> e.result().results())
+                            .orElseGet(RoaringNavigableMap64::new);
+                };
 
         // A matching array predicate proves non-nullness for its own rows anywhere in
         // the filter. Resolve guards before combining branches so their order is irrelevant.
@@ -194,7 +209,25 @@ class FilteredRowIdReader {
                                 && ((LeafPredicate) child).function() instanceof IsNotNull
                                 && ((LeafPredicate) child).transform().outputType()
                                         instanceof ArrayType;
-                (guard || child instanceof CompoundPredicate ? branches : terms).add(child);
+                if (guard || child instanceof CompoundPredicate) {
+                    branches.add(child);
+                } else if (child instanceof LeafPredicate
+                        && ((LeafPredicate) child).function() instanceof Between) {
+                    // withFilter can fold the two outer bounds before we pair them with OR arms.
+                    LeafPredicate between = (LeafPredicate) child;
+                    terms.add(
+                            LeafPredicate.of(
+                                    between.transform(),
+                                    GreaterOrEqual.INSTANCE,
+                                    between.literals().subList(0, 1)));
+                    terms.add(
+                            LeafPredicate.of(
+                                    between.transform(),
+                                    LessOrEqual.INSTANCE,
+                                    between.literals().subList(1, 2)));
+                } else {
+                    terms.add(child);
+                }
             }
             if (branches.isEmpty()) {
                 return lookup.apply(predicate);
@@ -206,30 +239,7 @@ class FilteredRowIdReader {
                 if (!(branch instanceof CompoundPredicate)) {
                     continue;
                 }
-                List<Predicate> arms = PredicateBuilder.splitOr(branch);
-                List<Predicate> bounds = new ArrayList<>();
-                for (Predicate term : terms) {
-                    if (GlobalIndexEvaluator.isRangeBound(term)
-                            && arms.stream().anyMatch(arm -> complementaryBounds(term, arm))) {
-                        // Keep a closed outer range intact. Only the complementary arm
-                        // needs a copy of this bound to form its own bounded scan.
-                        if (terms.stream().anyMatch(other -> complementaryBounds(term, other))) {
-                            arms.replaceAll(
-                                    arm ->
-                                            complementaryBounds(term, arm)
-                                                    ? PredicateBuilder.and(term, arm)
-                                                    : arm);
-                        } else {
-                            bounds.add(term);
-                        }
-                    }
-                }
-                if (!bounds.isEmpty()) {
-                    terms.removeAll(bounds);
-                    Predicate constraint = PredicateBuilder.and(bounds);
-                    arms.replaceAll(arm -> PredicateBuilder.and(constraint, arm));
-                }
-                branches.set(i, PredicateBuilder.or(arms));
+                branches.set(i, pairRangeBounds(terms, branch));
             }
             children = branches;
             if (!terms.isEmpty()) {
@@ -263,6 +273,46 @@ class FilteredRowIdReader {
         return result;
     }
 
+    private static Predicate pairRangeBounds(List<Predicate> terms, Predicate branch) {
+        List<Predicate> arms = PredicateBuilder.splitOr(branch);
+        List<Predicate> bounds = new ArrayList<>();
+        for (Predicate term : terms) {
+            if (GlobalIndexEvaluator.isRangeBound(term)
+                    && arms.stream().anyMatch(arm -> complementaryBounds(term, arm))) {
+                // Keep a closed outer range intact. Only the complementary arm
+                // needs a copy of this bound to form its own bounded scan.
+                if (terms.stream().anyMatch(other -> complementaryBounds(term, other))) {
+                    arms.replaceAll(
+                            arm ->
+                                    complementaryBounds(term, arm)
+                                            ? PredicateBuilder.and(term, arm)
+                                            : arm);
+                } else {
+                    bounds.add(term);
+                }
+            }
+        }
+        if (!bounds.isEmpty()) {
+            terms.removeAll(bounds);
+            Predicate constraint = PredicateBuilder.and(bounds);
+            // Keep unrelated arms together so expanded IN values share a single lookup.
+            List<Predicate> paired = new ArrayList<>();
+            List<Predicate> remaining = new ArrayList<>();
+            for (Predicate arm : arms) {
+                if (bounds.stream().anyMatch(bound -> complementaryBounds(bound, arm))) {
+                    paired.add(PredicateBuilder.and(constraint, arm));
+                } else {
+                    remaining.add(arm);
+                }
+            }
+            if (!remaining.isEmpty()) {
+                paired.add(PredicateBuilder.and(constraint, PredicateBuilder.or(remaining)));
+            }
+            arms = paired;
+        }
+        return PredicateBuilder.or(arms);
+    }
+
     private static boolean complementaryBounds(Predicate bound, Predicate other) {
         return GlobalIndexEvaluator.isRangeBound(other)
                 && ((LeafPredicate) bound)
@@ -273,13 +323,13 @@ class FilteredRowIdReader {
     }
 
     /**
-     * Whether the non-fallback rows of this evaluation are exact matches. The global index contract
-     * only promises candidates: {@link GlobalIndexEvaluator} drops a conjunct no index can
-     * evaluate, and BTree answers {@code contains} / {@code endsWith} / {@code like} with every
-     * non-null row. A search that ranks rows before the engine filters them must refine a non-exact
-     * answer through {@link #matchingRowIds} first.
+     * Whether a scalar global index evaluation of {@code filter} is an exact match set. The global
+     * index contract only promises candidates: {@link GlobalIndexEvaluator} drops a conjunct no
+     * index can evaluate, and BTree answers {@code contains} / {@code endsWith} / {@code like} with
+     * every non-null row. A search that ranks rows before the engine filters them must refine a
+     * non-exact answer through {@link #matchingRowIds} first.
      */
-    static boolean isExactWithoutFallback(
+    static boolean isExact(
             RowType rowType,
             Predicate filter,
             GlobalIndexEvaluator.Evaluation evaluation,
@@ -291,11 +341,12 @@ class FilteredRowIdReader {
         if (!evaluation.allPredicatesEvaluated() || hasSpatialFilter(filter)) {
             return false;
         }
-        RoaringNavigableMap64 matches = evaluation.result().nonFallbackResults();
+        RoaringNavigableMap64 matches = evaluation.result().results();
         Map<Integer, Set<String>> indexTypes = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
             GlobalIndexMeta meta = file.globalIndexMeta();
-            if (!DataEvolutionGlobalIndexScanner.isMultiFieldIndex(file)
+            // Only single-column indexes covering surviving rows can contribute candidates.
+            if ((meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)
                     && (matches.contains(meta.rowRangeEnd())
                             || matches.intersects(meta.rowRangeStart(), meta.rowRangeEnd()))
                     && schema.isCompatible(file)) {

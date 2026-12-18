@@ -438,7 +438,6 @@ class ESIndexGlobalIndexE2ETest {
         FieldRef titleRef = new FieldRef(1, "title", DataTypes.STRING());
         Optional<GlobalIndexResult> titleEq = reader.visitEqual(titleRef, "document 0 even").join();
         assertTrue(titleEq.isPresent(), "= on FULLTEXT routes to keyword sub-field");
-        assertEquals(1, titleEq.get().nonFallbackResults().getIntCardinality());
         assertEquals(
                 1, titleEq.get().results().getIntCardinality(), "exact title matches only row 0");
         assertTrue(contains(titleEq.get().results(), 0L), "exact title 'document 0 even' is row 0");
@@ -452,7 +451,6 @@ class ESIndexGlobalIndexE2ETest {
         Optional<GlobalIndexResult> unsupportedTitleRange =
                 reader.visitGreaterThan(titleRef, "abc").join();
         assertTrue(unsupportedTitleRange.isPresent());
-        assertTrue(unsupportedTitleRange.get().nonFallbackResults().isEmpty());
         assertEquals(20, unsupportedTitleRange.get().results().getIntCardinality());
 
         // --- scalar filter: price >= 100 means rows 10..19 (price = i*10) ---
