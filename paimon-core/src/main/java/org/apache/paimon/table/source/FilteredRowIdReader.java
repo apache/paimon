@@ -211,15 +211,25 @@ class FilteredRowIdReader {
                 for (Predicate term : terms) {
                     if (GlobalIndexEvaluator.isRangeBound(term)
                             && arms.stream().anyMatch(arm -> complementaryBounds(term, arm))) {
-                        bounds.add(term);
+                        // Keep a closed outer range intact. Only the complementary arm
+                        // needs a copy of this bound to form its own bounded scan.
+                        if (terms.stream().anyMatch(other -> complementaryBounds(term, other))) {
+                            arms.replaceAll(
+                                    arm ->
+                                            complementaryBounds(term, arm)
+                                                    ? PredicateBuilder.and(term, arm)
+                                                    : arm);
+                        } else {
+                            bounds.add(term);
+                        }
                     }
                 }
                 if (!bounds.isEmpty()) {
                     terms.removeAll(bounds);
                     Predicate constraint = PredicateBuilder.and(bounds);
                     arms.replaceAll(arm -> PredicateBuilder.and(constraint, arm));
-                    branches.set(i, PredicateBuilder.or(arms));
                 }
+                branches.set(i, PredicateBuilder.or(arms));
             }
             children = branches;
             if (!terms.isEmpty()) {

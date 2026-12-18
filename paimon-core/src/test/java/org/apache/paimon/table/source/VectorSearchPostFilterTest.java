@@ -102,6 +102,9 @@ class VectorSearchPostFilterTest {
         GlobalIndexResult fallback = GlobalIndexResult.create(ids(0), ids());
         GlobalIndexResult mixed = fallback.or(exact).and(GlobalIndexResult.create(ids(0, 1, 2)));
         assertThat(mixed.results()).containsExactly(0L, 1L, 2L);
+        GlobalIndexResult remaining = GlobalIndexResult.create(ids(0, 1, 2, 3)).andNot(mixed);
+        assertThat(remaining.results()).containsExactly(0L, 3L);
+        assertThat(remaining.nonFallbackResults()).containsExactly(3L);
         Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.of(mixed)))
                 .thenReturn(rows(0, 1, 2));
@@ -310,6 +313,15 @@ class VectorSearchPostFilterTest {
                         builder.greaterOrEqual(0, 1),
                         PredicateBuilder.or(builder.lessOrEqual(0, 2), missing));
         assertThat(proven(reader, "bitmap", 0, range)).containsExactly(1L);
+
+        // Both bounded scans fit the budget, but neither one-sided scan does.
+        Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(3)))
+                .thenReturn(rows(1, 2));
+        Predicate bounded = PredicateBuilder.and(builder.lessOrEqual(0, 3), range);
+        assertThat(proven(reader, "bitmap", 0, bounded)).containsExactly(1L);
+        Mockito.verify(reader, Mockito.never()).visitLessOrEqual(Mockito.any(), Mockito.any());
     }
 
     private static final RowType FILTER_TYPE =

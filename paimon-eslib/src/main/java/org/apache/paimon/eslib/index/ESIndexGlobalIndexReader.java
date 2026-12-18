@@ -1561,10 +1561,6 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             return Optional.empty();
         }
 
-        // Subtracting a conservative fallback could discard every matching row.
-        if (matching.get().hasFallback()) {
-            return matching;
-        }
         return Optional.of(existing.get().andNot(matching.get()));
     }
 

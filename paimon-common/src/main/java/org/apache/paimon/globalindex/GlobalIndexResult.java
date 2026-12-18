@@ -71,14 +71,22 @@ public interface GlobalIndexResult {
                 all, RoaringNavigableMap64.or(nonFallbackResults(), other.nonFallbackResults()));
     }
 
+    /**
+     * Subtract only non-fallback rows. A row covered by a fallback on either side remains
+     * unverified if it survives the subtraction.
+     */
     default GlobalIndexResult andNot(GlobalIndexResult other) {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         result.or(this.results());
-        result.andNot(other.results());
-        if (!hasFallback()) {
+        result.andNot(other.nonFallbackResults());
+        if (!hasFallback() && !other.hasFallback()) {
             return create(result);
         }
-        return create(result, RoaringNavigableMap64.and(nonFallbackResults(), result));
+        RoaringNavigableMap64 confirmed = RoaringNavigableMap64.and(nonFallbackResults(), result);
+        if (other.hasFallback()) {
+            confirmed.andNot(other.results());
+        }
+        return create(result, confirmed);
     }
 
     /** Returns an empty {@link GlobalIndexResult}. */
@@ -91,7 +99,10 @@ public interface GlobalIndexResult {
         return () -> bitmap;
     }
 
-    /** Retain all candidates for pruning and track the subset that did not require a fallback. */
+    /**
+     * Retain all candidates for pruning. The caller must ensure that {@code nonFallback} is a
+     * subset of {@code bitmap} containing the rows obtained without a shard fallback.
+     */
     static GlobalIndexResult create(
             RoaringNavigableMap64 bitmap, RoaringNavigableMap64 nonFallback) {
         if (bitmap.getLongCardinality() == nonFallback.getLongCardinality()) {
