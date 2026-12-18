@@ -138,4 +138,17 @@ public class RESTCatalogOptions {
                                     + "`read`: cache is enabled when reading files; "
                                     + "`write`: data is also cached when writing files; "
                                     + "`none`: cache is all disabled.");
+
+    public static final ConfigOption<String> DATA_TOKEN_TRANSFORMER =
+            ConfigOptions.key("data-token.transformer")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Optional comma-separated identifiers of RESTTokenTransformerFactory "
+                                    + "implementations applied in order when RESTTokenFileIO loads "
+                                    + "or refreshes a table data token. Transformers can only change "
+                                    + "the token properties, not its expiration time. Workers "
+                                    + "run them again when they load or refresh the token "
+                                    + "themselves, so the implementations must also be on the "
+                                    + "worker classpath.");
 }
