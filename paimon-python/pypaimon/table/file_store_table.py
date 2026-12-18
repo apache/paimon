@@ -274,11 +274,27 @@ class FileStoreTable(Table):
             table_rollback.rollback_to(instant)
             return
 
+        native = self._native_metadata_table(filesystem_only=True)
+        if native is not None:
+            from pypaimon_rust.datafusion import Instant as NativeInstant
+            from pypaimon.catalog.native_catalog import table_call
+            instant = NativeInstant.snapshot(target) if isinstance(target, int) else NativeInstant.tag(target)
+            self._invalidate_rollback_cache()
+            return table_call(native.rollback_to, instant)
+
         if isinstance(target, int):
             self._rollback_to_snapshot(target)
         else:
             tag = self.tag_manager().get_or_throw(target)
             self._rollback_to_tagged_snapshot(tag.trim_to_snapshot())
+
+    def _invalidate_rollback_cache(self):
+        from pypaimon.filesystem.caching_file_io import CachingFileIO
+        if isinstance(self.file_io, CachingFileIO):
+            # A later commit may reuse a removed snapshot or changelog ID.
+            for directory in (self.snapshot_manager().snapshot_dir, self.changelog_manager().changelog_directory()):
+                if self.file_io.exists(directory):
+                    self.file_io.invalidate_cache(entry.path for entry in self.file_io.list_status(directory))
 
     def _rollback_to_snapshot(self, snapshot_id):
         snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
@@ -316,6 +332,13 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If no snapshot exists at or before the given timestamp.
         """
+        if self.catalog_environment.catalog_table_rollback() is None:
+            native = self._native_metadata_table(filesystem_only=True)
+            if native is not None:
+                from pypaimon.catalog.native_catalog import table_call
+                self._invalidate_rollback_cache()
+                return table_call(native.rollback_to_timestamp, timestamp_millis)
+
         snapshot_mgr = self.snapshot_manager()
         snapshot = snapshot_mgr.earlier_or_equal_time_mills(timestamp_millis)
         if snapshot is None:

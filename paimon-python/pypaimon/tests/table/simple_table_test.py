@@ -689,7 +689,9 @@ class SimpleTableTest(unittest.TestCase):
                 raise OSError("EARLIEST write failed")
             overwrite_hint(path, content)
 
-        with patch.object(table.file_io, "overwrite_file_utf8", side_effect=fail_earliest_hint):
+        # Inject a Python FileIO failure, then retry through the configured backend.
+        with patch.object(table, "_native_metadata_table", return_value=None), \
+                patch.object(table.file_io, "overwrite_file_utf8", side_effect=fail_earliest_hint):
             with self.assertRaisesRegex(OSError, "EARLIEST write failed"):
                 table.rollback_to(2)
 

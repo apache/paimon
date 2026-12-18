@@ -368,6 +368,34 @@ def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tm
         assert sum(p.record_count for p in cat.list_partitions_paged('default.t').elements) == 2
 
 
+@pytest.mark.parametrize('target', ['snapshot', 'tag', 'time'])
+def test_filesystem_rollback_reuses_table_and_snapshot_ids(tmp_path, target):
+    cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true', 'local-cache.dir': str(tmp_path / 'cache')})
+    cat.create_database('default', True)
+    _create(cat)
+    table = cat.get_table('default.t')
+    _write(table, [{'id': 1}])
+    table.create_tag('base', 1)
+    manager = table.snapshot_manager()
+    first = manager.get_latest_snapshot()
+    _write(table, [{'id': 2}])
+    table.create_tag('newer', 2)
+    old_bytes = table.file_io.read_file_utf8(manager.get_snapshot_path(2))
+    handle = table._native_table()
+    with patch.object(table, 'rollback_helper', side_effect=AssertionError('Python rollback')), \
+            patch.object(type(manager), 'earlier_or_equal_time_mills', side_effect=AssertionError('Python lookup')):
+        if target == 'time':
+            table.rollback_to_timestamp(first.time_millis)
+        else:
+            table.rollback_to(1 if target == 'snapshot' else 'base')
+    assert table._native_table() is handle
+    assert manager.list_snapshot_ids() == [1]
+    assert table.tag_manager().list_tags() == ['base']
+    _write(table, [{'id': 3}])
+    assert table.file_io.read_file_utf8(manager.get_snapshot_path(2)) != old_bytes
+    assert _read(table) == [1, 3]
+
+
 def test_snapshot_lookups_share_the_read_handle(catalog):
     from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
 

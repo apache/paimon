@@ -202,6 +202,8 @@ def table_call(method, *args):
             reason = "doesn't exist" if err.code == 404 else "already exists"
             raise ValueError(f"Tag '{err.resource_name}' {reason}.") from err
         if err.resource_type == 'SNAPSHOT':
+            if method.__name__ == 'rollback_to':
+                raise ValueError(f"Rollback snapshot '{err.resource_name}' doesn't exist.") from err
             raise ValueError(f"Snapshot id '{err.resource_name}' doesn't exist.") from err
         if err.code == 400:
             raise ValueError(err.message) from err
