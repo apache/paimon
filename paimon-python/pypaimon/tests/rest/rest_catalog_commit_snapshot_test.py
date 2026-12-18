@@ -332,6 +332,7 @@ class TestRESTCommit(RESTBaseTest):
         pa_schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         opts = {
             'bucket': '1',
+            'bucket-key': 'name',
             'file.format': 'parquet',
             'commit.max-retries': '0',
             'commit.timeout': '1000',
@@ -360,12 +361,10 @@ class TestRESTCommit(RESTBaseTest):
         tw.close()
         tc.close()
 
-        # We no longer abort on failure. Data was committed on server.
+        # The commit is visible exactly once. Partition order is unspecified.
         rb = table.new_read_builder()
         actual = rb.new_read().to_arrow(rb.new_scan().plan().splits())
-        self.assertEqual(actual.num_rows, 3)
-        self.assertEqual(actual.column('id').to_pylist(), [1, 2, 3])
-        self.assertEqual(actual.column('name').to_pylist(), ['a', 'b', 'c'])
+        self.assertCountEqual(actual.to_pylist(), data.to_pylist())
 
 
 if __name__ == '__main__':

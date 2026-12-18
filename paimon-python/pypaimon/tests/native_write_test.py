@@ -552,9 +552,9 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
 def test_unavailable_native_writer_falls_back_before_table_reconstruction(tmp_path):
     table = _table(tmp_path)
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=False), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
+            patch('pypaimon.execution.native.write.native_write.create_native_write_table') as reconstruct:
         writer = table.new_batch_write_builder().new_write()
+    reconstruct.assert_not_called()
     assert not isinstance(writer, NativeTableWrite)
     writer.close()
 
@@ -577,17 +577,6 @@ def test_custom_prefix_uses_native_writer(tmp_path, primary_key):
     finally:
         writer.close()
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
-
-
-def test_external_data_paths_fall_back_before_native_write(tmp_path):
-    table = _table(tmp_path).copy({
-        'data-file.external-paths': 'file://' + str(tmp_path / 'external')})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
 
 
 @requires_native
@@ -646,25 +635,33 @@ def test_native_write_validates_input_schema_before_writing(tmp_path):
     writer.abort()
 
 
-@pytest.mark.parametrize('engine', ['partial-update', 'aggregation'])
-def test_deletion_vectors_with_merge_engine_fall_back(tmp_path, engine):
-    table = _table(tmp_path).copy({
-        'deletion-vectors.enabled': 'true', 'merge-engine': engine})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
-
-
-def test_data_evolution_row_sidecar_falls_back_before_native_write(tmp_path):
-    table = _table(tmp_path).copy({
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'data-evolution.row-sidecar.enabled': 'true'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+@requires_native
+@pytest.mark.parametrize('feature', ['external', 'row-sidecar', 'partial-update', 'aggregation'])
+def test_copy_overrides_keep_native_writer(tmp_path, feature):
+    primary_key = feature in ('partial-update', 'aggregation')
+    if primary_key:
+        options = {'deletion-vectors.enabled': 'true', 'deletion-vectors.merge-on-read': 'true',
+                   'merge-engine': feature}
+    elif feature == 'row-sidecar':
+        options = {'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+                   'data-evolution.row-sidecar.enabled': 'true'}
+    else:
+        options = {'data-file.external-paths': (tmp_path / 'external').as_uri(),
+                   'data-file.external-paths.strategy': 'round-robin'}
+    table = _table(tmp_path, primary_key=primary_key).copy(options)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        messages = writer.prepare_commit()
+        data_file = messages[0].new_files[0]
+        if feature == 'external':
+            assert '/external/' in data_file.external_path
+        if feature == 'row-sidecar':
+            assert data_file.extra_files == [data_file.file_name + '.row']
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == [{'id': 1, 'pt': 'a'}]

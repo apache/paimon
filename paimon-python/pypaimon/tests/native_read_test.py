@@ -108,13 +108,15 @@ def test_extract_array_preserves_null_parent():
     assert extract_array(batch, ['payload', 'value']).to_pylist() == [1, None, 3]
 
 
-def test_native_read_falls_back_before_opening_primary_file_with_row_sidecar():
+def test_native_read_keeps_primary_file_with_row_sidecar():
     read = _table_read()
     split = _Split()
+    split._native_split = object()
     split.files[0].extra_files = ['point-read.row']
-    with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())])) is None
-    native.assert_not_called()
+    batch = _id_batch([1])
+    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[batch]) as native:
+        assert list(NativeTableRead(read).read_batches([split], batch.schema)) == [batch]
+    assert native.call_args[0][1] == [split._native_split]
 
 
 def test_native_read_returns_named_variant_expression_columns():

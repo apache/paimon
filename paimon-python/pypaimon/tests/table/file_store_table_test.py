@@ -47,7 +47,7 @@ class FileStoreTableTest(unittest.TestCase):
             ('dt', pa.string())
         ])
         schema = Schema.from_pyarrow_schema(cls.pa_schema, partition_keys=['dt'],
-                                            options={CoreOptions.BUCKET.key(): "2"})
+                                            options={'bucket': '2', 'bucket-key': 'user_id'})
         cls.catalog.create_table('default.test_copy_with_new_options', schema, False)
         cls.table = cls.catalog.get_table('default.test_copy_with_new_options')
 
