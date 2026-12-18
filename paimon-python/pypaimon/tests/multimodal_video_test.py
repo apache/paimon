@@ -275,6 +275,19 @@ class RawVideoRemuxTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 _validate_frame_drops(bad, expected_fps=30)
 
+        # 100k-frame vectorized NumPy int64 nanosecond array validation.
+        import numpy as np
+        n_frames = 100_000
+        ts_100k = base_ns + np.arange(n_frames, dtype=np.int64) * 40_000_000  # 25fps
+        rel_100k = _validate_frame_drops(ts_100k, expected_fps=25)
+        self.assertEqual(n_frames, rel_100k.size)
+        self.assertAlmostEqual(0.0, float(rel_100k[0]), places=9)
+        self.assertAlmostEqual((n_frames - 1) / 25.0, float(rel_100k[-1]), places=6)
+        ts_100k_drop = ts_100k.copy()
+        ts_100k_drop[80_000:] += 40_000_000
+        with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 80000"):
+            _validate_frame_drops(ts_100k_drop, expected_fps=25)
+
 
 class ImageVideoEncoderTest(unittest.TestCase):
 

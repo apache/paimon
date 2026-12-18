@@ -196,11 +196,11 @@ def _is_raw_annexb_prefix(head):
 def _normalize_relative_timestamps_seconds(timestamps, *, unit="ns"):
     """Validate strictly increasing timestamps and convert to relative seconds.
 
-    Subtracts the origin before scaling to float seconds so 64-bit nanosecond
-    epoch timestamps do not lose precision.
+    Uses NumPy arrays and subtracts the origin before scaling to float64
+    seconds so 64-bit nanosecond epoch timestamps preserve full precision.
     """
-    import math
     from numbers import Real
+    import numpy as np
 
     normalized_unit = str(unit).strip().lower() if unit is not None else ""
     if normalized_unit not in _VIDEO_TIMESTAMP_UNIT_SCALES:
@@ -208,30 +208,52 @@ def _normalize_relative_timestamps_seconds(timestamps, *, unit="ns"):
             "Timestamp unit must be one of 'ns', 'us', 'ms' "
             "(seconds 's' is not supported), got %r." % (unit,)
         )
-    if not timestamps:
-        raise ValueError("Video frame timestamps must not be empty.")
-    scale = _VIDEO_TIMESTAMP_UNIT_SCALES[normalized_unit]
-    raw_values = []
-    previous = None
-    for index, raw in enumerate(timestamps):
-        if raw is None or isinstance(raw, bool) or not isinstance(raw, Real):
+
+    if isinstance(timestamps, np.ndarray):
+        arr = timestamps
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError("Video frame timestamps must not be empty.")
+        if arr.dtype == np.bool_ or not (
+            np.issubdtype(arr.dtype, np.integer)
+            or np.issubdtype(arr.dtype, np.floating)
+        ):
             raise ValueError(
-                "Invalid frame timestamp at index %d: %r." % (index, raw)
+                "Invalid frame timestamp array dtype: %r." % (arr.dtype,)
             )
-        if not math.isfinite(float(raw)):
+    else:
+        raw_list = list(timestamps)
+        if not raw_list:
+            raise ValueError("Video frame timestamps must not be empty.")
+        for index, raw in enumerate(raw_list):
+            if raw is None or isinstance(raw, bool) or not isinstance(raw, Real):
+                raise ValueError(
+                    "Invalid frame timestamp at index %d: %r." % (index, raw)
+                )
+        arr = np.asarray(raw_list)
+
+    if np.issubdtype(arr.dtype, np.floating):
+        non_finite = np.flatnonzero(~np.isfinite(arr))
+        if non_finite.size:
+            idx = int(non_finite[0])
             raise ValueError(
-                "Frame timestamp at index %d must be finite, got %r." % (index, raw)
+                "Frame timestamp at index %d must be finite, got %r."
+                % (idx, arr[idx].item())
             )
-        if previous is not None and raw <= previous:
+
+    if arr.size > 1:
+        non_inc = np.flatnonzero(arr[1:] <= arr[:-1])
+        if non_inc.size:
+            idx = int(non_inc[0]) + 1
             raise ValueError(
                 "Frame timestamps must be strictly increasing "
                 "(frame %d: %r <= frame %d: %r)."
-                % (index, raw, index - 1, previous)
+                % (idx, arr[idx].item(), idx - 1, arr[idx - 1].item())
             )
-        raw_values.append(raw)
-        previous = raw
-    origin = raw_values[0]
-    return [(value - origin) / scale for value in raw_values]
+
+    scale = float(_VIDEO_TIMESTAMP_UNIT_SCALES[normalized_unit])
+    if np.issubdtype(arr.dtype, np.integer):
+        return (arr - arr[0]).astype(np.float64) / scale
+    return (arr.astype(np.float64) - float(arr[0])) / scale
 
 
 def _validate_frame_drops(
@@ -241,10 +263,11 @@ def _validate_frame_drops(
         expected_fps=None,
         tolerance=_DEFAULT_FRAME_DROP_TOLERANCE):
     """Validate timestamps against FPS-derived relative time points."""
-    import statistics
+    import numpy as np
 
     rel_seconds = _normalize_relative_timestamps_seconds(timestamps, unit=unit)
-    if len(rel_seconds) <= 1:
+    n = rel_seconds.size
+    if n <= 1:
         return rel_seconds
 
     if expected_fps is not None:
@@ -253,23 +276,24 @@ def _validate_frame_drops(
             raise ValueError("Expected FPS must be positive, got %r." % (expected_fps,))
         expected_dt = 1.0 / fps
     else:
-        deltas = [rel_seconds[i] - rel_seconds[i - 1] for i in range(1, len(rel_seconds))]
-        med = statistics.median(deltas)
-        inliers = [d for d in deltas if d < 1.5 * med]
-        expected_dt = sum(inliers) / len(inliers) if inliers else med
+        deltas = np.diff(rel_seconds)
+        med = float(np.median(deltas))
+        inliers = deltas[deltas < 1.5 * med]
+        expected_dt = float(inliers.mean()) if inliers.size else med
         fps = 1.0 / expected_dt
 
+    expected_rel = np.arange(n, dtype=np.float64) * expected_dt
+    diffs = np.abs(rel_seconds - expected_rel)
     max_error = tolerance * expected_dt
-    for index, actual_rel in enumerate(rel_seconds):
-        expected_rel = index * expected_dt
-        diff = abs(actual_rel - expected_rel)
-        if diff > max_error:
-            raise ValueError(
-                "Frame drop detected at frame %d: relative timestamp %.6fs "
-                "deviates from expected %.6fs (fps=%.6g, diff=%.6fs > "
-                "tolerance %.6fs)."
-                % (index, actual_rel, expected_rel, fps, diff, max_error)
-            )
+    bad = np.flatnonzero(diffs > max_error)
+    if bad.size:
+        idx = int(bad[0])
+        raise ValueError(
+            "Frame drop detected at frame %d: relative timestamp %.6fs "
+            "deviates from expected %.6fs (fps=%.6g, diff=%.6fs > "
+            "tolerance %.6fs)."
+            % (idx, float(rel_seconds[idx]), float(expected_rel[idx]), fps, float(diffs[idx]), max_error)
+        )
     return rel_seconds
 
 
@@ -304,7 +328,6 @@ def _remux_raw_video(
     """Remux raw Annex-B H.264/H.265 into MP4 with moov without re-encoding."""
     from array import array
     import shutil
-    import statistics
     import tempfile
 
     av = _require_video_av()
@@ -348,72 +371,77 @@ def _remux_raw_video(
             )
 
         if timestamps is not None:
-            ts_list = list(timestamps)
-            if first_frame == 0 and len(ts_list) != frame_count:
+            import numpy as np
+
+            ts_count = len(timestamps)
+            if first_frame == 0 and ts_count != frame_count:
                 raise ValueError(
                     "Frame count mismatch: raw %s stream has %d frames, "
                     "but frames has %d rows."
-                    % (fmt_name.upper(), frame_count, len(ts_list))
+                    % (fmt_name.upper(), frame_count, ts_count)
                 )
-            if first_frame + len(ts_list) > frame_count:
+            if first_frame + ts_count > frame_count:
                 raise ValueError(
                     "Frame count mismatch: first_frame (%d) + rows (%d) exceeds "
                     "raw %s stream frame count (%d)."
-                    % (first_frame, len(ts_list), fmt_name.upper(), frame_count)
+                    % (first_frame, ts_count, fmt_name.upper(), frame_count)
                 )
             expected_fps = (1 / time_base) if time_base is not None else stream_fps
             if check_frame_drop:
                 clean_ts = _validate_frame_drops(
-                    ts_list, unit=timestamp_unit, expected_fps=expected_fps
+                    timestamps, unit=timestamp_unit, expected_fps=expected_fps
                 )
             else:
                 clean_ts = _normalize_relative_timestamps_seconds(
-                    ts_list, unit=timestamp_unit
+                    timestamps, unit=timestamp_unit
                 )
 
-            if len(clean_ts) == frame_count and first_frame == 0:
+            if clean_ts.size == frame_count and first_frame == 0:
                 full_ts = clean_ts
             else:
                 if expected_fps is not None:
                     step_sec = 1.0 / float(expected_fps)
-                elif len(clean_ts) > 1:
-                    step_sec = statistics.median(
-                        clean_ts[i] - clean_ts[i - 1] for i in range(1, len(clean_ts))
-                    )
+                elif clean_ts.size > 1:
+                    step_sec = float(np.median(np.diff(clean_ts)))
                 else:
                     step_sec = 1.0 / 30.0
-                full_ts = [0.0] * frame_count
-                for i in range(first_frame):
-                    full_ts[i] = clean_ts[0] - (first_frame - i) * step_sec
-                for i, value in enumerate(clean_ts):
-                    full_ts[first_frame + i] = value
-                tail_start = first_frame + len(clean_ts)
-                for i in range(tail_start, frame_count):
-                    full_ts[i] = clean_ts[-1] + (i - tail_start + 1) * step_sec
+                full_ts = np.empty(frame_count, dtype=np.float64)
+                if first_frame > 0:
+                    full_ts[:first_frame] = (
+                        clean_ts[0]
+                        - np.arange(first_frame, 0, -1, dtype=np.float64) * step_sec
+                    )
+                tail_start = first_frame + clean_ts.size
+                full_ts[first_frame:tail_start] = clean_ts
+                if tail_start < frame_count:
+                    full_ts[tail_start:] = (
+                        clean_ts[-1]
+                        + np.arange(1, frame_count - tail_start + 1, dtype=np.float64) * step_sec
+                    )
 
             out_tb = Fraction(1, 1000000)
-            origin = full_ts[0]
-            pres_pts = [int(round((t - origin) * 1000000)) for t in full_ts]
-            for i in range(1, frame_count):
-                if pres_pts[i] <= pres_pts[i - 1]:
+            pres_pts = np.rint((full_ts - full_ts[0]) * 1000000.0).astype(np.int64)
+            if frame_count > 1:
+                bad_pts = np.flatnonzero(pres_pts[1:] <= pres_pts[:-1])
+                if bad_pts.size:
                     raise ValueError(
                         "Frame timestamps cannot be represented with strictly "
-                        "increasing microsecond precision at frame %d." % i
+                        "increasing microsecond precision at frame %d." % (int(bad_pts[0]) + 1)
                     )
-            if frame_count > 1:
-                step_ticks = pres_pts[1] - pres_pts[0]
+                step_ticks = int(pres_pts[1] - pres_pts[0])
             elif expected_fps is not None:
                 step_ticks = max(1, int(round(1000000 / float(expected_fps))))
             else:
                 step_ticks = 33333
             if delay > 0:
-                dts_seq = [(-delay + i) * step_ticks for i in range(delay)] + pres_pts[:-delay]
+                prefix = np.arange(-delay, 0, dtype=np.int64) * step_ticks
+                dts_seq = np.concatenate((prefix, pres_pts[:-delay]))
             else:
                 dts_seq = pres_pts
-            dts_durations = [
-                (dts_seq[i + 1] - dts_seq[i]) if i + 1 < frame_count else step_ticks
-                for i in range(frame_count)
-            ]
+            dts_durations = np.empty(frame_count, dtype=np.int64)
+            if frame_count > 1:
+                dts_durations[:-1] = np.diff(dts_seq)
+            dts_durations[-1] = step_ticks
 
             raw.seek(0)
             with av.open(raw) as container, av.open(output_path, "w", format="mp4") as output:
@@ -427,9 +455,9 @@ def _remux_raw_video(
                 for packet in container.demux(video=0):
                     if not packet.size:
                         continue
-                    pkt_pts = pres_pts[ordinals[count]]
-                    pkt_dts = dts_seq[count]
-                    pkt_dur = dts_durations[count]
+                    pkt_pts = int(pres_pts[ordinals[count]])
+                    pkt_dts = int(dts_seq[count])
+                    pkt_dur = int(dts_durations[count])
                     try:
                         packet.duration = pkt_dur
                         packet.pts = pkt_pts

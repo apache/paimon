@@ -391,6 +391,14 @@ class MultimodalTable:
                                 timestamp_field,
                             )
                         )
+                    if col.null_count > 0:
+                        first_null = int(
+                            pc.index(pc.is_null(col), True).as_py()
+                        )
+                        raise ValueError(
+                            "Invalid frame timestamp at index %d: None."
+                            % first_null
+                        )
                     if pa.types.is_timestamp(col.type):
                         arrow_unit = col.type.unit
                         if arrow_unit not in ("ns", "us", "ms"):
@@ -409,10 +417,26 @@ class MultimodalTable:
                                     arrow_unit,
                                 )
                             )
-                        timestamps = col.cast(pa.int64()).to_pylist()
+                        timestamps = (
+                            col.cast(pa.int64())
+                            .combine_chunks()
+                            .to_numpy(zero_copy_only=False)
+                        )
                         effective_unit = arrow_unit
+                    elif pa.types.is_integer(col.type) or pa.types.is_floating(col.type):
+                        timestamps = (
+                            col.combine_chunks()
+                            .to_numpy(zero_copy_only=False)
+                        )
                     else:
-                        timestamps = col.to_pylist()
+                        raise ValueError(
+                            "Configured %s %r must have numeric or timestamp type, got %s."
+                            % (
+                                CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
+                                timestamp_field,
+                                col.type,
+                            )
+                        )
             elif check_frame_drop:
                 raise ValueError(
                     "%s requires '%s' to be configured."
