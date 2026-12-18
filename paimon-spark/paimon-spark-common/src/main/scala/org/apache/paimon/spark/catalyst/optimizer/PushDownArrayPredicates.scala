@@ -22,7 +22,7 @@ import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
-import org.apache.spark.sql.catalyst.expressions.{And, ArrayContains, ArrayExists, ArraysOverlap, ArrayTransform, Attribute, AttributeSet, BinaryComparison, EqualTo, Expression, GetArrayStructFields, GetStructField, In, InSet, LambdaFunction, Literal, NamedLambdaVariable, PredicateHelper}
+import org.apache.spark.sql.catalyst.expressions.{And, ArrayContains, ArrayExists, ArraysOverlap, ArrayTransform, Attribute, AttributeSet, BinaryComparison, EqualTo, Expression, GetArrayStructFields, GetStructField, In, InSet, LambdaFunction, Literal, NamedLambdaVariable, Or, PredicateHelper}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -79,7 +79,12 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   private def rewriteExpression(expr: Expression, outputSet: AttributeSet): Expression = {
-    expr.transformDown {
+    // Spark rebuilds residuals using the V2 predicate as a key. Dropping NULL from an IN list
+    // can give two EXISTS expressions the same key even though NOT distinguishes false from NULL.
+    // Only rewrite where a filter needs to distinguish true from all other results.
+    expr match {
+      case _: And | _: Or => expr.mapChildren(rewriteExpression(_, outputSet))
+
       case ArrayContains(array, literal: Literal) if literal.value != null =>
         extractPushableArray(array, outputSet) match {
           case Some(target) => PaimonArrayContains(target, literal)
@@ -108,6 +113,8 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
             PaimonArrayExists(target, literal, lf, followThreeValuedLogic)
           case None => ex
         }
+
+      case _ => expr
     }
   }
 

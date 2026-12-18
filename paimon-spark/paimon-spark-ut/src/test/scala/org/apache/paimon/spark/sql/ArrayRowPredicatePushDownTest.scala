@@ -182,6 +182,12 @@ class ArrayRowPredicatePushDownTest extends PaimonSparkTestBase {
       assert(!hasArrayPredicate(qNotExists))
       checkAnswer(sql(qNotExists), Seq(Row(2), Row(5)))
 
+      // Row 2 yields NULL for the first EXISTS and false for the second. Only row 5 has no tags.
+      val qNotExistsWithNull =
+        "SELECT id FROM t WHERE NOT exists(tags, x -> x.tag_id IN (10L, 40L, NULL)) " +
+          "AND NOT exists(tags, x -> x.tag_id IN (10L, 40L))"
+      checkAnswer(sql(qNotExistsWithNull), Seq(Row(5)))
+
       val qDynamic = "SELECT id FROM t WHERE array_contains(tags.tag_id, probe) ORDER BY id"
       assert(!hasArrayPredicate(qDynamic))
       checkAnswer(sql(qDynamic), Seq(Row(1), Row(2)))
