@@ -78,7 +78,8 @@ def test_native_primary_key_tasks_match_local(table, ray_cluster, batch, refine)
         read = reader.read_batch_plan if batch else reader.read_plan
         expected = read(plan)
         executor = RaySearchTaskExecutor(concurrency=2)
-        with patch.object(executor, "map", wraps=executor.map) as submit:
+        with patch.object(RaySearchTaskExecutor, "map", autospec=True,
+                          side_effect=RaySearchTaskExecutor.map) as submit:
             actual = read(plan, executor=executor)
         assert submit.called
         expected = expected if batch else [expected]
