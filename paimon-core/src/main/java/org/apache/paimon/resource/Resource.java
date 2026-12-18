@@ -21,6 +21,7 @@ package org.apache.paimon.resource;
 import org.apache.paimon.annotation.Public;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 
 import javax.annotation.Nullable;
@@ -53,7 +54,7 @@ public interface Resource extends Serializable {
     /** Optional comment describing this resource. */
     Optional<String> comment();
 
-    /** The URI pointing to the location of this resource. */
+    /** The percent-encoded URI or URI reference of this resource. */
     String uri();
 
     /** The size of this resource in bytes. */
@@ -77,8 +78,8 @@ public interface Resource extends Serializable {
      * @param resourceType the type of resource to create
      * @param identifier the identifier of the resource
      * @param comment optional comment describing the resource
-     * @param uri the URI pointing to the resource location; URI strings must use standard
-     *     percent-encoding, and plain local file paths are also supported
+     * @param uri the percent-encoded URI or URI reference described by {@link ResourceFileSpec}.
+     *     For a Paimon {@link Path}, use {@link #fromPath}.
      * @param size the size of the resource in bytes
      * @param lastModifiedTime the last modified time in milliseconds since epoch
      * @param fileIO the {@link FileIO} used to read the resource URI
@@ -93,6 +94,27 @@ public interface Resource extends Serializable {
             long lastModifiedTime,
             @Nullable FileIO fileIO) {
         return new ResourceImpl(
-                resourceType, identifier, comment, uri, size, lastModifiedTime, fileIO);
+                resourceType,
+                identifier,
+                comment,
+                new ResourceFileSpec(uri, size, lastModifiedTime),
+                fileIO);
+    }
+
+    /** Creates a resource from a Paimon path, preserving literal percent signs in file names. */
+    static Resource fromPath(
+            ResourceType resourceType,
+            Identifier identifier,
+            @Nullable String comment,
+            Path path,
+            long size,
+            long lastModifiedTime,
+            @Nullable FileIO fileIO) {
+        return new ResourceImpl(
+                resourceType,
+                identifier,
+                comment,
+                ResourceFileSpec.fromPath(path, size, lastModifiedTime),
+                fileIO);
     }
 }

@@ -33,7 +33,6 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.regex.Pattern;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -41,7 +40,9 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class ResourceImpl implements Resource {
 
     private static final long serialVersionUID = 1L;
-    private static final Pattern URI_SCHEME = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*:");
+
+    /** The maximum safe size of a byte array. Some VMs reserve header words in an array. */
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
     private final ResourceType resourceType;
     private final Identifier identifier;
@@ -49,13 +50,11 @@ public class ResourceImpl implements Resource {
     private final ResourceFileSpec fileSpec;
     @Nullable private final FileIO fileIO;
 
-    public ResourceImpl(
+    ResourceImpl(
             ResourceType resourceType,
             Identifier identifier,
             @Nullable String comment,
-            String uri,
-            long size,
-            long lastModifiedTime,
+            ResourceFileSpec fileSpec,
             @Nullable FileIO fileIO) {
         checkArgument(resourceType != null, "Resource type must not be null.");
         checkArgument(identifier != null, "Resource identifier must not be null.");
@@ -63,7 +62,7 @@ public class ResourceImpl implements Resource {
         this.resourceType = resourceType;
         this.identifier = identifier;
         this.comment = comment;
-        this.fileSpec = new ResourceFileSpec(uri, size, lastModifiedTime);
+        this.fileSpec = fileSpec;
         this.fileIO = fileIO;
     }
 
@@ -126,8 +125,19 @@ public class ResourceImpl implements Resource {
 
     @Override
     public byte[] toBytes() {
+        requireFileIO();
         try {
-            return IOUtils.readFully(newInputStream(), true);
+            long size = size();
+            if (size > MAX_ARRAY_SIZE) {
+                throw new IOException(
+                        String.format(
+                                "Resource %s is too large to materialize as byte[]: %d, "
+                                        + "maximum is %d. Use newInputStream() instead.",
+                                fullName(), size, MAX_ARRAY_SIZE));
+            }
+            try (SeekableInputStream in = newInputStream()) {
+                return IOUtils.readFully(in, false);
+            }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -135,52 +145,23 @@ public class ResourceImpl implements Resource {
 
     @Override
     public SeekableInputStream newInputStream() throws IOException {
+        FileIO io = requireFileIO();
+        URI uri = URI.create(fileSpec.uri());
+        if ("file".equalsIgnoreCase(uri.getScheme())
+                && "localhost".equalsIgnoreCase(uri.getRawAuthority())) {
+            uri = URI.create("file://" + uri.getRawPath());
+        }
+        return io.newInputStream(new Path(uri));
+    }
+
+    private FileIO requireFileIO() {
         if (fileIO == null) {
             throw new IllegalStateException(
                     "Resource "
                             + fullName()
                             + " has no FileIO. Retrieve it through a Catalog before reading.");
         }
-        return fileIO.newInputStream(toResourcePath(fileSpec.uri()));
-    }
-
-    private static Path toResourcePath(String uri) {
-        if (!hasUriScheme(uri)) {
-            return new Path(uri);
-        }
-        // Paimon Path.toString() historically leaves spaces, '#', and '?' unescaped.
-        // Parsing through URI preserves standard percent-escapes without double-encoding.
-        URI parsed = URI.create(uri.replace(" ", "%20").replace("#", "%23").replace("?", "%3F"));
-        if ("file".equalsIgnoreCase(parsed.getScheme())) {
-            String authority = parsed.getAuthority();
-            if (authority != null && !authority.isEmpty()) {
-                if ("localhost".equalsIgnoreCase(authority)) {
-                    String rawPath = parsed.getRawPath();
-                    if (rawPath != null && rawPath.startsWith("/")) {
-                        return new Path(URI.create("file://" + rawPath));
-                    }
-                    throw new IllegalArgumentException("Invalid local resource file URI: " + uri);
-                }
-                throw new IllegalArgumentException(
-                        "Unsupported authority in resource file URI: " + authority);
-            }
-        }
-        return new Path(parsed);
-    }
-
-    private static boolean hasUriScheme(String uri) {
-        return URI_SCHEME.matcher(uri).lookingAt() && !isWindowsDrive(uri);
-    }
-
-    private static boolean isWindowsDrive(String uri) {
-        if (uri.length() < 2 || uri.charAt(1) != ':') {
-            return false;
-        }
-        if (uri.length() == 2) {
-            return true;
-        }
-        char third = uri.charAt(2);
-        return third == '\\' || (third == '/' && (uri.length() == 3 || uri.charAt(3) != '/'));
+        return fileIO;
     }
 
     @Override

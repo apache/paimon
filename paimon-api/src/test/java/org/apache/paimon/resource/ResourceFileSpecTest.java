@@ -18,9 +18,13 @@
 
 package org.apache.paimon.resource;
 
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
+
+import java.io.UncheckedIOException;
+import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,6 +37,10 @@ class ResourceFileSpecTest {
         for (ResourceFileSpec spec :
                 new ResourceFileSpec[] {
                     new ResourceFileSpec("file:///weights.bin", -1L, -1L),
+                    new ResourceFileSpec("file://localhost/local/path", 1L, 2L),
+                    new ResourceFileSpec("s3://bucket/model%20v1", 1L, 2L),
+                    ResourceFileSpec.fromPath(new Path("model%20v1"), 1L, 2L),
+                    new ResourceFileSpec("relative/path", 1L, 2L),
                     new ResourceFileSpec("/empty", 0L, 0L),
                     new ResourceFileSpec("/large", Long.MAX_VALUE, 1234567890000L)
                 }) {
@@ -51,11 +59,159 @@ class ResourceFileSpecTest {
     }
 
     @Test
-    void testInvalidFileMetadata() {
-        for (String uri : new String[] {null, "", " "}) {
+    void testFromPath() {
+        for (String prefix : new String[] {"", "/dir/", "file:///dir/", "oss://bucket/"}) {
+            Path path = new Path(prefix + "model%20 v1#?");
+            assertThat(ResourceFileSpec.fromPath(path, 1L, 2L))
+                    .isEqualTo(new ResourceFileSpec(prefix + "model%2520%20v1%23%3F", 1L, 2L));
+        }
+        assertThat(ResourceFileSpec.fromPath(new Path("file://localhost/local/path"), 1L, 2L))
+                .isEqualTo(new ResourceFileSpec("file://localhost/local/path", 1L, 2L));
+        assertThatThrownBy(() -> ResourceFileSpec.fromPath(null, 0L, 0L))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testNonAsciiEncodingPreservesOriginalCodePoints() {
+        String[][] cases = {
+            {"cafe\u0301", "cafe%CC%81"},
+            {"caf\u00e9", "caf%C3%A9"},
+            {"\u1FEF", "%E1%BF%AF"},
+            {"\uD83D\uDE00", "%F0%9F%98%80"},
+            {"\uD840\uDC00", "%F0%A0%80%80"}
+        };
+        for (String prefix : new String[] {"", "/dir/", "file:///dir/", "s3://bucket/"}) {
+            for (String[] entry : cases) {
+                String rawUri = prefix + entry[0];
+                String expectedUri = prefix + entry[1];
+                ResourceFileSpec fromString = new ResourceFileSpec(rawUri, 1L, 2L);
+                ResourceFileSpec fromPath = ResourceFileSpec.fromPath(new Path(rawUri), 1L, 2L);
+                ResourceFileSpec fromRawJson =
+                        JsonSerdeUtil.fromJson(specJson(rawUri, 1L, 2L), ResourceFileSpec.class);
+                ResourceFileSpec roundTrip =
+                        JsonSerdeUtil.fromJson(
+                                JsonSerdeUtil.toJson(fromPath), ResourceFileSpec.class);
+
+                assertThat(fromString.uri()).isEqualTo(expectedUri);
+                assertThat(fromPath).isEqualTo(fromString);
+                assertThat(fromRawJson).isEqualTo(fromString);
+                assertThat(roundTrip).isEqualTo(fromString);
+            }
+            assertThat(new ResourceFileSpec(prefix + "cafe\u0301", 1L, 2L))
+                    .isNotEqualTo(new ResourceFileSpec(prefix + "caf\u00e9", 1L, 2L));
+            assertThat(ResourceFileSpec.fromPath(new Path(prefix + "cafe\u0301"), 1L, 2L))
+                    .isNotEqualTo(
+                            ResourceFileSpec.fromPath(new Path(prefix + "caf\u00e9"), 1L, 2L));
+        }
+
+        assertThat(
+                        new ResourceFileSpec(
+                                        "s3://bucket/cafe\u0301%20%2520%C3%A9\u1FEF\uD83D\uDE00",
+                                        1L, 2L)
+                                .uri())
+                .isEqualTo("s3://bucket/cafe%CC%81%20%2520%C3%A9%E1%BF%AF%F0%9F%98%80");
+        assertThat(
+                        ResourceFileSpec.fromPath(
+                                        new Path(
+                                                "s3://bucket/cafe\u0301 100%done%20\u1FEF\uD83D\uDE00"),
+                                        1L,
+                                        2L)
+                                .uri())
+                .isEqualTo("s3://bucket/cafe%CC%81%20100%25done%2520%E1%BF%AF%F0%9F%98%80");
+    }
+
+    @Test
+    void testInvalidUris() {
+        for (String uri :
+                new String[] {
+                    null,
+                    "",
+                    " ",
+                    "with space",
+                    "100%done",
+                    "s3://bucket",
+                    "file:relative",
+                    "q?v1",
+                    "file:///same#part",
+                    "file://archive.example/file",
+                    "file://localhost:123/file",
+                    "file://user@localhost/file"
+                }) {
             assertThatThrownBy(() -> new ResourceFileSpec(uri, 0L, 0L))
                     .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    JsonSerdeUtil.fromJson(
+                                            specJson(uri, 0L, 0L), ResourceFileSpec.class))
+                    .isInstanceOf(UncheckedIOException.class);
         }
+
+        for (String uri :
+                new String[] {
+                    "//archive.example/a",
+                    "//localhost/a",
+                    "//host_name/a",
+                    "//user@localhost/a",
+                    "//localhost:123/a"
+                }) {
+            assertRejectedAcrossAllEntries(
+                    uri, "Resource URI without a scheme must not contain an authority.");
+        }
+
+        for (String uri :
+                new String[] {"/dir/\uD83D", "/dir/\uDC00", "/dir/\uD83Da", "/dir/\uDC00\uD83D"}) {
+            assertRejectedAcrossAllEntries(
+                    uri, "Resource URI contains an unpaired Unicode surrogate.");
+        }
+    }
+
+    @Test
+    void testInvalidUriExceptionsDoNotLeakInput() {
+        String syntaxErrorUri = "s3://user-marker:secret-marker@bucket/bad%ZZ?token=query-marker";
+        assertThatThrownBy(() -> new ResourceFileSpec(syntaxErrorUri, 0L, 0L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid URI: <invalid-uri>")
+                .hasNoCause();
+        assertThatThrownBy(
+                        () ->
+                                JsonSerdeUtil.fromJson(
+                                        specJson(syntaxErrorUri, 0L, 0L), ResourceFileSpec.class))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasRootCauseMessage("Invalid URI: <invalid-uri>");
+
+        String fileAuthorityUri = "file://user-marker:secret-marker@localhost/resource.bin";
+        assertRejectedAcrossAllEntries(
+                fileAuthorityUri, "Unsupported authority in resource file URI.");
+    }
+
+    private static void assertRejectedAcrossAllEntries(String uri, String expectedMessage) {
+        assertThatThrownBy(() -> new ResourceFileSpec(uri, 0L, 0L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(expectedMessage)
+                .hasNoCause();
+        assertThatThrownBy(() -> ResourceFileSpec.fromPath(new Path(uri), 0L, 0L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(expectedMessage)
+                .hasNoCause();
+        assertThatThrownBy(
+                        () -> JsonSerdeUtil.fromJson(specJson(uri, 0L, 0L), ResourceFileSpec.class))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasRootCauseMessage(expectedMessage);
+    }
+
+    private static String specJson(String uri, long size, long lastModifiedTime) {
+        return String.format(
+                Locale.ROOT,
+                "{\"uri\":%s,\"size\":%d,\"lastModifiedTime\":%d}",
+                JsonSerdeUtil.toJson(uri),
+                size,
+                lastModifiedTime);
+    }
+
+    @Test
+    void testInvalidFileMetadata() {
         assertThatThrownBy(() -> new ResourceFileSpec("/a", -2L, 0L))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ResourceFileSpec("/a", 0L, -2L))

@@ -19,37 +19,84 @@
 package org.apache.paimon.resource;
 
 import org.apache.paimon.annotation.Public;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.SensitiveConfigUtils;
 
+import org.apache.paimon.shade.guava30.com.google.common.net.PercentEscaper;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import java.io.Serializable;
+import java.net.URI;
 import java.util.Objects;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
- * The current file of a resource version. A value of -1 denotes an unknown size or time. URI
- * strings must use standard percent-encoding; plain local file paths are also supported.
+ * The current file of a resource version. A value of -1 denotes an unknown size or time.
+ *
+ * <p>The location is a percent-encoded hierarchical URI or URI reference with a non-empty path and
+ * no query or fragment. A URI reference without a scheme must not contain an authority (for
+ * example, {@code //host/path} is rejected). With or without a scheme, {@code %20} denotes a space
+ * and {@code %2520} denotes a literal {@code %20}. Use {@link #fromPath} for a Paimon path.
+ *
+ * <p>For {@code file} URIs the authority must be empty or {@code localhost}. Use an explicit file
+ * URI for Windows drive paths, such as {@code file:///C:/models/v1}.
  *
  * @since 2.2.0
  */
 @Public
 public class ResourceFileSpec implements Serializable {
     private static final long serialVersionUID = 1L;
+    // Encode non-ASCII code points directly without URI.toASCIIString() NFC normalization;
+    // keep '%' safe so existing %HH escapes already validated by URI.create are not double-encoded.
+    private static final PercentEscaper NON_ASCII_ESCAPER =
+            new PercentEscaper("-._~:/[]@!$&'()*+,;=%", false);
     private final String uri;
     private final long size;
     private final long lastModifiedTime;
 
+    /** Creates a file spec from the encoded URI of a path, preserving its scheme if present. */
+    public static ResourceFileSpec fromPath(Path path, long size, long lastModifiedTime) {
+        checkArgument(path != null, "Resource path must not be null.");
+        return new ResourceFileSpec(path.toUri().toString(), size, lastModifiedTime);
+    }
+
     public ResourceFileSpec(String uri, long size, long lastModifiedTime) {
-        checkArgument(uri != null && !uri.trim().isEmpty(), "Resource URI must not be empty.");
+        checkArgument(uri != null, "Resource URI must not be null.");
+        URI parsed;
+        try {
+            parsed = URI.create(uri);
+        } catch (IllegalArgumentException e) {
+            throw SensitiveConfigUtils.invalidUri(uri);
+        }
+        checkArgument(
+                !parsed.isOpaque() && !parsed.getRawPath().isEmpty(),
+                "Resource URI must have a non-empty path.");
+        checkArgument(
+                parsed.getRawQuery() == null && parsed.getRawFragment() == null,
+                "Resource URI must not contain a query or fragment.");
+        checkArgument(
+                parsed.getScheme() != null || parsed.getRawAuthority() == null,
+                "Resource URI without a scheme must not contain an authority.");
+        if ("file".equalsIgnoreCase(parsed.getScheme())) {
+            String authority = parsed.getRawAuthority();
+            checkArgument(
+                    authority == null || "localhost".equalsIgnoreCase(authority),
+                    "Unsupported authority in resource file URI.");
+        }
         checkArgument(size >= -1, "Resource size must be non-negative or -1 (unknown).");
         checkArgument(
                 lastModifiedTime >= -1,
                 "Resource modification time must be non-negative or -1 (unknown).");
-        this.uri = uri;
+        try {
+            this.uri = NON_ASCII_ESCAPER.escape(uri);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                    "Resource URI contains an unpaired Unicode surrogate.");
+        }
         this.size = size;
         this.lastModifiedTime = lastModifiedTime;
     }
