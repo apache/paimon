@@ -80,7 +80,7 @@ def _filesystem_table_supported(table):
 
 
 def _filesystem_vector_table_supported(table):
-    return _filesystem_table_supported(table) and table.options.file_format() == 'parquet'
+    return _filesystem_table_supported(table) and table.options.data_evolution_enabled()
 
 
 def _catalog_options(table) -> dict:

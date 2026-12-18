@@ -34,7 +34,7 @@ def _native_full_text_builder(builder, require_limit=True):
     reject_search_under_query_auth(table)
     if (type(table) is not FileStoreTable
             or not table.options.native_read_enabled()
-            or table.options.file_format() != 'parquet'
+            or (not table.options.data_evolution_enabled() and table.options.file_format() != 'parquet')
             or not native_runtime_available()):
         return None
     if not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table)):

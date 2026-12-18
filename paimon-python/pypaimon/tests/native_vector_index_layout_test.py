@@ -51,10 +51,7 @@ CENTROID = {**RANGE, 'ivf-flat.sharding': 'centroid', 'ivf-flat.centroid.nlist':
 
 @pytest.fixture(autouse=True)
 def vector_layout_runtime():
-    sdk = pytest.importorskip('pypaimon_rust.datafusion')
-    if not (hasattr(sdk.VectorSearchBuilder, 'with_multi_vector')
-            and hasattr(sdk.GlobalIndexBuildPlan, 'replacement_messages')):
-        pytest.skip('Requires centroid and MultiVector APIs in pypaimon-rust')
+    pytest.importorskip('pypaimon_rust.datafusion')
 
 
 @pytest.fixture
@@ -225,11 +222,12 @@ def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
     assert standalone.new_vector_search_read().read_plan(captured).is_empty()
 
 
-def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog):
+@pytest.mark.parametrize('format_', ['parquet', 'avro', 'row', 'mosaic', 'vortex'])
+def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog, format_):
     from pypaimon.execution.native.table import _native_table
     from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
-    table = _table(filesystem_catalog)
+    table = _table(filesystem_catalog, **{'file.format': format_})
     indexes._append(table, ROWS, SCHEMA)
     table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     build = _native_table(table).new_global_index_build_builder()
@@ -299,12 +297,13 @@ def test_rebuild_replaces_centroid_generation_and_drop_removes_bitmaps(catalog, 
     assert indexes._files(table) == []
 
 
-def test_drop_matches_centroid_bitmap_fields_with_older_runtime(rest_catalog):
+def test_native_drop_matches_centroid_bitmap_fields(rest_catalog):
     table = _table(rest_catalog[0])
     indexes._append(table, ROWS, SCHEMA)
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap'}) == 4
-    with patch('pypaimon_rust.datafusion.GlobalIndexBuildPlan', object):
+    with patch('pypaimon.execution.python.globalindex.drop_global_index.build_global_index_drop',
+               side_effect=AssertionError('Python drop ran')):
         assert table.drop_global_index('embedding', 'ivf-flat') == 4
     assert indexes._files(table) == []
 

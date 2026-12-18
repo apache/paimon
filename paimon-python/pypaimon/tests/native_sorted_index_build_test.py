@@ -131,10 +131,12 @@ def _delete(table, ids):
 
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
-def test_filesystem_build_and_drop_without_python_execution(tmp_path, kind):
+@pytest.mark.parametrize('format_', ['parquet', 'avro', 'row', 'orc', 'mosaic', 'vortex'])
+def test_filesystem_build_and_drop_without_python_execution(tmp_path, kind, format_):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true'})
     catalog.create_database('default', True)
-    table = _create(catalog, options={'commit.native.enabled': 'true', 'read.native.enabled': 'true'})
+    table = _create(catalog, options={'commit.native.enabled': 'true', 'read.native.enabled': 'true',
+                                      'file.format': format_})
     _append(table, ROWS)
     with patch.object(PythonGlobalIndexBuilder, 'build', side_effect=AssertionError('Python build ran')), \
             patch('pypaimon.execution.python.globalindex.drop_global_index.build_global_index_drop',

@@ -37,7 +37,7 @@ def _native_builder(builder, executor=None):
     if (not table.options.native_read_enabled()
             or not table.options.row_tracking_enabled()
             or table.is_primary_key_table
-            or table.options.file_format() != 'parquet'
+            or (not table.options.data_evolution_enabled() and table.options.file_format() != 'parquet')
             or not native_runtime_available()
             or not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table))):
         return None
