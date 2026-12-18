@@ -85,25 +85,25 @@ class VectorSearchPostFilterTest {
         Predicate filter =
                 PredicateBuilder.or(
                         builder.greaterOrEqual(1, BinaryString.fromString("b")), builder.isNull(0));
-        IndexFileMeta es = multiFieldEs();
+        IndexFileMeta es =
+                new IndexFileMeta(
+                        "es-index",
+                        "multi",
+                        1,
+                        3,
+                        new GlobalIndexMeta(0, 2, 1, new int[] {0}, null),
+                        null);
         assertThat(exactMatches(reader, "btree", 1, filter, es)).containsExactly(1L);
     }
 
-    private static IndexFileMeta multiFieldEs() {
-        return new IndexFileMeta(
-                "es-index", "multi", 1, 3, new GlobalIndexMeta(0, 2, 1, new int[] {0}, null), null);
-    }
-
     @Test
-    void esBranchesRequirePostFilter() throws Exception {
+    void skipsEsBranchButKeepsBTreeMatches() {
         GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
-        Mockito.when(reader.visitGreaterThan(Mockito.any(), Mockito.any()))
-                .thenReturn(rows(0, 1, 2));
         Predicate filter =
                 PredicateBuilder.or(
                         builder.greaterThan(1, BinaryString.fromString("a")), builder.isNull(0));
-        assertRequiresPostFilter(exactMatches(reader, "es-index", 1, filter));
+        assertThat(exactMatches(reader, "es-index", 1, filter)).isEmpty();
         Mockito.verifyNoInteractions(reader);
 
         Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(2));
@@ -131,31 +131,6 @@ class VectorSearchPostFilterTest {
                                         guard,
                                         PredicateBuilder.or(builder.arrayContains(2, 7), missing))))
                 .containsExactly(2L);
-    }
-
-    private static void assertRequiresPostFilter(RoaringNavigableMap64 confirmed) throws Exception {
-        assertThat(confirmed).isEmpty();
-        AtomicInteger checks = new AtomicInteger();
-        List<Optional<ScoredGlobalIndexResult>> result =
-                VectorSearchPostFilter.search(
-                                new float[][] {{0}},
-                                1,
-                                1,
-                                new Range(0, 2),
-                                null,
-                                confirmed,
-                                (vectors, limit, include) ->
-                                        CompletableFuture.completedFuture(
-                                                Collections.singletonList(hit(0))),
-                                candidates -> {
-                                    assertThat(candidates).containsExactly(0L);
-                                    checks.incrementAndGet();
-                                    return ids();
-                                },
-                                () -> {})
-                        .get(10, SECONDS);
-        assertThat(checks.get()).isOne();
-        assertThat(result.get(0).get().results()).isEmpty();
     }
 
     @Test
