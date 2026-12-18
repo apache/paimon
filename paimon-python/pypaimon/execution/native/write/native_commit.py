@@ -185,8 +185,13 @@ def create_native_write_table(table):
     file_io_options = _resolved_schema_file_io_options(table)
     if file_io_options is None:
         return None
-    from pypaimon.execution.native.table import _retain_filesystem_table, _table_catalog
-    catalog = _table_catalog(table, _native_write_options(table, file_io_options))
+    from pypaimon.execution.native.table import (
+        _path_table_supported, _retain_filesystem_table, _retain_path_table, _table_catalog)
+    write_options = _native_write_options(table, file_io_options)
+    if _path_table_supported(table):
+        return _retain_path_table(table, write_options).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
+    catalog = _table_catalog(table, write_options)
     if catalog is not None:
         return _retain_filesystem_table(table, catalog).copy_with_resolved_schema(
             schema_json, branch=table.current_branch())
@@ -196,7 +201,7 @@ def create_native_write_table(table):
         table.table_path, schema_json,
         database=table.identifier.get_database_name(),
         table=table.identifier.get_table_name(), branch=table.current_branch(),
-        options=_native_write_options(table, file_io_options))
+        options=write_options)
 
 
 def to_native_commit_messages(table, messages):

@@ -87,8 +87,13 @@ def _compare(table, text='Paimon', limit=10):
 
 
 @pytest.mark.parametrize('text', ['Paimon', 'no match'])
-def test_filesystem_pk_full_text_uses_rust(golden_catalog, text):
+@pytest.mark.parametrize('direct', [False, True])
+def test_filesystem_pk_full_text_uses_rust(golden_catalog, text, direct):
+    from pypaimon.table.file_store_table import FileStoreTable
+
     table = golden_catalog.get_table('default.test_pk_full_text_golden')
+    if direct:
+        table = FileStoreTable.from_path(table.table_path)
     _compare(table, text)
     builder = _builder(table.copy({'read.native.enabled': 'true'}), text)
     with patch('pypaimon.table.source.search_dispatch._python_full_text_scan',

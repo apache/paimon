@@ -149,20 +149,27 @@ def native_catalog(context, metastore, options=None):
     return handles.get(factory, properties, effective)
 
 
-def filesystem_catalog(context, file_io, options=None):
+def native_file_io_supported(file_io):
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import LocalFileIO
     from pypaimon.filesystem.oss_file_io import OssFileIO
     from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
 
-    # Respect Python FileIO extensions and per-instance hooks.
+    # Respect Python FileIO extensions and per-instance hooks, including
+    # overrides on the cache itself as well as its delegate.
+    hooks = ('exists', 'list_status', 'rename', 'delete', 'delete_quietly', 'read_file_utf8',
+             'overwrite_file_utf8', 'new_input_stream', 'new_output_stream', 'try_to_write_atomic', 'mkdirs')
     if type(file_io) is CachingFileIO:
+        if any(name in vars(file_io) for name in hooks):
+            return False
         file_io = file_io._delegate
-    if (type(file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
-            or any(name in vars(file_io) for name in (
-                'exists', 'list_status', 'rename', 'delete', 'read_file_utf8',
-                'new_input_stream', 'try_to_write_atomic', 'mkdirs'))):
+    return (type(file_io) in (LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
+            and not any(name in vars(file_io) for name in hooks))
+
+
+def filesystem_catalog(context, file_io, options=None):
+    if not native_file_io_supported(file_io):
         return None
     return context.native_catalog('filesystem', options)
 

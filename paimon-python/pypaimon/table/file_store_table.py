@@ -32,6 +32,8 @@ from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
 class FileStoreTable(Table):
+    _path_base = None
+
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
         self.file_io = file_io
@@ -64,23 +66,16 @@ class FileStoreTable(Table):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self, for_write=for_write)
 
-    def _native_metadata_catalog(self, *, filesystem_only=False):
-        """Return the built-in catalog only for a compatible loader and FileIO."""
-        context = self.catalog_environment.catalog_context()
-        if context is None or not context.native_catalog_enabled():
-            return None
-        from pypaimon.execution.native.table import _catalog_metastore, _table_catalog
+    def _native_metadata_table(self, *, filesystem_only=False):
+        """Use the same native table for metadata operations and reads."""
+        from pypaimon.execution.native.table import _catalog_metastore, _path_table_supported, _table_catalog
 
+        if self._path_base is not None:
+            return self._native_table() if _path_table_supported(self) else None
         loader = self.catalog_environment.catalog_loader
         if filesystem_only and _catalog_metastore(loader) != 'filesystem':
             return None
-        return _table_catalog(self, None)
-
-    def _native_metadata_table(self, *, filesystem_only=False):
-        """Use the same native table for metadata operations and reads."""
-        if self._native_metadata_catalog(filesystem_only=filesystem_only) is None:
-            return None
-        return self._native_table()
+        return self._native_table() if _table_catalog(self, None) is not None else None
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
@@ -89,7 +84,12 @@ class FileStoreTable(Table):
         This is useful for reading tables created by Java without going through a catalog.
         ``file_io_options`` configures storage access; use ``copy`` for table read options.
         """
+        from pypaimon.execution.native.table import _open_path_table
+
         file_io = FileIO.get(table_path, Options(file_io_options or {}))
+        table = _open_path_table(cls, file_io, table_path)
+        if table is not None:
+            return table
         schema_manager = SchemaManager(file_io, table_path)
         table_schema = schema_manager.latest()
 
@@ -645,12 +645,14 @@ class FileStoreTable(Table):
 
         new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                    new_table_schema, catalog_env)
+        new_table._path_base = self._path_base
         if resolve_time_travel and not preserve_snapshot:
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
                 new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                            time_travel_schema, catalog_env)
+                new_table._path_base = self._path_base
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:

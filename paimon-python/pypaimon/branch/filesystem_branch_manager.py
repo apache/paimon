@@ -64,10 +64,10 @@ class FileSystemBranchManager(BranchManager):
         self.current_branch = self._normalize_branch(current_branch)
         self._table = table
 
-    def _native_catalog(self):
+    def _native_table(self):
         if self._table is None or self._table.file_io is not self.file_io:
             return None
-        return self._table._native_metadata_catalog(filesystem_only=True)
+        return self._table._native_metadata_table(filesystem_only=True)
 
     @staticmethod
     def invalidate_fast_forward_cache(file_io, table_path, identifier):
@@ -154,9 +154,10 @@ class FileSystemBranchManager(BranchManager):
         if ignore_if_exists and self.branch_exists(branch_name):
             return
 
-        if self._native_catalog() is not None:
+        native = self._native_table()
+        if native is not None:
             from pypaimon.catalog.native_catalog import table_call
-            return table_call(self._table._native_table().create_branch, branch_name, tag_name)
+            return table_call(native.create_branch, branch_name, tag_name)
 
         self._validate_branch(branch_name)
 
@@ -216,13 +217,10 @@ class FileSystemBranchManager(BranchManager):
         """
         if BranchManager.is_main_branch(branch_name):
             raise ValueError("The main branch cannot be deleted.")
-        native = self._native_catalog()
+        native = self._native_table()
         if native is not None:
             from pypaimon.catalog.native_catalog import table_call
-            # Branches live under the main table, including for a branch handle.
-            identifier = self._table.identifier
-            main = (identifier.get_database_name(), identifier.get_table_name())
-            return table_call(native.drop_branch, main, branch_name)
+            return table_call(native.drop_branch, branch_name)
 
         if not self.branch_exists(branch_name):
             raise ValueError(f"Branch name '{branch_name}' doesn't exist.")
@@ -269,9 +267,10 @@ class FileSystemBranchManager(BranchManager):
         except ValueError as e:
             raise ValueError(f"Invalid target branch name: {e}")
 
-        if self._native_catalog() is not None:
+        native = self._native_table()
+        if native is not None:
             from pypaimon.catalog.native_catalog import table_call
-            return table_call(self._table._native_table().rename_branch, from_branch, to_branch)
+            return table_call(native.rename_branch, from_branch, to_branch)
 
         # Check if from_branch exists
         if not self.branch_exists(from_branch):
@@ -311,12 +310,12 @@ class FileSystemBranchManager(BranchManager):
         """
         BranchManager.fast_forward_validate(branch_name, self.current_branch)
         
-        native = self._native_catalog()
+        native = self._native_table()
         if native is not None:
-            from pypaimon.catalog.native_catalog import identifier_pair, table_call
+            from pypaimon.catalog.native_catalog import table_call
             identifier = self._table.identifier
             self.invalidate_fast_forward_cache(self.file_io, self.table_path, identifier)
-            return table_call(native.fast_forward, identifier_pair(identifier), branch_name)
+            return table_call(native.fast_forward, branch_name)
 
         if not self.branch_exists(branch_name):
             raise ValueError(f"Branch name '{branch_name}' doesn't exist.")
@@ -429,8 +428,10 @@ class FileSystemBranchManager(BranchManager):
         Returns:
             True if branch exists, False otherwise
         """
-        if self._native_catalog() is not None:
-            return self.is_main_branch(branch_name) or branch_name in self.branches()
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.branch_exists, branch_name)
 
         branch_path = self.branch_path(branch_name)
         return self._file_exists(branch_path)
@@ -456,10 +457,10 @@ class FileSystemBranchManager(BranchManager):
         Returns:
             List of branch names
         """
-        native = self._native_catalog()
+        native = self._native_table()
         if native is not None:
-            from pypaimon.catalog.native_catalog import identifier_pair, table_call
-            return table_call(native.list_branches, identifier_pair(self._table.identifier))
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.list_branches)
 
         branch_dir = self._branch_directory()
         result = []

@@ -157,8 +157,13 @@ def test_bitmap_plan_does_not_raw_score_rows_outside_probed_shards(filesystem_ca
     assert _ids(table, reader.read_plan(VectorSearchScanPlan(splits, plan.snapshot()))) == [2]
 
 
-def test_filesystem_range_search_uses_native_candidate_filtering(filesystem_catalog):
+@pytest.mark.parametrize('direct', [False, True])
+def test_filesystem_range_search_uses_native_candidate_filtering(filesystem_catalog, direct):
+    from pypaimon.table.file_store_table import FileStoreTable
+
     table = _table(filesystem_catalog, partitioned=True)
+    if direct:
+        table = FileStoreTable.from_path(table.table_path)
     rows = [dict(id=i, embedding=[i / 1000, 0], status=None, tenant=1, pt=0) for i in range(50)]
     rows += [dict(id=i, embedding=[i, 0], status=None, tenant=1, pt=0) for i in range(100, 150)]
     indexes._append(table, rows + [dict(ROWS[0], pt=1)], SCHEMA)

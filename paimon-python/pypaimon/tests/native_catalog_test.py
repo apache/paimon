@@ -397,7 +397,8 @@ def _no_python_metadata_io(file_io):
     # The REST test server uses the same FileIO class. Patching the client
     # instance directly would opt it into the custom FileIO path.
     with pytest.MonkeyPatch.context() as patcher:
-        for name in ('exists', 'list_status', 'read_file_utf8', 'overwrite_file_utf8', 'delete_quietly', 'rename'):
+        for name in ('exists', 'list_status', 'read_file_utf8', 'overwrite_file_utf8',
+                     'delete', 'delete_quietly', 'rename'):
             method = getattr(type(file_io), name)
 
             def guarded(self, *args, _method=method, **kwargs):
@@ -539,16 +540,24 @@ def test_tag_manager_uses_resolved_snapshots_on_the_same_table(catalog):
     assert table._native_table() is handle
 
 
-def test_filesystem_branch_manager_delegates_without_python_file_operations(tmp_path):
+@pytest.mark.parametrize('direct', [False, True])
+def test_filesystem_branch_manager_delegates_without_python_file_operations(tmp_path, direct):
+    from pypaimon.table.file_store_table import FileStoreTable
+
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
     cat.create_database('default', True)
     _create(cat)
     table = cat.get_table('default.t')
+    if direct:
+        table = FileStoreTable.from_path(table.table_path)
     _write(table, [{'id': 1}])
     table.create_tag('base')
     handle = table._native_table()
     manager = table.branch_manager()
     with _no_python_metadata_io(table.file_io):
+        assert manager.branch_exists('main')
+        with pytest.raises(ValueError, match='blank'):
+            manager.create_branch('', ignore_if_exists=True)
         manager.create_branch('dev', 'base')
         manager.create_branch('dev', ignore_if_exists=True)
         with pytest.raises(ValueError, match='already exists'):
@@ -605,3 +614,87 @@ def test_time_travel_reports_a_missing_historical_schema(tmp_path):
     table.file_io.delete(table.schema_manager._to_schema_path(0))
     with pytest.raises(RuntimeError, match='Missing schema 0 for snapshot 1'):
         table.copy({'scan.snapshot-id': '1'})
+
+
+def test_scan_selectors_resolve_on_the_loaded_table(catalog):
+    from pypaimon.common.options.options import Options
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    _write(table, [{'id': 1}])
+    table.create_tag('2')
+    _write(table, [{'id': 2}])
+    tags = table.tag_manager()
+    snapshots = table.snapshot_manager()
+    first = snapshots.get_snapshot_by_id(1)
+    latest = snapshots.get_latest_snapshot()
+
+    def select(**options):
+        return TimeTravelUtil.try_travel_to_snapshot(Options(options), tags, snapshots)
+
+    with patch.object(tags, 'get', side_effect=AssertionError('Python tag lookup')), \
+            patch.object(snapshots, 'get_snapshot_by_id', side_effect=AssertionError('Python snapshot lookup')), \
+            patch.object(snapshots, 'get_latest_snapshot', side_effect=AssertionError('Python head lookup')), \
+            patch.object(snapshots, 'earlier_or_equal_time_mills', side_effect=AssertionError('Python time lookup')):
+        assert select() is None
+        assert select(**{'scan.version': '2'}) == first
+        assert select(**{'scan.snapshot-id': 2}) == latest
+        assert select(**{'scan.timestamp-millis': latest.time_millis}) == latest
+        assert select(**{'scan.creation-time-millis': first.time_millis}) == first
+        assert select(**{'scan.file-creation-time-millis': first.time_millis}) == latest
+        with pytest.raises(ValueError):
+            select(**{'scan.version': '2', 'scan.snapshot-id': '1'})
+    assert TimeTravelUtil.resolve_snapshot(table._copy_with_snapshot(None)) is None
+
+
+@pytest.mark.parametrize('uri', [False, True])
+def test_path_table_reuses_native_metadata_and_serializes_without_reloading(tmp_path, uri):
+    from pathlib import Path
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_manager import SchemaManager
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse with spaces')})
+    cat.create_database('default', True)
+    _create(cat)
+    table = cat.get_table('default.t')
+    _write(table, [{'id': 1}])
+    table.create_tag('first')
+    location = Path(table.table_path).as_uri() if uri else table.table_path
+    with patch.object(SchemaManager, 'latest', side_effect=AssertionError('Python schema listing')):
+        direct = FileStoreTable.from_path(location)
+    assert direct.catalog_environment.catalog_loader is None
+    handle = direct._native_table()
+    with _no_python_metadata_io(direct.file_io):
+        assert direct.snapshot_manager().get_latest_snapshot().id == 1
+        assert direct.tag_manager().get('first').id == 1
+        assert direct.schema_manager.get_schema(0).id == 0
+        assert direct.consumer_manager().list_all_ids() == []
+        assert _read(direct.copy({'scan.tag-name': 'first'})) == [1]
+    assert direct._native_table() is handle
+    cat.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
+    restored = pickle.loads(pickle.dumps(direct))
+    assert restored.schema().id == 0
+    assert restored.schema_manager.latest().id == 1
+    assert _read(restored) == [1]
+
+
+def test_path_table_respects_file_io_hooks_and_native_opt_out(tmp_path):
+    from pypaimon.common.file_io import FileIO
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    _create(cat)
+    location = cat.get_table('default.t').table_path
+    disabled = FileStoreTable.from_path(location, {'catalog.native.enabled': 'false'})
+    assert disabled._native_metadata_table() is None
+    file_io = FileIO.get(location)
+    with patch.object(FileIO, 'get', return_value=file_io), \
+            patch.object(file_io, 'list_status', wraps=file_io.list_status) as listing:
+        table = FileStoreTable.from_path(location)
+        assert listing.called
+        assert table._native_metadata_table() is None
+    # Removing a hook must not convert a Python-opened table into a native catalog.
+    assert table._native_metadata_table() is None

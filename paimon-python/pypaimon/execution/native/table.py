@@ -78,12 +78,69 @@ def _catalog_metastore(loader) -> Optional[str]:
     return None
 
 
+def _path_table_supported(table):
+    """Only tables opened directly from storage can publish without a catalog."""
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.catalog.native_catalog import native_file_io_supported
+    from pypaimon.execution.native.runtime import native_runtime_available
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    return (type(table) is FileStoreTable and table._path_base is not None
+            and type(table.catalog_environment) is CatalogEnvironment
+            and table.catalog_environment.catalog_loader is None
+            and native_file_io_supported(table.file_io)
+            and table.file_io.properties.get(CatalogOptions.NATIVE_ENABLED) and native_runtime_available())
+
+
+def _open_path_table(cls, file_io, location):
+    from pypaimon.catalog.native_catalog import native_file_io_supported, relative_local_path
+    from pypaimon.common.identifier import Identifier
+    from pypaimon.execution.native.runtime import native_runtime_available
+    from pypaimon.schema.table_schema import TableSchema
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    if (cls is not FileStoreTable or not native_file_io_supported(file_io)
+            or not file_io.properties.get(CatalogOptions.NATIVE_ENABLED)
+            or urlsplit(location).scheme not in ('', 'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss')
+            or not native_runtime_available()):
+        return None
+
+    from pypaimon_rust.datafusion import Table
+    path = native_filesystem_path(location)
+    if relative_local_path(path):
+        path = os.path.abspath(path)
+    options = _options_to_native(file_io.properties.to_map())
+    native = Table.from_path(path, options=options)
+    table = cls(file_io, Identifier("default", "table"), path, TableSchema.from_json(native.schema_json()))
+    table._path_base = _NativeRestTableCache()
+    _retain_path_table(table, options, native)
+    return table
+
+
+def _retain_path_table(table, options, native=None):
+    """Share storage across path-table copies without reloading a newer schema on workers."""
+    from pypaimon_rust.datafusion import Table
+
+    def create():
+        if native is not None:
+            return native
+        return Table.from_resolved_schema(table.table_path, _resolved_schema_json(table),
+                                          branch=table.current_branch(), options=options)
+
+    binding = _resolved_table_cache_binding(table.table_path, options)
+    if binding is None:
+        return create()
+    key = (table.table_path, table.file_io, tuple(sorted(options.items())), binding)
+    return table._path_base.get_or_create(key, create)
+
+
 def _filesystem_table_supported(table):
     from pypaimon.table.file_store_table import FileStoreTable
 
-    return (type(table) is FileStoreTable
-            and _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem'
-            and _table_catalog(table, None) is not None)
+    return _path_table_supported(table) or (
+        type(table) is FileStoreTable
+        and _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem'
+        and _table_catalog(table, None) is not None)
 
 
 def _filesystem_vector_table_supported(table):
@@ -139,12 +196,9 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     loader = environment.catalog_loader
     if loader is None:
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.filesystem.local_file_io import LocalFileIO
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        from pypaimon.catalog.native_catalog import native_file_io_supported
         # A custom environment or FileIO can supply metadata outside the path.
-        if (type(environment) is not CatalogEnvironment
-                or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
+        if type(environment) is not CatalogEnvironment or not native_file_io_supported(table.file_io):
             return None
         return _options_to_native(table.file_io.properties.to_map())
     from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
@@ -325,6 +379,11 @@ def _native_table(table, *, for_write=False):
         # ordinary read-option copies. Pickling/forking starts a fresh cache.
         native = cache.get_or_create(key, load)
         return _with_native_read_snapshot(table, _with_native_resolved_schema(table, native))
+    if _path_table_supported(table):
+        binding = _resolved_table_cache_binding(table.table_path, options)
+        if binding is not None:
+            key = (table._path_base, tuple(sorted(options.items())), binding)
+            return _table_handle(table, key, identifier, load)
     if catalog is not None:
         # Each FileStoreTable owns its view. Copies share only the unpinned base
         # through the environment and retain their own resolved options/schema.
@@ -413,6 +472,8 @@ def _load_native_table(table, identifier, options, *, use_catalog, catalog=None)
             table=identifier.get_object_name(),
             options=options,
             token_loader=lambda: _rest_data_token(table), catalog=catalog)
+    elif not use_catalog and _path_table_supported(table):
+        rt = _with_native_resolved_schema(table, _retain_path_table(table, options))
     elif not use_catalog and catalog is not None:
         rt = _with_native_resolved_schema(table, _retain_filesystem_table(table, catalog))
     elif not use_catalog:
