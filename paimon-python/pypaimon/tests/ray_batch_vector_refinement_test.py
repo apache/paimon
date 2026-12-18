@@ -41,6 +41,7 @@ QUERIES = [[1., 1.], [-1., 2.], [1., 1.]]
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
 @pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.python_read
 def test_batch_refinement_reads_vectors_only_on_workers(table, ray_cluster, metric, concurrency):
     add_rows(table, VECTORS[:3])
     add_rows(table, VECTORS[3:], 3)
@@ -112,6 +113,7 @@ def test_empty_candidates_do_not_plan_or_dispatch(table):
     assert all(result.results().is_empty() for result in results)
 
 
+@pytest.mark.python_read
 def test_commit_between_selection_and_refinement_keeps_snapshot(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)

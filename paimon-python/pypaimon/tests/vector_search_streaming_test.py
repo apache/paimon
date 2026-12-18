@@ -224,13 +224,35 @@ class SingleVectorParallelReadTest(BatchModeMixin, DataEvolutionTestBase, unitte
         assert len(expected) == 2
         assert query(2) == expected
 
-    def test_nan_last_in_either_split_completion_order(self) -> None:
-        table = self._create_table(partition_keys=["pt"]).copy({"read.parallelism": "2"})
+    def _nan_table(self, native):
+        table = self._create_table(partition_keys=["pt"]).copy({
+            "read.parallelism": "2", "read.native.enabled": str(native).lower()})
         nan = float("nan")
-        for pt, values in enumerate(([nan, 1.0], [1.0, nan])):
+        for pt, values in enumerate(([nan, 1.0], [1.0, -nan])):
             self._write_arrow(table, pa.table({"embedding": [[v, 0.0] for v in values], "pt": [pt, pt]},
                                               schema=self.pa_schema))
+        return table
 
+    @pytest.mark.native_plan
+    def test_native_top_k_follows_java_for_both_nan_signs(self) -> None:
+        table = self._nan_table(True)
+        # Java ScoredGlobalIndexResult.topK compares scores in descending
+        # order. Both NaNs tie above finite values, then the smaller row ID wins.
+        with mock.patch("pypaimon.table.source.search_dispatch._python_vector_read",
+                        side_effect=AssertionError("Python vector read")):
+            for limit in (1, 2, 3, 4):
+                single = (table.new_vector_search_builder().with_vector_column("embedding")
+                          .with_query_vector([1., 0.]).with_limit(limit).execute_local())
+                batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+                         .with_query_vectors([[1., 0.], [1., 0.]]).with_limit(limit).execute_batch_local())
+                self.assertEqual(len(batch), 2)
+                for result in [single] + list(batch):
+                    self.assertEqual(sorted(result.results()), sorted([0, 3, 1, 2][:limit]))
+
+    @pytest.mark.python_read
+    def test_nan_last_in_either_split_completion_order(self) -> None:
+        table = self._nan_table(False)
+        nan = float("nan")
         read_ahead = search._read_one_batch_ahead
 
         def run(order: Tuple[int, int], limit: int) -> pa.Table:

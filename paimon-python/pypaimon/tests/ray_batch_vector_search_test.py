@@ -33,7 +33,6 @@ from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
-from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
 from pypaimon.table.source.search_dispatch import python_search_reader
 from pypaimon.tests import ray_vector_search_test as fixtures
@@ -66,8 +65,7 @@ def test_raw_batch_shares_split_tasks(table, ray_cluster, metric, concurrency):
 
     def record(executor, tasks, ordered=False):
         worker, context, items = task_parts(tasks)
-        if worker is search_module._search_batch_raw_split:
-            dispatched.append(len(items))
+        dispatched.append(len(items))
         return original(executor, tasks, ordered=ordered)
 
     with patch.object(RaySearchTaskExecutor, "map", record):
@@ -78,6 +76,7 @@ def test_raw_batch_shares_split_tasks(table, ray_cluster, metric, concurrency):
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.python_read
 def test_indexed_batch_and_raw_fallback_use_persisted_metric(table, ray_cluster, metric, refine):
     add_rows(table, VECTORS)
     build_index(table, metric)
@@ -229,13 +228,14 @@ def test_snapshot_and_retained_tag(table, ray_cluster, selector):
 
 def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search_vectors(QUERIES).select(["id"])
-    scan = DataEvolutionVectorScan.scan
+    capture = type(query)._for_execution
 
-    def append_before_scan(search_scan, **kwargs):
+    def append_after_capture(request):
+        pinned = capture(request)
         add_rows(table, [[1., 1.]])
-        return scan(search_scan, **kwargs)
+        return pinned
 
-    with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
+    with patch.object(type(query), "_for_execution", append_after_capture), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):
         results = query.to_arrow(execution="ray")
     assert len(results) == 3

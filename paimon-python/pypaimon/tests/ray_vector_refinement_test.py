@@ -39,6 +39,7 @@ table = fixtures.table
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
 @pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.python_read
 def test_refinement_reads_vectors_only_on_workers(table, ray_cluster, metric, concurrency):
     add_rows(table, VECTORS[:3])
     add_rows(table, VECTORS[3:], 3)
@@ -117,6 +118,7 @@ def test_refinement_keeps_historical_filters_and_deletions(table, ray_cluster, s
     assert ids(query.to_arrow(execution="ray")) == [4]
 
 
+@pytest.mark.python_read
 def test_commit_between_candidate_selection_and_refinement_keeps_snapshot(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)

@@ -157,7 +157,7 @@ def test_bitmap_plan_does_not_raw_score_rows_outside_probed_shards(filesystem_ca
     assert _ids(table, reader.read_plan(VectorSearchScanPlan(splits, plan.snapshot()))) == [2]
 
 
-def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalog):
+def test_filesystem_range_search_uses_native_candidate_filtering(filesystem_catalog):
     table = _table(filesystem_catalog, partitioned=True)
     rows = [dict(id=i, embedding=[i / 1000, 0], status=None, tenant=1, pt=0) for i in range(50)]
     rows += [dict(id=i, embedding=[i, 0], status=None, tenant=1, pt=0) for i in range(100, 150)]
@@ -166,16 +166,30 @@ def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalo
     p = table.new_read_builder().new_predicate_builder()
     builder = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 1))
-    reader = builder.new_vector_search_read()
-    plan = builder.new_vector_search_scan().scan()
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
-    assert _ids(table, reader.read(iter(plan.splits()))) == [100, 101, 102]
-    assert _ids(table, reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot()))) == [100, 101, 102]
+    # Without an exact scalar index Java filters ANN candidates. One probe
+    # sees only the nearby cluster, which has no matching id.
+    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+               side_effect=AssertionError('Python manifest scan')), \
+            patch('pypaimon.table.source.search_dispatch._python_vector_scan',
+                  side_effect=AssertionError('Python vector scan')), \
+            patch('pypaimon.table.source.search_dispatch._python_vector_read',
+                  side_effect=AssertionError('Python vector read')):
+        reader = builder.new_vector_search_read()
+        plan = builder.new_vector_search_scan().scan()
+        assert plan.splits()
+        assert builder.execute_local().is_empty()
+        assert reader.read(iter(plan.splits())).is_empty()
+        assert reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot())).is_empty()
+        wide = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
+                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 4)
+                .with_option('vector-index.post-filter.candidates-factor', 40))
+        assert _ids(table, wide.execute_local()) == [100, 101, 102]
 
     # A centroid build in another partition cannot change the selected range's reader.
     table.create_global_index('embedding', 'ivf-flat', partitions={'pt': 1}, options=CENTROID)
-    assert _ids(table, reader.read_plan(plan)) == [100, 101, 102]
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
+    assert reader.read_plan(plan).is_empty()
+    assert builder.execute_local().is_empty()
+    assert _ids(table, wide.execute_local()) == [100, 101, 102]
 
     # A query over both layouts uses Java's candidate post-filter semantics.
     mixed = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
@@ -190,7 +204,11 @@ def test_filesystem_hybrid_search_after_centroid_rebuild(filesystem_catalog):
     indexes._append(table, ROWS, SCHEMA)
     table.create_global_index('embedding', 'ivf-flat', options=RANGE)
     builder = table.new_hybrid_search_builder().with_limit(1).add_vector_route('embedding', [0, 0], 1)
-    assert _ids(table, builder.execute_local()) == [0]
+    with patch('pypaimon.execution.python.read.search.hybrid_search.execute',
+               side_effect=AssertionError('Python hybrid search')), \
+            patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+                  side_effect=AssertionError('Python manifest scan')):
+        assert _ids(table, builder.execute_local()) == [0]
     table.create_global_index('embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
     assert _ids(table, builder.execute_local()) == [0]
     predicate = table.new_read_builder().new_predicate_builder().is_null('status')
