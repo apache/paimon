@@ -23,6 +23,7 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.functions.col
 
 abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf =
@@ -68,6 +69,15 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       }
       check(query.replace("COUNT(v)", "SUM(v)"), 3)
       check(query.replace("k=1", "rand() > 2"), 3)
+    }
+  }
+
+  test("preserve aggregate qualifiers when dropping a column after a cross join") {
+    withTable("t") {
+      sql("CREATE TABLE t (k INT) USING paimon")
+      sql("INSERT INTO t VALUES (1), (1), (2)")
+      def count(key: Int) = spark.sql(s"SELECT COUNT(*) AS c FROM t WHERE k = $key")
+      checkPlan(count(1).as("a").crossJoin(count(2).as("b")).drop(col("a.c")), 1)
     }
   }
 

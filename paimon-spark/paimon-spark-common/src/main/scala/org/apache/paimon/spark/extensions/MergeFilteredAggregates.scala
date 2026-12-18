@@ -105,7 +105,10 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     }
     val predicate = (common :+ residuals.flatten.reduceLeft(Or)).reduceLeft(And)
     val result = Aggregate(Nil, fields, Filter(predicate, input))
-    if (result.resolved && result.schema == join.schema) Some(result) else None
+    if (result.resolved && result.schema == join.schema) {
+      // Later DataFrame operations may reference qualifiers stripped by flatten.
+      Some(Project(join.output, result))
+    } else None
   }
 
   private def sameInputs(a: LogicalPlan, b: LogicalPlan): Boolean = {
