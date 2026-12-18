@@ -4,8 +4,8 @@ Guidelines for AI coding assistants working with the Apache Paimon codebase.
 
 ## Project Principles
 
-- Do not propose or implement fixes for `FLOAT` or `DOUBLE` edge cases involving `NaN` or
-  signed zero (`-0` and `+0`). These fixes have no practical value in production.
+- Do not propose or implement fixes for `FLOAT` or `DOUBLE` edge cases involving `NaN`,
+  signed zero (`-0` and `+0`), or `±Infinity`. These fixes have no practical value in production.
 - In Data Evolution tables, versions of the same column within a file group are aligned by
   row ID. Do not add fallback logic to reconcile misaligned versions at read time.
 
