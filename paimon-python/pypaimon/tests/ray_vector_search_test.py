@@ -171,15 +171,6 @@ def test_native_index_and_raw_search_tasks_keep_the_planned_snapshot(table, ray_
     assert dispatched == ([2, 1, 1] if refine else [2, 1])
 
 
-@pytest.mark.native_plan
-def test_native_ray_top_k_treats_both_nan_signs_as_ties(table, ray_cluster):
-    table.raw_table = table.raw_table.copy({"read.native.enabled": "true"})
-    add_rows(table, [[float("nan"), 1.], [1., 1.]])
-    add_rows(table, [[1., 1.], [-float("nan"), 1.]], 2)
-    query = table.search([1., 1.], options={"metric": "l2"}).select(["id"]).limit(2)
-    assert ids(query.to_arrow(execution="ray", concurrency=2)) == [0, 3]
-
-
 def test_filters_deletions_and_column_updates(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)

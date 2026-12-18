@@ -56,7 +56,6 @@ jobs:
             85d52edc85ffb36bc0bec305bc580fc5c2b8d0ce  # apache/paimon-rust#1714
             f34bd63ac1dd7d219b6bd9c7ffded9eb4b92c6ed  # apache/paimon-rust#1715
             3b3d1fd090d3002b48cc15e7d1fde08391eed7d9  # apache/paimon-rust#1716
-            c9eba28093f6468ed3c5433d489197c0e175cb9d  # apache/paimon-rust#1717
           )
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git fetch --no-tags --depth=1 origin "${fixes[@]}"
