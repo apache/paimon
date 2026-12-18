@@ -142,6 +142,7 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
     @Override
     public RowLevelDeleteInfo applyRowLevelDelete(
             @Nullable RowLevelModificationScanContext rowLevelModificationScanContext) {
+        rejectRowLevelDeleteForChangelogAsAppend();
         if (isDataEvolutionTable()) {
             FileStoreTable fileStoreTable = (FileStoreTable) table;
             DataEvolutionDeleteSink.validateTable(fileStoreTable);
@@ -176,6 +177,7 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
 
     @Override
     public boolean applyDeleteFilters(List<ResolvedExpression> list) {
+        rejectRowLevelDeleteForChangelogAsAppend();
         if (!isDataEvolutionTable()) {
             validatePKUpsertDeletable(table);
         }
