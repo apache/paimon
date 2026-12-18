@@ -959,6 +959,63 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testRenameArrayPreservesAggregationOptions() throws Exception {
+        RowType item =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "sku", DataTypes.INT()),
+                        DataTypes.FIELD(1, "items", DataTypes.INT()));
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.ARRAY(item))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.items.aggregate-function", "nested_update")
+                        .option("fields.items.nested-key", "sku")
+                        .option("fields.items.count-limit", "10")
+                        .option("fields.items.nested-sequence-field", "items")
+                        .option("fields.items.nested-key-null-strategy", "ignore")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("items", "history"));
+        assertThat(renamed.options())
+                .doesNotContainKeys(
+                        "fields.items.aggregate-function",
+                        "fields.items.nested-key",
+                        "fields.items.count-limit",
+                        "fields.items.nested-sequence-field",
+                        "fields.items.nested-key-null-strategy")
+                .containsEntry("fields.history.aggregate-function", "nested_update")
+                .containsEntry("fields.history.nested-key", "sku")
+                .containsEntry("fields.history.count-limit", "10")
+                .containsEntry("fields.history.nested-sequence-field", "items")
+                .containsEntry("fields.history.nested-key-null-strategy", "ignore");
+    }
+
+    @Test
+    public void testRenameCollectPreservesCountLimit() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("scores", DataTypes.ARRAY(DataTypes.INT()))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.scores.aggregate-function", "collect")
+                        .option("fields.scores.count-limit", "-2")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("scores", "ratings"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.scores.aggregate-function", "fields.scores.count-limit")
+                .containsEntry("fields.ratings.aggregate-function", "collect")
+                .containsEntry("fields.ratings.count-limit", "-2");
+    }
+
+    @Test
     public void testDropField() throws Exception {
         Schema schema =
                 new Schema(
