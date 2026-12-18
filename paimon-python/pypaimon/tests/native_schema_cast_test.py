@@ -89,8 +89,6 @@ def test_rust_schema_cast_binding(source, target, values, expected, chunked):
 @pytest.mark.parametrize('source,target,values,expected', _CASES,
                          ids=lambda value: value if isinstance(value, str) else None)
 def test_existing_scalar_evolution_uses_native_rest_reader(rest_catalog, mode, source, target, values, expected):
-    if mode == 'pk' and source == 'TIMESTAMP(3)' and target == 'TIMESTAMP(1)':
-        pytest.skip('The existing Python PK writer cannot materialize the extreme timestamp input')
     catalog, _ = rest_catalog
     source_type, source_arrow = _type(source)
     _, target_arrow = _type(target)
