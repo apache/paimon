@@ -216,6 +216,18 @@ def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered
     from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
     with patch.object(PrimaryKeyVectorRead, 'read_plan', side_effect=AssertionError('Python PK search ran')):
         result = configure(native).execute_local()
+        batch = (native.new_batch_vector_search_builder().with_vector_column('embedding')
+                 .with_query_vectors([[1, 0, 0, 0], [1, 0, 0, 0]]).with_limit(2))
+        if filtered:
+            batch.with_filter(predicate)
+        if refine:
+            batch.with_option('ivf.refine_factor', '2')
+        results = batch.execute_batch_local()
+    assert len(results) == 2
+    for item in results:
+        assert item._native_result is not None
+        assert item.positions == result.positions
+        assert item.snapshot_id == result.snapshot_id
     assert isinstance(result, PrimaryKeyScoredResult)
     assert result.snapshot_id == expected.snapshot_id
     assert [(p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in result.positions] == [

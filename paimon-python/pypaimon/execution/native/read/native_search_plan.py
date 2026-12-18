@@ -285,11 +285,11 @@ class NativeSearchRead:
             finally:
                 callback.cancel()
                 callback.raise_if_failed()
-        return [_result(self._table, result, False)
-                for result in results]
+        return [_result(self._table, result, self._primary_key) for result in results]
 
     def _validate_task_execution(self):
-        if self._primary_key or not self._table.options.data_evolution_enabled():
+        if (self._full_text and self._primary_key) or (
+                not self._primary_key and not self._table.options.data_evolution_enabled()):
             raise ValueError('Distributed search supports only data-evolution tables')
         if not self._full_text:
             from pypaimon.table.source.search_execution import validate_query_vectors

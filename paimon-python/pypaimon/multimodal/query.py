@@ -764,7 +764,7 @@ class VectorQuery(_PreFilterQuery):
         """Execute a vector query locally or on Ray workers, returning an Arrow table.
 
         Ray execution supports data-evolution tables and vector search on
-        primary-key tables using the Python read backend. ``concurrency`` bounds
+        primary-key tables. ``concurrency`` bounds
         in-flight tasks (defaults to 4); ``ray_remote_args`` configures their
         resources and retries. Result lookup runs on the driver.
         """
@@ -954,7 +954,7 @@ class BatchVectorQuery(_PreFilterQuery):
         """Return one Arrow table per query, optionally searching splits on Ray.
 
         Ray execution supports data-evolution tables and vector search on
-        primary-key tables using the Python read backend. ``concurrency`` bounds
+        primary-key tables. ``concurrency`` bounds
         in-flight tasks (defaults to 4); ``ray_remote_args`` configures their
         resources and retries. Result lookup runs on the driver,
         using the same snapshot as all workers, including refinement tasks.

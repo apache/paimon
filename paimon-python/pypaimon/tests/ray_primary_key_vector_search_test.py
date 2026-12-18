@@ -65,6 +65,28 @@ def builder(table, limit=2, options=None):
             .with_options(options or {}))
 
 
+@pytest.mark.native_plan
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+def test_native_primary_key_tasks_match_local(table, ray_cluster, batch, refine):
+    table = table.copy({"read.native.enabled": "true"})
+    request = (batch_builder if batch else builder)(table, options={"ivf.refine_factor": "2"} if refine else {})
+    with patch("pypaimon.table.source.search_dispatch._python_vector_read",
+               side_effect=AssertionError("Python vector reader")):
+        plan = request.new_vector_search_scan().scan()
+        reader = request.new_batch_vector_search_read() if batch else request.new_vector_search_read()
+        read = reader.read_batch_plan if batch else reader.read_plan
+        expected = read(plan)
+        executor = RaySearchTaskExecutor(concurrency=2)
+        with patch.object(executor, "map", wraps=executor.map) as submit:
+            actual = read(plan, executor=executor)
+        assert submit.called
+        expected = expected if batch else [expected]
+        actual = actual if batch else [actual]
+        assert [r.positions for r in actual] == [r.positions for r in expected]
+        assert all(r.snapshot_id == plan.snapshot_id for r in actual)
+
+
 @pytest.mark.parametrize("refine", [False, True])
 @pytest.mark.parametrize("pre_filter", [None, "id >= 3", "id = 999"])
 def test_indexed_query_matches_local(table, ray_cluster, refine, pre_filter):

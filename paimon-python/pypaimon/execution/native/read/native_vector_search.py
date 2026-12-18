@@ -18,8 +18,8 @@
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vector_table_supported, _native_table)
+from pypaimon.execution.native.table import (
+    _catalog_metastore, _filesystem_table_supported, _filesystem_vector_table_supported, _native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
@@ -42,13 +42,13 @@ def _native_vector_builder(builder, batch=False):
         return None
     loader = getattr(getattr(table, 'catalog_environment', None), 'catalog_loader', None)
     catalog = _catalog_metastore(loader)
-    if catalog != 'rest' and not _filesystem_vector_search_supported(table):
-        return None
-    # Python's batch reader currently supports only global row-ID results.
-    if batch and builder._is_primary_key_vector_search():
-        return None
-    if catalog == 'rest' and not native_runtime_available():
-        return None
+    if catalog == 'rest':
+        if not native_runtime_available():
+            return None
+    elif not _filesystem_vector_search_supported(table):
+        if not (_filesystem_table_supported(table) and builder._is_primary_key_vector_search()
+                and native_runtime_available()):
+            return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
@@ -84,6 +84,7 @@ def try_native_vector_search(builder, queries, batch=False):
     # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)
     result = native.execute()
+    primary_key = builder._is_primary_key_vector_search()
     if batch:
-        return [DictBasedScoredIndexResult(item.row_ids()) for item in result]
-    return _result(table, result, builder._is_primary_key_vector_search())
+        return [_result(table, item, primary_key) for item in result]
+    return _result(table, result, primary_key)
