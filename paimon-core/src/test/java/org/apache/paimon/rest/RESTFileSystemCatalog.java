@@ -18,14 +18,17 @@
 
 package org.apache.paimon.rest;
 
+import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 
 import static org.apache.paimon.CoreOptions.PATH;
+import static org.apache.paimon.CoreOptions.TYPE;
 
 /**
  * A FileSystemCatalog that supports custom table paths for REST catalog server. This allows REST
@@ -46,7 +49,13 @@ public class RESTFileSystemCatalog extends FileSystemCatalog {
     public void createTable(Identifier identifier, Schema schema, boolean ignoreIfExists)
             throws TableAlreadyExistException, DatabaseNotExistException {
         boolean isExternal = schema.options() != null && schema.options().containsKey(PATH.key());
-        if (!isExternal) {
+        TableType tableType =
+                schema.options() == null
+                        ? TableType.TABLE
+                        : Options.fromMap(schema.options()).get(TYPE);
+        if (!isExternal
+                && tableType != TableType.LANCE_TABLE
+                && tableType != TableType.ICEBERG_TABLE) {
             super.createTable(identifier, schema, ignoreIfExists);
         }
     }
