@@ -540,104 +540,83 @@ class MultiValueBitmapIndexReaderTest {
         assertThat(actual).containsExactlyInAnyOrder(expected);
     }
 
+    private static DataField arrayField(DataType type) {
+        return new DataField(
+                1, "tags", DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))));
+    }
+
+    private GlobalIndexReader arrayReader(
+            DataType type, List<Object> values, int fileCount, AtomicInteger tasks)
+            throws Exception {
+        Options options = new Options();
+        options.setString("fields.tags.index-options", "{\"fields\":\"value\"}");
+        MultiValueGlobalIndexer indexer =
+                new MultiValueGlobalIndexer(arrayField(type), options, false);
+        KeySerializer serializer = MultiValueGlobalIndexer.childSerializer(type);
+        List<Object> keys = new ArrayList<>();
+        for (Object value : values) {
+            keys.add(MultiValueGlobalIndexer.fieldKey(10, serializer, value));
+        }
+        keys.sort(new MultiValueGlobalIndexer.BinarySerializer().createComparator());
+        List<GlobalIndexIOMeta> files = new ArrayList<>();
+        for (int row = 0; row < fileCount; row++) {
+            GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
+            for (Object key : keys) {
+                writer.write(key, row);
+            }
+            ResultEntry entry = writer.finish(fileCount).get(0);
+            Path path = new Path(entry.filePath());
+            files.add(new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta()));
+        }
+        return indexer.createReader(fileReader, files, fileCount, null, countingExecutor(tasks));
+    }
+
     @Test
     void testArrayFieldOverlapBatchesFilesAndDeduplicatesKeys() throws Exception {
         for (DataType type : new DataType[] {DataTypes.INT(), DataTypes.BYTES()}) {
-            DataField field =
-                    new DataField(
-                            1,
-                            "tags",
-                            DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))));
-            MultiValueGlobalIndexer indexer =
-                    new MultiValueGlobalIndexer(
-                            field,
-                            new Options(
-                                    Collections.singletonMap(
-                                            "fields.tags.index-options", "{\"fields\":\"value\"}")),
-                            false);
-            KeySerializer childSerializer = MultiValueGlobalIndexer.childSerializer(type);
-            KeySerializer binarySerializer = new MultiValueGlobalIndexer.BinarySerializer();
-            List<Object> keys = new ArrayList<>();
-            for (int value = 0; value < 32; value++) {
-                keys.add(
-                        MultiValueGlobalIndexer.fieldKey(
-                                10,
-                                childSerializer,
-                                type.equals(DataTypes.INT()) ? value : new byte[] {(byte) value}));
-            }
-            keys.sort(
-                    (a, b) -> binarySerializer.createComparator().compare((byte[]) a, (byte[]) b));
-            List<GlobalIndexIOMeta> files = new ArrayList<>();
-            for (int file = 0; file < 3; file++) {
-                GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
-                for (Object key : keys) {
-                    writer.write(key, file);
-                }
-                ResultEntry entry = writer.finish(3).get(0);
-                Path path = new Path(entry.filePath());
-                files.add(new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta()));
+            List<Object> values = new ArrayList<>();
+            for (int i = 0; i < 32; i++) {
+                values.add(type.equals(DataTypes.INT()) ? i : new byte[] {(byte) i});
             }
             AtomicInteger tasks = new AtomicInteger();
-            ExecutorService executor = countingExecutor(tasks);
-            FieldRef ref = new FieldRef(0, "tags", field.type());
-            try (GlobalIndexReader reader =
-                    indexer.createReader(fileReader, files, 3, null, executor)) {
+            FieldRef ref = new FieldRef(0, "tags", arrayField(type).type());
+            try (GlobalIndexReader reader = arrayReader(type, values, 3, tasks)) {
                 for (int repeats : new int[] {1, 64}) {
                     List<Object> literals = new ArrayList<>();
                     for (int repeat = 0; repeat < repeats; repeat++) {
-                        for (int value = 0; value < 32; value++) {
+                        for (Object value : values) {
                             literals.add(
-                                    type.equals(DataTypes.INT())
-                                            ? value
-                                            : new byte[] {(byte) value});
+                                    value instanceof byte[] ? ((byte[]) value).clone() : value);
                         }
                     }
-                    tasks.set(0);
-                    assertRows(
-                            reader.visitArrayField(ref, 10, ArraysOverlap.INSTANCE, literals)
-                                    .join(),
-                            0L,
-                            1L,
-                            2L);
-                    assertThat(tasks.get()).isEqualTo(files.size());
-                    tasks.set(0);
-                    assertRows(
-                            reader.visitArrayField(ref, 10, ArrayContainsAll.INSTANCE, literals)
-                                    .join(),
-                            0L,
-                            1L,
-                            2L);
-                    assertThat(tasks.get()).isEqualTo(files.size());
+                    for (LeafFunction function :
+                            new LeafFunction[] {
+                                ArraysOverlap.INSTANCE, ArrayContainsAll.INSTANCE
+                            }) {
+                        assertRows(
+                                reader.visitArrayField(ref, 10, function, literals).join(),
+                                0L,
+                                1L,
+                                2L);
+                        assertThat(tasks.getAndSet(0)).isEqualTo(3);
+                    }
                     literals.add(null);
-                    tasks.set(0);
                     assertRows(
                             reader.visitArrayField(ref, 10, ArraysOverlap.INSTANCE, literals)
                                     .join(),
                             0L,
                             1L,
                             2L);
-                    assertThat(tasks.get()).isEqualTo(files.size());
-                    tasks.set(0);
+                    assertThat(tasks.getAndSet(0)).isEqualTo(3);
                     assertRows(
                             reader.visitArrayField(ref, 10, ArrayContainsAll.INSTANCE, literals)
                                     .join());
                     assertThat(tasks.get()).isZero();
                 }
-                tasks.set(0);
+                List<Object> onlyNull = Collections.singletonList(null);
                 assertRows(
-                        reader.visitArrayField(
-                                        ref,
-                                        10,
-                                        ArraysOverlap.INSTANCE,
-                                        Collections.singletonList(null))
-                                .join());
-                assertThat(
-                                reader.visitArrayField(
-                                                ref,
-                                                99,
-                                                ArraysOverlap.INSTANCE,
-                                                Collections.singletonList(1))
-                                        .join())
+                        reader.visitArrayField(ref, 10, ArraysOverlap.INSTANCE, onlyNull).join());
+                assertThat(reader.visitArrayField(ref, 99, ArraysOverlap.INSTANCE, values).join())
                         .isEmpty();
                 assertThat(tasks.get()).isZero();
             }
@@ -647,60 +626,23 @@ class MultiValueBitmapIndexReaderTest {
     @Test
     void testArrayFieldValidatesAllKeysBeforeReading() throws Exception {
         DataType type = DataTypes.DECIMAL(8, 2);
-        DataField field =
-                new DataField(
-                        1, "tags", DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))));
-        MultiValueGlobalIndexer indexer =
-                new MultiValueGlobalIndexer(
-                        field,
-                        new Options(
-                                Collections.singletonMap(
-                                        "fields.tags.index-options", "{\"fields\":\"value\"}")),
-                        false);
         Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.00"), 8, 2);
-        GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
-        writer.write(
-                MultiValueGlobalIndexer.fieldKey(
-                        10, MultiValueGlobalIndexer.childSerializer(type), value),
-                0);
-        ResultEntry entry = writer.finish(1).get(0);
-        Path path = new Path(entry.filePath());
-        GlobalIndexIOMeta file =
-                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta());
+        Decimal same = Decimal.fromBigDecimal(new BigDecimal("1.0"), 8, 1);
+        Decimal lossy = Decimal.fromBigDecimal(new BigDecimal("1.001"), 8, 3);
         AtomicInteger tasks = new AtomicInteger();
-        FieldRef ref = new FieldRef(0, "tags", field.type());
+        FieldRef ref = new FieldRef(0, "tags", arrayField(type).type());
         try (GlobalIndexReader reader =
-                indexer.createReader(
-                        fileReader,
-                        Collections.singletonList(file),
-                        1,
-                        null,
-                        countingExecutor(tasks))) {
+                arrayReader(type, Collections.singletonList(value), 1, tasks)) {
             for (LeafFunction function :
                     new LeafFunction[] {ArraysOverlap.INSTANCE, ArrayContainsAll.INSTANCE}) {
-                tasks.set(0);
                 assertRows(
-                        reader.visitArrayField(
-                                        ref,
-                                        10,
-                                        function,
-                                        java.util.Arrays.asList(
-                                                value,
-                                                Decimal.fromBigDecimal(
-                                                        new BigDecimal("1.0"), 8, 1)))
+                        reader.visitArrayField(ref, 10, function, Arrays.asList(value, same))
                                 .join(),
                         0L);
-                assertThat(tasks.get()).isEqualTo(1);
-                tasks.set(0);
+                assertThat(tasks.getAndSet(0)).isEqualTo(1);
                 assertThat(
                                 reader.visitArrayField(
-                                                ref,
-                                                10,
-                                                function,
-                                                java.util.Arrays.asList(
-                                                        value,
-                                                        Decimal.fromBigDecimal(
-                                                                new BigDecimal("1.001"), 8, 3)))
+                                                ref, 10, function, Arrays.asList(value, lossy))
                                         .join())
                         .isEmpty();
                 assertThat(tasks.get()).isZero();
@@ -724,49 +666,18 @@ class MultiValueBitmapIndexReaderTest {
     @Test
     void testArrayFieldFallbackAndConstantCoverage() throws Exception {
         GlobalIndexReader unsupported =
-                org.mockito.Mockito.mock(
-                        GlobalIndexReader.class, org.mockito.Mockito.CALLS_REAL_METHODS);
-        FieldRef field = new FieldRef(0, "tags", arrayType);
-        assertThat(
-                        unsupported
-                                .visitArrayField(
-                                        field,
-                                        10,
-                                        ArrayContains.INSTANCE,
-                                        Collections.singletonList(1))
-                                .get())
+                mock(GlobalIndexReader.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        FieldRef field = new FieldRef(0, "tags", arrayField(DataTypes.INT()).type());
+        List<Object> one = Collections.singletonList(1);
+        assertThat(unsupported.visitArrayField(field, 10, ArrayContains.INSTANCE, one).join())
                 .isEmpty();
         GlobalIndexResult result = GlobalIndexResult.createEmpty();
-        assertThat(
-                        new ConstantGlobalIndexReader(result)
-                                .visitArrayField(
-                                        field,
-                                        10,
-                                        ArrayContains.INSTANCE,
-                                        Collections.singletonList(1))
-                                .get())
+        GlobalIndexReader constant = new ConstantGlobalIndexReader(result);
+        assertThat(constant.visitArrayField(field, 10, ArrayContains.INSTANCE, one).join())
                 .containsSame(result);
-        MultiValueGlobalIndexer indexer =
-                new MultiValueGlobalIndexer(
-                        new DataField(
-                                1,
-                                "tags",
-                                DataTypes.ARRAY(
-                                        RowType.of(new DataField(10, "value", DataTypes.INT())))),
-                        new Options(
-                                Collections.singletonMap(
-                                        "fields.tags.index-options", "{\"fields\":\"value\"}")),
-                        false);
         try (GlobalIndexReader reader =
-                indexer.createReader(
-                        fileReader, Collections.emptyList(), 0, null, newDirectExecutorService())) {
-            assertThat(
-                            reader.visitArrayField(
-                                            field,
-                                            99,
-                                            ArrayContains.INSTANCE,
-                                            Collections.singletonList(1))
-                                    .get())
+                arrayReader(DataTypes.INT(), Collections.emptyList(), 0, new AtomicInteger())) {
+            assertThat(reader.visitArrayField(field, 99, ArrayContains.INSTANCE, one).join())
                     .isEmpty();
         }
     }

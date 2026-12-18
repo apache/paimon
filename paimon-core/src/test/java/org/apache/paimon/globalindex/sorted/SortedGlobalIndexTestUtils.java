@@ -25,14 +25,9 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
-import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
-import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
-import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
 import org.apache.paimon.index.IndexFileMeta;
-import org.apache.paimon.io.CompactIncrement;
-import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
@@ -40,9 +35,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
-import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.utils.CloseableIterator;
@@ -54,7 +47,6 @@ import org.apache.paimon.utils.SortUtil;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -73,41 +65,23 @@ public final class SortedGlobalIndexTestUtils {
     public static void buildArrayIndex(
             FileStoreTable table, GenericArray[] tags, String children, long firstRow)
             throws Exception {
-        DataField tagsField = table.rowType().getField("tags");
         Options options = table.coreOptions().toConfiguration();
         options.setString("fields.tags.index-options", "{\"fields\":\"" + children + "\"}");
-        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tagsField, options);
-        List<Map.Entry<Object, Long>> keys = new ArrayList<>();
+        SortedGlobalIndexWriter writer =
+                new SortedGlobalIndexWriter(table, "multivalue", options)
+                        .withIndexFields(Collections.singletonList("tags"));
+        List<Pair<Object, Long>> rows = new ArrayList<>();
         for (int i = 0; i < tags.length; i++) {
-            final long rowId = i;
-            indexer.keyExtractor()
-                    .extract(tags[i], key -> keys.add(new AbstractMap.SimpleEntry<>(key, rowId)));
+            long rowId = firstRow + i;
+            writer.keyExtractor().extract(tags[i], key -> rows.add(Pair.of(key, rowId)));
         }
-        keys.sort((a, b) -> SortUtil.compareBinary((byte[]) a.getKey(), (byte[]) b.getKey()));
-        GlobalIndexSingleColumnWriter writer =
-                (GlobalIndexSingleColumnWriter)
-                        GlobalIndexBuilderUtils.createIndexWriter(
-                                table, "multivalue", Collections.singletonList(tagsField), options);
-        for (Map.Entry<Object, Long> key : keys) {
-            writer.write(key.getKey(), key.getValue());
-        }
-        List<IndexFileMeta> indexFiles =
-                GlobalIndexBuilderUtils.toIndexFileMetas(
-                        table.fileIO(),
-                        table.coreOptions(),
-                        new Range(firstRow, firstRow + tags.length - 1),
-                        tagsField.id(),
-                        "multivalue",
-                        writer.finish(tags.length));
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(
-                    Collections.singletonList(
-                            new CommitMessageImpl(
-                                    BinaryRow.EMPTY_ROW,
-                                    0,
-                                    null,
-                                    DataIncrement.indexIncrement(indexFiles),
-                                    CompactIncrement.emptyIncrement())));
+                    writer.buildForSinglePartition(
+                            new Range(firstRow, firstRow + tags.length - 1),
+                            BinaryRow.EMPTY_ROW,
+                            sortedRows(writer.keyExtractor(), rows).iterator(),
+                            table.snapshotManager().latestSnapshotId()));
         }
     }
 
@@ -196,6 +170,15 @@ public final class SortedGlobalIndexTestUtils {
             }
         }
 
+        return writer.buildForSinglePartition(
+                calcRowRange(dataSplit),
+                dataSplit.partition(),
+                sortedRows(keyExtractor, rows).iterator(),
+                scanSnapshotId);
+    }
+
+    private static List<InternalRow> sortedRows(
+            GlobalIndexKeyExtractor keyExtractor, List<Pair<Object, Long>> rows) {
         Comparator<Object> comparator;
         if (keyExtractor.keyType() instanceof VarBinaryType) {
             comparator = (a, b) -> SortUtil.compareBinary((byte[]) a, (byte[]) b);
@@ -225,8 +208,6 @@ public final class SortedGlobalIndexTestUtils {
         for (Pair<Object, Long> row : rows) {
             sortedRows.add(GenericRow.of(row.getKey(), row.getValue()));
         }
-        Range rowRange = calcRowRange(dataSplit);
-        return writer.buildForSinglePartition(
-                rowRange, dataSplit.partition(), sortedRows.iterator(), scanSnapshotId);
+        return sortedRows;
     }
 }
