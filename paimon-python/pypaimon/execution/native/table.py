@@ -85,8 +85,8 @@ def _path_table_supported(table):
     from pypaimon.execution.native.runtime import native_runtime_available
     from pypaimon.table.file_store_table import FileStoreTable
 
-    return (type(table) is FileStoreTable and table._path_base is not None
-            and type(table.catalog_environment) is CatalogEnvironment
+    return (type(table) is FileStoreTable and type(table.catalog_environment) is CatalogEnvironment
+            and table.catalog_environment._native_path_table is not None
             and table.catalog_environment.catalog_loader is None
             and native_file_io_supported(table.file_io)
             and table.file_io.properties.get(CatalogOptions.NATIVE_ENABLED) and native_runtime_available())
@@ -112,7 +112,7 @@ def _open_path_table(cls, file_io, location):
     options = _options_to_native(file_io.properties.to_map())
     native = Table.from_path(path, options=options)
     table = cls(file_io, Identifier("default", "table"), path, TableSchema.from_json(native.schema_json()))
-    table._path_base = _NativeRestTableCache()
+    table.catalog_environment._native_path_table = _NativeRestTableCache()
     _retain_path_table(table, options, native)
     return table
 
@@ -131,7 +131,7 @@ def _retain_path_table(table, options, native=None):
     if binding is None:
         return create()
     key = (table.table_path, table.file_io, tuple(sorted(options.items())), binding)
-    return table._path_base.get_or_create(key, create)
+    return table.catalog_environment._native_path_table.get_or_create(key, create)
 
 
 def _filesystem_table_supported(table):
@@ -382,7 +382,7 @@ def _native_table(table, *, for_write=False):
     if _path_table_supported(table):
         binding = _resolved_table_cache_binding(table.table_path, options)
         if binding is not None:
-            key = (table._path_base, tuple(sorted(options.items())), binding)
+            key = (table.catalog_environment._native_path_table, tuple(sorted(options.items())), binding)
             return _table_handle(table, key, identifier, load)
     if catalog is not None:
         # Each FileStoreTable owns its view. Copies share only the unpinned base

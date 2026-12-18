@@ -76,7 +76,8 @@ class SnapshotManager:
         return self._table._native_metadata_table()
 
     def _native_history_table(self):
-        if self.snapshot_loader is None and getattr(self._table, '_path_base', None) is not None:
+        if (self.snapshot_loader is None and self._table is not None
+                and self._table.catalog_environment.catalog_loader is None):
             return self._native_table()
         # A custom snapshot loader can supply a different head for the same path.
         if (self._table is None or type(self.snapshot_loader) is not SnapshotLoader

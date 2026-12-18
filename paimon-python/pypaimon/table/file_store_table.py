@@ -32,8 +32,6 @@ from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
 class FileStoreTable(Table):
-    _path_base = None
-
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
         self.file_io = file_io
@@ -68,15 +66,16 @@ class FileStoreTable(Table):
 
     def _native_metadata_table(self, *, filesystem_only=False):
         """Use the same native table for metadata operations and reads."""
-        if self._path_base is not None:
+        environment = self.catalog_environment
+        if type(environment) is CatalogEnvironment and environment._native_path_table is not None:
             from pypaimon.execution.native.table import _path_table_supported
             return self._native_table() if _path_table_supported(self) else None
-        context = self.catalog_environment.catalog_context()
+        context = environment.catalog_context()
         if context is None or not context.native_catalog_enabled():
             return None
         from pypaimon.execution.native.table import _catalog_metastore, _table_catalog
 
-        loader = self.catalog_environment.catalog_loader
+        loader = environment.catalog_loader
         if filesystem_only and _catalog_metastore(loader) != 'filesystem':
             return None
         return self._native_table() if _table_catalog(self, None) is not None else None
@@ -652,14 +651,12 @@ class FileStoreTable(Table):
 
         new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                    new_table_schema, catalog_env)
-        new_table._path_base = self._path_base
         if resolve_time_travel and not preserve_snapshot:
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
                 new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                            time_travel_schema, catalog_env)
-                new_table._path_base = self._path_base
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:

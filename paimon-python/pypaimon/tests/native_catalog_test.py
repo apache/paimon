@@ -566,9 +566,13 @@ def test_filesystem_branch_manager_delegates_without_python_file_operations(tmp_
         assert manager.branches() == ['dev']
         manager.rename_branch('dev', 'next')
         assert not manager.branch_exists('dev')
-    branch = cat.get_table('default.t$branch_next')
-    _write(branch, [{'id': 2}])
+    branch = table.copy({'branch': 'next'}) if direct else cat.get_table('default.t$branch_next')
+    with patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
+               side_effect=AssertionError('Python branch commit')):
+        _write(branch, [{'id': 2}])
     with _no_python_metadata_io(table.file_io):
+        assert _read(branch) == [1, 2]
+        assert _read(table) == [1]
         manager.fast_forward('next')
         manager.drop_branch('next')
         assert manager.branches() == []
