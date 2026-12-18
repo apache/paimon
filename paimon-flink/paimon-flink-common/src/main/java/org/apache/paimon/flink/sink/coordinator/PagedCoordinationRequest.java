@@ -25,14 +25,31 @@ import javax.annotation.Nullable;
 /** Paged {@link CoordinationRequest} with page token. */
 public class PagedCoordinationRequest implements CoordinationRequest {
 
+    private static final long serialVersionUID = 7230230030925988974L;
+
     private final byte[] content;
     private final String requestId;
     private final @Nullable Integer pageToken;
+    @Nullable private final String cachedSnapshotUuid;
 
     public PagedCoordinationRequest(byte[] content, String requestId, @Nullable Integer pageToken) {
+        this(content, requestId, pageToken, null);
+    }
+
+    PagedCoordinationRequest(
+            byte[] content,
+            String requestId,
+            @Nullable Integer pageToken,
+            @Nullable String cachedSnapshotUuid) {
+        this.cachedSnapshotUuid = cachedSnapshotUuid;
         this.content = content;
         this.requestId = requestId;
         this.pageToken = pageToken;
+    }
+
+    @Nullable
+    String cachedSnapshotUuid() {
+        return cachedSnapshotUuid;
     }
 
     public byte[] content() {

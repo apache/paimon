@@ -141,6 +141,13 @@ public class TableWriteCoordinator {
             return new PagedCoordinationResponse(content, nextPageToken);
         }
 
+        // Only validate the first page, under the same lock as snapshot refresh and planning.
+        // Continuations must always finish the response pinned by the original request.
+        if (request.cachedSnapshotUuid() != null
+                && request.cachedSnapshotUuid().equals(snapshot.uuid())) {
+            return PagedCoordinationResponse.notModified();
+        }
+
         ScanCoordinationRequest coordination;
         try {
             coordination = deserializeObject(request.content(), getClass().getClassLoader());

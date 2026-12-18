@@ -132,6 +132,16 @@ here (For example, writing a large number of partitions simultaneously), you can
 to use a Flink coordinator to cache the read manifest data to accelerate initialization. The cache memory for coordinator
 is `sink.writer-coordinator.cache-memory`, default is 2GB in Job Manager.
 
+When a subtask frequently reopens the same partition and bucket within a snapshot, set
+`sink.writer-coordinator.task-cache-memory` to a positive size (for example, `16 mb`) to cache
+restore metadata on the TaskManager. The limit applies to the serialized requests and responses
+of each writer or compaction subtask. Allow additional heap for cache overhead. The default is
+`0 bytes` (disabled).
+
+Each repeat request sends the cached snapshot UUID to the JobManager. If the UUID still matches,
+the coordinator skips the scan and returns a short confirmation in one RPC. A changed snapshot,
+a snapshot without a UUID, or different scan options require a fresh response.
+
 The coordinator manifest cache normally holds entries with soft references, so the JVM can reclaim them when the Job
 Manager runs low on heap. On a heavily loaded Job Manager this can backfire: the JVM reclaims cached manifests, writers
 immediately re-read and decompress them, and that work drives heap back up, triggering more reclamation. The cache
