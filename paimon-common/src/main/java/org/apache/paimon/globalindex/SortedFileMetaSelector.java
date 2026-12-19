@@ -120,6 +120,12 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
     }
 
     @Override
+    public Optional<List<GlobalIndexIOMeta>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<List<GlobalIndexIOMeta>> visitArrayContains(FieldRef fieldRef, Object literal) {
         return Optional.empty();
     }

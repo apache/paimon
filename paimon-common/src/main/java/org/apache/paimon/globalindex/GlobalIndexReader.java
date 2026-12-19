@@ -73,6 +73,13 @@ public interface GlobalIndexReader
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
+    /** Returns row IDs that match the term predicate, or an empty optional if unsupported. */
+    @Override
+    default CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
     @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {

@@ -250,6 +250,45 @@ class GlobalIndexEvaluatorTest {
     }
 
     @Test
+    void testTextMatchDelegatesThroughReaderAdapters() throws IOException {
+        RowType rowType =
+                new RowType(
+                        Collections.singletonList(new DataField(0, "body", DataTypes.STRING())));
+        FieldRef field = new FieldRef(0, "body", DataTypes.STRING());
+        String options = "{\"tokenizer\":\"jieba\"}";
+        GlobalIndexReader delegate =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
+                            FieldRef fieldRef, String query, boolean all, String analysisOptions) {
+                        assertThat(fieldRef).isEqualTo(field);
+                        assertThat(query).isEqualTo("服务 超时");
+                        assertThat(all).isTrue();
+                        assertThat(analysisOptions).isEqualTo(options);
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1)));
+                    }
+                };
+        GlobalIndexReader union =
+                new UnionGlobalIndexReader(
+                        Arrays.asList(
+                                new OffsetGlobalIndexReader(delegate, 10L, 19L),
+                                new ConstantGlobalIndexReader(resultOf(20L))));
+        Predicate predicate = new PredicateBuilder(rowType).textMatch(0, "服务 超时", true, options);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, fieldId -> Collections.singletonList(union))) {
+            Optional<GlobalIndexResult> result = evaluator.evaluate(predicate);
+            assertThat(result).isPresent();
+            assertBitmapContainsExactly(result.get().results(), 11L, 20L);
+        }
+
+        assertThat(
+                        new StubGlobalIndexReader(null)
+                                .visitTextMatch(field, "服务 超时", true, options)
+                                .join())
+                .isEmpty();
+    }
+
+    @Test
     void testTopNUsesAggregatedReaderAndReusesPredicateCache() {
         RowType rowType = rowType();
         AtomicInteger readersCreated = new AtomicInteger();
