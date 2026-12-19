@@ -676,27 +676,28 @@ public class JdbcCatalog extends AbstractCatalog {
 
     @Override
     protected void renameTableImpl(Identifier fromTable, Identifier toTable) {
+        Path fromPath = getTableLocation(fromTable);
+        Path toPath = getTableLocation(toTable);
+        boolean renamedPath = false;
         try {
-            // update table metadata info
-            updateTable(connections, catalogKey, fromTable, toTable);
-            if (syncTableProperties()) {
-                execute(
-                        connections,
-                        JdbcUtils.RENAME_TABLE_PROPERTIES_SQL,
-                        toTable.getDatabaseName(),
-                        toTable.getObjectName(),
-                        catalogKey,
-                        fromTable.getDatabaseName(),
-                        fromTable.getObjectName());
-            }
-
-            Path fromPath = getTableLocation(fromTable);
             if (!new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
-                // Rename the file system's table directory. Maintain consistency between tables in
-                // the file system and tables in the Hive Metastore.
-                Path toPath = getTableLocation(toTable);
+                // FileIO.rename merges the source into an existing destination directory, so
+                // reject an unregistered destination before moving anything.
+                if (fileIO.exists(toPath)) {
+                    throw new RuntimeException(
+                            "Failed to rename changes of table "
+                                    + toTable.getFullName()
+                                    + " to underlying files: destination already exists.");
+                }
+                // Rename the file system's table directory before updating catalog metadata, so a
+                // failed move leaves the catalog unchanged.
                 try {
-                    fileIO.rename(fromPath, toPath);
+                    if (!fileIO.rename(fromPath, toPath)) {
+                        throw new RuntimeException(
+                                "Failed to rename changes of table "
+                                        + toTable.getFullName()
+                                        + " to underlying files.");
+                    }
                 } catch (IOException e) {
                     throw new RuntimeException(
                             "Failed to rename changes of table "
@@ -704,8 +705,70 @@ public class JdbcCatalog extends AbstractCatalog {
                                     + " to underlying files.",
                             e);
                 }
+                renamedPath = true;
+            }
+
+            // Update paimon_tables and paimon_table_properties on one connection so that both
+            // changes commit or roll back together.
+            try {
+                connections.run(
+                        conn -> {
+                            boolean autoCommit = conn.getAutoCommit();
+                            conn.setAutoCommit(false);
+                            try {
+                                updateTable(conn, catalogKey, fromTable, toTable);
+                                if (syncTableProperties()) {
+                                    execute(
+                                            conn,
+                                            JdbcUtils.RENAME_TABLE_PROPERTIES_SQL,
+                                            toTable.getDatabaseName(),
+                                            toTable.getObjectName(),
+                                            catalogKey,
+                                            fromTable.getDatabaseName(),
+                                            fromTable.getObjectName());
+                                }
+                                conn.commit();
+                            } catch (SQLException e) {
+                                try {
+                                    conn.rollback();
+                                } catch (SQLException rollbackError) {
+                                    e.addSuppressed(rollbackError);
+                                }
+                                throw e;
+                            } catch (RuntimeException e) {
+                                try {
+                                    conn.rollback();
+                                } catch (SQLException rollbackError) {
+                                    e.addSuppressed(rollbackError);
+                                }
+                                throw e;
+                            } finally {
+                                conn.setAutoCommit(autoCommit);
+                            }
+                            return null;
+                        });
+            } catch (SQLException e) {
+                throw new RuntimeException(
+                        "Failed to update table metadata for " + toTable.getFullName(), e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted in table rename", e);
             }
         } catch (Exception e) {
+            if (renamedPath) {
+                try {
+                    if (!fileIO.rename(toPath, fromPath)) {
+                        e.addSuppressed(
+                                new IOException(
+                                        "Failed to restore table directory from "
+                                                + toPath
+                                                + " to "
+                                                + fromPath));
+                    }
+                } catch (IOException renameBack) {
+                    e.addSuppressed(renameBack);
+                }
+            }
             throw new RuntimeException("Failed to rename table " + fromTable.getFullName(), e);
         }
     }

@@ -493,7 +493,16 @@ class JdbcCatalog(Catalog):
         target_path = self.get_table_path(target_identifier)
         renamed_path = False
         if self.file_io.exists(source_path):
-            self.file_io.rename(source_path, target_path)
+            # FileIO.rename may merge the source into an existing destination directory, so
+            # reject an unregistered destination before moving anything.
+            if self.file_io.exists(target_path):
+                raise RuntimeError(
+                    f"Failed to rename table '{source_identifier.get_full_name()}' "
+                    f"to '{target_identifier.get_full_name()}': target path already exists")
+            if not self.file_io.rename(source_path, target_path):
+                raise RuntimeError(
+                    f"Failed to rename table '{source_identifier.get_full_name()}' "
+                    f"to '{target_identifier.get_full_name()}'")
             renamed_path = True
         try:
             with self.connection.transaction():
