@@ -186,6 +186,47 @@ RESET 'paimon.*.default.T.scan.timestamp-millis';
 
 For symptom-based checks, start with [Troubleshooting](./troubleshooting).
 
+### Hadoop read and write options
+
+Use `hadoop.<key>` in the Flink job configuration to override Hadoop client
+settings for Paimon sources and sinks that use Hadoop FileIO. Both sides of the
+job use the same settings. Paimon does not change Hadoop's global configuration.
+
+For example, set a 60-second socket timeout for reads and writes, and request
+two replicas for new HDFS files:
+
+```sql
+SET 'hadoop.dfs.client.socket-timeout' = '60000';
+SET 'hadoop.dfs.replication' = '2';
+
+INSERT INTO orders SELECT * FROM incoming_orders;
+
+RESET 'hadoop.dfs.client.socket-timeout';
+RESET 'hadoop.dfs.replication';
+```
+
+SQL settings apply to subsequent jobs in the session until reset. They override
+the underlying Hadoop settings when Paimon plans a job. A table hint cannot
+select separate source or sink settings. Existing files keep their replication.
+
+Each planned table with Hadoop overrides gets its own FileIO. Later changes to
+session settings leave previously planned tables and catalog defaults unchanged.
+Set `filesystem.job-level-settings.enabled` to `false` on a table to keep its
+original filesystem settings even when the job supplies overrides.
+
+Paimon strips the first `hadoop.` and preserves the remaining key, including
+its case. For example, `hadoop.dfs.client.block.write.retries` sets
+`dfs.client.block.write.retries`. Hadoop determines which keys take effect.
+
+Hadoop's shared filesystem cache does not distinguish client settings. With
+overrides, each Paimon Hadoop FileIO uses a private client per filesystem and
+reuses it for subsequent operations.
+
+Use these settings for client tuning only. Switching clusters with a job setting
+such as `hadoop.fs.defaultFS` is unsupported. Catalog metadata and Paimon's local
+file cache may still refer to the original cluster. Keep routing, implementation
+classes and credentials in the cluster or catalog configuration.
+
 ## Related Tuning
 
 | Concern | Guide |

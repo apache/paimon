@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.GlobalIndexCache;
@@ -163,9 +164,15 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
     @Override
     public FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions) {
+        return copyWithoutTimeTravel(dynamicOptions, null);
+    }
+
+    @Override
+    public FileStoreTable copyWithoutTimeTravel(
+            Map<String, String> dynamicOptions, @Nullable FileIO jobIO) {
         return new FallbackReadFileStoreTable(
-                wrapped.copyWithoutTimeTravel(dynamicOptions),
-                other.copyWithoutTimeTravel(rewriteOtherOptions(dynamicOptions)),
+                wrapped.copyWithoutTimeTravel(dynamicOptions, jobIO),
+                other.copyWithoutTimeTravel(rewriteOtherOptions(dynamicOptions), jobIO),
                 wrappedFirst);
     }
 

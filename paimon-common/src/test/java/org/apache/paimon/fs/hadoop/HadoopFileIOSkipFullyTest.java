@@ -18,12 +18,15 @@
 
 package org.apache.paimon.fs.hadoop;
 
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+
 import org.apache.hadoop.fs.FSDataInputStream;
+import org.apache.hadoop.fs.FileSystem;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 
 import java.io.EOFException;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -85,12 +88,13 @@ class HadoopFileIOSkipFullyTest {
     }
 
     private static void skipFully(FSDataInputStream in, long bytes) throws Exception {
-        Class<?> clazz =
-                Class.forName("org.apache.paimon.fs.hadoop.HadoopFileIO$HadoopSeekableInputStream");
-        Constructor<?> constructor = clazz.getDeclaredConstructor(FSDataInputStream.class);
-        constructor.setAccessible(true);
-        Object stream = constructor.newInstance(in);
-        Method skipFully = clazz.getDeclaredMethod("skipFully", long.class);
+        Path path = new Path("hdfs://test/file");
+        HadoopFileIO io = new HadoopFileIO(path);
+        FileSystem fs = mock(FileSystem.class);
+        when(fs.open(new org.apache.hadoop.fs.Path(path.toUri()))).thenReturn(in);
+        io.setFileSystem(fs);
+        SeekableInputStream stream = io.newInputStream(path);
+        Method skipFully = stream.getClass().getDeclaredMethod("skipFully", long.class);
         skipFully.setAccessible(true);
         skipFully.invoke(stream, bytes);
     }
