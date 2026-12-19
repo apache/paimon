@@ -160,6 +160,11 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         branch = catalog.get_table('db.t$branch_dev')
         assert branch.current_branch() == 'dev'
         assert branch.schema().fields[0].name == 'id'
+        copied_branch = table.copy({'branch': 'dev'})
+        assert isinstance(copied_branch, HiveReadOnlyTable)
+        assert copied_branch.current_branch() == 'dev'
+        with pytest.raises(NotImplementedError, match='read-only'):
+            copied_branch.new_batch_write_builder()
         with pytest.raises(NotImplementedError, match='read-only'):
             branch.copy({'read.batch-size': '1'}).new_stream_write_builder()
         with pytest.raises(RuntimeError, match='create branch'):

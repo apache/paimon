@@ -200,6 +200,10 @@ class HiveCatalog(Catalog):
 class HiveReadOnlyTable(FileStoreTable):
     """Keep Hive catalog reads separate from unsupported writes."""
 
+    def _copy_with_schema(self, schema, identifier, catalog_environment):
+        return HiveReadOnlyTable(
+            self.file_io, identifier, self.table_path, schema, catalog_environment)
+
     @staticmethod
     def _unsupported(*args, **kwargs):
         raise NotImplementedError("PyPaimon Hive catalog is read-only")
