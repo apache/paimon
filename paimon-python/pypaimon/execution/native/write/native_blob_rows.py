@@ -24,8 +24,37 @@ from uuid import uuid4
 import pyarrow as pa
 
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, is_blob_file_field
-from pypaimon.table.row.blob import Blob, BlobDescriptor
+from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+
+
+def validate_view_values(values):
+    """Validate both wire versions before giving inline bytes to Rust 0.5.0."""
+    if callable(values):
+        return lambda batch: validate_view_values(values(batch))
+    items = values if isinstance(values, (pa.Array, pa.ChunkedArray)) else [values]
+    for item in items:
+        value = item.as_py() if isinstance(item, pa.Scalar) else item
+        if value is None:
+            continue
+        if (not BlobViewStruct.is_blob_view_struct(value)
+                or BlobViewStruct.deserialize(value).serialize() != value):
+            raise ValueError("blob-view-field requires a serialized BlobViewStruct.")
+    return values
+
+
+def inline_view_batch(table, batch):
+    """Use Arrow Binary for an inline Parquet field without changing its bytes."""
+    from pypaimon.execution.native.table import _rest_blob_view_fields
+    views = _rest_blob_view_fields(table)
+    if not views:
+        return batch
+    for name in views.intersection(batch.schema.names):
+        column = validate_view_values(batch.column(name))
+        index = batch.schema.get_field_index(name)
+        field = batch.schema.field(index).with_type(pa.binary())
+        batch = batch.set_column(index, field, column.cast(pa.binary()))
+    return batch
 
 
 class _BlobRowReader:

@@ -96,15 +96,6 @@ def _extract_identifier(table: FileStoreTable) -> _PaimonIdentifier | None:
     return database_name, table_name, branch_name
 
 
-def _to_paimon_identifier(identifier: _PaimonIdentifier) -> Any:
-    database_name, table_name, branch_name = identifier
-    if branch_name:
-        from pypaimon.common.identifier import Identifier
-
-        return Identifier(database_name, table_name, branch_name)
-    return f"{database_name}.{table_name}"
-
-
 def _load_table(
     catalog_options: dict[str, Any],
     table_identifier: _PaimonIdentifier | None,
@@ -112,9 +103,10 @@ def _load_table(
 ) -> FileStoreTable:
     if catalog_options and table_identifier is not None:
         from pypaimon.catalog.catalog_factory import CatalogFactory
+        from pypaimon.common.identifier import Identifier
 
         catalog = CatalogFactory.create(catalog_options)
-        return catalog.get_table(_to_paimon_identifier(table_identifier))
+        return catalog.get_table(Identifier(*table_identifier))
 
     if table_path:
         from pypaimon.table.file_store_table import FileStoreTable

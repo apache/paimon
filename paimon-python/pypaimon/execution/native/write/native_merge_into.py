@@ -20,7 +20,7 @@
 import pyarrow as pa
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.table import _native_variant_write_supported
+from pypaimon.execution.native.table import _native_variant_write_supported, _rest_blob_view_fields
 from pypaimon.execution.native.write.native_commit import create_native_write_table, from_native_commit_messages
 from pypaimon.execution.native.write.native_update import (
     _dictionary_value_type, _native_row_id_table, _native_update_columns_supported,
@@ -35,6 +35,9 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
 
     target_keys, source_keys = _normalize_on(on)
     self_merge = _is_self_merge(table, source, target_keys, source_keys)
+    if _rest_blob_view_fields(table):
+        # Core evaluates target expressions and writes their results internally.
+        return None
     if not_matched and (table.options.video_frame_fields() or not _native_variant_write_supported(table)):
         return None
     native_table = _native_row_id_table(table)
@@ -42,6 +45,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
         return None
     source_schema = None
     native_source = None
+    view_reader = None
     if _is_table_like(source) and not self_merge:
         # The source can be an append or PK table; only the target requires DE.
         from pypaimon.execution.native.table import (_native_blob_view_supported)
@@ -66,9 +70,13 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
             return None
         from pypaimon.schema.data_types import PyarrowFieldParser
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
-        source_fields = source.new_read_builder().with_projection(projection).read_type()
-        source_schema = PyarrowFieldParser.from_paimon_schema(source_fields)
-        if source.options.query_auth_enabled:
+        reader = source.new_read_builder().with_projection(projection)
+        source_schema = PyarrowFieldParser.from_paimon_schema(reader.read_type())
+        if _rest_blob_view_fields(source) and source.options.blob_view_resolve_enabled():
+            # Direct table inputs bypass the V1/V2 reader. Use MERGE's Arrow
+            # input for views and require the same unrestricted plan as Python.
+            view_reader = reader
+        elif source.options.query_auth_enabled:
             from pypaimon.execution.native.table import (_native_query_auth_supported, _native_table)
             from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
             if not _rest_catalog_supported(source) or not _native_query_auth_supported(source):
@@ -97,6 +105,9 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     encoded_not_matched = [encode_merge_clause(clause, on_pairs, not_matched=True) for clause in not_matched]
     if any(clause is None for clause in encoded_matched + encoded_not_matched):
         return None
+    if view_reader is not None:
+        splits = view_reader.new_scan().plan_all().splits()
+        native_source = view_reader.new_read().to_arrow(splits)
     builder = (native_table.new_batch_write_builder().with_commit_user(commit_user)
                if commit_identifier == BATCH_COMMIT_IDENTIFIER else
                native_table.new_stream_write_builder().with_commit_user(commit_user))

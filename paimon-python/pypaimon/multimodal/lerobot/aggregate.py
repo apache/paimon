@@ -29,7 +29,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
@@ -624,7 +623,7 @@ def _store_read_control_stats(metadata, plans):
 def _resolve_import_target(connection, table_name, append):
     from pypaimon.multimodal.connection import _table_exists
 
-    prefix = connection._identifier(table_name)
+    prefix = connection._table_identifier(table_name)
     frames_name = _companion_identifier(prefix, "_frames")
     if append:
         table = connection.get_table(frames_name)
@@ -637,7 +636,7 @@ def _resolve_import_target(connection, table_name, append):
         if snapshot is None or snapshot.next_row_id == 0:
             for name, suffix in _TABLE_SUFFIXES.items():
                 expected = _companion_identifier(prefix, suffix)
-                if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
+                if connection._table_identifier(identifiers[name]) != connection._table_identifier(expected):
                     raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
                                      % (prefix, name, expected, identifiers[name]))
         return table
