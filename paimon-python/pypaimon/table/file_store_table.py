@@ -73,7 +73,11 @@ class FileStoreTable(Table):
         context = environment.catalog_context()
         if context is None or not context.native_catalog_enabled():
             return None
-        from pypaimon.execution.native.table import _catalog_metastore, _table_catalog
+        from pypaimon.execution.native.table import _catalog_metastore, _rest_external_table_supported, _table_catalog
+
+        if _rest_external_table_supported(self):
+            from pypaimon.execution.native.runtime import native_runtime_available
+            return self._native_table() if native_runtime_available() else None
 
         loader = environment.catalog_loader
         if filesystem_only and _catalog_metastore(loader) != 'filesystem':
@@ -262,7 +266,8 @@ class FileStoreTable(Table):
         return tag_mgr.list_tags()
 
     def _native_rollback_table(self):
-        versioned = self.catalog_environment.supports_version_management
+        environment = self.catalog_environment
+        versioned = environment.catalog_loader is not None and environment.supports_version_management
         if versioned:
             from pypaimon.execution.native.table import _resolved_rest_table_response
             # Never reload a replacement table or send another branch's UUID.

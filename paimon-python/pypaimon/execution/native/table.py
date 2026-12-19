@@ -148,6 +148,29 @@ def _filesystem_vector_table_supported(table):
             and table.options.row_tracking_enabled())
 
 
+def _rest_external_table_supported(table):
+    """An external REST registration reads and publishes snapshots in its own FileIO."""
+    from pypaimon.catalog.catalog_context import CatalogContext
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    environment = table.catalog_environment
+    if (type(table) is not FileStoreTable or type(environment) is not CatalogEnvironment
+            or environment.catalog_loader is not None or not environment.supports_version_management
+            or not environment.uuid or not isinstance(environment.rest_table_response, str)):
+        return False
+    context = environment.catalog_context()
+    if (type(context) is not CatalogContext or not context.native_catalog_enabled()
+            or urlsplit(table.table_path).scheme not in ('', 'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss')
+            or _resolved_schema_file_io_options(table) is None):
+        return False
+    response = json.loads(environment.rest_table_response)
+    return (response.get('isExternal') is True and response.get('id') == environment.uuid
+            and response.get('path') == table.table_path
+            and response.get('name') == table.identifier.get_object_name()
+            and response.get('database', table.identifier.get_database_name()) == table.identifier.get_database_name())
+
+
 def _catalog_options(table) -> dict:
     """Catalog options that built this table, to reconstruct the Rust catalog."""
     loader = getattr(getattr(table, 'catalog_environment', None), 'catalog_loader', None)

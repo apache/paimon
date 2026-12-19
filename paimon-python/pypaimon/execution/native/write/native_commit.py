@@ -69,8 +69,9 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
 
 
 def _native_catalog_supported(table):
-    from pypaimon.execution.native.table import _filesystem_table_supported
-    return _rest_catalog_supported(table) or _filesystem_table_supported(table)
+    from pypaimon.execution.native.table import _filesystem_table_supported, _rest_external_table_supported
+    return (_rest_catalog_supported(table) or _filesystem_table_supported(table)
+            or _rest_external_table_supported(table))
 
 
 def _rest_catalog_supported(table):
@@ -186,7 +187,11 @@ def create_native_write_table(table):
     if file_io_options is None:
         return None
     from pypaimon.execution.native.table import (
-        _path_table_supported, _retain_filesystem_table, _retain_path_table, _table_catalog)
+        _native_table, _path_table_supported, _rest_external_table_supported,
+        _retain_filesystem_table, _retain_path_table, _table_catalog)
+    if _rest_external_table_supported(table):
+        return _native_table(table, for_write=True).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
     write_options = _native_write_options(table, file_io_options)
     if _path_table_supported(table):
         return _retain_path_table(table, write_options).copy_with_resolved_schema(
