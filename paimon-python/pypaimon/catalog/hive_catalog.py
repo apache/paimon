@@ -267,6 +267,9 @@ class HiveReadOnlyFileIO(ResolvingFileIO):
     write_orc = _unsupported
     write_avro = _unsupported
     write_mosaic = _unsupported
+    # OSS presigning can materialize a new object.
+    create_blob_presigned_url = _unsupported
+    _presign_video_clip = _unsupported
 
 
 class HiveCatalogEnvironment(CatalogEnvironment):

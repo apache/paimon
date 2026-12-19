@@ -34,6 +34,8 @@ from pypaimon.catalog.hive_catalog import HiveCatalog, HiveReadOnlyTable
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.filesystem.caching_file_io import CachingInputStream
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -113,7 +115,7 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
     options = {'metastore': 'hive', 'warehouse': str(tmp_path / 'unused'),
                'uri': 'thrift://localhost:9083'}
     if cache_enabled:
-        options.update({'local-cache.enabled': 'true', 'local-cache.whitelist': 'structured-data'})
+        options.update({'local-cache.enabled': 'true', 'local-cache.whitelist': 'meta,structured-data'})
     if resolving_enabled:
         options['resolving-file-io.enabled'] = 'true'
     if properties_location:
@@ -133,6 +135,11 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         assert table.table_path == source.table_path
         assert catalog.get_table_path('db.t') == source.table_path
         assert catalog.get_table_schema('db.t').fields[0].name == 'id'
+        if cache_enabled:
+            snapshot = source.snapshot_manager().get_latest_snapshot()
+            with patch.object(LocalFileIO, 'get_file_size', side_effect=AssertionError('unexpected stat')):
+                assert ManifestListManager(table).read_delta(snapshot)
+            assert any(path.endswith(snapshot.delta_manifest_list) for path, _ in catalog._cache_manager._cache)
         for native in (False, True):
             reader_table = table.copy({
                 'read.native.enabled': str(native).lower(),
@@ -207,6 +214,21 @@ def test_hive_catalog_uses_warehouse_when_table_location_is_missing(tmp_path):
         expected_path = filesystem.get_table('db.t').table_path
         assert catalog.get_table_path('db.t') == expected_path
         assert catalog.get_table('db.t').schema().fields[0].name == 'id'
+
+
+def test_hive_catalog_rejects_presigning_before_storage_access():
+    from pypaimon.catalog.hive_catalog import HiveReadOnlyFileIO
+    from pypaimon.common.options import Options
+
+    root = 'oss://bucket/table'
+    file_io = HiveReadOnlyFileIO(root, Options({}), None)
+    descriptor = SimpleNamespace(uri=root + '/data.blob')
+    with patch.object(file_io, '_get_fileio') as resolve:
+        with pytest.raises(NotImplementedError, match='read-only'):
+            file_io.create_blob_presigned_url(root, descriptor, None)
+        with pytest.raises(NotImplementedError, match='read-only'):
+            file_io._presign_video_clip(SimpleNamespace(first_frame=descriptor), None)
+        resolve.assert_not_called()
 
 
 def test_hive_catalog_missing_thrift():
