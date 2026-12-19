@@ -33,6 +33,7 @@ import org.apache.paimon.predicate.NotEqual;
 import org.apache.paimon.predicate.NotIn;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOFunction;
@@ -50,10 +51,10 @@ import java.util.Map;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Evaluates a scalar predicate across the Bitmap files of a centroid row-ID range. */
-public final class CentroidBitmapIndex {
+/** Evaluates scalar predicates in the encoded row-ID space of a centroid batch. */
+public final class CentroidScalarIndex {
 
-    private CentroidBitmapIndex() {}
+    private CentroidScalarIndex() {}
 
     /** Positions for each centroid occupy a separate copy of the source row-ID range. */
     public static long encodeRowId(int centroid, long rowRangeSize, long relativeRowId) {
@@ -83,7 +84,8 @@ public final class CentroidBitmapIndex {
             Predicate predicate,
             long rowRangeSize,
             int nlist) {
-        return filter(files, bitmaps, rowType, buildType, predicate, rowRangeSize, nlist, null);
+        return filter(
+                files, bitmaps, rowType, buildType, predicate, rowRangeSize, nlist, null, null);
     }
 
     public static IOFunction<Integer, RoaringNavigableMap64> filter(
@@ -94,8 +96,9 @@ public final class CentroidBitmapIndex {
             Predicate predicate,
             long rowRangeSize,
             int nlist,
-            @Nullable GlobalIndexCache cache) {
-        checkArgument(rowRangeSize > 0 && nlist > 0, "Invalid centroid bitmap range.");
+            @Nullable GlobalIndexCache cache,
+            @Nullable IOFunction<LeafPredicate, RoaringNavigableMap64> textMatch) {
+        checkArgument(rowRangeSize > 0 && nlist > 0, "Invalid centroid batch range.");
         return new IOFunction<Integer, RoaringNavigableMap64>() {
             private RoaringNavigableMap64 matches;
 
@@ -112,13 +115,13 @@ public final class CentroidBitmapIndex {
             private synchronized RoaringNavigableMap64 matches() throws IOException {
                 if (matches == null) {
                     RoaringNavigableMap64 rows =
-                            match(files, bitmaps, rowType, buildType, predicate, cache);
+                            match(files, bitmaps, rowType, buildType, predicate, cache, textMatch);
                     // Populate the rank cache before probe tasks share the encoded matches.
                     if (rows.getLongCardinality() > 0) {
                         long last = rows.last();
                         checkState(
                                 last >= 0 && last / rowRangeSize < nlist,
-                                "Invalid centroid bitmap position: %s.",
+                                "Invalid centroid scalar index position: %s.",
                                 last);
                     }
                     matches = rows;
@@ -134,7 +137,8 @@ public final class CentroidBitmapIndex {
             RowType rowType,
             RowType buildType,
             Predicate predicate,
-            @Nullable GlobalIndexCache cache)
+            @Nullable GlobalIndexCache cache,
+            @Nullable IOFunction<LeafPredicate, RoaringNavigableMap64> textMatch)
             throws IOException {
         Map<Integer, BitmapIndexReader> readers = new HashMap<>();
         try {
@@ -155,17 +159,24 @@ public final class CentroidBitmapIndex {
                             readers.put(fieldId, reader);
                         }
                         return reader;
-                    });
+                    },
+                    textMatch);
         } finally {
             IOUtils.closeAllQuietly(readers.values());
         }
     }
 
     private static RoaringNavigableMap64 evaluate(
-            Predicate predicate, IOFunction<String, BitmapIndexReader> openReader)
+            Predicate predicate,
+            IOFunction<String, BitmapIndexReader> openReader,
+            @Nullable IOFunction<LeafPredicate, RoaringNavigableMap64> textMatch)
             throws IOException {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = (LeafPredicate) predicate;
+            if (leaf.function() instanceof TextMatch) {
+                checkState(textMatch != null, "Missing centroid full-text reader.");
+                return textMatch.apply(leaf);
+            }
             BitmapIndexReader reader = openReader.apply(leaf.fieldRefOptional().get().name());
             if (Equal.INSTANCE.equals(leaf.function())) {
                 return reader.visitEqual(leaf.literals().get(0)).get().results();
@@ -190,18 +201,18 @@ public final class CentroidBitmapIndex {
         }
 
         checkArgument(
-                predicate instanceof CompoundPredicate, "Unsupported centroid bitmap predicate.");
+                predicate instanceof CompoundPredicate, "Unsupported centroid scalar predicate.");
         CompoundPredicate compound = (CompoundPredicate) predicate;
         boolean conjunction = And.INSTANCE.equals(compound.function());
         checkArgument(
                 conjunction || Or.INSTANCE.equals(compound.function()),
-                "Unsupported centroid bitmap predicate %s.",
+                "Unsupported centroid scalar predicate %s.",
                 compound.function());
         Iterator<Predicate> children = compound.children().iterator();
-        checkArgument(children.hasNext(), "Centroid bitmap lookup requires a predicate.");
-        RoaringNavigableMap64 rows = evaluate(children.next(), openReader);
+        checkArgument(children.hasNext(), "Centroid scalar lookup requires a predicate.");
+        RoaringNavigableMap64 rows = evaluate(children.next(), openReader, textMatch);
         while (children.hasNext() && (!conjunction || !rows.isEmpty())) {
-            RoaringNavigableMap64 childRows = evaluate(children.next(), openReader);
+            RoaringNavigableMap64 childRows = evaluate(children.next(), openReader, textMatch);
             if (conjunction) {
                 rows.and(childRows);
             } else {

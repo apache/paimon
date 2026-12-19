@@ -160,17 +160,23 @@ public class DataEvolutionVectorScan implements VectorScan {
         List<VectorSearchSplit> splits = new ArrayList<>();
         List<Range> indexedRanges = new ArrayList<>();
         List<Range> vectorCoverage = new ArrayList<>();
-        List<Range> bitmapCoverage = new ArrayList<>();
-        Map<Long, RowType> bitmapBuildSchemas = new HashMap<>();
+        List<Range> centroidFilterCoverage = new ArrayList<>();
+        Map<Long, RowType> centroidBuildSchemas = new HashMap<>();
         String scoringIndexType = null;
         for (Map.Entry<Pair<Range, String>, List<IndexFileMeta>> entry : rangeGroups.entrySet()) {
             List<IndexFileMeta> files = entry.getValue();
             GlobalIndexMeta meta = checkNotNull(files.get(0).globalIndexMeta());
-            if (!hasExtraFields(meta) || CentroidIndexMeta.hasBitmapFields(meta)) {
+            if (!hasExtraFields(meta) || CentroidIndexMeta.hasScalarFields(meta)) {
                 vectorCoverage.add(meta.rowRange());
             }
             // An all-null range still supplies coverage, but has no vectors to search or score.
-            if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
+            if (files.stream().anyMatch(CentroidIndexMeta::isEmptyRouter)
+                    && files.stream()
+                            .allMatch(
+                                    file ->
+                                            CentroidIndexMeta.isEmptyRouter(file)
+                                                    || CentroidIndexMeta.isEmptyFullTextIndex(
+                                                            file))) {
                 continue;
             }
             String type = entry.getKey().getRight();
@@ -180,9 +186,9 @@ public class DataEvolutionVectorScan implements VectorScan {
             Range range = entry.getKey().getLeft();
             indexedRanges.add(range);
             if (!scalarFiles.isEmpty()
-                    && CentroidBitmapFilter.create(table, filter, files, bitmapBuildSchemas)
+                    && CentroidScalarFilter.create(table, filter, files, centroidBuildSchemas)
                             != null) {
-                bitmapCoverage.add(range);
+                centroidFilterCoverage.add(range);
             }
             splits.add(
                     new IndexVectorSearchSplit(
@@ -208,8 +214,8 @@ public class DataEvolutionVectorScan implements VectorScan {
                             scalarFiles,
                             effectiveOptions.scalarPrefilterSearchMode(),
                             filterFieldIds);
-            if (!bitmapCoverage.isEmpty()) {
-                List<Range> covered = Range.sortAndMergeOverlap(bitmapCoverage, true);
+            if (!centroidFilterCoverage.isEmpty()) {
+                List<Range> covered = Range.sortAndMergeOverlap(centroidFilterCoverage, true);
                 scalarUnindexedRanges =
                         scalarUnindexedRanges.stream()
                                 .flatMap(range -> range.exclude(covered).stream())
@@ -355,7 +361,7 @@ public class DataEvolutionVectorScan implements VectorScan {
     }
 
     private boolean canServeScalarFilter(GlobalIndexMeta meta) {
-        return !CentroidIndexMeta.hasBitmapFields(meta)
+        return !CentroidIndexMeta.hasScalarFields(meta)
                 && (!isPrimaryColumn(meta, vectorColumn.id()) || hasExtraFields(meta));
     }
 

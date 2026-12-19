@@ -24,9 +24,9 @@ import org.apache.paimon.globalindex.{CentroidIndexFile, CentroidIndexMeta}
 import org.apache.paimon.index.{DataEvolutionIndexSourceMeta, IndexFileMeta}
 import org.apache.paimon.manifest.ManifestCommittable
 import org.apache.paimon.options.Options
-import org.apache.paimon.predicate.PredicateBuilder
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.globalindex.{CentroidBitmapFieldAppender, CentroidBitmapFields, CentroidGlobalIndexTopoBuilder}
+import org.apache.paimon.spark.globalindex.{CentroidGlobalIndexTopoBuilder, CentroidIndexFieldAppender, CentroidIndexFields}
 import org.apache.paimon.spark.utils.SparkProcedureUtils
 import org.apache.paimon.table.sink.CommitCallback
 import org.apache.paimon.table.source.{RawVectorSearchSplit, VectorSearchBuilderImpl}
@@ -289,6 +289,108 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                |index_type=>'ivf-flat')""".stripMargin)
         .collect()
       assert(files.isEmpty)
+    }
+  }
+
+  test("centroid full-text fields filter vector candidates before ranking") {
+    withTable("T") {
+      runSql(
+        """CREATE TABLE T (id INT, v ARRAY<FLOAT>, content STRING, tenant INT, note STRING, p INT)
+          |PARTITIONED BY (p) TBLPROPERTIES (
+          |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+          |'global-index.column-update-action'='THROW_ERROR', 'vector-index.search-mode'='fast',
+          |'vector-index.post-filter.candidates-factor'='1')""".stripMargin)
+      runSql("""INSERT INTO T VALUES
+               |(0, array(0.0f, 0.0f), NULL, 9, 'near', 1),
+               |(1, array(1.0f, 0.0f), 'orchard lime', 0, 'near', 1),
+               |(2, array(5.0f, 0.0f), 'orchard apple', 0, 'target', 1),
+               |(3, array(4.0f, 0.0f), 'apple orchard', 1, 'other', 1)""".stripMargin)
+      runSql("INSERT INTO T VALUES (4, NULL, 'orchard apple', 0, 'target', 0)")
+      runSql(
+        """CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"content":"full-text","tenant":"bitmap"}',
+          |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')""".stripMargin)
+
+      val table = loadTable("T")
+      val predicates = new PredicateBuilder(table.rowType())
+      val content = table.rowType().getFieldIndex("content")
+      val tenant = table.rowType().getFieldIndex("tenant")
+      val all = predicates.matchAll(content, "orchard apple")
+      def files(partition: Int): Seq[IndexFileMeta] = table
+        .store()
+        .newIndexFileHandler()
+        .scan(table.snapshotManager().latestSnapshot(), "ivf-flat")
+        .asScala
+        .filter(_.partition().getInt(0) == partition)
+        .map(_.indexFile())
+        .toSeq
+      def routerMeta(partition: Int): Seq[Byte] = files(partition)
+        .find(CentroidIndexMeta.isRoutingModel)
+        .get
+        .globalIndexMeta()
+        .indexMeta()
+        .toSeq
+      def append(): Unit = {
+        runSql(
+          """CALL sys.add_global_index_shards(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+            |partitions=>'p=0', options=>'ivf-flat.dimension=2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')""".stripMargin)
+      }
+      def nearest(filter: Predicate): Set[Int] = {
+        val matches = loadTable("T")
+          .newVectorSearchBuilder()
+          .withVectorColumn("v")
+          .withVector(Array(0f, 0f))
+          .withLimit(1)
+          .withOption("centroid.nprobe", "2")
+          .withOption("ivf.nprobe", "1")
+          .withFilter(filter)
+          .executeLocal()
+          .results()
+        runSql("SELECT id, _ROW_ID FROM T")
+          .filter(row => matches.contains(row.getLong(1)))
+          .map(_.getInt(0))
+          .toSet
+      }
+
+      val routers = Seq(routerMeta(0), routerMeta(1))
+      val header = "PAIMCENT".getBytes(StandardCharsets.US_ASCII).toSeq ++ Seq(1.toByte, 'R'.toByte)
+      val metric = "l2".getBytes(StandardCharsets.UTF_8).toSeq
+      assert(routers.forall(meta => meta.take(10) == header && meta.drop(30) == metric))
+      val emptyIndex = files(0).find(CentroidIndexMeta.isEmptyFullTextIndex).get
+      assert(files(0).size == 2)
+      assert(
+        CentroidIndexMeta.fullTextFieldId(emptyIndex).getAsInt ==
+          table.rowType().getField("content").id())
+      assert(nearest(predicates.matchAny(content, "plum lime")) == Set(1))
+      assert(nearest(all) == Set(3))
+      assert(nearest(PredicateBuilder.and(all, predicates.equal(tenant, Int.box(0)))) == Set(2))
+      assert(nearest(PredicateBuilder.or(all, predicates.equal(tenant, Int.box(9)))) == Set(0))
+      assert(nearest(predicates.matchAll(content, "missing")).isEmpty)
+
+      runSql(
+        """CALL sys.add_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"note":"full-text"}')""".stripMargin)
+      assert(
+        nearest(predicates.matchAny(table.rowType().getFieldIndex("note"), "target")) == Set(2))
+      assert(files(0).count(CentroidIndexMeta.isEmptyFullTextIndex) == 2)
+      assert(Seq(routerMeta(0), routerMeta(1)) == routers)
+      runSql(
+        """CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"note":"full-text"}')""".stripMargin)
+
+      runSql("INSERT INTO T VALUES (5, NULL, 'orchard apple', 0, 'new', 0)")
+      append()
+      assert(Seq(routerMeta(0), routerMeta(1)) == routers)
+      assert(
+        files(0).filter(CentroidIndexMeta.isEmptyFullTextIndex).map(_.fileName()) ==
+          Seq(emptyIndex.fileName()))
+      assert(nearest(all) == Set(3))
+
+      runSql("INSERT INTO T VALUES (6, array(0.5f, 0.0f), 'orchard apple', 0, 'new', 0)")
+      append()
+      assert(files(0).forall(file => !CentroidIndexMeta.isEmptyFullTextIndex(file)))
+      assert(nearest(all) == Set(6))
+      assert(nearest(PredicateBuilder.and(all, predicates.equal(tenant, Int.box(1)))) == Set(3))
     }
   }
 
@@ -748,13 +850,13 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                    |index_type=>'ivf-flat', extra_fields=>'{"region":"bitmap"}'""".stripMargin
       val last = intercept[Exception](runSql(s"$drop)"))
       assert(Iterator.iterate[Throwable](last)(_.getCause).takeWhile(_ != null).exists {
-        e => Option(e.getMessage).exists(_.contains("At least one Bitmap field must remain"))
+        e => Option(e.getMessage).exists(_.contains("At least one scalar field must remain"))
       })
       assert(snapshots.latestSnapshot().id() == before.id())
 
       val partition = SparkProcedureUtils.convertPartitionsToPartitionPredicate("p=0", table, spark)
       val rowType = table.rowType()
-      val stale = CentroidBitmapFields.drop(
+      val stale = CentroidIndexFields.drop(
         table,
         "ivf-flat",
         rowType.getField("v"),
@@ -811,7 +913,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                  |index_type=>'ivf-flat', extra_fields=>'{"region":"bitmap"}')""".stripMargin)
       }
       val message =
-        s"Retained Bitmap field ID $tenantId is missing from the table schema. Rebuild the centroid index."
+        s"Retained scalar field ID $tenantId is missing from the table schema. Rebuild the centroid index."
       assert(Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists {
         e => Option(e.getMessage).contains(message)
       })
@@ -841,7 +943,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       runSql("ALTER TABLE T ALTER COLUMN flag TYPE BIGINT")
       val widenedSnapshot = loadTable("T").snapshotManager().latestSnapshotId()
       val failure = intercept[Exception](add("flag"))
-      val message = "Bitmap field 'flag' has changed type. Rebuild the centroid index."
+      val message = "Scalar field 'flag' has changed type. Rebuild the centroid index."
       assert(
         Iterator
           .iterate[Throwable](failure)(_.getCause)
@@ -871,7 +973,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
         Iterator
           .iterate[Throwable](unsupported)(_.getCause)
           .takeWhile(_ != null)
-          .exists(e => Option(e.getMessage).exists(_.contains("index with Bitmap fields"))))
+          .exists(e => Option(e.getMessage).exists(_.contains("index with scalar fields"))))
       runSql(s"""$create, extra_fields=>'{"status":"bitmap"}')""")
 
       val table = loadTable("T")
@@ -882,7 +984,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
         .map(_.indexFile())
         .toSet
       val before = currentFiles
-      val messages = CentroidBitmapFieldAppender.build(
+      val messages = CentroidIndexFieldAppender.build(
         spark,
         table,
         "ivf-flat",

@@ -244,6 +244,14 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
+        self._check_centroid_scalar_index_definition(b'B')
+
+    def test_centroid_full_text_shares_the_primary_vector_index_definition(self):
+        for populated in (True, False):
+            with self.subTest(populated=populated):
+                self._check_centroid_scalar_index_definition(b'T', populated)
+
+    def _check_centroid_scalar_index_definition(self, scalar_role, populated=True):
         schema = pa.schema([('embedding', pa.list_(pa.float32())), ('status', pa.string())])
         table = self._create_table(pa_schema=schema, options={
             **self.table_options,
@@ -252,7 +260,8 @@ class GlobalIndexBuildTest(
             'read.native.enabled': 'false',
             'scan.native-plan.enabled': 'false',
         })
-        self._write_arrow(table, pa.table({'embedding': [[1.0, 2.0], [1.0, 2.0]],
+        vectors = [[1.0, 2.0], [1.0, 2.0]] if populated else [None, None]
+        self._write_arrow(table, pa.table({'embedding': vectors,
                                            'status': ['ready', 'ready']},
                                           schema=schema))
         vector_id = table.field_dict['embedding'].id
@@ -261,21 +270,26 @@ class GlobalIndexBuildTest(
         from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         source = DataEvolutionIndexSourceMeta(1, table.table_schema.id).serialize()
 
-        def entry(name, rows, metadata, fields=None):
+        def entry(name, rows, metadata, fields=None, size=100):
             return IndexManifestEntry(0, partition, 0, IndexFileMeta(
-                'ivf-flat', name, 100, rows,
+                'ivf-flat', name, size, rows,
                 global_index_meta=GlobalIndexMeta(0, 1, vector_id, fields, metadata, source)))
 
-        router = struct.pack('>8sBciqq', b'PAIMCENT', 1, b'R', 2, 0, 0) + b'l2'
-        centroid_files = [entry('router', 0, router, [status_id])]
-        for offset in range(2):
-            for role, number, payload in (
-                (b'S', 0, struct.pack('>i', 1)),
-                (b'B', status_id, SortedIndexFileMeta(b'ready', b'ready', False).serialize()),
-            ):
-                header = struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, 1)
-                name = '{}-{}'.format(role.decode('ascii'), offset)
-                centroid_files.append(entry(name, 1, header + payload, [status_id]))
+        def descriptor(role, number, offset, size):
+            return struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, size)
+
+        router = descriptor(b'R', 2 if populated else 0, 0, 0) + b'l2'
+        centroid_files = [entry('router', 0, router, [status_id], 100 if populated else 0)]
+        if populated:
+            scalar_payload = (b'{}' if scalar_role == b'T'
+                              else SortedIndexFileMeta(b'ready', b'ready', False).serialize())
+            for offset in range(2):
+                shard = descriptor(b'S', 0, offset, 1) + struct.pack('>i', 1)
+                scalar = descriptor(scalar_role, status_id, offset, 1) + scalar_payload
+                centroid_files.append(entry('shard-%d' % offset, 1, shard, [status_id]))
+                centroid_files.append(entry('scalar-%d' % offset, 1, scalar, [status_id]))
+        else:
+            centroid_files.append(entry('text', 0, descriptor(b'T', status_id, 0, 2), [status_id], 0))
 
         commit = table.new_batch_write_builder().new_commit()
         try:
@@ -284,7 +298,7 @@ class GlobalIndexBuildTest(
             commit.close()
 
         self.assertEqual(0, table.create_global_index('embedding', 'ivf-flat'))
-        self.assertEqual(5, table.drop_global_index('embedding', 'ivf-flat', dry_run=True))
+        self.assertEqual(len(centroid_files), table.drop_global_index('embedding', 'ivf-flat', dry_run=True))
 
         commit = table.new_batch_write_builder().new_commit()
         try:
@@ -292,7 +306,7 @@ class GlobalIndexBuildTest(
                 commit.commit([CommitMessage((), 0, [], index_adds=[entry('range', 2, b'{}')])])
         finally:
             commit.close()
-        self.assertEqual(5, table.drop_global_index('embedding', 'ivf-flat'))
+        self.assertEqual(len(centroid_files), table.drop_global_index('embedding', 'ivf-flat'))
         self.assertEqual([], IndexFileHandler(table).scan(None))
 
     def test_native_vector_build_preserves_field_option_formats(self):

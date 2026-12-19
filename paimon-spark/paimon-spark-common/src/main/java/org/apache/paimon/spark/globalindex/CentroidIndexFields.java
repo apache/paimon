@@ -22,6 +22,10 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
+import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -30,6 +34,7 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
@@ -40,23 +45,101 @@ import org.apache.paimon.utils.Triple;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Manifest updates for Bitmap fields of centroid vector indexes. */
-public final class CentroidBitmapFields {
+/** Manifest updates for scalar fields of centroid vector indexes. */
+public final class CentroidIndexFields {
 
-    private CentroidBitmapFields() {}
+    private CentroidIndexFields() {}
+
+    static Map<DataField, String> bitmapFields(List<DataField> fields) {
+        return scalarFields(fields, Collections.emptySet());
+    }
+
+    static Map<DataField, String> scalarFields(
+            List<DataField> fields, Set<Integer> fullTextFields) {
+        Map<DataField, String> types = new LinkedHashMap<>();
+        for (DataField field : fields) {
+            types.put(field, fieldType(field, fullTextFields));
+        }
+        return types;
+    }
+
+    static Set<Integer> fullTextFields(Map<DataField, String> fields) {
+        return fields.entrySet().stream()
+                .filter(entry -> TextMatch.INDEX_TYPE.equals(entry.getValue()))
+                .map(entry -> entry.getKey().id())
+                .collect(Collectors.toSet());
+    }
+
+    static Set<Integer> fullTextFields(Stream<IndexFileMeta> files) {
+        Set<Integer> fields = new HashSet<>();
+        files.forEach(file -> CentroidIndexMeta.fullTextFieldId(file).ifPresent(fields::add));
+        return fields;
+    }
+
+    static List<IndexFileMeta> writeEmptyFullTextIndexes(
+            FileStoreTable table,
+            Range range,
+            List<DataField> fields,
+            String indexType,
+            Set<Integer> fullTextFields,
+            @Nullable byte[] sourceMeta)
+            throws IOException {
+        if (fullTextFields.isEmpty()) {
+            return Collections.emptyList();
+        }
+        GlobalIndexFileReadWrite files =
+                new GlobalIndexFileReadWrite(
+                        table.fileIO(), table.store().pathFactory().globalIndexFileFactory());
+        List<ResultEntry> entries = new ArrayList<>(fullTextFields.size());
+        for (int fieldId : fullTextFields) {
+            String path = files.newFilePath(TextMatch.INDEX_TYPE);
+            files.newOutputStream(path).close();
+            entries.add(
+                    CentroidIndexMeta.fullTextIndex(
+                            new ResultEntry(path, 0, null), fieldId, 0, range.count()));
+        }
+        return GlobalIndexBuilderUtils.toIndexFileMetas(
+                table.fileIO(), table.coreOptions(), range, fields, indexType, entries, sourceMeta);
+    }
+
+    static void checkExistingTypes(
+            int[] existingFields,
+            Set<Integer> fullTextFields,
+            Map<DataField, String> requestedFields) {
+        for (Map.Entry<DataField, String> entry : requestedFields.entrySet()) {
+            DataField field = entry.getKey();
+            if (Arrays.stream(existingFields).anyMatch(id -> id == field.id())) {
+                checkArgument(
+                        fieldType(field, fullTextFields).equals(entry.getValue()),
+                        "Centroid field '%s' has index type '%s'. Rebuild the centroid index to change its type.",
+                        field.name(),
+                        fieldType(field, fullTextFields));
+            }
+        }
+    }
+
+    private static String fieldType(DataField field, Set<Integer> fullTextFields) {
+        return fullTextFields.contains(field.id())
+                ? TextMatch.INDEX_TYPE
+                : BitmapGlobalIndexerFactory.IDENTIFIER;
+    }
 
     public static List<CommitMessage> drop(
             FileStoreTable table,
@@ -64,12 +147,21 @@ public final class CentroidBitmapFields {
             DataField vectorField,
             List<DataField> requestedFields,
             @Nullable PartitionPredicate partitionFilter) {
+        return drop(table, indexType, vectorField, bitmapFields(requestedFields), partitionFilter);
+    }
+
+    public static List<CommitMessage> drop(
+            FileStoreTable table,
+            String indexType,
+            DataField vectorField,
+            Map<DataField, String> requestedFields,
+            @Nullable PartitionPredicate partitionFilter) {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
-                "Centroid Bitmap fields require a Data Evolution table.");
+                "Centroid scalar fields require a Data Evolution table.");
         checkArgument(!requestedFields.isEmpty(), "Specify at least one extra field.");
         Set<Integer> requestedIds =
-                requestedFields.stream().map(DataField::id).collect(Collectors.toSet());
+                requestedFields.keySet().stream().map(DataField::id).collect(Collectors.toSet());
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         Collection<List<IndexManifestEntry>> groups =
                 scanGroups(table, snapshot, indexType, vectorField, partitionFilter);
@@ -82,6 +174,9 @@ public final class CentroidBitmapFields {
             IndexManifestEntry first = group.get(0);
             GlobalIndexMeta meta = first.indexFile().globalIndexMeta();
             int[] oldIds = meta.extraFieldIds();
+            Set<Integer> fullTextFields =
+                    fullTextFields(group.stream().map(IndexManifestEntry::indexFile));
+            checkExistingTypes(oldIds, fullTextFields, requestedFields);
             int[] remainingIds =
                     Arrays.stream(oldIds).filter(id -> !requestedIds.contains(id)).toArray();
             if (remainingIds.length == oldIds.length) {
@@ -89,14 +184,14 @@ public final class CentroidBitmapFields {
             }
             checkArgument(
                     remainingIds.length > 0,
-                    "At least one Bitmap field must remain in row-ID range %s of the centroid %s index on column '%s'.",
+                    "At least one scalar field must remain in row-ID range %s of the centroid %s index on column '%s'.",
                     meta.rowRange(),
                     indexType,
                     vectorField.name());
             for (int id : remainingIds) {
                 checkArgument(
                         rowType.containsField(id),
-                        "Retained Bitmap field ID %s is missing from the table schema. Rebuild the centroid index.",
+                        "Retained scalar field ID %s is missing from the table schema. Rebuild the centroid index.",
                         id);
             }
 
@@ -106,7 +201,7 @@ public final class CentroidBitmapFields {
                 IndexFileMeta file = entry.indexFile();
                 checkState(
                         Arrays.equals(oldIds, file.globalIndexMeta().extraFieldIds()),
-                        "Mixed centroid Bitmap fields.");
+                        "Mixed centroid scalar fields.");
                 removed.add(file);
                 if (CentroidIndexMeta.isScalarIndex(file)
                         && requestedIds.contains(
@@ -144,7 +239,7 @@ public final class CentroidBitmapFields {
                                     return indexType.equals(file.indexType())
                                             && meta != null
                                             && meta.indexFieldId() == vectorField.id()
-                                            && CentroidIndexMeta.hasBitmapFields(meta)
+                                            && CentroidIndexMeta.hasScalarFields(meta)
                                             && (partitionFilter == null
                                                     || partitionFilter.test(entry.partition()));
                                 });
@@ -160,7 +255,7 @@ public final class CentroidBitmapFields {
         }
         checkArgument(
                 !groups.isEmpty(),
-                "No centroid %s index with Bitmap fields on column '%s' in the selected partitions.",
+                "No centroid %s index with scalar fields on column '%s' in the selected partitions.",
                 indexType,
                 vectorField.name());
         return groups.values();
