@@ -187,7 +187,7 @@ class FileSystemCatalog(Catalog):
         table_path = self.get_table_path(identifier)
         native = self._native_catalog()
         if native is not None:
-            native_table = filesystem_call(native.load_table, identifier=identifier)
+            native_table = filesystem_call(native.get_table, identifier=identifier)
             table_schema = TableSchema.from_json(native_table.schema_json())
             if relative_local_path(native_filesystem_path(self.warehouse)):
                 # Workers may restore this table in a different working directory.

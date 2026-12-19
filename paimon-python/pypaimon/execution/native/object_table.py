@@ -56,8 +56,8 @@ def native_object_table(table, *, native=None):
         properties = dict(table.table_schema.options)
         properties.update({'type': 'object-table', 'path': table.table_path})
         schema = JSON.to_json(table.table_schema.copy(new_options=properties))
-        from pypaimon_rust import ObjectTable
-        return ObjectTable.from_resolved_schema(schema, options=options)
+        from pypaimon_rust import Table
+        return Table.from_resolved_schema(table.table_path, schema, database=database, table=name, options=options)
 
     key = ((database, name), table.table_path, table.file_io, tuple(sorted(options.items())))
     return cache.get_or_create(key, create)
@@ -73,8 +73,14 @@ def to_arrow(read, splits):
         if remaining is not None and remaining <= 0:
             break
         table = native_object_table(split._table or read.table)
-        batch = table.read_arrow(projection=columns or None, limit=remaining)
-        batches.append(batch)
+        builder = table.new_read_builder()
+        if columns:
+            builder.with_projection(columns)
         if remaining is not None:
-            remaining -= batch.num_rows
+            builder.with_limit(remaining)
+        planned = builder.new_scan().plan().splits()
+        split_batches = builder.new_read().read(planned, ordered=True)
+        batches.extend(split_batches)
+        if remaining is not None:
+            remaining -= sum(batch.num_rows for batch in split_batches)
     return pa.Table.from_batches(batches, schema=schema)

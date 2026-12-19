@@ -285,7 +285,7 @@ class _NativeRestTableCache:
             token = token_loader() if token_loader else None
             if catalog is not None:
                 initial = None if token is None else (dict(token.token), token.expire_at_millis)
-                return catalog.load_table_from_rest_response(
+                return catalog.table_from_rest_response(
                     (database, table), response, initial_data_token=initial)
             if token is None:
                 return Table.from_rest_response(

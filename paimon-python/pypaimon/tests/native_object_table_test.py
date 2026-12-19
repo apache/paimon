@@ -61,13 +61,12 @@ def test_filesystem_objects_are_lazy_and_keep_the_resolved_location(tmp_path):
 
 
 def test_filesystem_objects_rebuild_for_effective_storage_options(tmp_path):
-    from pypaimon_rust import ObjectTable as NativeObjectTable
+    from pypaimon_rust import Table as NativeTable
 
     catalog, _ = _objects(tmp_path)
     with patch('pypaimon.execution.native.object_table._catalog_options',
                return_value={'metastore': 'filesystem', 'fs.oss.impl': 'jindo'}), \
-            patch.object(NativeObjectTable, 'from_resolved_schema',
-                         wraps=NativeObjectTable.from_resolved_schema) as restore:
+            patch.object(NativeTable, 'from_resolved_schema', wraps=NativeTable.from_resolved_schema) as restore:
         table = catalog.get_table('default.t')
         restore.assert_not_called()
         native_object_table(table)
