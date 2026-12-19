@@ -21,7 +21,9 @@ package org.apache.paimon.fulltext.index;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -39,6 +41,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -59,6 +62,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -71,7 +75,13 @@ import static org.apache.paimon.CoreOptions.DATA_EVOLUTION_ENABLED;
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_ENABLED;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.ROW_TRACKING_ENABLED;
+import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Row filters on full-text search against the native engine: correctness of filter-then-rank, and a
@@ -262,6 +272,77 @@ public class NativeFullTextRowFilterTest {
                     .as("row %s must keep the score of the unfiltered raw corpus", rowId)
                     .isEqualTo(unfiltered.scoreGetter().score(rowId));
         }
+    }
+
+    @Test
+    public void testRawPathSkipsUnrelatedBlobFiles() throws Exception {
+        // The fixture writes and indexes the first batch. Only the second batch needs raw search.
+        FileStoreTable indexedTable = writeDataset("raw_blob", 8, 2, 42).table;
+        TableSchema schema =
+                new FileSystemSchemaManager(indexedTable.fileIO(), indexedTable.location())
+                        .commitChanges(SchemaChange.addColumn("attachment", DataTypes.BLOB()));
+        FileStoreTable table = indexedTable.copy(schema);
+        String[] contents = {
+            "fresh", "fresh fresh fresh fresh", "fresh lake", "lake lake lake lake"
+        };
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < contents.length; i++) {
+                write.write(
+                        GenericRow.of(
+                                8 + i,
+                                0,
+                                0,
+                                BinaryString.fromString(contents[i]),
+                                Blob.fromData(new byte[1024 * 1024])));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        assertThat(table.fileIO().listFiles(table.location(), true))
+                .anyMatch(file -> isBlobFile(file.getPath().getName()));
+
+        FileIO fileIO = spy(table.fileIO());
+        table =
+                new AppendOnlyFileStoreTable(
+                        fileIO, table.location(), table.schema(), CatalogEnvironment.empty());
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full");
+        table = table.copy(options);
+        String query = matchQuery("fresh");
+        ScoredGlobalIndexResult all =
+                (ScoredGlobalIndexResult)
+                        table.newFullTextSearchBuilder()
+                                .withQuery("content", query)
+                                .withLimit(contents.length)
+                                .executeLocal();
+        assertThat(all.results()).containsExactly(8L, 9L, 10L);
+        assertThat(all.topK(1).results()).containsExactly(9L);
+
+        doThrow(new IOException("Full-text raw search must not open unrelated BLOB files"))
+                .when(fileIO)
+                .newInputStream(argThat(path -> isBlobFile(path.getName())));
+        // `id` is outside the base projection and moves from position 0 to position 2.
+        Predicate filter = new PredicateBuilder(table.rowType()).greaterOrEqual(0, 10);
+        for (String mode : new String[] {"full", "detail"}) {
+            FileStoreTable searchTable =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), mode));
+            ScoredGlobalIndexResult filtered =
+                    (ScoredGlobalIndexResult)
+                            searchTable
+                                    .newFullTextSearchBuilder()
+                                    .withQuery("content", query)
+                                    .withLimit(1)
+                                    .withFilter(filter)
+                                    .executeLocal();
+            assertThat(filtered.results()).as("top result in %s mode", mode).containsExactly(10L);
+            assertThat(Float.floatToRawIntBits(filtered.scoreGetter().score(10L)))
+                    .isEqualTo(Float.floatToRawIntBits(all.scoreGetter().score(10L)));
+        }
+        verify(fileIO, never()).newInputStream(argThat(path -> isBlobFile(path.getName())));
     }
 
     /**
