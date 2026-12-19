@@ -49,7 +49,7 @@ public final class DataEvolutionIndexSchema {
         this.readType = table.rowType();
     }
 
-    boolean supportsColumnLevelCoverage(IndexFileMeta file) {
+    boolean supportsColumnFilter(IndexFileMeta file) {
         if (!isCompatible(file)) {
             return false;
         }

@@ -240,7 +240,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         .filter(
                                 file ->
                                         !isMultiFieldIndex(file)
-                                                && schema.supportsColumnLevelCoverage(file))
+                                                && schema.supportsColumnFilter(file))
                         .collect(Collectors.toList()),
                 searchMode,
                 schema);
