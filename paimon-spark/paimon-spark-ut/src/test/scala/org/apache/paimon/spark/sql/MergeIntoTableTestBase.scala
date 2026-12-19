@@ -2092,6 +2092,9 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
             |WHEN NOT MATCHED THEN INSERT *
             |""".stripMargin)
       checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x  ", 20), Row(2, "y  ", 30)))
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x", 20), Row(2, "y  ", 30)))
+      }
     }
   }
 
