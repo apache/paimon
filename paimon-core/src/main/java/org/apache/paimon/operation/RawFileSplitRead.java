@@ -25,12 +25,12 @@ import org.apache.paimon.deletionvectors.ApplyDeletionVectorReader;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fileindex.FileIndexResult;
-import org.apache.paimon.fileindex.bitmap.ApplyBitmapIndexRecordReader;
 import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatKey;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileRecordReader;
@@ -58,6 +58,7 @@ import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.FormatReaderMapping.Builder;
 import org.apache.paimon.utils.IOExceptionSupplier;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringBitmap32;
 
 import org.slf4j.Logger;
@@ -77,6 +78,7 @@ import static org.apache.paimon.predicate.PredicateBuilder.excludePredicateRefer
 import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
 import static org.apache.paimon.table.SpecialFields.ROW_TRACKING_FIELD_NAMES;
 import static org.apache.paimon.table.SpecialFields.SEQUENCE_NUMBER;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** A {@link SplitRead} to read raw file directly from {@link DataSplit}. */
 public class RawFileSplitRead implements SplitRead<InternalRow> {
@@ -190,6 +192,9 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
 
     @Override
     public RecordReader<InternalRow> createReader(Split s) throws IOException {
+        if (s instanceof IndexedSplit) {
+            return readRange((IndexedSplit) s);
+        }
         if (s instanceof DataSplit) {
             DataSplit split = (DataSplit) s;
             return createReader(
@@ -208,6 +213,31 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
                     split.afterFiles(),
                     split.afterDeletionFiles());
         }
+    }
+
+    private FileRecordReader<InternalRow> readRange(IndexedSplit indexed) throws IOException {
+        DataSplit split = indexed.dataSplit();
+        checkArgument(
+                !rowTrackingEnabled
+                        && split.getClass() == DataSplit.class
+                        && split.rawConvertible()
+                        && !split.deletionFiles().isPresent()
+                        && !split.isStreaming()
+                        && split.dataFiles().size() == 1
+                        && indexed.scores() == null
+                        && indexed.rowRanges().size() == 1
+                        && limit == null
+                        && topN == null,
+                "Expected one physical row range in an ordinary append file.");
+        Range range = indexed.rowRanges().get(0);
+        checkArgument(
+                range.from >= 0
+                        && range.from <= range.to
+                        && range.to < split.rowCount()
+                        && range.to < Integer.MAX_VALUE,
+                "Invalid append file row range.");
+        RoaringBitmap32 positions = RoaringBitmap32.bitmapOfRange(range.from, range.to + 1);
+        return createFileReader(split, positions);
     }
 
     public RecordReader<InternalRow> createReader(
@@ -381,6 +411,8 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
             }
         }
 
+        // The format can use the intersection to prune pages. DataFileRecordReader applies
+        // the same selection to exact physical positions and stops after the last match.
         FormatReaderContext formatReaderContext =
                 new FormatReaderContext(
                         fileIO,
@@ -409,12 +441,6 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
                         file.firstRowId(),
                         file.maxSequenceNumber(),
                         formatReaderMapping.getSystemFields());
-
-        if (fileIndexResult instanceof BitmapIndexResult) {
-            fileRecordReader =
-                    new ApplyBitmapIndexRecordReader(
-                            fileRecordReader, (BitmapIndexResult) fileIndexResult);
-        }
 
         if (deletionVector != null && !deletionVector.isEmpty()) {
             return new ApplyDeletionVectorReader(fileRecordReader, deletionVector);
