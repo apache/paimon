@@ -150,6 +150,7 @@ public class SparkCatalog extends SparkBaseCatalog
 
     private Catalog catalog;
     private String defaultDatabase;
+    private boolean isRestCatalog;
     private boolean disableCreateTableInDefaultDatabase;
     private boolean v1FunctionEnabled;
     @Nullable private PaimonV1FunctionRegistry v1FunctionRegistry;
@@ -170,9 +171,10 @@ public class SparkCatalog extends SparkBaseCatalog
                 options.getBoolean(
                         DISABLE_CREATE_TABLE_IN_DEFAULT_DB.key(),
                         DISABLE_CREATE_TABLE_IN_DEFAULT_DB.defaultValue());
+        this.isRestCatalog = DelegateCatalog.rootCatalog(catalog) instanceof RESTCatalog;
         boolean v1FunctionRequested =
                 options.getBoolean(V1FUNCTION_ENABLED.key(), V1FUNCTION_ENABLED.defaultValue())
-                        && DelegateCatalog.rootCatalog(catalog) instanceof RESTCatalog;
+                        && isRestCatalog;
         // The v1 function parser rewrite and registry rely on Spark 3.4+ APIs, so disable
         // the feature on older Spark instead of failing catalog initialization.
         this.v1FunctionEnabled =
@@ -484,7 +486,8 @@ public class SparkCatalog extends SparkBaseCatalog
                         catalogName,
                         toIdentifier(ident, catalogName),
                         catalog.options(),
-                        properties)) {
+                        properties,
+                        isRestCatalog)) {
             throw new UnsupportedOperationException(
                     "Using CTAS or RTAS with a partitioned engine format table is not supported. "
                             + "Set 'format-table.implementation' to 'paimon'.");
@@ -567,7 +570,7 @@ public class SparkCatalog extends SparkBaseCatalog
             throws NoSuchNamespaceException, NoSuchTableException {
         org.apache.paimon.catalog.Identifier tableIdent = toIdentifier(ident, catalogName);
         Map<String, String> loadOptions =
-                getMergedOptions(catalogName, tableIdent, Collections.emptyMap());
+                getMergedOptions(catalogName, tableIdent, Collections.emptyMap(), isRestCatalog);
         org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
                 withBranch(tableIdent, loadOptions.get(CoreOptions.BRANCH.key())), "replaceTable");
         org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
@@ -1053,7 +1056,8 @@ public class SparkCatalog extends SparkBaseCatalog
             Identifier ident, Map<String, String> extraOptions) throws NoSuchTableException {
         try {
             org.apache.paimon.catalog.Identifier tblIdent = toIdentifier(ident, catalogName);
-            Map<String, String> options = getMergedOptions(catalogName, tblIdent, extraOptions);
+            Map<String, String> options =
+                    getMergedOptions(catalogName, tblIdent, extraOptions, isRestCatalog);
             // Resolve the branch before loading the table so its schema and data agree.
             tblIdent = withBranch(tblIdent, options.remove(CoreOptions.BRANCH.key()));
             org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
