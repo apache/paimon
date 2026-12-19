@@ -79,8 +79,9 @@ def validate_read_backend(read):
         validate_read(read)
 
 
-def try_read_torch_blob_batch(read, splits, row_ids, blob_parallelism):
+def try_read_torch_blob_batch(dataset, splits, row_ids):
     """Use aligned Python BLOB reads only for unprotected scans with automatic split concurrency."""
+    read = dataset.table_read
     options = read.table.options
     if (options.native_read_enabled() or options.query_auth_enabled
             or options.read_parallelism() is not None):
@@ -89,7 +90,7 @@ def try_read_torch_blob_batch(read, splits, row_ids, blob_parallelism):
     if len(blobs) != 1 or len(read.read_type) < 2:
         return None
     from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
-    return try_read_blob_batch(read, splits, row_ids, read.read_type[blobs.pop()].name, blob_parallelism)
+    return try_read_blob_batch(dataset, splits, row_ids, read.read_type[blobs.pop()].name)
 
 
 def _native_read_execution(read):

@@ -785,6 +785,13 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', scalar), patch.object(io, 'read_blobs_concurrent', images):
             self.assertEqual(expected[1], ds[1])
 
+        self.assertIsNotNone(ds._io_session)
+        self.assertIsNone(pickle.loads(pickle.dumps(ds))._io_session)
+        ds.close()
+        ds.close()
+        self.assertIsNone(ds._io_session)
+        self.assertEqual(expected[0], ds[0])
+
         append(10)
         self.assertEqual(10, len(ds))
         self.assertEqual(expected, ds[:])

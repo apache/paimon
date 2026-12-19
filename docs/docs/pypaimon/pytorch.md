@@ -86,6 +86,11 @@ The default (`None`) keeps the underlying Arrow reader's policy. Use `1`
 for serial reads within each split, for example with a throttled HTTP origin.
 When the dataset materializes at construction, the setting applies then.
 
+For aligned Python Data Evolution batches, each Dataset can reuse range
+workers and up to 64 idle BLOB input streams across requests. Call
+`dataset.close()` after the last batch to release them. A subsequent
+batch can reopen them. Spawned workers create their own readers.
+
 ### Named nested projections
 
 Map-style datasets support named ROW fields and literal MAP-key projections,
