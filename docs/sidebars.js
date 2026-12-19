@@ -177,6 +177,7 @@ const sidebars = {
           "multimodal-table/blob",
           "multimodal-table/blob-references",
           "multimodal-table/video",
+          "multimodal-table/audio",
           "multimodal-table/vector",
           "multimodal-table/variant"
         ]

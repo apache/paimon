@@ -350,6 +350,17 @@ class DeltaVarintCompressorTest(unittest.TestCase):
             self.assertEqual(case, decompressed,
                              f"Delta edge case compatibility failed for {case}")
 
+    def test_strict_decoding(self):
+        for values in ([], [-(1 << 63)], [0, (1 << 63) - 1], [-2, -1, 0, 3]):
+            self.assertEqual(values, DeltaVarintCompressor.decompress(
+                DeltaVarintCompressor.compress(values), strict=True))
+        for raw in (b'\x80', b'\x02\x80', b'\x80' * 10, b'\xff' * 9 + b'\x02'):
+            with self.subTest(raw=raw), self.assertRaises(RuntimeError):
+                DeltaVarintCompressor.decompress(raw, strict=True)
+        raw = DeltaVarintCompressor.compress([(1 << 63) - 1]) + b'\x02'
+        with self.assertRaises(RuntimeError):
+            DeltaVarintCompressor.decompress(raw, strict=True)
+
     def test_java_compatibility_error_conditions(self):
         """Test error conditions that should match Java behavior."""
         # Test cases for error handling - our implementation gracefully handles

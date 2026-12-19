@@ -517,6 +517,13 @@ def _validate_blob_fields(
 
     descriptor_fields = core_options.blob_descriptor_fields()
     view_fields = core_options.blob_view_fields()
+    audio_fields = core_options.audio_frame_fields()
+    if audio_fields:
+        if primary_keys or not core_options.data_evolution_enabled(False):
+            raise ValueError("'audio-frame-field' requires an append-only data-evolution table.")
+        if (not audio_fields.issubset(scalar_blob_field_names)
+                or audio_fields.intersection(descriptor_fields | view_fields | core_options.video_frame_fields())):
+            raise ValueError("Audio fields must be scalar BLOB columns without descriptor, view, or video storage.")
     video_fields = core_options.video_frame_fields()
     non_scalar_video_fields = video_fields.difference(scalar_blob_field_names)
     if non_scalar_video_fields:

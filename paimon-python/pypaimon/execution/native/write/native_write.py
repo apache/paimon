@@ -50,7 +50,8 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
                 and table.options.changelog_producer() == ChangelogProducer.INPUT
                 and (stream or static_partition is None))
             or table.options.file_format() != 'parquet'
-            or table.options.video_frame_fields()):
+            or table.options.video_frame_fields()
+            or table.options.audio_frame_fields()):
         return None
     # Rust 0.5.0 emits zero sequence bounds for ordinary bucketed append files.
     # Java compaction needs advancing ranges to preserve their append order.

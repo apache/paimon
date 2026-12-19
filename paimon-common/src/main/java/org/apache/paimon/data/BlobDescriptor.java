@@ -132,6 +132,9 @@ public class BlobDescriptor implements Serializable {
         if (bytes == null || bytes.length < Byte.BYTES) {
             throw invalidPayload("too short");
         }
+        if (AudioFrameDescriptor.isAudioFrameDescriptor(bytes)) {
+            return AudioFrameDescriptor.deserialize(bytes);
+        }
         if (VideoFrameDescriptor.isVideoFrameDescriptor(bytes)) {
             return VideoFrameDescriptor.deserialize(bytes);
         }
@@ -211,6 +214,8 @@ public class BlobDescriptor implements Serializable {
 
     /** Returns whether the bytes encode any descriptor type understood by this version. */
     public static boolean isSerializedDescriptor(byte[] bytes) {
-        return isBlobDescriptor(bytes) || VideoFrameDescriptor.isVideoFrameDescriptor(bytes);
+        return isBlobDescriptor(bytes)
+                || VideoFrameDescriptor.isVideoFrameDescriptor(bytes)
+                || AudioFrameDescriptor.isAudioFrameDescriptor(bytes);
     }
 }

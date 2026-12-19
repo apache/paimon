@@ -138,6 +138,29 @@ class DeltaVarintCompressorTest {
     }
 
     @Test
+    void testStrictDecoding() {
+        for (long[] values :
+                new long[][] {{}, {Long.MIN_VALUE}, {0, Long.MAX_VALUE}, {-2, -1, 0, 3}}) {
+            assertArrayEquals(
+                    values,
+                    DeltaVarintCompressor.decompress(DeltaVarintCompressor.compress(values), true));
+        }
+        byte[] invalid = new byte[10];
+        java.util.Arrays.fill(invalid, (byte) 0x80);
+        invalid[9] = 2;
+        assertThrows(RuntimeException.class, () -> DeltaVarintCompressor.decompress(invalid, true));
+        byte[] overflow =
+                java.util.Arrays.copyOf(
+                        DeltaVarintCompressor.compress(new long[] {Long.MAX_VALUE}), 11);
+        overflow[10] = 2;
+        assertThrows(
+                ArithmeticException.class, () -> DeltaVarintCompressor.decompress(overflow, true));
+        assertArrayEquals(
+                new long[] {Long.MAX_VALUE, Long.MIN_VALUE},
+                DeltaVarintCompressor.decompress(overflow));
+    }
+
+    @Test
     void testCompressLongArrayListNullAndEmpty() {
         assertArrayEquals(new byte[0], DeltaVarintCompressor.compressLongArrayList(null));
         assertArrayEquals(new byte[0], DeltaVarintCompressor.compressLongArrayList(toList()));

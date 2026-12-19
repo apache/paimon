@@ -82,8 +82,8 @@ public class BlobRef implements Blob {
                 descriptor.length());
     }
 
-    /** Package-private, see {@link ReusingBlobRefStreamProvider}. */
-    UriReader uriReader() {
+    /** Reader used to resolve this blob's URI. */
+    public UriReader uriReader() {
         return uriReader;
     }
 

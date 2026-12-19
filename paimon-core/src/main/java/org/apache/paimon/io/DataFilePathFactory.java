@@ -87,6 +87,10 @@ public class DataFilePathFactory {
         return newPathFromName(newFileName(dataFilePrefix, ".blob"));
     }
 
+    public Path newAudioPath() {
+        return newPathFromName(newFileName(dataFilePrefix, ".audio"));
+    }
+
     public Path newVideoPath() {
         return newPathFromName(newFileName(dataFilePrefix, ".video"));
     }
