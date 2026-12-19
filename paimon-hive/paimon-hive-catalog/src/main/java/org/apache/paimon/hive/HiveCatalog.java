@@ -1503,6 +1503,13 @@ public class HiveCatalog extends AbstractCatalog {
     @Override
     protected void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        alterTableImpl(identifier, changes, null);
+    }
+
+    @Override
+    protected void alterTableImpl(
+            Identifier identifier, List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
         Table table = getHmsTable(identifier);
         if (!isPaimonTable(table)) {
             throw new UnsupportedOperationException("Only data table support alter table.");
@@ -1518,7 +1525,12 @@ public class HiveCatalog extends AbstractCatalog {
             // call's version after a concurrent ALTER has already completed successfully.
             schema =
                     runWithLock(
-                            identifier, () -> schemaManager.commitChanges(changes, !isMainBranch));
+                            identifier,
+                            () ->
+                                    expectedBaseSchemaId == null
+                                            ? schemaManager.commitChanges(changes, !isMainBranch)
+                                            : schemaManager.commitChanges(
+                                                    changes, !isMainBranch, expectedBaseSchemaId));
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException

@@ -199,6 +199,7 @@ public class SparkCatalog extends SparkBaseCatalog
                 }
             }
         }
+        registerCatalog(sparkSession.sessionState().catalogManager());
     }
 
     @Override

@@ -332,7 +332,10 @@ case class MergeIntoPaimonDataEvolutionTable(
       }
     val command = pinnedSource.map(source => copy(sourceTable = source)).getOrElse(this)
     // Persist the schema that the analyzer evolved in memory (commit deferred to execution).
-    SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, targetRelation, sparkSession)
+    SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(
+      v2Table.getTable.asInstanceOf[FileStoreTable],
+      originalTargetRelation,
+      sparkSession)
     command.invokeMergeWithPartitionPruning(sparkSession, pinnedSource.isDefined)
     Seq.empty[Row]
   }
@@ -1438,8 +1441,9 @@ case class MergeIntoPaimonDataEvolutionTable(
             // Rows passing this INSERT condition cannot satisfy ON for any target row.
             Filter(condition, sourceReadPlan)
           case None =>
+            val targetOutputSet = targetTable.outputSet
             val targetFields =
-              extractFields(matchedCondition).filter(targetTable.output.contains)
+              extractFields(matchedCondition).filter(targetOutputSet.contains)
             val targetReadPlan = touchedFileTargetRelation.copy(output = targetFields)
             Join(sourceReadPlan, targetReadPlan, LeftAnti, Some(matchedCondition), JoinHint.NONE)
         }
@@ -1811,9 +1815,14 @@ object MergeIntoPaimonDataEvolutionTable {
           dynamicOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId)
 
           // Pin the files to read without replacing the target schema used by the writer.
-          val scanTable = SparkTable.of(table.copyWithoutTimeTravel(dynamicOptions))
+          val scanCopy = table.copyWithoutTimeTravel(dynamicOptions)
+          SchemaEvolutionHelper
+            .pendingBaseSchemaId(table)
+            .foreach(baseId => SchemaEvolutionHelper.registerPendingEvolution(scanCopy, baseId))
+          val scanTable = SparkTable.of(scanCopy)
           val scanRelation =
             SparkShimLoader.shim.copyDataSourceV2Relation(relation, scanTable, relation.output)
+          scanRelation.copyTagsFrom(relation)
           (scanTable, scanRelation)
         }
     }

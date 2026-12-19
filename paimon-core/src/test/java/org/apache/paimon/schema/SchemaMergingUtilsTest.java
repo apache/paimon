@@ -18,6 +18,7 @@
 
 package org.apache.paimon.schema;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
@@ -40,6 +41,7 @@ import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.LazyField;
 
 import org.assertj.core.util.Lists;
 import org.junit.jupiter.api.Test;
@@ -265,9 +267,9 @@ public class SchemaMergingUtilsTest {
         RowType r3 = (RowType) SchemaMergingUtils.merge(r2, t3, highestFieldId, true, false, true);
         assertThat(highestFieldId.get()).isEqualTo(7);
         assertThat(r3.getFieldCount()).isEqualTo(6);
-        RowType expectedFDataType = new RowType(Lists.newArrayList(f1.newId(5), f2.newId(6)));
+        RowType expectedFDataType = new RowType(Lists.newArrayList(f1.newId(6), f2.newId(7)));
         assertThat(r3.getTypeAt(5)).isEqualTo(expectedFDataType);
-        DataField expectedF = new DataField(7, "f", expectedFDataType);
+        DataField expectedF = new DataField(5, "f", expectedFDataType);
         assertThat(r3.getFields().get(5)).isEqualTo(expectedF);
 
         // Case 4: an additional sub-field in a nested field.
@@ -279,7 +281,7 @@ public class SchemaMergingUtilsTest {
         assertThat(highestFieldId.get()).isEqualTo(8);
         assertThat(r4.getFieldCount()).isEqualTo(6);
         RowType newExpectedFDataType =
-                new RowType(Lists.newArrayList(f1.newId(5), f2.newId(6), f3.newId(8)));
+                new RowType(Lists.newArrayList(f1.newId(6), f2.newId(7), f3.newId(8)));
         assertThat(r4.getTypeAt(5)).isEqualTo(newExpectedFDataType);
 
         // Case 5: a field that isn't compatible with the existing one.
@@ -478,6 +480,93 @@ public class SchemaMergingUtilsTest {
                 (SchemaChange.UpdateColumnType) changes.get(0);
         assertThat(updateItemsType.fieldNames()).containsExactly("items");
         assertThat(updateItemsType.newDataType()).isEqualTo(evolvedItemsType);
+    }
+
+    @Test
+    public void testNewNestedFieldIdsMatchGenerateTableSchema() throws Exception {
+        TableSchema oldSchema =
+                new TableSchema(
+                        0,
+                        Lists.newArrayList(new DataField(0, "id", new IntType())),
+                        0,
+                        Lists.newArrayList(),
+                        Lists.newArrayList(),
+                        new HashMap<>(),
+                        "");
+
+        RowType payloadType =
+                new RowType(
+                        Lists.newArrayList(
+                                new DataField(-1, "x", new IntType()),
+                                new DataField(
+                                        -1,
+                                        "nested",
+                                        new RowType(
+                                                Lists.newArrayList(
+                                                        new DataField(
+                                                                -1, "y", new VarCharType(16)))))));
+        ArrayType itemsType =
+                new ArrayType(
+                        new RowType(Lists.newArrayList(new DataField(-1, "k", new IntType()))));
+        MapType attrsType =
+                new MapType(
+                        new VarCharType(16),
+                        new RowType(Lists.newArrayList(new DataField(-1, "v", new IntType()))));
+        RowType target1 =
+                new RowType(
+                        Lists.newArrayList(
+                                new DataField(-1, "id", new IntType()),
+                                new DataField(-1, "payload", payloadType),
+                                new DataField(-1, "items", itemsType),
+                                new DataField(-1, "attrs", attrsType)));
+
+        TableSchema merged1 =
+                SchemaMergingUtils.mergeSchemas(oldSchema, target1, false, false, true);
+        TableSchema generated1 =
+                SchemaManager.generateTableSchema(
+                        oldSchema,
+                        SchemaMergingUtils.diffSchemaChanges(oldSchema, merged1, true),
+                        new LazyField<>(() -> false),
+                        new LazyField<>(() -> Identifier.create("db", "tbl")));
+        assertThat(merged1.id()).isEqualTo(generated1.id());
+        assertThat(merged1.fields()).isEqualTo(generated1.fields());
+        assertThat(merged1.highestFieldId()).isEqualTo(generated1.highestFieldId());
+
+        RowType payloadWithSubStruct =
+                new RowType(
+                        Lists.newArrayList(
+                                new DataField(-1, "x", new IntType()),
+                                new DataField(
+                                        -1,
+                                        "nested",
+                                        new RowType(
+                                                Lists.newArrayList(
+                                                        new DataField(
+                                                                -1, "y", new VarCharType(16))))),
+                                new DataField(
+                                        -1,
+                                        "extra",
+                                        new RowType(
+                                                Lists.newArrayList(
+                                                        new DataField(-1, "z", new IntType()))))));
+        RowType target2 =
+                new RowType(
+                        Lists.newArrayList(
+                                new DataField(-1, "id", new IntType()),
+                                new DataField(-1, "payload", payloadWithSubStruct),
+                                new DataField(-1, "items", itemsType),
+                                new DataField(-1, "attrs", attrsType)));
+
+        TableSchema merged2 = SchemaMergingUtils.mergeSchemas(merged1, target2, false, false, true);
+        TableSchema generated2 =
+                SchemaManager.generateTableSchema(
+                        merged1,
+                        SchemaMergingUtils.diffSchemaChanges(merged1, merged2, true),
+                        new LazyField<>(() -> false),
+                        new LazyField<>(() -> Identifier.create("db", "tbl")));
+        assertThat(merged2.id()).isEqualTo(generated2.id());
+        assertThat(merged2.fields()).isEqualTo(generated2.fields());
+        assertThat(merged2.highestFieldId()).isEqualTo(generated2.highestFieldId());
     }
 
     @Test

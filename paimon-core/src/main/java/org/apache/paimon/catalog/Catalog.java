@@ -33,8 +33,10 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaEvolutionConflictException;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Instant;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableSnapshot;
@@ -340,6 +342,36 @@ public interface Catalog extends AutoCloseable {
      */
     void alterTable(Identifier identifier, List<SchemaChange> changes, boolean ignoreIfNotExists)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException;
+
+    /**
+     * Modify an existing table from {@link SchemaChange}s when its current schema matches {@code
+     * expectedBaseSchemaId} at publication time.
+     */
+    default void alterTable(
+            Identifier identifier,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists,
+            @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        if (expectedBaseSchemaId != null) {
+            try {
+                Table table = getTable(identifier);
+                if (table instanceof FileStoreTable) {
+                    long currentId = ((FileStoreTable) table).schema().id();
+                    if (currentId != expectedBaseSchemaId) {
+                        throw new SchemaEvolutionConflictException(
+                                identifier, expectedBaseSchemaId, currentId);
+                    }
+                }
+            } catch (TableNotExistException e) {
+                if (ignoreIfNotExists) {
+                    return;
+                }
+                throw e;
+            }
+        }
+        alterTable(identifier, changes, ignoreIfNotExists);
+    }
 
     /**
      * Invalidate cached table metadata for an {@link Identifier identifier}.
