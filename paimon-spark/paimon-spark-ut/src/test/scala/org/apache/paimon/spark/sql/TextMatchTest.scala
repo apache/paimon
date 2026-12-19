@@ -172,6 +172,29 @@ class TextMatchTest extends PaimonSparkTestBase {
     }
   }
 
+  test("union output uses the default tokenizer and each branch retains its own binding") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, content STRING)
+            |TBLPROPERTIES ('fields.content.index-options' = '{"tokenizer":"jieba"}')
+            |""".stripMargin)
+      sql("INSERT INTO T VALUES (1, '服务超时')")
+      val fromTable = "SELECT id, content FROM T"
+      val fromLiteral = "SELECT 2 AS id, '服务超时' AS content"
+      Seq(s"$fromTable UNION ALL $fromLiteral", s"$fromLiteral UNION ALL $fromTable").foreach {
+        union =>
+          assert(
+            sql(s"SELECT id, match_any(body, '超时') FROM (SELECT id, content AS body FROM ($union))")
+              .collect()
+              .toSet == Set(Row(1, false), Row(2, false)))
+      }
+      assert(
+        sql(s"$fromTable WHERE match_any(content, '超时') UNION ALL $fromLiteral")
+          .collect()
+          .toSet == Set(Row(1, "服务超时"), Row(2, "服务超时")))
+    }
+  }
+
   test("CHAR read padding retains the source tokenizer before and after indexing") {
     withTable("T") {
       sql("""

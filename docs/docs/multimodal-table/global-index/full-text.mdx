@@ -200,7 +200,8 @@ to `create_global_index` apply to that build.
 
 Spark keeps the source column's analyzer through aliases, pass-through views,
 CTE references, correlated subqueries, and read-side padding of `CHAR` columns.
-Derived expressions such as `upper(content)` use the default analyzer.
+Derived expressions such as `upper(content)` and columns merged by `UNION`
+use the default analyzer.
 
 Spark 3.3 and later can push filters with a direct column and a literal query
 into Data Evolution batch scans. Paimon reads row IDs from shards with recorded

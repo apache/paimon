@@ -25,10 +25,10 @@ import org.apache.paimon.spark.SparkTable
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, BinaryComparison, BinaryExpression, Cast, Expression, ExpressionInfo, ExprId, Literal, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, BinaryComparison, BinaryExpression, Cast, Expression, ExpressionInfo, ExprId, Literal, NamedExpression, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Filter, LogicalPlan, Union}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.{ArrayData, CharVarcharCodegenUtils, GenericArrayData}
 import org.apache.spark.sql.connector.expressions.{Literal => V2Literal, NamedReference}
@@ -37,10 +37,11 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, NullType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
-import scala.collection.mutable
-
 /** Bind analysis settings once, before Spark moves filters or prunes the source column. */
 private[spark] object BindTextMatch extends Rule[LogicalPlan] {
+
+  private type Source = (CoreOptions, String)
+  private type SourceLookup = ExprId => Option[Source]
 
   def register(extensions: SparkSessionExtensions): Unit = {
     Seq("match_any", "match_all").foreach {
@@ -62,9 +63,9 @@ private[spark] object BindTextMatch extends Rule[LogicalPlan] {
 
   // Views can add identity casts and CHAR reads can add padding. Follow these only for
   // option binding, leaving the actual input expression intact for evaluation and pushdown.
-  private def sourceAttribute(expr: Expression): Option[Attribute] = expr match {
+  private def sourceAttribute(expr: Expression): Option[NamedExpression] = expr match {
     case attr: Attribute => Some(attr)
-    case OuterReference(attr) => sourceAttribute(attr)
+    case outer: OuterReference => Some(outer)
     case cast: Cast if cast.child.dataType == cast.dataType => sourceAttribute(cast.child)
     case call: StaticInvoke
         if call.staticObject == classOf[CharVarcharCodegenUtils] &&
@@ -74,45 +75,65 @@ private[spark] object BindTextMatch extends Rule[LogicalPlan] {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    lazy val columns = {
-      val sources = mutable.Map.empty[ExprId, (CoreOptions, String)]
-      val definitions = mutable.Map.empty[Long, Seq[Attribute]]
-      def inherit(source: Attribute, target: ExprId): Unit =
-        sources.get(source.exprId).foreach(options => sources.put(target, options))
+    lazy val definitions = plan.collectWithSubqueries {
+      case definition: CTERelationDef => definition.id -> definition
+    }.toMap
 
-      def collectSources(input: LogicalPlan): Unit = input.foreachUp {
+    def inputSource(node: LogicalPlan, id: ExprId, outer: SourceLookup): Option[Source] =
+      node.children
+        .find(_.output.exists(_.exprId == id))
+        .flatMap(outputSource(_, id, outer))
+
+    def expressionSource(
+        node: LogicalPlan,
+        expression: Expression,
+        outer: SourceLookup): Option[Source] =
+      sourceAttribute(expression).flatMap {
+        case OuterReference(attr) => outer(attr.exprId)
+        case attr => inputSource(node, attr.exprId, outer)
+      }
+
+    def outputSource(node: LogicalPlan, id: ExprId, outer: SourceLookup): Option[Source] =
+      node match {
         case relation: DataSourceV2Relation if relation.table.isInstanceOf[SparkTable] =>
           val options = relation.table.asInstanceOf[SparkTable].coreOptions
-          relation.output.foreach(attr => sources.put(attr.exprId, (options, attr.name)))
-        case definition: CTERelationDef =>
-          definitions.put(definition.id, definition.output)
+          relation.output.find(_.exprId == id).map(attr => (options, attr.name))
         case ref: CTERelationRef =>
-          // Each reference to a CTE can have fresh expression IDs, in definition order.
-          definitions.get(ref.cteId).foreach {
-            output =>
-              output.zip(ref.output).foreach { case (source, attr) => inherit(source, attr.exprId) }
+          // A CTE reference can use fresh expression IDs for its output.
+          val ordinal = ref.output.indexWhere(_.exprId == id)
+          definitions.get(ref.cteId).flatMap {
+            definition =>
+              definition.output
+                .lift(ordinal)
+                .flatMap(attr => outputSource(definition, attr.exprId, outer))
           }
-        case node =>
-          node.subqueries.foreach(collectSources)
-          node.expressions.foreach {
-            case alias: Alias =>
-              sourceAttribute(alias.child).foreach(inherit(_, alias.exprId))
-            case _ =>
+        case _: Union =>
+          // A union reuses the first branch's expression IDs. Its values can come from any branch.
+          None
+        case _ =>
+          val aliasChild = node.expressions.collectFirst {
+            case alias: Alias if alias.exprId == id => alias.child
+          }
+          aliasChild match {
+            case Some(child) => expressionSource(node, child, outer)
+            case None => inputSource(node, id, outer)
           }
       }
-      collectSources(plan)
-      sources
-    }
-    // Subqueries can refer to both outer columns and CTEs defined in the enclosing plan.
-    def bind(input: LogicalPlan): LogicalPlan = input.resolveExpressions {
-      case subquery: SubqueryExpression => subquery.withNewPlan(bind(subquery.plan))
-      case expr: TextMatchExpression =>
-        sourceAttribute(expr.left).flatMap(attr => columns.get(attr.exprId)) match {
-          case Some((options, name)) => expr.copy(options = TextMatch.options(options, name))
-          case None => expr
+
+    def bind(input: LogicalPlan, outer: SourceLookup): LogicalPlan = input.resolveOperatorsUp {
+      case node =>
+        node.transformExpressionsUp {
+          case subquery: SubqueryExpression =>
+            val subqueryOuter: SourceLookup = id => inputSource(node, id, outer).orElse(outer(id))
+            subquery.withNewPlan(bind(subquery.plan, subqueryOuter))
+          case expr: TextMatchExpression =>
+            expressionSource(node, expr.left, outer) match {
+              case Some((options, name)) => expr.copy(options = TextMatch.options(options, name))
+              case None => expr
+            }
         }
     }
-    bind(plan)
+    bind(plan, _ => None)
   }
 }
 
