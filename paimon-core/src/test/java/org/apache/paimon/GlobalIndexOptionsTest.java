@@ -235,6 +235,41 @@ class GlobalIndexOptionsTest {
     }
 
     @Test
+    void testFullTextOptionAliasesRespectFieldPrecedence() {
+        Map<String, String> values = new HashMap<>();
+        values.put("full-text.tokenizer", "simple");
+        values.put("full-text.LOWER-CASE", "false");
+        values.put("full-text.jieba.ordinal-position-mode", "false");
+        values.put(
+                "fields.text.index-options",
+                "{\"TOKENIZER\":\"raw\",\"full-text.lower-case\":true,\"jieba.ordinal-position\":true}");
+        Options resolved = new CoreOptions(values).fullTextIndexOptions("text");
+        assertThat(resolved.toMap())
+                .hasSize(3)
+                .containsEntry("full-text.tokenizer", "raw")
+                .containsEntry("full-text.lower-case", "true")
+                .containsEntry("full-text.jieba.ordinal-position", "true");
+        assertThat(values.get("full-text.tokenizer")).isEqualTo("simple");
+    }
+
+    @Test
+    void testConflictingFullTextOptionsAtSameLevel() {
+        Map<String, String> values = new HashMap<>();
+        values.put(
+                "fields.text.index-options",
+                "{\"TOKENIZER\":\"raw\",\"full-text.tokenizer\":\"simple\"}");
+        assertThatThrownBy(() -> new CoreOptions(values).fullTextIndexOptions("text"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("full-text.tokenizer");
+        values.clear();
+        values.put("full-text.tokenizer", "simple");
+        values.put("full-text.TOKENIZER", "raw");
+        assertThatThrownBy(() -> new CoreOptions(values).fullTextIndexOptions("text"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("full-text.tokenizer");
+    }
+
+    @Test
     void testTypedFullTextFieldOptionsUseNativeEncoding() {
         Options resolved =
                 new CoreOptions(

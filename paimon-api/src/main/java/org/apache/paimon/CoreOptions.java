@@ -5431,7 +5431,11 @@ public class CoreOptions implements Serializable {
             return resolved;
         }
         boolean vector = isVectorIndexType(type);
-        String prefix = vector || "full-text".equals(type) ? type + "." : type + "-index.";
+        boolean fullText = "full-text".equals(type);
+        String prefix = vector || fullText ? type + "." : type + "-index.";
+        if (fullText) {
+            normalizeFullTextKeys(resolved.toMap(), null);
+        }
         String fieldPrefix = "fields." + column + ".";
         String sharedKey = fieldPrefix + "index-options";
         boolean shared = options.get(sharedKey) != null;
@@ -5441,8 +5445,11 @@ public class CoreOptions implements Serializable {
                         : fieldPrefix + "pk-" + (vector ? "vector" : type) + ".index.options";
         String serialized = options.get(optionKey);
         if (serialized != null && !serialized.trim().isEmpty()) {
-            for (Map.Entry<String, String> entry :
-                    parseIndexOptions(serialized, optionKey, type).entrySet()) {
+            Map<String, String> overrides = parseIndexOptions(serialized, optionKey, type);
+            if (fullText) {
+                normalizeFullTextKeys(overrides, optionKey);
+            }
+            for (Map.Entry<String, String> entry : overrides.entrySet()) {
                 String key = entry.getKey();
                 String value = entry.getValue();
                 checkArgument(
@@ -5474,6 +5481,44 @@ public class CoreOptions implements Serializable {
             }
         }
         return resolved;
+    }
+
+    // The native analyzer treats option names case-insensitively and accepts legacy aliases.
+    // Normalize each layer separately so that field overrides win before options reach JNI.
+    private static void normalizeFullTextKeys(
+            Map<String, String> values, @Nullable String fieldOption) {
+        String prefix = "full-text.";
+        for (String key : new ArrayList<>(values.keySet())) {
+            if (fieldOption == null && !key.startsWith(prefix)) {
+                continue;
+            }
+            if (key.startsWith("fields.")
+                    || key.startsWith("sorted-index.")
+                    || key.trim().isEmpty()) {
+                continue;
+            }
+            String name = key.trim().toLowerCase(Locale.ROOT);
+            if (name.startsWith(prefix)) {
+                name = name.substring(prefix.length());
+            }
+            if (name.startsWith("fulltext.") || name.startsWith("tantivy.")) {
+                name = name.substring(name.indexOf('.') + 1);
+            }
+            name = name.trim();
+            if (name.equals("jieba.ordinal-position-mode")) {
+                name = "jieba.ordinal-position";
+            }
+            String canonical = prefix + name;
+            if (!canonical.equals(key)) {
+                String value = values.remove(key);
+                String previous = values.putIfAbsent(canonical, value);
+                checkArgument(
+                        previous == null || previous.equals(value),
+                        "%s defines conflicting values for %s.",
+                        fieldOption == null ? "Table" : fieldOption,
+                        canonical);
+            }
+        }
     }
 
     private static LinkedHashMap<String, String> parseIndexOptions(
