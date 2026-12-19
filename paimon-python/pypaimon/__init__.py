@@ -49,7 +49,7 @@ _LAZY_EXPORTS = {
     "Schema": ("pypaimon.schema.schema", "Schema"),
     "Tag": ("pypaimon.tag.tag", "Tag"),
     "TagManager": ("pypaimon.tag.tag_manager", "TagManager"),
-    "SQLContext": ("pypaimon_rust.datafusion", "SQLContext"),
+    "SQLContext": ("pypaimon.sql.context", "SQLContext"),
 }
 
 

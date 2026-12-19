@@ -59,6 +59,7 @@ with other table types or control scan and commit steps directly.
 | Retain a dataset version | [Tags](./manage-tags), [branches and rollback](./branches) |
 | Store and update media | [BLOB storage](./blob), [BLOB object API](./blob-store), [data evolution](./data-evolution), [video frames](./video) |
 | Match new data to existing rows | [Upsert and merge](./merge-into), [Ray joins](./ray-joins) |
+| Materialize a projection on one machine | [Materialized views](./materialized-views) |
 | Backfill derived features | [Ray row IDs and backfills](./ray-row-ids) |
 | Retrieve candidates | [Vector and full-text search](./multimodal-search), [row IDs](./multimodal-reading#row-ids) |
 | Import robot data | [HDF5 and ROSBag](./dataset-ingestion), [LeRobot](./lerobot) |
