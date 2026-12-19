@@ -1572,9 +1572,10 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         )
 
         def worker(idx, spec):
-            # Tag each thread's commits so the durable winner can be read back from the
-            # latest snapshot's commit_user (the order threads return in is not the commit order).
-            worker_table = table.copy({'commit.user-prefix': 'w%d' % idx})
+            # Keep the seeded file groups stable while updates compete. Automatic
+            # compaction can race a later update after the data commit succeeded.
+            # The latest snapshot's commit_user identifies the winning writer.
+            worker_table = table.copy({'commit.user-prefix': 'w%d' % idx, 'write-only': 'true'})
             for _ in range(max_retries):
                 try:
                     self._do_update(worker_table, pa.Table.from_pydict({
