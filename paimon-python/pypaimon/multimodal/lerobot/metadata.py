@@ -201,25 +201,19 @@ def _companion_identifier(frames_identifier, suffix):
         identifier.get_table_name() + suffix,
         branch=identifier.get_branch_name(),
     )
-    return "%s.%s" % (
-        _quote_identifier_part(companion.get_database_name()),
-        _quote_identifier_part(companion.get_object_name()),
-    )
-
-
-def _quote_identifier_part(value):
-    return "`%s`" % value if "." in value else value
+    return companion.quoted_name()
 
 
 def _managed_table_options(frames_identifier):
-    identifier = Identifier.from_string(str(frames_identifier))
+    identifier = (frames_identifier if isinstance(frames_identifier, Identifier)
+                  else Identifier.from_string(str(frames_identifier)))
     if identifier.get_branch_name() is not None:
         raise ValueError(
             "LeRobot import does not support table branches.")
     result = {}
     for name, suffix in _TABLE_SUFFIXES.items():
         result[_COMPANION_OPTION_KEYS[name]] = _companion_identifier(
-            frames_identifier, suffix)
+            identifier, suffix)
     return result
 
 
@@ -340,7 +334,7 @@ def create_lerobot_tag(connection, table_name, tag_name):
         frames = connection.catalog.get_table(frames_identifier)
     except TableNotExistException:
         frames = connection.catalog.get_table(
-            _companion_identifier(frames_identifier, "_frames"))
+            _companion_identifier(connection._table_identifier(table_name), "_frames"))
     identifiers = _companion_table_identifiers(frames)
     identifiers["frames"] = frames.identifier
     snapshots = {}

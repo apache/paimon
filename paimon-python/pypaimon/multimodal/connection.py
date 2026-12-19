@@ -26,6 +26,8 @@ from pypaimon.catalog.catalog_exception import (
     TableAlreadyExistException,
     TableNotExistException,
 )
+from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.common.identifier import Identifier
 from pypaimon.multimodal.table import MultimodalTable, _to_arrow_table
 
 _DEFAULT_OPTIONS = {
@@ -311,10 +313,24 @@ class MultimodalConnection:
         )
 
     def _identifier(self, name: str) -> str:
-        return _resolve_identifier(name, self.database)
+        if not name:
+            raise ValueError("table name is required.")
+        if not isinstance(self.catalog, RESTCatalog):
+            return name if "." in name else "%s.%s" % (self.database, name)
+        # The configured database is a literal name. Only parse the caller's table
+        # expression, so a backtick or branch marker in the database stays literal.
+        parts = Identifier._split_with_backticks(name, True)
+        if len(parts) > 1:
+            return name
+        return Identifier(self.database, parts[0]).quoted_name()
+
+    def _table_identifier(self, name: str) -> Identifier:
+        return Identifier.from_string(
+            self._identifier(name), multi_level_namespace=isinstance(self.catalog, RESTCatalog))
 
     def _create_database_for(self, identifier: str):
-        database_name = _database_name(identifier)
+        database_name = (self._table_identifier(identifier).get_database_name()
+                         if isinstance(self.catalog, RESTCatalog) else _database_name(identifier))
         if database_name is not None:
             self.catalog.create_database(database_name, ignore_if_exists=True)
 
@@ -350,14 +366,6 @@ def _validate_multimodal_schema(table_schema, identifier: str):
         raise ValueError(
             "Table %s has primary keys %s; multimodal tables must not have "
             "primary keys." % (identifier, table_schema.primary_keys))
-
-
-def _resolve_identifier(name: str, database: str) -> str:
-    if not name:
-        raise ValueError("table name is required.")
-    if "." in name:
-        return name
-    return "%s.%s" % (database, name)
 
 
 def _to_paimon_schema(schema, data, options, partitioned):

@@ -16,7 +16,7 @@
 # under the License.
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 
 from pypaimon.common.json_util import json_field
 
@@ -95,16 +95,29 @@ class Identifier:
         return cls(database, table, branch=branch, system_table=system_table)
 
     @classmethod
-    def from_string(cls, full_name: str) -> "Identifier":
-        """Parse a ``database.object`` identifier, with optional backtick quoting."""
+    def from_string(cls, full_name: str, multi_level_namespace: bool = False) -> "Identifier":
+        """Split at the first dot by default, or the last unquoted dot for multi-level namespaces."""
         if not full_name or not full_name.strip():
             raise ValueError("fullName cannot be null or empty")
 
         if '`' in full_name:
-            return cls._parse_with_backticks(full_name)
+            parts = cls._split_with_backticks(full_name, multi_level_namespace)
+            if not multi_level_namespace and len(parts) != 2:
+                raise ValueError("Invalid identifier format: {}".format(full_name))
+        elif multi_level_namespace:
+            # A branch name may contain dots, e.g. orders$branch_release.v1.
+            name, marker, branch = full_name.partition(SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX)
+            parts = name.split(".")
+            if not parts[-1]:
+                raise ValueError("Invalid multi-level identifier: {}".format(full_name))
+            parts[-1] += marker + branch
+        else:
+            parts = full_name.split(".", 1)
 
-        parts = full_name.split(".", 1)
-
+        if multi_level_namespace:
+            if len(parts) < 2 or not all(parts):
+                raise ValueError("Invalid multi-level identifier: {}".format(full_name))
+            return cls(".".join(parts[:-1]), parts[-1])
         if len(parts) != 2:
             raise ValueError(
                 "Cannot get splits from '{}' to get database and object".format(full_name)
@@ -112,31 +125,40 @@ class Identifier:
 
         return cls(parts[0], parts[1])
 
-    @classmethod
-    def _parse_with_backticks(cls, full_name: str) -> "Identifier":
+    @staticmethod
+    def _split_with_backticks(full_name: str, multi_level_namespace: bool) -> List[str]:
         parts = []
         current = ""
         in_backticks = False
+        in_branch = False
 
-        for char in full_name:
+        i = 0
+        while i < len(full_name):
+            char = full_name[i]
+            i += 1
             if char == '`':
-                in_backticks = not in_backticks
-            elif char == '.' and not in_backticks:
+                if in_backticks and i < len(full_name) and full_name[i] == '`':
+                    current += '`'
+                    i += 1
+                else:
+                    in_backticks = not in_backticks
+            elif char == '.' and not in_backticks and not in_branch:
                 parts.append(current)
                 current = ""
             else:
+                # A branch marker inside a quoted database name is literal.
+                if (multi_level_namespace and not in_backticks and char == SYSTEM_TABLE_SPLITTER
+                        and full_name.startswith(SYSTEM_BRANCH_PREFIX, i)):
+                    in_branch = True
                 current += char
 
-        if current:
+        if current or multi_level_namespace:
             parts.append(current)
 
         if in_backticks:
             raise ValueError("Unclosed backtick in identifier: {}".format(full_name))
 
-        if len(parts) != 2:
-            raise ValueError("Invalid identifier format: {}".format(full_name))
-
-        return cls(parts[0], parts[1])
+        return parts
 
     def _split_object_name(self) -> None:
         if self._table is not None:
@@ -166,6 +188,16 @@ class Identifier:
             self._system_table = splits[2]
         else:
             raise ValueError("Invalid object name: " + self.object)
+
+    def quoted_name(self) -> str:
+        """Return a name that preserves the database and object when parsed again."""
+        def quote(part, force=False):
+            if force or "." in part or "`" in part:
+                return "`%s`" % part.replace("`", "``")
+            return part
+
+        marker = SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX
+        return "%s.%s" % (quote(self.database, marker in self.database), quote(self.object))
 
     def get_full_name(self) -> str:
         # Match Java: tables created without an explicit database (e.g. some
