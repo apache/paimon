@@ -40,6 +40,7 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.serializer.InternalSerializers;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionChange;
 import org.apache.paimon.function.FunctionDefinition;
@@ -70,11 +71,18 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.predicate.UpperTransform;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceChange;
+import org.apache.paimon.resource.ResourceFileNotAvailableException;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.auth.DLFToken;
 import org.apache.paimon.rest.exceptions.AlreadyExistsException;
 import org.apache.paimon.rest.exceptions.BadRequestException;
 import org.apache.paimon.rest.exceptions.ForbiddenException;
 import org.apache.paimon.rest.exceptions.NoSuchResourceException;
+import org.apache.paimon.rest.requests.CreateResourceVersionRequest;
 import org.apache.paimon.rest.responses.ConfigResponse;
 import org.apache.paimon.rest.responses.CreatePartitionsResponse;
 import org.apache.paimon.rest.responses.DropPartitionsResponse;
@@ -138,6 +146,8 @@ import org.mockito.Mockito;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
@@ -186,6 +196,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Base test class for {@link RESTCatalog}. */
 public abstract class RESTCatalogTest extends CatalogTestBase {
+
+    @TempDir java.nio.file.Path resourceFileDirectory;
 
     protected ConfigResponse config;
     protected Options options = new Options();
@@ -3080,6 +3092,672 @@ public abstract class RESTCatalogTest extends CatalogTestBase {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> RESTFunctionValidator.checkFunctionName(null));
+    }
+
+    @Test
+    void testResource() throws Exception {
+        Identifier identifierWithSlash = new Identifier("rest_catalog_db", "resource/");
+        catalog.createDatabase(identifierWithSlash.getDatabaseName(), false);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        catalog.createResource(
+                                identifierWithSlash, ResourceType.FILE, "comment", false));
+        assertThrows(
+                IllegalArgumentException.class, () -> catalog.getResource(identifierWithSlash));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> catalog.dropResource(identifierWithSlash, true));
+
+        Identifier identifierWithoutAlphabet = new Identifier("rest_catalog_db", "-");
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        catalog.createResource(
+                                identifierWithoutAlphabet, ResourceType.FILE, "comment", false));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> catalog.getResource(identifierWithoutAlphabet));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> catalog.dropResource(identifierWithoutAlphabet, true));
+
+        Identifier identifier = Identifier.fromString("rest_catalog_db.resource.na_me-01");
+        Resource resource = MockRESTMessage.resource(identifier);
+
+        catalog.createResource(
+                identifier, resource.resourceType(), resource.comment().orElse(null), true);
+        catalog.createResourceVersion(
+                identifier,
+                new ResourceFileSpec(resource.uri(), resource.size(), resource.lastModifiedTime()),
+                null);
+        assertThrows(
+                Catalog.ResourceAlreadyExistException.class,
+                () ->
+                        catalog.createResource(
+                                identifier,
+                                resource.resourceType(),
+                                resource.comment().orElse(null),
+                                false));
+
+        assertThat(catalog.listResources(identifier.getDatabaseName()).contains(resource.name()))
+                .isTrue();
+
+        Resource getResource = catalog.getResource(identifier);
+        assertThat(getResource.name()).isEqualTo(resource.name());
+        assertThat(getResource.uri()).isEqualTo(resource.uri());
+        assertThat(getResource.resourceType()).isEqualTo(resource.resourceType());
+        assertThat(getResource.comment()).isEqualTo(resource.comment());
+
+        catalog.dropResource(identifier, true);
+
+        assertThat(catalog.listResources(identifier.getDatabaseName()).contains(resource.name()))
+                .isFalse();
+        assertThrows(
+                Catalog.ResourceNotExistException.class,
+                () -> catalog.dropResource(identifier, false));
+        assertThrows(
+                Catalog.ResourceNotExistException.class, () -> catalog.getResource(identifier));
+    }
+
+    @Test
+    void testListResourcesPaged() throws Exception {
+        String databaseName = "resources_paged_db";
+        catalog.createDatabase(databaseName, false);
+
+        // empty database returns empty list
+        PagedList<String> pagedResources =
+                catalog.listResourcesPaged(databaseName, null, null, null);
+        assertThat(pagedResources.getElements()).isEmpty();
+        assertNull(pagedResources.getNextPageToken());
+
+        String[] resourceNames = {"res1", "res2", "res3", "abd", "def", "resource_name"};
+        for (String name : resourceNames) {
+            Identifier id = Identifier.create(databaseName, name);
+            catalog.createResource(id, ResourceType.FILE, "comment", false);
+            catalog.createResourceVersion(id, MockRESTMessage.resourceFileSpec(id), null);
+        }
+
+        // null maxResults returns all resources
+        String[] sortedNames = Arrays.stream(resourceNames).sorted().toArray(String[]::new);
+        pagedResources = catalog.listResourcesPaged(databaseName, null, null, null);
+        assertThat(pagedResources.getElements()).containsExactly(sortedNames);
+        assertNull(pagedResources.getNextPageToken());
+
+        // paged traversal
+        int maxResults = 2;
+        pagedResources = catalog.listResourcesPaged(databaseName, maxResults, null, null);
+        assertThat(pagedResources.getElements()).containsExactly("abd", "def");
+        assertEquals("def", pagedResources.getNextPageToken());
+
+        pagedResources =
+                catalog.listResourcesPaged(
+                        databaseName, maxResults, pagedResources.getNextPageToken(), null);
+        assertThat(pagedResources.getElements()).containsExactly("res1", "res2");
+        assertEquals("res2", pagedResources.getNextPageToken());
+
+        pagedResources =
+                catalog.listResourcesPaged(
+                        databaseName, maxResults, pagedResources.getNextPageToken(), null);
+        assertThat(pagedResources.getElements()).containsExactly("res3", "resource_name");
+        assertEquals("resource_name", pagedResources.getNextPageToken());
+
+        pagedResources =
+                catalog.listResourcesPaged(
+                        databaseName, maxResults, pagedResources.getNextPageToken(), null);
+        assertThat(pagedResources.getElements()).isEmpty();
+        assertNull(pagedResources.getNextPageToken());
+
+        // pattern matching
+        pagedResources = catalog.listResourcesPaged(databaseName, null, null, "res%");
+        assertThat(pagedResources.getElements())
+                .containsExactly("res1", "res2", "res3", "resource_name");
+        assertNull(pagedResources.getNextPageToken());
+
+        pagedResources = catalog.listResourcesPaged(databaseName, null, null, "resource_%");
+        assertThat(pagedResources.getElements()).containsExactly("resource_name");
+        assertNull(pagedResources.getNextPageToken());
+
+        // non-existing database
+        assertThatExceptionOfType(Catalog.DatabaseNotExistException.class)
+                .isThrownBy(() -> catalog.listResourcesPaged("non_existing_db", null, null, null));
+
+        // invalid patterns
+        Assertions.assertThrows(
+                BadRequestException.class,
+                () -> catalog.listResourcesPaged(databaseName, null, null, "%res"));
+        Assertions.assertThrows(
+                BadRequestException.class,
+                () -> catalog.listResourcesPaged(databaseName, null, null, "re%s"));
+    }
+
+    @Test
+    void testListResourceDetailsPaged() throws Exception {
+        String databaseName = "resource_details_paged_db";
+        catalog.createDatabase(databaseName, false);
+
+        // empty database returns empty list
+        PagedList<Resource> pagedDetails =
+                catalog.listResourceDetailsPaged(databaseName, null, null, null);
+        assertThat(pagedDetails.getElements()).isEmpty();
+        assertNull(pagedDetails.getNextPageToken());
+
+        String[] resourceNames = {"res1", "res2", "res3", "abd", "def", "resource_name"};
+        for (String name : resourceNames) {
+            Identifier id = Identifier.create(databaseName, name);
+            catalog.createResource(id, ResourceType.FILE, "comment", false);
+            catalog.createResourceVersion(id, MockRESTMessage.resourceFileSpec(id), null);
+        }
+
+        // null maxResults returns all
+        pagedDetails = catalog.listResourceDetailsPaged(databaseName, null, null, null);
+        List<String> fullNames =
+                pagedDetails.getElements().stream()
+                        .map(Resource::fullName)
+                        .collect(Collectors.toList());
+        String[] sortedNames = Arrays.stream(resourceNames).sorted().toArray(String[]::new);
+        assertThat(fullNames)
+                .containsExactly(
+                        Arrays.stream(sortedNames)
+                                .map(n -> Identifier.create(databaseName, n).getFullName())
+                                .toArray(String[]::new));
+        assertNull(pagedDetails.getNextPageToken());
+
+        // paged traversal
+        int maxResults = 2;
+        pagedDetails = catalog.listResourceDetailsPaged(databaseName, maxResults, null, null);
+        assertEquals(maxResults, pagedDetails.getElements().size());
+        assertThat(
+                        pagedDetails.getElements().stream()
+                                .map(Resource::fullName)
+                                .collect(Collectors.toList()))
+                .containsExactly(
+                        Identifier.create(databaseName, "abd").getFullName(),
+                        Identifier.create(databaseName, "def").getFullName());
+        assertEquals("def", pagedDetails.getNextPageToken());
+
+        pagedDetails =
+                catalog.listResourceDetailsPaged(
+                        databaseName, maxResults, pagedDetails.getNextPageToken(), null);
+        assertEquals(maxResults, pagedDetails.getElements().size());
+        assertThat(
+                        pagedDetails.getElements().stream()
+                                .map(Resource::fullName)
+                                .collect(Collectors.toList()))
+                .containsExactly(
+                        Identifier.create(databaseName, "res1").getFullName(),
+                        Identifier.create(databaseName, "res2").getFullName());
+        assertEquals("res2", pagedDetails.getNextPageToken());
+
+        pagedDetails =
+                catalog.listResourceDetailsPaged(
+                        databaseName, maxResults, pagedDetails.getNextPageToken(), null);
+        assertEquals(maxResults, pagedDetails.getElements().size());
+        assertThat(
+                        pagedDetails.getElements().stream()
+                                .map(Resource::fullName)
+                                .collect(Collectors.toList()))
+                .containsExactly(
+                        Identifier.create(databaseName, "res3").getFullName(),
+                        Identifier.create(databaseName, "resource_name").getFullName());
+        assertEquals("resource_name", pagedDetails.getNextPageToken());
+
+        pagedDetails =
+                catalog.listResourceDetailsPaged(
+                        databaseName, maxResults, pagedDetails.getNextPageToken(), null);
+        assertThat(pagedDetails.getElements()).isEmpty();
+        assertNull(pagedDetails.getNextPageToken());
+
+        // pattern matching
+        pagedDetails = catalog.listResourceDetailsPaged(databaseName, null, null, "res%");
+        assertThat(
+                        pagedDetails.getElements().stream()
+                                .map(Resource::fullName)
+                                .collect(Collectors.toList()))
+                .containsExactly(
+                        Identifier.create(databaseName, "res1").getFullName(),
+                        Identifier.create(databaseName, "res2").getFullName(),
+                        Identifier.create(databaseName, "res3").getFullName(),
+                        Identifier.create(databaseName, "resource_name").getFullName());
+
+        // non-existing database
+        assertThatExceptionOfType(Catalog.DatabaseNotExistException.class)
+                .isThrownBy(
+                        () ->
+                                catalog.listResourceDetailsPaged(
+                                        "non_existing_db", null, null, null));
+
+        // invalid patterns
+        Assertions.assertThrows(
+                BadRequestException.class,
+                () -> catalog.listResourceDetailsPaged(databaseName, null, null, "%res"));
+        Assertions.assertThrows(
+                BadRequestException.class,
+                () -> catalog.listResourceDetailsPaged(databaseName, null, null, "re%s"));
+    }
+
+    @Test
+    void testListResourcesPagedGlobally() throws Exception {
+        String databaseName = "list_resources_paged_globally_db";
+        String databaseName2 = "sample_resource_db";
+        String databaseNamePattern = "list_resources_paged_globally%";
+
+        catalog.createDatabase(databaseName, false);
+        catalog.createDatabase(databaseName2, false);
+
+        String[] resourceNames = {"res1", "res2", "abd"};
+        for (String name : resourceNames) {
+            Identifier id = Identifier.create(databaseName, name);
+            catalog.createResource(id, ResourceType.FILE, "comment", false);
+            catalog.createResourceVersion(id, MockRESTMessage.resourceFileSpec(id), null);
+        }
+        Identifier crossDbResource = Identifier.create(databaseName2, "res1");
+        catalog.createResource(crossDbResource, ResourceType.FILE, "comment", false);
+        catalog.createResourceVersion(
+                crossDbResource, MockRESTMessage.resourceFileSpec(crossDbResource), null);
+
+        // list all under databaseNamePattern
+        Identifier[] expectedIdentifiers =
+                Arrays.stream(resourceNames)
+                        .map(n -> Identifier.create(databaseName, n))
+                        .toArray(Identifier[]::new);
+        PagedList<Identifier> pagedResources =
+                catalog.listResourcesPagedGlobally(databaseNamePattern, null, null, null);
+        assertThat(pagedResources.getElements()).containsExactlyInAnyOrder(expectedIdentifiers);
+        assertNull(pagedResources.getNextPageToken());
+
+        // paged traversal with loop
+        List<Identifier> allCollected = new ArrayList<>();
+        String pageToken = null;
+        do {
+            pagedResources =
+                    catalog.listResourcesPagedGlobally(databaseNamePattern, null, 1, pageToken);
+            allCollected.addAll(pagedResources.getElements());
+            pageToken = pagedResources.getNextPageToken();
+        } while (pageToken != null);
+        assertThat(allCollected).containsExactlyInAnyOrder(expectedIdentifiers);
+
+        // pattern matching on resource name
+        pagedResources =
+                catalog.listResourcesPagedGlobally(databaseNamePattern, "res%", null, null);
+        assertThat(pagedResources.getElements())
+                .containsExactlyInAnyOrder(
+                        Identifier.create(databaseName, "res1"),
+                        Identifier.create(databaseName, "res2"));
+
+        // null databaseNamePattern returns resources from all databases
+        pagedResources = catalog.listResourcesPagedGlobally(null, "res1", null, null);
+        assertThat(pagedResources.getElements())
+                .containsExactlyInAnyOrder(
+                        Identifier.create(databaseName, "res1"), crossDbResource);
+    }
+
+    @Test
+    void testSixArgumentResourceRegistrationAndRead() throws Exception {
+        Identifier id = Identifier.create("six_argument_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), false);
+        java.nio.file.Path path = resourceFileDirectory.resolve("metadata-weights.bin");
+        byte[] data = "weights".getBytes(StandardCharsets.UTF_8);
+        Files.write(path, data);
+        Resource metadata =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        id,
+                        "weights",
+                        path.toUri().toString(),
+                        data.length,
+                        10L);
+        catalog.createResource(id, metadata.resourceType(), metadata.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(metadata.uri(), metadata.size(), metadata.lastModifiedTime()),
+                "release-a");
+        assertThat(catalog.listResourceVersions(id)).hasSize(1);
+        assertThat(catalog.getResource(id).toBytes()).isEqualTo(data);
+        assertThat(catalog.getResourceVersionByAlias(id, "release-a").toBytes()).isEqualTo(data);
+    }
+
+    @Test
+    void testResourceVersions() throws Exception {
+        Identifier id = Identifier.create("version_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), true);
+        java.nio.file.Path firstFile = resourceFileDirectory.resolve("weights-release-a.bin");
+        byte[] firstData = "first".getBytes(StandardCharsets.UTF_8);
+        Files.write(firstFile, firstData);
+        Resource first =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        id,
+                        "weights",
+                        firstFile.toUri().toString(),
+                        firstData.length,
+                        10L,
+                        LocalFileIO.create());
+        catalog.createResource(id, first.resourceType(), first.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(first.uri(), first.size(), first.lastModifiedTime()),
+                "release-a");
+        ResourceVersion firstVersion = catalog.getResourceVersionByAlias(id, "release-a");
+        assertThat(firstVersion.version()).isZero();
+        assertThat(firstVersion.toBytes()).isEqualTo(firstData);
+
+        java.nio.file.Path secondFile = resourceFileDirectory.resolve("weights-release-b.bin");
+        byte[] secondData = "second".getBytes(StandardCharsets.UTF_8);
+        Files.write(secondFile, secondData);
+        Resource second =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        id,
+                        null,
+                        secondFile.toUri().toString(),
+                        secondData.length,
+                        20L,
+                        LocalFileIO.create());
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(second.uri(), second.size(), second.lastModifiedTime()),
+                "release-b");
+        ResourceVersion secondVersion = catalog.getResourceVersionByAlias(id, "release-b");
+        assertThat(secondVersion.version()).isGreaterThan(firstVersion.version());
+        assertThat(secondVersion.resourceType()).isEqualTo(second.resourceType());
+        assertThat(secondVersion.toBytes()).isEqualTo(secondData);
+        assertThat(secondVersion.size()).isEqualTo(secondData.length);
+        assertThat(secondVersion.lastModifiedTime()).isEqualTo(20L);
+        assertThat(catalog.getResource(id).toBytes()).isEqualTo(secondData);
+        assertThat(catalog.getResourceVersion(id, firstVersion.version()).toBytes())
+                .isEqualTo(firstData);
+
+        byte[] replacement = "replacement-a".getBytes(StandardCharsets.UTF_8);
+        Files.write(firstFile, replacement);
+        ResourceVersion replaced =
+                catalog.updateResourceVersion(
+                        id,
+                        firstVersion.version(),
+                        new ResourceFileSpec(first.uri(), replacement.length, 30L));
+        assertThat(replaced.version()).isEqualTo(firstVersion.version());
+        assertThat(replaced.alias()).contains("release-a");
+        assertThat(replaced.uri()).isEqualTo(first.uri());
+        assertThat(replaced.toBytes()).isEqualTo(replacement);
+        assertThat(replaced.size()).isEqualTo(replacement.length);
+        assertThat(replaced.lastModifiedTime()).isEqualTo(30L);
+        assertThat(catalog.getResource(id).toBytes()).isEqualTo(secondData);
+
+        catalog.deleteResourceVersion(id, secondVersion.version());
+        assertThat(catalog.getResource(id).toBytes()).isEqualTo(replacement);
+        assertThat(Files.exists(secondFile)).isTrue();
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(second.uri(), second.size(), second.lastModifiedTime()),
+                "release-c");
+        ResourceVersion thirdVersion = catalog.getResourceVersionByAlias(id, "release-c");
+        assertThat(thirdVersion.version()).isGreaterThan(0);
+        catalog.deleteResourceVersion(id, firstVersion.version());
+        catalog.deleteResourceVersion(id, thirdVersion.version());
+        assertThrows(ResourceFileNotAvailableException.class, () -> catalog.getResource(id));
+        assertThat(catalog.listResources(id.getDatabaseName())).contains(id.getObjectName());
+        catalog.dropResource(id, false);
+        assertThrows(
+                Catalog.ResourceNotExistException.class, () -> catalog.listResourceVersions(id));
+    }
+
+    @Test
+    void testResourceVersionAliases() throws Exception {
+        Identifier id = Identifier.create("alias_versions", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), true);
+        java.nio.file.Path path = resourceFileDirectory.resolve("weights.bin");
+        byte[] data = "weights".getBytes(StandardCharsets.UTF_8);
+        Files.write(path, data);
+        Resource file =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        id,
+                        "comment",
+                        path.toUri().toString(),
+                        data.length,
+                        10L,
+                        LocalFileIO.create());
+        catalog.createResource(id, file.resourceType(), file.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()), null);
+        ResourceVersion first = catalog.listResourceVersions(id).get(0);
+        assertThat(first.alias()).isEmpty();
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()), null);
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()), null);
+        List<ResourceVersion> versions = catalog.listResourceVersions(id);
+        assertThat(versions).hasSize(3).allSatisfy(v -> assertThat(v.alias()).isEmpty());
+        int second = versions.get(1).version();
+        catalog.setResourceVersionAlias(id, first.version(), "release-a");
+        catalog.setResourceVersionAlias(id, first.version(), "Release_1.2-beta");
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.getResourceVersionByAlias(id, "release-a"));
+        ResourceVersion named = catalog.getResourceVersionByAlias(id, "Release_1.2-beta");
+        assertThat(named.version()).isEqualTo(first.version());
+        assertThat(named.uri()).isEqualTo(file.uri());
+        assertThat(named.toBytes()).isEqualTo(data);
+        assertThat(named.size()).isEqualTo(file.size());
+        assertThat(named.lastModifiedTime()).isEqualTo(file.lastModifiedTime());
+        assertThat(named.comment()).contains("comment");
+        assertThrows(
+                Catalog.ResourceVersionAlreadyExistException.class,
+                () -> catalog.setResourceVersionAlias(id, second, "Release_1.2-beta"));
+        assertThat(catalog.getResourceVersion(id, second).alias()).isEmpty();
+        catalog.deleteResourceVersionAlias(id, "Release_1.2-beta");
+        ResourceVersion cleared = catalog.getResourceVersion(id, first.version());
+        assertThat(cleared.alias()).isEmpty();
+        assertThat(cleared.toBytes()).isEqualTo(data);
+        assertThat(catalog.listResourceVersions(id)).hasSize(3);
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.getResourceVersionByAlias(id, "Release_1.2-beta"));
+        catalog.setResourceVersionAlias(id, second, "Release_1.2-beta");
+        assertThat(catalog.getResourceVersionByAlias(id, "Release_1.2-beta").version())
+                .isEqualTo(second);
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.setResourceVersionAlias(id, 999, "missing"));
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.deleteResourceVersionAlias(id, "missing"));
+    }
+
+    @Test
+    void testLegacyResourceVersionUpdates() throws Exception {
+        Identifier id = Identifier.create("legacy_versions", "lib.jar");
+        catalog.createDatabase(id.getDatabaseName(), true);
+        byte[] initialData = "first jar".getBytes(StandardCharsets.UTF_8);
+        java.nio.file.Path initialFile = resourceFileDirectory.resolve("a.jar");
+        Files.write(initialFile, initialData);
+        Resource file =
+                Resource.toResource(
+                        org.apache.paimon.resource.ResourceType.JAR,
+                        id,
+                        "old",
+                        initialFile.toUri().toString(),
+                        initialData.length,
+                        Files.getLastModifiedTime(initialFile).toMillis(),
+                        LocalFileIO.create());
+        catalog.createResource(id, file.resourceType(), file.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()), null);
+        ResourceVersion initial = catalog.listResourceVersions(id).get(0);
+        assertThat(initial.alias()).isEmpty();
+        catalog.createResource(id, file.resourceType(), file.comment().orElse(null), true);
+        assertThat(catalog.listResourceVersions(id)).hasSize(1);
+        byte[] nextData = "latest jar".getBytes(StandardCharsets.UTF_8);
+        java.nio.file.Path nextFile = resourceFileDirectory.resolve("b.jar");
+        Files.write(nextFile, nextData);
+        Resource next =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        id,
+                        null,
+                        nextFile.toUri().toString(),
+                        nextData.length,
+                        Files.getLastModifiedTime(nextFile).toMillis(),
+                        LocalFileIO.create());
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(next.uri(), next.size(), next.lastModifiedTime()), "new");
+        ResourceVersion newer = catalog.getResourceVersionByAlias(id, "new");
+        java.nio.file.Path relocatedFile = resourceFileDirectory.resolve("c.jar");
+        Files.move(nextFile, relocatedFile);
+        String relocatedUri = relocatedFile.toUri().toString();
+        catalog.alterResource(id, singletonList(ResourceChange.updateUri(relocatedUri)), false);
+        ResourceVersion relocated = catalog.getResourceVersion(id, newer.version());
+        assertThat(relocated.uri()).isEqualTo(relocatedUri);
+        assertThat(relocated.version()).isEqualTo(newer.version());
+        assertThat(relocated.alias()).contains("new");
+        assertThat(relocated.toBytes()).isEqualTo(nextData);
+        assertThat(relocated.size()).isEqualTo(newer.size());
+        assertThat(relocated.size()).isEqualTo(Files.size(relocatedFile));
+        assertThat(relocated.lastModifiedTime()).isEqualTo(newer.lastModifiedTime());
+        assertThat(relocated.lastModifiedTime())
+                .isEqualTo(Files.getLastModifiedTime(relocatedFile).toMillis());
+        assertThat(catalog.getResource(id).toBytes()).isEqualTo(nextData);
+        assertThat(catalog.getResourceVersion(id, initial.version()).uri()).isEqualTo(file.uri());
+        assertThat(catalog.getResourceVersion(id, initial.version()).toBytes())
+                .isEqualTo(initialData);
+        assertThat(catalog.listResourceVersions(id)).hasSize(2);
+        catalog.alterResource(
+                id, singletonList(ResourceChange.updateComment("new comment")), false);
+        assertThat(catalog.getResourceVersion(id, initial.version()).comment())
+                .contains("new comment");
+        assertThat(catalog.getResourceVersion(id, newer.version()).comment())
+                .contains("new comment");
+    }
+
+    @Test
+    void testResourceVersionErrors() throws Exception {
+        Identifier id = Identifier.create("error_versions", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), true);
+        Resource file = MockRESTMessage.resource(id);
+        catalog.createResource(id, file.resourceType(), file.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()), "a");
+        assertThrows(
+                Catalog.ResourceAlreadyExistException.class,
+                () ->
+                        catalog.createResource(
+                                id, file.resourceType(), file.comment().orElse(null), false));
+        Resource uploaded =
+                Resource.toResource(
+                        ResourceType.FILE, id, null, "/b", 11L, 1L, LocalFileIO.create());
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(uploaded.uri(), uploaded.size(), uploaded.lastModifiedTime()),
+                "Release_1.2-beta");
+        ResourceVersion version = catalog.getResourceVersionByAlias(id, "Release_1.2-beta");
+        assertThat(version.uri()).isEqualTo("/b");
+        assertThrows(
+                Catalog.ResourceVersionAlreadyExistException.class,
+                () ->
+                        catalog.createResourceVersion(
+                                id,
+                                new ResourceFileSpec(
+                                        file.uri(), file.size(), file.lastModifiedTime()),
+                                "Release_1.2-beta"));
+        assertThat(catalog.listResourceVersions(id)).hasSize(2);
+        assertThat(catalog.getResourceVersionByAlias(id, "Release_1.2-beta").uri()).isEqualTo("/b");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> catalog.createResourceVersion(id, null, "missing-file"));
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.getResourceVersionByAlias(id, "missing-file"));
+        assertThat(catalog.listResourceVersions(id)).hasSize(2);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new CreateResourceVersionRequest("invalid", "", 0, 0));
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.getResourceVersion(id, 999));
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.getResourceVersionByAlias(id, "missing"));
+        assertThrows(
+                Catalog.ResourceVersionNotExistException.class,
+                () -> catalog.deleteResourceVersion(id, 999));
+        assertThrows(
+                Catalog.ResourceNotExistException.class,
+                () ->
+                        catalog.getResourceVersion(
+                                Identifier.create("error_versions", "missing.bin"),
+                                version.version()));
+        assertThrows(IllegalArgumentException.class, () -> new ResourceVersion(id, -1, "a", file));
+        assertThrows(IllegalArgumentException.class, () -> catalog.getResourceVersion(id, -1));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new ResourceVersion(
+                                Identifier.create("error_versions", "other.bin"), 0, "a", file));
+        assertThrows(IllegalArgumentException.class, () -> new ResourceFileSpec("", 0, 0));
+    }
+
+    @Test
+    void testResourceVersionPagination() throws Exception {
+        Identifier id = Identifier.create("paged_versions", "script.py");
+        catalog.createDatabase(id.getDatabaseName(), true);
+        Resource file = MockRESTMessage.resource(id);
+        catalog.createResource(id, file.resourceType(), file.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id, new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()), "a");
+        for (int i = 0; i < 5; i++) {
+            catalog.createResourceVersion(
+                    id,
+                    new ResourceFileSpec(file.uri(), file.size(), file.lastModifiedTime()),
+                    "v" + i);
+        }
+        List<ResourceVersion> all = catalog.listResourceVersions(id);
+        assertThat(all).hasSize(6);
+        PagedList<ResourceVersion> firstPage = catalog.listResourceVersionsPaged(id, 1, null);
+        assertThat(firstPage.getElements().get(0).version()).isZero();
+        assertThat(firstPage.getNextPageToken()).isEqualTo("0");
+        assertThat(catalog.listResourceVersionsPaged(id, 1, "0").getElements().get(0).version())
+                .isEqualTo(1);
+        List<Integer> numbers = new ArrayList<>();
+        String token = null;
+        do {
+            PagedList<ResourceVersion> page = catalog.listResourceVersionsPaged(id, 2, token);
+            page.getElements().forEach(v -> numbers.add(v.version()));
+            token = page.getNextPageToken();
+        } while (token != null);
+        assertThat(numbers)
+                .containsExactlyElementsOf(
+                        all.stream().map(ResourceVersion::version).collect(Collectors.toList()));
+    }
+
+    @Test
+    void testAlterResource() throws Exception {
+        Identifier identifier = new Identifier("rest_catalog_db", "alter_resource_name");
+        catalog.createDatabase(identifier.getDatabaseName(), false);
+        Resource resource = MockRESTMessage.resource(identifier);
+        ResourceChange updateUri = ResourceChange.updateUri("/new/path/to/resource");
+        assertDoesNotThrow(
+                () -> catalog.alterResource(identifier, ImmutableList.of(updateUri), true));
+        assertThrows(
+                Catalog.ResourceNotExistException.class,
+                () -> catalog.alterResource(identifier, ImmutableList.of(updateUri), false));
+        catalog.createResource(
+                identifier, resource.resourceType(), resource.comment().orElse(null), true);
+        catalog.createResourceVersion(
+                identifier,
+                new ResourceFileSpec(resource.uri(), resource.size(), resource.lastModifiedTime()),
+                null);
+
+        // update uri
+        catalog.alterResource(identifier, ImmutableList.of(updateUri), false);
+        Resource catalogResource = catalog.getResource(identifier);
+        assertThat(catalogResource.uri()).isEqualTo("/new/path/to/resource");
+
+        // update comment
+        String newComment = "new comment";
+        catalog.alterResource(
+                identifier, ImmutableList.of(ResourceChange.updateComment(newComment)), false);
+        catalogResource = catalog.getResource(identifier);
+        assertThat(catalogResource.comment().orElse(null)).isEqualTo(newComment);
     }
 
     @Test

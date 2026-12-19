@@ -34,6 +34,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.responses.GetTableTokenResponse;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.ThreadUtils;
+import org.apache.paimon.utils.Triple;
 
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
@@ -44,9 +45,12 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -67,7 +71,7 @@ public class RESTTokenFileIO implements FileIO {
                     .defaultValue(false)
                     .withDescription("Whether to support data token provided by the REST server.");
 
-    private static final Cache<RESTToken, FileIO> FILE_IO_CACHE =
+    private static final Cache<Object, FileIO> FILE_IO_CACHE =
             Caffeine.newBuilder()
                     .maximumSize(1000)
                     .expireAfterAccess(10, TimeUnit.HOURS)
@@ -103,6 +107,7 @@ public class RESTTokenFileIO implements FileIO {
     private final CatalogContext catalogContext;
     private final Identifier identifier;
     private final Path path;
+    @Nullable private final UUID resourceScope;
 
     // Api instance before serialization, it will become null after serialization, then we should
     // create RESTApi from catalogContext
@@ -114,10 +119,22 @@ public class RESTTokenFileIO implements FileIO {
 
     public RESTTokenFileIO(
             CatalogContext catalogContext, RESTApi apiInstance, Identifier identifier, Path path) {
+        this(catalogContext, apiInstance, identifier, path, null);
+    }
+
+    // Resource versions can use different file systems with the same token. Existing table
+    // callers retain their token-only cache key.
+    RESTTokenFileIO(
+            CatalogContext catalogContext,
+            RESTApi apiInstance,
+            Identifier identifier,
+            Path path,
+            @Nullable UUID resourceScope) {
         this.catalogContext = catalogContext;
         this.apiInstance = apiInstance;
         this.identifier = identifier;
         this.path = path;
+        this.resourceScope = resourceScope;
     }
 
     @Override
@@ -250,13 +267,14 @@ public class RESTTokenFileIO implements FileIO {
                             + "REST credential lifetime after refresh.");
         }
 
-        FileIO fileIO = FILE_IO_CACHE.getIfPresent(currentToken);
+        Object cacheKey = fileIOCacheKey(currentToken);
+        FileIO fileIO = FILE_IO_CACHE.getIfPresent(cacheKey);
         if (fileIO != null) {
             return new FileIOWithToken(fileIO, currentToken);
         }
 
         synchronized (FILE_IO_CACHE) {
-            fileIO = FILE_IO_CACHE.getIfPresent(currentToken);
+            fileIO = FILE_IO_CACHE.getIfPresent(cacheKey);
             if (fileIO != null) {
                 return new FileIOWithToken(fileIO, currentToken);
             }
@@ -271,9 +289,15 @@ public class RESTTokenFileIO implements FileIO {
                             catalogContext.preferIO(),
                             catalogContext.fallbackIO());
             fileIO = FileIO.get(path, context);
-            FILE_IO_CACHE.put(currentToken, fileIO);
+            FILE_IO_CACHE.put(cacheKey, fileIO);
             return new FileIOWithToken(fileIO, currentToken);
         }
+    }
+
+    private Object fileIOCacheKey(RESTToken currentToken) {
+        return resourceScope == null
+                ? currentToken
+                : Triple.of(resourceScope, currentToken, path.toUri().resolve("/"));
     }
 
     private boolean hasRemainingLifetime(RESTToken signingToken, long minimumValidityMillis) {

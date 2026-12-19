@@ -26,6 +26,8 @@ import org.apache.hc.core5.http.ConnectionClosedException;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpResponse;
 import org.apache.hc.core5.http.message.BasicHttpResponse;
+import org.apache.hc.core5.http.protocol.BasicHttpContext;
+import org.apache.hc.core5.http.protocol.HttpContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -95,6 +97,21 @@ public class TestExponentialHttpRequestRetryStrategy {
 
         BasicHttpResponse response404 = new BasicHttpResponse(404, "Oopsie");
         assertThat(retryStrategy.retryRequest(response404, 3, null)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {429, 503})
+    public void retriesCanBeDisabledForOneRequest(int status) {
+        HttpContext context = ExponentialHttpRequestRetryStrategy.retryUnsafeContext();
+
+        assertThat(retryStrategy.retryRequest(new BasicHttpResponse(status), 1, context)).isFalse();
+        assertThat(retryStrategy.retryRequest(new HttpGet("/"), new IOException(), 1, context))
+                .isFalse();
+
+        assertThat(
+                        retryStrategy.retryRequest(
+                                new BasicHttpResponse(status), 1, new BasicHttpContext()))
+                .isTrue();
     }
 
     @Test

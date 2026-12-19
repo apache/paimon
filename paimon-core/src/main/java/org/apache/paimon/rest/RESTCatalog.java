@@ -51,6 +51,13 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceChange;
+import org.apache.paimon.resource.ResourceFileNotAvailableException;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceImpl;
+import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.exceptions.AlreadyExistsException;
 import org.apache.paimon.rest.exceptions.BadRequestException;
 import org.apache.paimon.rest.exceptions.ForbiddenException;
@@ -62,6 +69,8 @@ import org.apache.paimon.rest.responses.AuthTableQueryResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
+import org.apache.paimon.rest.responses.GetResourceResponse;
+import org.apache.paimon.rest.responses.GetResourceVersionResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
 import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.rest.responses.GetViewResponse;
@@ -98,6 +107,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.BRANCH;
@@ -121,6 +131,7 @@ public class RESTCatalog implements Catalog {
     private final RESTApi api;
     private final CatalogContext context;
     private final boolean dataTokenEnabled;
+    private final UUID resourceFileIOScope = UUID.randomUUID();
     protected final Map<String, String> tableDefaultOptions;
     private final @Nullable LocalCacheManager cacheManager;
 
@@ -1330,6 +1341,368 @@ public class RESTCatalog implements Catalog {
     }
 
     @Override
+    public List<String> listResources(String databaseName) throws DatabaseNotExistException {
+        try {
+            return api.listResources(databaseName);
+        } catch (NoSuchResourceException e) {
+            throw new DatabaseNotExistException(databaseName);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(databaseName, e);
+        }
+    }
+
+    @Override
+    public Resource getResource(Identifier identifier) throws ResourceNotExistException {
+        GetResourceResponse response;
+        try {
+            response = api.getResource(identifier);
+        } catch (NoSuchResourceException e) {
+            if (ErrorResponse.RESOURCE_TYPE_RESOURCE_FILE.equals(e.resourceType())) {
+                throw new ResourceFileNotAvailableException(identifier, e);
+            }
+            throw new ResourceNotExistException(identifier, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+        return toResource(identifier, response);
+    }
+
+    @Override
+    public void createResource(
+            Identifier identifier,
+            ResourceType resourceType,
+            @Nullable String comment,
+            boolean ignoreIfExists)
+            throws ResourceAlreadyExistException, DatabaseNotExistException {
+        try {
+            api.createResource(identifier, comment, resourceType);
+        } catch (NoSuchResourceException e) {
+            throw new DatabaseNotExistException(identifier.getDatabaseName(), e);
+        } catch (AlreadyExistsException e) {
+            if (ErrorResponse.RESOURCE_TYPE_RESOURCE.equals(e.resourceType())) {
+                if (ignoreIfExists) {
+                    return;
+                }
+                throw new ResourceAlreadyExistException(identifier, e);
+            }
+            throw new ResourceAlreadyExistException(
+                    identifier,
+                    "Cannot create Resource "
+                            + identifier.getFullName()
+                            + ": "
+                            + (StringUtils.isNullOrWhitespaceOnly(e.resourceType())
+                                    ? ""
+                                    : e.resourceType() + ": ")
+                            + e.getMessage(),
+                    e);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+    }
+
+    @Override
+    public void dropResource(Identifier identifier, boolean ignoreIfNotExists)
+            throws ResourceNotExistException {
+        try {
+            api.dropResource(identifier);
+        } catch (NoSuchResourceException e) {
+            if (ignoreIfNotExists) {
+                return;
+            }
+            throw new ResourceNotExistException(identifier, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+    }
+
+    @Override
+    public void alterResource(
+            Identifier identifier, List<ResourceChange> changes, boolean ignoreIfNotExists)
+            throws ResourceNotExistException {
+        try {
+            api.alterResource(identifier, changes);
+        } catch (NoSuchResourceException e) {
+            if (ErrorResponse.RESOURCE_TYPE_RESOURCE_FILE.equals(e.resourceType())) {
+                throw new ResourceFileNotAvailableException(identifier, e);
+            }
+            if (!ignoreIfNotExists) {
+                throw new ResourceNotExistException(identifier, e);
+            }
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public PagedList<String> listResourcesPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern)
+            throws DatabaseNotExistException {
+        try {
+            return api.listResourcesPaged(databaseName, maxResults, pageToken, resourceNamePattern);
+        } catch (NoSuchResourceException e) {
+            throw new DatabaseNotExistException(databaseName);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(databaseName, e);
+        }
+    }
+
+    @Override
+    public PagedList<Resource> listResourceDetailsPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern)
+            throws DatabaseNotExistException {
+        PagedList<GetResourceResponse> resources;
+        try {
+            resources =
+                    api.listResourceDetailsPaged(
+                            databaseName, maxResults, pageToken, resourceNamePattern);
+        } catch (NoSuchResourceException e) {
+            throw new DatabaseNotExistException(databaseName);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(databaseName, e);
+        }
+        return new PagedList<>(
+                resources.getElements().stream()
+                        .map(r -> toResource(Identifier.create(databaseName, r.name()), r))
+                        .collect(Collectors.toList()),
+                resources.getNextPageToken());
+    }
+
+    @Override
+    public void createResourceVersion(
+            Identifier identifier, ResourceFileSpec fileSpec, @Nullable String alias)
+            throws ResourceNotExistException, ResourceVersionAlreadyExistException {
+        try {
+            api.createResourceVersion(identifier, fileSpec, alias);
+        } catch (NoSuchResourceException e) {
+            throw new ResourceNotExistException(identifier, e);
+        } catch (AlreadyExistsException e) {
+            throw new ResourceVersionAlreadyExistException(identifier, alias, e);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+    }
+
+    @Override
+    public ResourceVersion getResourceVersion(Identifier identifier, int version)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        GetResourceVersionResponse response;
+        try {
+            response = api.getResourceVersion(identifier, version);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (NoSuchResourceException e) {
+            throw missingResourceVersion(identifier, String.valueOf(version), e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+        checkArgument(
+                response.version() == version,
+                "Server returned resource version %s for requested version %s.",
+                response.version(),
+                version);
+        return toResourceVersion(identifier, response);
+    }
+
+    @Override
+    public ResourceVersion getResourceVersionByAlias(Identifier identifier, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        GetResourceVersionResponse response;
+        try {
+            response = api.getResourceVersionByAlias(identifier, alias);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (NoSuchResourceException e) {
+            throw missingResourceVersion(identifier, alias, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+        checkArgument(
+                alias.equals(response.alias()),
+                "Server returned resource version alias '%s' for requested alias '%s'.",
+                response.alias(),
+                alias);
+        return toResourceVersion(identifier, response);
+    }
+
+    @Override
+    public List<ResourceVersion> listResourceVersions(Identifier identifier)
+            throws ResourceNotExistException {
+        List<GetResourceVersionResponse> responses;
+        try {
+            responses = api.listResourceVersions(identifier);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (NoSuchResourceException e) {
+            throw new ResourceNotExistException(identifier, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+        return responses.stream()
+                .map(r -> toResourceVersion(identifier, r))
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    public PagedList<ResourceVersion> listResourceVersionsPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken)
+            throws ResourceNotExistException {
+        PagedList<GetResourceVersionResponse> result;
+        try {
+            result = api.listResourceVersionsPaged(identifier, maxResults, pageToken);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (NoSuchResourceException e) {
+            throw new ResourceNotExistException(identifier, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+        return new PagedList<>(
+                result.getElements().stream()
+                        .map(r -> toResourceVersion(identifier, r))
+                        .collect(Collectors.toList()),
+                result.getNextPageToken());
+    }
+
+    @Override
+    public ResourceVersion updateResourceVersion(
+            Identifier identifier, int version, ResourceFileSpec spec)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        GetResourceVersionResponse response;
+        try {
+            response = api.updateResourceVersion(identifier, version, spec);
+        } catch (NoSuchResourceException e) {
+            throw missingResourceVersion(identifier, String.valueOf(version), e);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+        checkArgument(
+                response.version() == version,
+                "Server returned resource version %s for requested version %s.",
+                response.version(),
+                version);
+        return toResourceVersion(identifier, response);
+    }
+
+    @Override
+    public void setResourceVersionAlias(Identifier identifier, int version, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException,
+                    ResourceVersionAlreadyExistException {
+        try {
+            api.setResourceVersionAlias(identifier, version, alias);
+        } catch (NoSuchResourceException e) {
+            throw missingResourceVersion(identifier, String.valueOf(version), e);
+        } catch (AlreadyExistsException e) {
+            throw new ResourceVersionAlreadyExistException(identifier, alias, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void deleteResourceVersionAlias(Identifier identifier, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        try {
+            api.deleteResourceVersionAlias(identifier, alias);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (NoSuchResourceException e) {
+            throw missingResourceVersion(identifier, alias, e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+    }
+
+    @Override
+    public void deleteResourceVersion(Identifier identifier, int version)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        try {
+            api.deleteResourceVersion(identifier, version);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } catch (NoSuchResourceException e) {
+            throw missingResourceVersion(identifier, String.valueOf(version), e);
+        } catch (ForbiddenException e) {
+            throw new DatabaseNoPermissionException(identifier.getDatabaseName(), e);
+        }
+    }
+
+    private ResourceVersion toResourceVersion(
+            Identifier identifier, GetResourceVersionResponse response) {
+        Identifier canonicalId = canonicalResourceIdentifier(identifier, response);
+        return new ResourceVersion(
+                canonicalId,
+                response.version(),
+                response.alias(),
+                buildResource(canonicalId, response));
+    }
+
+    private ResourceVersionNotExistException missingResourceVersion(
+            Identifier identifier, String versionOrAlias, NoSuchResourceException error)
+            throws ResourceNotExistException {
+        if (!ErrorResponse.RESOURCE_TYPE_RESOURCE_VERSION.equals(error.resourceType())) {
+            throw new ResourceNotExistException(identifier, error);
+        }
+        return new ResourceVersionNotExistException(identifier, versionOrAlias, error);
+    }
+
+    private Resource toResource(Identifier identifier, GetResourceResponse response) {
+        return buildResource(canonicalResourceIdentifier(identifier, response), response);
+    }
+
+    private Identifier canonicalResourceIdentifier(
+            Identifier identifier, GetResourceResponse response) {
+        String expectedName = identifier.getObjectName();
+        boolean nameMatches =
+                caseSensitive()
+                        ? expectedName.equals(response.name())
+                        : expectedName.equalsIgnoreCase(response.name());
+        checkArgument(
+                nameMatches,
+                "Server returned resource '%s' for requested resource '%s'.",
+                response.name(),
+                expectedName);
+        return Identifier.create(identifier.getDatabaseName(), response.name());
+    }
+
+    private Resource buildResource(Identifier canonicalId, GetResourceResponse response) {
+        String uri = response.uri();
+        return Resource.toResource(
+                ResourceType.fromValue(response.resourceType()),
+                canonicalId,
+                response.comment(),
+                uri,
+                response.size(),
+                response.lastModifiedTime(),
+                fileIOForData(ResourceImpl.toFileIOPath(uri), canonicalId, resourceFileIOScope));
+    }
+
+    @Override
+    public PagedList<Identifier> listResourcesPagedGlobally(
+            @Nullable String databaseNamePattern,
+            @Nullable String resourceNamePattern,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken) {
+        return api.listResourcesPagedGlobally(
+                databaseNamePattern, resourceNamePattern, maxResults, pageToken);
+    }
+
+    @Override
     public View getView(Identifier identifier) throws ViewNotExistException {
         try {
             GetViewResponse response = api.getView(identifier);
@@ -1638,9 +2011,17 @@ public class RESTCatalog implements Catalog {
     }
 
     private FileIO fileIOForData(Path path, Identifier identifier) {
+        return fileIOForData(path, identifier, null);
+    }
+
+    private FileIO fileIOForData(Path path, Identifier identifier, @Nullable UUID resourceScope) {
+        if (resourceScope != null && dataTokenEnabled) {
+            // Do not wrap token-authorized Resources in a path-keyed local content cache.
+            return new RESTTokenFileIO(context, api, identifier, path, resourceScope);
+        }
         return CachingFileIO.wrapWithCachingIfNeeded(
                 dataTokenEnabled
-                        ? new RESTTokenFileIO(context, api, identifier, path)
+                        ? new RESTTokenFileIO(context, api, identifier, path, null)
                         : fileIOFromOptions(path),
                 context,
                 cacheManager);

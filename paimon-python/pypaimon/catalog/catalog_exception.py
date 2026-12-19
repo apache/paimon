@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from typing import Optional
+
 from pypaimon.common.identifier import Identifier
 
 
@@ -117,6 +119,28 @@ class FunctionAlreadyExistException(CatalogException):
     def __init__(self, identifier: Identifier):
         self.identifier = identifier
         super().__init__(f"Function {identifier.get_full_name()} already exists")
+
+
+class ResourceNotExistException(CatalogException):
+    """Resource not exist exception"""
+
+    def __init__(self, identifier: Identifier):
+        self.identifier = identifier
+        super().__init__(f"Resource {identifier.get_full_name()} doesn't exist.")
+
+    def __reduce__(self):
+        return type(self), (self.identifier,)
+
+
+class ResourceAlreadyExistException(CatalogException):
+    """Resource already exist exception"""
+
+    def __init__(self, identifier: Identifier, message: Optional[str] = None):
+        self.identifier = identifier
+        super().__init__(message if message is not None else f"Resource {identifier.get_full_name()} already exists.")
+
+    def __reduce__(self):
+        return type(self), (self.identifier, str(self))
 
 
 class ModelNotExistException(CatalogException):
@@ -222,6 +246,36 @@ class TagAlreadyExistException(CatalogException):
 class IllegalArgumentError(CatalogException):
     """Illegal argument exception"""
     pass
+
+
+class ResourceVersionNotExistException(CatalogException):
+    def __init__(self, identifier: Identifier, version_or_alias):
+        self.identifier = identifier
+        self.version_or_alias = version_or_alias
+        super().__init__(f"Resource version {identifier.get_full_name()}:{version_or_alias} does not exist")
+
+    def __reduce__(self):
+        return type(self), (self.identifier, self.version_or_alias)
+
+
+class ResourceVersionAlreadyExistException(CatalogException):
+    def __init__(self, identifier: Identifier, alias: Optional[str]):
+        self.identifier = identifier
+        self.alias = alias
+        suffix = "" if alias is None else f":{alias}"
+        super().__init__(f"Resource version {identifier.get_full_name()}{suffix} already exists")
+
+    def __reduce__(self):
+        return type(self), (self.identifier, self.alias)
+
+
+class ResourceFileNotAvailableException(CatalogException):
+    def __init__(self, identifier: Identifier):
+        self.identifier = identifier
+        super().__init__(f"Resource {identifier.get_full_name()} has no readable file")
+
+    def __reduce__(self):
+        return type(self), (self.identifier,)
 
 
 class IllegalStateError(CatalogException):

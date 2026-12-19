@@ -2574,6 +2574,507 @@ paths:
         "500":
           $ref: '#/components/responses/ServerErrorResponse'
 
+  /v1/{prefix}/resources:
+    get:
+      tags:
+      - resource
+      operationId: listResourcesGlobally
+      summary: List Resource identifiers
+      description: Includes logical Resources with no versions.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabaseNamePattern'
+      - $ref: '#/components/parameters/ResourceNamePattern'
+      - $ref: '#/components/parameters/ResourceMaxResults'
+      - $ref: '#/components/parameters/ResourcePageToken'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListResourcesGloballyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+  /v1/{prefix}/databases/{database}/resources:
+    get:
+      tags:
+      - resource
+      operationId: listResources
+      summary: List Resource names
+      description: Includes logical Resources with no versions.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceNamePattern'
+      - $ref: '#/components/parameters/ResourceMaxResults'
+      - $ref: '#/components/parameters/ResourcePageToken'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListResourcesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+    post:
+      tags:
+      - resource
+      operationId: createResource
+      summary: Create a logical Resource
+      description: Creates metadata only, without a URI or an initial version. The caller explicitly registers
+        the first file using createResourceVersion in a separate request. Enforce the shared Table/Resource namespace and JAR/PY suffix
+        rules. A duplicate response identifies RESOURCE or TABLE in resourceType; only RESOURCE may be ignored
+        by the SDK.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateResourceRequest'
+  /v1/{prefix}/databases/{database}/resource-details:
+    get:
+      tags:
+      - resource
+      operationId: listResourceDetails
+      summary: List latest readable Resource details
+      description: Omits Resources with no readable version.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceNamePattern'
+      - $ref: '#/components/parameters/ResourceMaxResults'
+      - $ref: '#/components/parameters/ResourcePageToken'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListResourceDetailsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{name}:
+    get:
+      tags:
+      - resource
+      operationId: getResource
+      summary: Read the latest Resource file metadata
+      description: 'Selects the greatest remaining version number. Typed 404: RESOURCE means no logical
+        Resource; RESOURCE_FILE means it exists without a readable version.'
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+    post:
+      tags:
+      - resource
+      operationId: alterResource
+      summary: Update a Resource comment or latest URI
+      description: updateUri changes only the latest readable version URI and preserves size/time. updateComment
+        changes the logical comment. Does not create a version. Do not automatically replay or redirect
+        this write.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AlterResourceRequest'
+    delete:
+      tags:
+      - resource
+      operationId: dropResource
+      summary: Delete a Resource and all its version metadata
+      description: Deletes metadata only, not physical files. Do not automatically replay or redirect this
+        write.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{name}/versions:
+    get:
+      tags:
+      - resource
+      operationId: listResourceVersions
+      summary: List Resource versions
+      description: May be empty after all versions are removed. Follow the cursor even on an empty intermediate
+        page.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceMaxResults'
+      - $ref: '#/components/parameters/ResourcePageToken'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListResourceVersionsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+    post:
+      tags:
+      - resource
+      operationId: createResourceVersion
+      summary: Register an uploaded file as a new version
+      description: Omit version so the server allocates a new version number, which may itself be
+        zero. Omission, null, and integer zero all request a new number (zero never replaces
+        existing version zero); other supplied values must be rejected with 400. Registers version
+        and file metadata together without creating empty versions. Non-null aliases are unique
+        within a Resource. Do not automatically replay or redirect this write; a failed response
+        does not prove the server did not commit.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateResourceVersionRequest'
+            example:
+              uri: s3://bucket/files/weights-release-a.bin
+              size: 1024
+              lastModifiedTime: 1791936000000
+              alias: release-a
+  /v1/{prefix}/databases/{database}/resources/{name}/versions/{version}:
+    get:
+      tags:
+      - resource
+      operationId: getResourceVersion
+      summary: Read a specified Resource version
+      description: 'Returns the current file of the actual number, including zero. Typed 404: RESOURCE or
+        RESOURCE_VERSION.'
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceVersionNumber'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceVersionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+    delete:
+      tags:
+      - resource
+      operationId: deleteResourceVersion
+      summary: Delete a version and its alias metadata
+      description: Preserves physical files and the logical Resource, including after the last version is
+        removed. Ordinary queries fall back to the greatest remaining number. Do not automatically replay
+        or redirect.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceVersionNumber'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{name}/versions/{version}/resource:
+    post:
+      tags:
+      - resource
+      operationId: updateResourceVersion
+      summary: Replace a version file metadata
+      description: Requires URI, size and modification time together, with no defaults for omitted numeric
+        fields. Preserves the version number and latest ordering. Returns updated version details. Does
+        not change physical files. Do not automatically replay or redirect.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceVersionNumber'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceVersionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResourceFileSpec'
+  /v1/{prefix}/databases/{database}/resources/{name}/versions/{version}/aliases:
+    post:
+      tags:
+      - resource
+      operationId: setResourceVersionAlias
+      summary: Set a version alias
+      description: A non-null alias sets or replaces a unique alias within a Resource. Missing or null
+        alias is rejected with 400; use DELETE on the alias path to clear it.
+        Preserves the version and file. Do not automatically replay or redirect.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceVersionNumber'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetResourceVersionAliasRequest'
+  /v1/{prefix}/databases/{database}/resources/{name}/aliases/{alias}:
+    get:
+      tags:
+      - resource
+      operationId: getResourceVersionByAlias
+      summary: Read a Resource version by alias
+      description: 'Returns its current file metadata. A successful lookup by alias must return the
+        matching case-sensitive alias in the response, whereas ordinary version queries may omit or
+        return a null alias. Typed 404: RESOURCE or RESOURCE_VERSION.'
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceAlias'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceVersionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+    delete:
+      tags:
+      - resource
+      operationId: deleteResourceVersionAlias
+      summary: Clear an alias
+      description: Preserves the associated version and file. Do not automatically replay or redirect.
+      parameters:
+      - $ref: '#/components/parameters/ResourcePrefix'
+      - $ref: '#/components/parameters/ResourceDatabase'
+      - $ref: '#/components/parameters/ResourceName'
+      - $ref: '#/components/parameters/ResourceAlias'
+      responses:
+        '200':
+          description: Success
+        '204':
+          description: Success, no content
+        '400':
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotExistErrorResponse'
+        '409':
+          $ref: '#/components/responses/ResourceAlreadyExistErrorResponse'
+        '500':
+          $ref: '#/components/responses/ServerErrorResponse'
+
   /v1/{prefix}/databases/{database}/semantic-views:
     parameters:
       - name: prefix
@@ -2755,6 +3256,76 @@ paths:
           $ref: '#/components/responses/SemanticViewNotImplementedErrorResponse'
 
 components:
+  parameters:
+    ResourceDatabaseNamePattern:
+      name: databaseNamePattern
+      in: query
+      required: false
+      description: SQL LIKE pattern (%) for database names. Omitted or empty means no name filter.
+      schema:
+        type: string
+    ResourceNamePattern:
+      name: resourceNamePattern
+      in: query
+      required: false
+      description: SQL LIKE pattern (%) for resource names. Omitted or empty means no name filter.
+      schema:
+        type: string
+    ResourcePrefix:
+      name: prefix
+      in: path
+      required: true
+      description: Catalog prefix.
+      schema:
+        type: string
+    ResourceDatabase:
+      name: database
+      in: path
+      required: true
+      description: Non-blank database name.
+      schema:
+        type: string
+        minLength: 1
+    ResourceName:
+      name: name
+      in: path
+      required: true
+      description: Complete Resource name, encoded as one path segment. Includes the file suffix when present.
+      schema:
+        type: string
+        pattern: ^(?=.*[A-Za-z])[A-Za-z0-9._-]+$
+    ResourceVersionNumber:
+      name: version
+      in: path
+      required: true
+      description: Actual assigned version number. Zero is a valid selector.
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+    ResourceAlias:
+      name: alias
+      in: path
+      required: true
+      description: Version alias, encoded as one path segment. A single dot or two dots are invalid.
+      schema:
+        $ref: '#/components/schemas/ResourceVersionAlias'
+    ResourceMaxResults:
+      name: maxResults
+      in: query
+      description: Page size.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+    ResourcePageToken:
+      name: pageToken
+      in: query
+      description: Opaque continuation token; pass non-empty tokens unchanged without comparing values. Null,
+        an empty string, or omission ends traversal. The server must
+        make progress and eventually terminate traversal, including across empty intermediate pages.
+      schema:
+        type: string
   #############################
   # Reusable Response Objects #
   #############################
@@ -3053,6 +3624,207 @@ components:
             message: Internal Server Error
             code: 500
   schemas:
+    ResourceVersionAlias:
+      type: string
+      minLength: 1
+      maxLength: 255
+      pattern: ^[A-Za-z0-9._-]+$
+      not:
+        enum:
+        - '.'
+        - '..'
+    ResourceFileSpec:
+      type: object
+      required:
+      - uri
+      - size
+      - lastModifiedTime
+      properties:
+        uri:
+          type: string
+          minLength: 1
+          description: Non-blank uploaded file location.
+        size:
+          type: integer
+          format: int64
+          minimum: -1
+          description: Bytes, or -1 if unknown.
+        lastModifiedTime:
+          type: integer
+          format: int64
+          minimum: -1
+          description: Unix epoch milliseconds, or -1 if unknown.
+    CreateResourceRequest:
+      type: object
+      required:
+      - name
+      - resourceType
+      properties:
+        name:
+          type: string
+          pattern: ^(?=.*[A-Za-z])[A-Za-z0-9._-]+$
+        comment:
+          type: [string, 'null']
+        resourceType:
+          type: string
+          enum:
+          - file
+          - archive
+          - jar
+          - py
+    GetResourceResponse:
+      allOf:
+      - $ref: '#/components/schemas/ResourceFileSpec'
+      - type: object
+        required:
+        - name
+        - resourceType
+        properties:
+          name:
+            type: string
+            pattern: ^(?=.*[A-Za-z])[A-Za-z0-9._-]+$
+          comment:
+            type: [string, 'null']
+          resourceType:
+            type: string
+            enum:
+            - file
+            - archive
+            - jar
+            - py
+          owner:
+            type: [string, 'null']
+          createdAt:
+            type: [integer, 'null']
+            format: int64
+          createdBy:
+            type: [string, 'null']
+          updatedAt:
+            type: [integer, 'null']
+            format: int64
+          updatedBy:
+            type: [string, 'null']
+    GetResourceVersionResponse:
+      allOf:
+      - $ref: '#/components/schemas/GetResourceResponse'
+      - type: object
+        required:
+        - version
+        properties:
+          version:
+            type: integer
+            format: int32
+            minimum: 0
+          alias:
+            oneOf:
+            - $ref: '#/components/schemas/ResourceVersionAlias'
+            - type: 'null'
+    CreateResourceVersionRequest:
+      description: Registers an uploaded file as a new version. Omit version so the server allocates
+        a new number.
+      allOf:
+      - $ref: '#/components/schemas/ResourceFileSpec'
+      - type: object
+        properties:
+          version:
+            type: [integer, 'null']
+            format: int32
+            deprecated: true
+            enum:
+            - 0
+            - null
+            description: Compatibility input only; omit in new requests. Omission, null, or integer
+              zero requests server allocation and never selects actual version zero. Other values
+              must be rejected with 400 before registration.
+          alias:
+            oneOf:
+            - $ref: '#/components/schemas/ResourceVersionAlias'
+            - type: 'null'
+            description: Optional unique alias. Must not be '.' or '..'.
+    SetResourceVersionAliasRequest:
+      type: object
+      required:
+      - alias
+      properties:
+        alias:
+          $ref: '#/components/schemas/ResourceVersionAlias'
+          description: Required non-null alias. Use alias DELETE to clear. Dot and double dot are invalid.
+    AlterResourceRequest:
+      type: object
+      required:
+      - changes
+      properties:
+        changes:
+          type: array
+          items:
+            oneOf:
+            - type: object
+              required:
+              - action
+              - uri
+              properties:
+                action:
+                  type: string
+                  enum:
+                  - updateUri
+                uri:
+                  type: string
+                  minLength: 1
+            - type: object
+              required:
+              - action
+              - comment
+              properties:
+                action:
+                  type: string
+                  enum:
+                  - updateComment
+                comment:
+                  type: [string, 'null']
+    ListResourcesResponse:
+      type: object
+      properties:
+        resources:
+          type: array
+          items:
+            type: string
+        nextPageToken:
+          type: [string, 'null']
+          description: Opaque next-page token; null, an empty string, or omission ends traversal. Empty pages may continue.
+            The server must make progress and eventually terminate; token values have no defined order.
+    ListResourcesGloballyResponse:
+      type: object
+      properties:
+        resources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        nextPageToken:
+          type: [string, 'null']
+          description: Opaque next-page token; null, an empty string, or omission ends traversal. Empty pages may continue.
+            The server must make progress and eventually terminate; token values have no defined order.
+    ListResourceDetailsResponse:
+      type: object
+      properties:
+        resources:
+          type: array
+          items:
+            $ref: '#/components/schemas/GetResourceResponse'
+        nextPageToken:
+          type: [string, 'null']
+          description: Opaque next-page token; null, an empty string, or omission ends traversal. Empty pages may continue.
+            The server must make progress and eventually terminate; token values have no defined order.
+    ListResourceVersionsResponse:
+      type: object
+      properties:
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/GetResourceVersionResponse'
+        nextPageToken:
+          type: [string, 'null']
+          description: Opaque next-page token; null, an empty string, or omission ends traversal. Empty pages may continue.
+            The server must make progress and eventually terminate; token values have no defined order.
     SemanticViewDefinition:
       type: object
       required: [ format, content ]
@@ -3264,7 +4036,7 @@ components:
           type: string
         resourceType:
           type: [ string, "null" ]
-          enum: [ "DATABASE", "TABLE", "PARTITION", "COLUMN", "SNAPSHOT", "BRANCH", "TAG", "VIEW", "SEMANTIC_VIEW", "DIALECT", "FUNCTION", "MODEL", "DEFINITION", "UNKNOWN", null ]
+          enum: [ "DATABASE", "TABLE", "PARTITION", "COLUMN", "SNAPSHOT", "BRANCH", "TAG", "VIEW", "SEMANTIC_VIEW", "DIALECT", "FUNCTION", "MODEL", "DEFINITION", "RESOURCE", "RESOURCE_FILE", "RESOURCE_VERSION", "UNKNOWN", null ]
         resourceName:
           type: [ string, "null" ]
         code:
