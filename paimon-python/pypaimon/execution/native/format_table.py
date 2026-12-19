@@ -19,7 +19,6 @@ import json
 from urllib.parse import quote
 
 import pyarrow as pa
-from pypaimon_rust.data import read_arrow_schema
 
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import _cast_literal
@@ -107,6 +106,7 @@ def to_iterator(reader, splits):
 
 
 def _arrow_schema(table):
+    from pypaimon_rust.data import read_arrow_schema
     return read_arrow_schema(json.dumps([f.to_dict() for f in table.fields]))
 
 
@@ -135,7 +135,7 @@ class NativeFormatTableWrite:
     def prepare_commit(self):
         if self._messages is None:
             messages = self._writer.prepare_commit()
-            paths = [_public_path(m.format_target_path()) for m in messages]
+            paths = [_public_path(m.target_path()) for m in messages]
             self._messages = [FormatTableCommitMessage(paths, messages)] if messages else []
         return self._messages
 
