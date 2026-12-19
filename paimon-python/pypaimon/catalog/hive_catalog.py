@@ -108,16 +108,16 @@ class HiveCatalog(Catalog):
             raise TableNotExistException(identifier)
         return table
 
-    def _location(self, table) -> str:
+    def _location(self, identifier: Identifier, table) -> str:
         properties = table.parameters or {}
         location = (properties.get(_LOCATION_PROPERTY)
                     if str(self.catalog_options.to_map().get("location-in-properties", "false")).lower() == "true"
                     else None)
         location = location or (table.sd.location if table.sd else None)
-        if not location:
-            raise ValueError("Hive Paimon table has no location: {}.{}".format(
-                table.dbName, table.tableName))
-        return location
+        return location or (
+            f"{self.warehouse.rstrip('/')}/"
+            f"{identifier.get_database_name()}{Catalog.DB_SUFFIX}/"
+            f"{identifier.get_table_name()}")
 
     def list_databases(self) -> List[str]:
         return sorted(self._read_hms(lambda hms: hms.get_all_databases()))
@@ -127,7 +127,14 @@ class HiveCatalog(Catalog):
             database = self._read_hms(lambda hms: hms.get_database(name))
         except self._not_found() as exc:
             raise DatabaseNotExistException(name) from exc
-        return Database(name, database.parameters or {}, database.description)
+        options = dict(database.parameters or {})
+        if database.description is not None:
+            options[Catalog.COMMENT_PROP] = database.description
+        if database.ownerName is not None:
+            options[Catalog.OWNER_PROP] = database.ownerName
+        if database.locationUri is not None:
+            options[Catalog.DB_LOCATION_PROP] = database.locationUri
+        return Database(name, options, database.description)
 
     def list_tables(self, database_name: str) -> List[str]:
         def read(hms):
@@ -157,7 +164,7 @@ class HiveCatalog(Catalog):
                 raise TableNotExistException(identifier)
             return table
         hms_table = self._hms_table(identifier)
-        path = self._location(hms_table)
+        path = self._location(identifier, hms_table)
         file_io = CachingFileIO.wrap_with_caching_if_needed(
             FileIO.get(path, self.catalog_options), self.catalog_options, self._cache_manager)
         file_io = HiveReadOnlyFileIO(file_io)
@@ -173,7 +180,8 @@ class HiveCatalog(Catalog):
         return HiveReadOnlyTable(file_io, identifier, path, schema, environment)
 
     def get_table_path(self, identifier: Union[str, Identifier]) -> str:
-        return self._location(self._hms_table(self._identifier(identifier)))
+        identifier = self._identifier(identifier)
+        return self._location(identifier, self._hms_table(identifier))
 
     def get_table_schema(self, identifier: Union[str, Identifier]):
         return self.get_table(identifier).schema()

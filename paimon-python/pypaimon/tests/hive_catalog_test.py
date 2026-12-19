@@ -61,7 +61,9 @@ class FakeMetastore:
     def get_database(self, name):
         if name != 'db':
             raise NoSuchObjectException()
-        return SimpleNamespace(parameters={}, description=None)
+        return SimpleNamespace(
+            parameters={'db-option': 'value'}, description='comment',
+            ownerName='owner', locationUri='/db-location')
 
     def get_all_tables(self, database):
         return list(self.tables)
@@ -119,6 +121,9 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         catalog = CatalogFactory.create(options)
         catalog._test_metastore = FakeMetastore(source.table_path, properties_location)
         assert catalog.list_databases() == ['db']
+        assert catalog.get_database('db').options == {
+            'db-option': 'value', 'comment': 'comment', 'owner': 'owner',
+            'location': '/db-location'}
         assert catalog.list_tables('db') == ['t']
         with pytest.raises(DatabaseNotExistException):
             catalog.list_tables('missing')
@@ -184,6 +189,24 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         assert source.consumer_manager().consumer('probe') is None
         with pytest.raises(NotImplementedError, match='read-only'):
             catalog.create_table('db.new', Schema.from_pyarrow_schema(pa.schema([('v', pa.int32())])), False)
+
+
+def test_hive_catalog_uses_warehouse_when_table_location_is_missing(tmp_path):
+    warehouse = str(tmp_path / 'warehouse')
+    filesystem = CatalogFactory.create({'warehouse': warehouse})
+    filesystem.create_database('db', False)
+    filesystem.create_table('db.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int32())])), False)
+
+    with patch.object(HiveCatalog, '_metastore', fake_connection):
+        catalog = CatalogFactory.create({
+            'metastore': 'hive', 'warehouse': warehouse,
+            'uri': 'thrift://localhost:9083', 'location-in-properties': 'true'})
+        catalog._test_metastore = FakeMetastore(None)
+        catalog._test_metastore.tables['t'].parameters = {}
+        expected_path = filesystem.get_table('db.t').table_path
+        assert catalog.get_table_path('db.t') == expected_path
+        assert catalog.get_table('db.t').schema().fields[0].name == 'id'
 
 
 def test_hive_catalog_validates_uri():
