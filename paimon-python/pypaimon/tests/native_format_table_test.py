@@ -75,7 +75,9 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         builder = table.new_read_builder().with_partition_filter({'dt': 'b'})
         splits = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
         assert [split.partition for split in splits] == [{'dt': 'b'}]
-        assert splits[0].file_size > 0
+        native = splits[0]._native_split
+        assert splits[0].file_size == native.total_size() > 0
+        assert native.partition() == splits[0].partition
         assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [3], 'dt': ['b']}
         assert requests.call_count == 1
         assert cat._rest_api is None

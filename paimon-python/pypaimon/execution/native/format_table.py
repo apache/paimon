@@ -68,9 +68,12 @@ def plan(scan):
         predicate = pb.and_predicates(predicates)
     builder = _configure_native_read_builder(
         table.new_read_builder(), _filter(scan.table, predicate), None, None)
-    splits = builder.new_scan().plan().format_splits(table)
-    return Plan(_splits=[FormatDataSplit(_public_path(path), size, partition or None, split)
-                         for split, path, size, partition in splits])
+    splits = []
+    for split in builder.new_scan().plan().splits():
+        # FormatTableScan plans exactly one file per split.
+        file, = split.files()
+        splits.append(FormatDataSplit(_public_path(file.path), file.file_size, split.partition() or None, split))
+    return Plan(_splits=splits)
 
 
 def _batches(reader, splits):
