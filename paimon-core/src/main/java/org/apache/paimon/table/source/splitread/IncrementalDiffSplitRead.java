@@ -37,7 +37,6 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FieldsComparator;
-import org.apache.paimon.utils.ProjectedRow;
 
 import javax.annotation.Nullable;
 
@@ -103,24 +102,22 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
                                         split.bucket(),
                                         split.beforeFiles(),
                                         split.beforeDeletionFiles(),
-                                        forceKeepDelete),
+                                        forceKeepDelete,
+                                        false),
                         () ->
                                 mergeRead.createMergeReader(
                                         split.partition(),
                                         split.bucket(),
                                         split.afterFiles(),
                                         split.afterDeletionFiles(),
-                                        forceKeepDelete),
+                                        forceKeepDelete,
+                                        false),
                         mergeRead.keyComparator(),
                         mergeRead.createUdsComparator(),
                         mergeRead.mergeSorter(),
                         forceKeepDelete);
-        if (readType != null) {
-            // project from the merge read's actual output, which may itself be projected
-            ProjectedRow projectedRow = ProjectedRow.from(readType, mergeRead.actualReadType());
-            reader = reader.transform(kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));
-        }
-        return KeyValueTableRead.unwrap(reader, mergeRead.tableSchema().options());
+        return KeyValueTableRead.unwrap(
+                mergeRead.projectValues(reader, readType), mergeRead.tableSchema().options());
     }
 
     private static RecordReader<KeyValue> readDiff(

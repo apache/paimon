@@ -274,14 +274,14 @@ public class SchemaEvolutionUtil {
                 createCastFieldGetterMapping(
                         targetType.getFields(), inputType.getFields(), indexMapping);
 
-        ProjectedRow projectedRow = indexMapping == null ? null : ProjectedRow.from(indexMapping);
-        CastedRow castedRow = castFieldGetters == null ? null : CastedRow.from(castFieldGetters);
+        // A collection can retain more than one converted element. Share the mapping, but
+        // bind each view to its own input so the next cast cannot change earlier elements.
         return value -> {
-            if (projectedRow != null) {
-                value = projectedRow.replaceRow(value);
+            if (indexMapping != null) {
+                value = ProjectedRow.from(indexMapping).replaceRow(value);
             }
-            if (castedRow != null) {
-                value = castedRow.replaceRow(value);
+            if (castFieldGetters != null) {
+                value = CastedRow.from(castFieldGetters).replaceRow(value);
             }
             return value;
         };
@@ -295,8 +295,8 @@ public class SchemaEvolutionUtil {
                         createCastExecutor(
                                 inputType.getElementType(), targetType.getElementType()));
 
-        CastedArray castedArray = CastedArray.from(castElementGetter);
-        return castedArray::replaceArray;
+        // A merge may retain an array while reading another file with the same schema.
+        return array -> CastedArray.from(castElementGetter).replaceArray(array);
     }
 
     private static CastExecutor<InternalMap, InternalMap> createMapCastExecutor(
@@ -311,7 +311,7 @@ public class SchemaEvolutionUtil {
                         InternalArray.createElementGetter(inputType.getValueType()),
                         createCastExecutor(inputType.getValueType(), targetType.getValueType()));
 
-        CastedMap castedMap = CastedMap.from(castElementGetter);
-        return castedMap::replaceMap;
+        // A collection may retain multiple maps converted by the same executor.
+        return map -> CastedMap.from(castElementGetter).replaceMap(map);
     }
 }
