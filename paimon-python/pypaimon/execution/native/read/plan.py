@@ -28,7 +28,6 @@ from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read import split_serializer
 
@@ -298,12 +297,7 @@ class NativeTableScan:
         return isinstance(result, GlobalIndexResult)
 
     def _plan(self, all_files=False) -> Optional[Plan]:
-        """Plan via pypaimon_rust, then drop partitions the predicate rejects.
-
-        Predicate and limit are pushed into Rust planning and are still enforced
-        by the reader. Snapshot metadata is preserved even when pruning removes
-        every split.
-        """
+        """Let Rust plan and prune the built-in scanner's partitions."""
 
         scan = self._scan
         try:
@@ -340,7 +334,8 @@ class NativeTableScan:
                 extra_options['partition_predicate'] = request.partition_key_predicate
             # Append positions still precede LIMIT. Rust owns PK shards and
             # source-backed sorted-index refinement before applying LIMIT.
-            defer_limit = has_distribution and not request.is_primary_key_table
+            defer_limit = (request.read_limit is not None and has_distribution
+                           and not request.is_primary_key_table)
             if all_files:
                 extra_options['all_files'] = True
             plan = native_plan(
@@ -353,27 +348,16 @@ class NativeTableScan:
                 row_ranges=row_ranges,
                 **extra_options,
             )
+            if not defer_limit:
+                return plan
+            # A file-wide DV cardinality cannot reveal how many deleted rows
+            # lie inside a slice. Keep those splits for the reader's LIMIT.
             splits = plan.splits()
-            partition_predicate = request.partition_key_predicate
-            if (partition_predicate is not None and not (
-                    request.is_primary_key_table and request.global_index_result is not None)
-                    and not any(isinstance(split, QueryAuthSplit) for split in splits)):
-                # Authorized user predicates observe masked partition values;
-                # Rust has already applied only the safe raw partition tests.
-                splits = [s for s in splits
-                          if getattr(s, 'partition', None) is None
-                          or partition_predicate.test(s.partition)]
-            if chunk_shuffle is None and defer_limit:
-                # A partial IndexedSplit plus a file-wide DV cardinality cannot
-                # reveal how many deleted rows lie inside the selected range.
-                # Keep every selected split and let the reader enforce LIMIT.
-                if not (request.deletion_vectors_enabled
-                        and not request.is_primary_key_table):
-                    splits = request.apply_push_down_limit(splits)
-            return replace(plan, _splits=splits, _stats_limit=request.read_limit if defer_limit else None)
+            if not request.deletion_vectors_enabled:
+                splits = request.apply_push_down_limit(splits)
+            return replace(plan, _splits=splits, _stats_limit=request.read_limit)
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
-            # Any native construction/planning/pruning failure -> fall back.
             logger.warning(
                 "Native plan failed, falling back to the Python scanner: %s", e)
             return None

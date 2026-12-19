@@ -98,6 +98,15 @@ def _scan(native_enabled, file_scanner):
     return scan
 
 
+def test_injected_scanner_keeps_its_partition_filter():
+    scanner = Mock(partition_key_predicate=Mock())
+    scan = _scan(native_enabled=True, file_scanner=scanner)
+    with patch('pypaimon.execution.native.read.plan.native_plan') as native:
+        assert scan.plan() is scanner.scan.return_value
+    native.assert_not_called()
+    scanner.scan.assert_called_once_with()
+
+
 class NativePlanTest(unittest.TestCase):
 
     def test_native_final_statistics_preserve_work_and_saturate_unknown_sizes(self):
@@ -343,35 +352,22 @@ class NativePlanTest(unittest.TestCase):
         np.assert_called_once()
         fs.scan.assert_not_called()
 
-    def test_plan_routes_to_native_and_prunes_partitions(self):
-        # Native planner returns every partition; the predicate keeps only [2026, 7].
+    def test_plan_forwards_partition_filter_without_rechecking_splits(self):
         keep = Mock(partition=Mock(values=[2026, 7]))
-        drop = Mock(partition=Mock(values=[2025, 1]))
         pred = Mock()
-        pred.test.side_effect = lambda part: part.values == [2026, 7]
         fs = Mock(partition_key_predicate=pred)
         scan = _scan(native_enabled=True, file_scanner=fs)
+        scan.partition_predicate = pred
 
-        with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([keep, drop], 1)) as np:
+        with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([keep], 1)) as np:
             plan = scan.plan()
 
         np.assert_called_once_with(
             scan.table, predicate=None, limit=None, projection=None,
-            row_ranges=None)
+            row_ranges=None, partition_predicate=pred)
+        pred.test.assert_not_called()
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [keep])
-
-    def test_plan_falls_back_when_partition_prune_raises(self):
-        pred = Mock()
-        pred.test.side_effect = RuntimeError('predicate boom')
-        fs = Mock(partition_key_predicate=pred)
-        sentinel = object()
-        fs.scan.return_value = sentinel
-        scan = _scan(native_enabled=True, file_scanner=fs)
-        split = Mock(partition=Mock(values=[2026, 7]), snapshot_id=1)
-        with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([split], 1)):
-            self.assertIs(scan.plan(), sentinel)
-        fs.scan.assert_called_once_with()
 
     def test_plan_native_no_partition_predicate_keeps_all(self):
         splits = [Mock(partition=Mock(values=[1])), Mock(partition=Mock(values=[2]))]
