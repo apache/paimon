@@ -263,6 +263,21 @@ class CliTableTest(unittest.TestCase):
             writer.close()
             commit.close()
 
+    def _diverge_partition_layout_schema(self, identifier, options):
+        table = self.catalog.get_table(identifier)
+        current = table.schema_manager.latest()
+        diverged = TableSchema(
+            current.version,
+            current.id + 1,
+            current.fields,
+            current.highest_field_id,
+            current.partition_keys,
+            current.primary_keys,
+            options,
+            current.comment,
+            current.time_millis)
+        self.assertTrue(table.schema_manager.commit(diverged, current.options))
+
     def test_cli_table_read_explain_snapshot_schema(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
@@ -374,8 +389,6 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_explain_snapshot_partition_paths(self):
         from contextlib import closing
 
-        from pypaimon.schema.schema_change import SchemaChange
-
         for suffix, pt, option, value, names in (
                 ('null', pa.scalar(None, pa.string()), 'partition.default-name', 'EMPTY',
                  ('__DEFAULT_PARTITION__', 'EMPTY')),
@@ -385,7 +398,10 @@ class CliTableTest(unittest.TestCase):
             schema = pa.schema([('id', pa.int64()), ('pt', pt.type)])
             self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
             self._append_table_row(identifier, id=1, pt=pt)
-            self.catalog.alter_table(identifier, [SchemaChange.set_option(option, value)])
+            table = self.catalog.get_table(identifier)
+            diverged_options = dict(table.table_schema.options)
+            diverged_options[option] = value
+            self._diverge_partition_layout_schema(identifier, diverged_options)
             table = self.catalog.get_table(identifier)
             # Replace the old data so each snapshot uses a single partition layout.
             with closing(table.new_batch_write_builder().new_commit()) as commit:
@@ -1449,15 +1465,20 @@ class CliTableTest(unittest.TestCase):
         self.assertIn(str(start), output)
 
     def test_cli_table_list_file_key_ranges_snapshot_partition_path(self):
-        from pypaimon.schema.schema_change import SchemaChange
-
         identifier = 'test_db.file_key_ranges_snapshot_partition'
         schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
-        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
+        self.catalog.create_table(
+            identifier,
+            Schema.from_pyarrow_schema(
+                schema, partition_keys=['pt'], options={'partition.default-name': 'EMPTY'}),
+            False)
         self._append_table_row(identifier, id=1, pt=pa.scalar(None, pa.string()))
         table_path = Path(self.catalog.get_table(identifier).table_path)
-        data_file, = (table_path / 'pt=__DEFAULT_PARTITION__').rglob('*.parquet')
-        self.catalog.alter_table(identifier, [SchemaChange.set_option('partition.default-name', 'EMPTY')])
+        data_file, = (table_path / 'pt=EMPTY').rglob('*.parquet')
+
+        diverged = dict(self.catalog.get_table(identifier).table_schema.options)
+        diverged['partition.default-name'] = '__DEFAULT_PARTITION__'
+        self._diverge_partition_layout_schema(identifier, diverged)
 
         for selector in (('--snapshot-id', '1'), ()):
             with self.subTest(selector=selector):

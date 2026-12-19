@@ -127,6 +127,8 @@ class CoreOptions:
         "bucket-function.type",
         "bucket-function.provider",
         "data-file.path-directory",
+        "partition.default-name",
+        "partition.legacy-name",
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
@@ -1352,7 +1354,9 @@ class CoreOptions:
         .default_value("__DEFAULT_PARTITION__")
         .with_description(
             "The default partition name in case the dynamic partition"
-            " column value is null/empty string."
+            " column value is null/empty string. Cannot be changed after"
+            " the table has data, because existing partition directories"
+            " are named with it."
         )
     )
 
@@ -1362,6 +1366,8 @@ class CoreOptions:
         .default_value(True)
         .with_description(
             "Use legacy Java toString partition names; otherwise use casts to string."
+            " Cannot be changed after the table has data, because existing"
+            " partition directories use this naming."
         )
     )
 

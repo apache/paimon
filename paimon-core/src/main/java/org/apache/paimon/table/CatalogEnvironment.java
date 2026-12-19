@@ -41,6 +41,7 @@ import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.SnapshotLoader;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TablePublicationLock;
 
 import javax.annotation.Nullable;
 
@@ -150,8 +151,15 @@ public class CatalogEnvironment implements Serializable {
             Lock lock = null;
             try {
                 lock =
-                        catalog.createLock(
-                                lockIdentifier, uuid, commitUser, options.toConfiguration());
+                        TablePublicationLock.combineWithPublicationLock(
+                                snapshotManager.fileIO(),
+                                snapshotManager.tablePath(),
+                                snapshotManager.branch(),
+                                catalog.createLock(
+                                        lockIdentifier,
+                                        uuid,
+                                        commitUser,
+                                        options.toConfiguration()));
                 if (supportsVersionManagement) {
                     return new CatalogSnapshotCommit(catalog, identifier, uuid, lock);
                 }
@@ -167,7 +175,12 @@ public class CatalogEnvironment implements Serializable {
                 throw e;
             }
         }
-        Lock lock = createFactoryLock(lockIdentifier, commitUser, options.toConfiguration());
+        Lock lock =
+                TablePublicationLock.combineWithPublicationLock(
+                        snapshotManager.fileIO(),
+                        snapshotManager.tablePath(),
+                        snapshotManager.branch(),
+                        createFactoryLock(lockIdentifier, commitUser, options.toConfiguration()));
         try {
             return new RenamingSnapshotCommit(snapshotManager, lock);
         } catch (RuntimeException e) {

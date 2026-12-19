@@ -29,9 +29,12 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.ExceptionUtils;
+import org.apache.paimon.utils.TablePublicationLock;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -155,10 +158,25 @@ public class FileSystemCatalog extends AbstractCatalog {
         }
     }
 
+    @Override
+    public Lock createLock(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            @Nullable String commitUser,
+            Options tableOptions) {
+        return super.createLock(identifier, tableUuid, commitUser, tableOptions);
+    }
+
     public <T> T runWithLock(Identifier identifier, Callable<T> callable) throws Exception {
-        try (Lock lock = createLock(identifier, null, null, new Options())) {
-            return lock.runWithLock(callable);
-        }
+        return TablePublicationLock.runWithPublicationLock(
+                fileIO(),
+                getTableLocation(identifier),
+                identifier.getBranchNameOrDefault(),
+                () -> {
+                    try (Lock lock = super.createLock(identifier, null, null, new Options())) {
+                        return lock.runWithLock(callable);
+                    }
+                });
     }
 
     private SchemaManager schemaManager(Identifier identifier) {
