@@ -142,94 +142,88 @@ def _raw_video_time_base(fps):
     return 1 / rate
 
 
-@contextmanager
-def _raw_video_input(source, local):
-    # Local files are checked for changes by add_video. Probe the actual seek
-    # because a descriptor can wrap a forward-only stream.
-    if local:
-        try:
-            source.seek(0)
-        except (AttributeError, OSError):
-            pass
-        else:
-            yield source
-            return
+class _SequentialVideoInput:
+    """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
-    # Read remote inputs only once and keep both passes on the same bytes.
-    import shutil
-    import tempfile
-
-    with tempfile.TemporaryFile() as raw:
-        shutil.copyfileobj(source, raw, length=1024 * 1024)
-        raw.seek(0)
-        yield raw
+    def __init__(self, source):
+        self.read = source.read
 
 
-def _remux_raw_hevc(source, output_path, time_base, *, local=False):
-    """Preserve HEVC packets and assign constant-rate presentation timestamps."""
-    from array import array
+def _hevc_packets(container, time_base):
+    """Yield packets in decode order once their presentation order is known."""
+    pending = {}
+    ordinals = {}
+    received = presented = emitted = 0
+    # HEVC allows up to 16 pictures in the decoded picture buffer. Reserve
+    # the full reorder lead up front because later sequences can use more B-frames.
+    delay = 15
+    for packet in container.demux(video=0):
+        if packet.size:
+            # Carry decode order through the decoder, including B-frame reordering.
+            packet.pts = received
+            packet.dts = None
+            packet.time_base = time_base
+            pending[received] = packet
+            received += 1
+        # The final empty packet flushes delayed frames.
+        for frame in packet.decode():
+            identity = frame.pts
+            if frame.is_corrupt or identity not in pending or identity in ordinals:
+                raise ValueError("Cannot determine raw HEVC frame order.")
+            if identity - presented > delay:
+                raise ValueError("Raw HEVC reorder delay exceeds the decoded picture buffer.")
+            ordinals[identity] = presented
+            presented += 1
+        while emitted in ordinals:
+            yield pending.pop(emitted), ordinals.pop(emitted), emitted - delay
+            emitted += 1
+        # A missing frame must not cause us to retain the rest of the video.
+        if len(pending) > 64:
+            raise ValueError("Too many pending raw HEVC packets.")
+    if not emitted or pending:
+        raise ValueError("Raw HEVC must contain one decodable frame per packet.")
 
+
+def _remux_raw_hevc(source, output_path, time_base):
+    """Preserve HEVC packets and assign constant-rate timestamps in one pass."""
     av = _require_video_av()
-    with _raw_video_input(source, local) as raw:
-        ordinals = array("q")
-        frame_count = 0
-        delay = 0
-        with av.open(raw) as container:
-            if container.format.name != "hevc" or len(container.streams) != 1:
-                raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
-            for packet in container.demux(video=0):
-                if packet.size:
-                    # Track packet IDs through B-frame reordering.
-                    packet.pts = len(ordinals)
-                    packet.dts = None
-                    packet.time_base = time_base
-                    ordinals.append(-1)
-                for frame in packet.decode():
-                    identity = frame.pts
-                    if frame.is_corrupt or identity is None or not 0 <= identity < len(ordinals) \
-                            or ordinals[identity] != -1:
-                        raise ValueError("Cannot determine raw HEVC frame order.")
-                    ordinals[identity] = frame_count
-                    delay = max(delay, identity - frame_count)
-                    frame_count += 1
-        if not frame_count or frame_count != len(ordinals):
-            raise ValueError("Raw HEVC must contain one decodable frame per packet.")
-        raw.seek(0)
-        with av.open(raw) as container, av.open(output_path, "w", format="mp4") as output:
+    with av.open(_SequentialVideoInput(source)) as container:
+        if container.format.name != "hevc" or len(container.streams) != 1:
+            raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
+        # Represent the edit list duration exactly even at fractional frame rates.
+        scale = str(time_base.denominator)
+        options = {"movie_timescale": scale, "video_track_timescale": scale}
+        with av.open(output_path, "w", format="mp4", options=options) as output:
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
-            stream.time_base = time_base
             output.start_encoding()
             if (time_base / stream.time_base).denominator != 1:
                 raise ValueError("MP4 cannot represent source_fps exactly.")
-            packet_time_bases = {}
+            last_duration = None
             count = 0
-            for packet in container.demux(video=0):
-                if not packet.size:
-                    continue
+            for packet, pts, dts in _hevc_packets(container, time_base):
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
                 if duration <= 0:
                     raise ValueError("Raw HEVC packet has no duration.")
-                if duration not in packet_time_bases:
+                if duration != last_duration:
                     exact = time_base / duration
                     bounded = exact.limit_denominator(2147483647)
-                    error = abs(bounded - exact) * duration * (frame_count + delay + 1)
-                    # Every PTS/DTS and duration must round to the same MP4 tick.
-                    if bounded <= 0 or bounded.numerator > 2147483647 or error >= stream.time_base / 2:
-                        raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
-                    packet_time_bases[duration] = bounded
-                packet.pts = ordinals[count] * duration
-                packet.dts = (count - delay) * duration
-                packet.time_base = packet_time_bases[duration]
+                    error = abs(bounded - exact) * duration
+                    last_duration = duration
+                # Every PTS/DTS and duration must round to the same MP4 tick.
+                if (bounded <= 0 or bounded.numerator > 2147483647
+                        or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
+                    raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
+                packet.pts = pts * duration
+                packet.dts = dts * duration
+                packet.time_base = bounded
                 packet.stream = stream
                 output.mux(packet)
                 count += 1
-            if count != frame_count:
-                raise ValueError("Raw HEVC packet count changed during remux.")
-        return frame_count
+        return count
 
 
 def _inspect_video_frames(source):

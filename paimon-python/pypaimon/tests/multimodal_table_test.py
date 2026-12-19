@@ -424,6 +424,33 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertTrue(stream.closed)
         self.assertEqual(24, len(table.scan().to_list()))
 
+    def test_auto_video_raw_hevc_forward_only(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        class ForwardOnly(io.BytesIO):
+            def seek(self, *args):
+                raise AssertionError("unexpected seek")
+
+        # A later sequence may need more reordering than the initial frames.
+        original = Path(self._raw_hevc_file(0)).read_bytes() + Path(self._raw_hevc_file(3)).read_bytes()
+        stream = ForwardOnly(original)
+        table = self._auto_video_table()
+        factory = table.raw_table.file_io.uri_reader_factory
+        create = factory.create
+        uri = "oss://source-bucket/video.h265"
+        reader = Mock()
+        reader.new_input_stream.return_value = stream
+        with patch.object(factory, "create", side_effect=lambda path: reader if path == uri else create(path)), \
+                patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")), \
+                patch("pypaimon.multimodal.video._inspect_video_frames", side_effect=AssertionError("second decode")):
+            table.add_video(uri, source_fps=24)
+        reader.new_input_stream.assert_called_once_with(uri)
+        self.assertTrue(stream.closed)
+        rows = table.scan().to_list()
+        self.assertEqual(48, len(rows))
+        self.assertTrue(all(r["timestamp"] == r["frame_index"] / 24 for r in rows))
+
     def test_auto_video_raw_hevc_http(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from pathlib import Path
@@ -463,8 +490,8 @@ class MultimodalTableTest(unittest.TestCase):
         path = self._raw_hevc_file()
         table = self._auto_video_table()
 
-        def remux(*args, **kwargs):
-            count = _remux_raw_hevc(*args, **kwargs)
+        def remux(*args):
+            count = _remux_raw_hevc(*args)
             Path(path).write_bytes(b"replaced")
             return count
 
@@ -476,7 +503,12 @@ class MultimodalTableTest(unittest.TestCase):
     def test_auto_video_raw_hevc_frame_count_mismatch(self):
         table = self._auto_video_table()
         path = self._raw_hevc_file()
-        with patch("pypaimon.multimodal.video._inspect_video_frames", return_value=[0.0]):
+        from pypaimon.multimodal.video import _remux_raw_hevc
+
+        def wrong_count(*args):
+            return _remux_raw_hevc(*args) + 1
+
+        with patch("pypaimon.multimodal.video._remux_raw_hevc", side_effect=wrong_count):
             with self.assertRaisesRegex(ValueError, "frame count changed"):
                 table.add_video(path, source_fps=30)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())

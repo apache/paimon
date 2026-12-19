@@ -187,7 +187,7 @@ class MultimodalTable:
                 video = BlobDescriptor(video, 0, -1)
             if not isinstance(video, BlobDescriptor):
                 raise ValueError("Automatic video import requires a path, URI, or BlobDescriptor.")
-            _require_video_av()
+            av = _require_video_av()
             local_path = LocalFileIO._to_file(video.uri) if _is_local_path(video.uri) else None
 
             def source_state():
@@ -206,13 +206,15 @@ class MultimodalTable:
                     if time_base is not None:
                         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
                         path = os.path.join(directory, "video.mp4")
-                        count = _remux_raw_hevc(stream, path, time_base, local=local_path is not None)
+                        count = _remux_raw_hevc(stream, path, time_base)
                         video = BlobDescriptor(path, 0, os.path.getsize(path))
-                        timestamps = _inspect_video_frames(path)
-                        if len(timestamps) != count:
-                            raise ValueError("HEVC frame count changed during remux.")
+                        # Verify the MP4 sample count without decoding the video again.
+                        with av.open(path) as mp4:
+                            if mp4.streams.video[0].frames != count:
+                                raise ValueError("HEVC frame count changed during remux.")
                     else:
                         timestamps = _inspect_video_frames(stream)
+                        count = len(timestamps)
 
                 def check_source():
                     if source_state() != original:
@@ -221,11 +223,13 @@ class MultimodalTable:
                 check_source()
 
                 def batches():
-                    for start in range(0, len(timestamps), 1024):
-                        end = min(start + 1024, len(timestamps))
+                    for start in range(0, count, 1024):
+                        end = min(start + 1024, count)
+                        times = (timestamps[start:end] if time_base is None else
+                                 [float(i * time_base) for i in range(start, end)])
                         values = {
                             "frame_index": pa.array(range(start, end), type=pa.int64()),
-                            "timestamp": pa.array(timestamps[start:end], type=pa.float64()),
+                            "timestamp": pa.array(times, type=pa.float64()),
                         }
                         if constants is not None:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))

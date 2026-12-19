@@ -60,9 +60,10 @@ frame. `metadata` supplies per-video constants. Containerized videos retain
 original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
-Raw HEVC is remuxed to MP4 without re-encoding. `source_fps` generates fixed-rate
-timestamps, not original capture times. Temporary raw/MP4 files are cleaned up
-after import, including failures. Omit `source_fps` for containerized videos.
+Raw HEVC is read once and remuxed to a temporary MP4 without re-encoding.
+`source_fps` generates fixed-rate timestamps, not original capture times.
+The temporary MP4 is removed after import, including on failure.
+Omit `source_fps` for containerized videos.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.
