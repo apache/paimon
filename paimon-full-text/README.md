@@ -9,6 +9,10 @@ Index framework and compaction-visible primary-key tables through file-aligned i
 contains only the Paimon integration layer. Native full-text access, JNI, FFI, index archive
 handling, and query parsing are provided by the separate `paimon-full-text-index` dependency.
 
+`MATCH_ANY` and `MATCH_ALL` use the row matcher and row-ID filter APIs in
+`paimon-full-text-index` 0.3.0. Spark requires the integration module and the
+matching native libraries on the driver and executors.
+
 ### Architecture
 
 ```

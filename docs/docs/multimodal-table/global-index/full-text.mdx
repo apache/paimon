@@ -27,16 +27,14 @@ under the License.
 
 # Full-Text Index
 
-Full-text index lets Paimon run top-k text retrieval on a string column through
+Full-text indexes support Boolean term filters and top-k retrieval on a string column through
 the Global Index framework. The index type is `full-text`. The Paimon integration
 module is `paimon-full-text`, backed by the standalone `paimon-full-text-index`
 native library.
 
-The search API passes the table column name separately from the query. The query
-itself is a JSON string accepted by `paimon-full-text-index`.
-
-Full-text indexes are scored by the native engine and can be used directly, or
-combined with vector routes in [Hybrid Search](./hybrid-search).
+Use `MATCH_ANY` and `MATCH_ALL` with plain query text to filter rows. For ranked
+results, `full_text_search` accepts a JSON query and a result limit. You can
+combine ranked results with vector routes in [Hybrid Search](./hybrid-search).
 
 For table prerequisites, see [Global Index](../global-index#prerequisites).
 For refresh, coverage modes, and shared build options, see
@@ -164,6 +162,57 @@ To change tokenization for already indexed rows, [drop the index](#drop-full-tex
 and build it again with the new options. Use the same partition scope for both
 operations if changing only selected partitions. Coordinate the rebuild with
 queries that rely on complete coverage; `fast` searches only indexed ranges.
+
+## Boolean term filters
+
+Enable `org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions` and
+make the `paimon-full-text` module and its native library available on the Spark
+driver and executors. The functions use the native analyzer even without an index.
+
+```sql
+-- With the shared example table and default tokenizer, returns 101 and 103.
+SELECT id FROM my_table
+WHERE MATCH_ANY(content, 'lake vector')
+ORDER BY id;
+
+-- Returns 101. The words may appear in any order.
+SELECT id FROM my_table
+WHERE category = 'electronics' AND MATCH_ALL(content, 'search lake');
+```
+
+The analyzer tokenizes both arguments. `MATCH_ANY` requires at least one query
+term and `MATCH_ALL` requires every distinct query term. Repeating a query term
+does not require additional occurrences. Both functions return `false` if the
+query produces no terms, and `NULL` if either argument is `NULL`. They return
+all matching rows without computing scores or imposing a top-k limit.
+Tantivy skips document terms longer than 65,530 UTF-8 bytes. Row evaluation
+applies the same limit. If the query analyzer emits a term over this limit,
+`MATCH_ALL` returns `false` and `MATCH_ANY` can still match another term.
+Use `LIKE` for substring patterns.
+
+For a direct Paimon column, Spark reads the table's `full-text.*` settings and
+any `fields.<column>.index-options` overrides. For example, set
+`'fields.content.index-options' = '{"tokenizer":"jieba"}'` on the table to
+use Jieba for both index builds and row evaluation. Tokenizer option names
+are case-insensitive. Column settings override table defaults, and conflicting
+values for the same option at one level cause an error. Options passed only
+to `create_global_index` apply to that build.
+
+Spark keeps the source column's analyzer through aliases, pass-through views,
+CTE references, correlated subqueries, and read-side padding of `CHAR` columns.
+Derived expressions such as `upper(content)` use the default analyzer.
+
+Spark 3.3 and later can push filters with a direct column and a literal query
+into Data Evolution batch scans. Paimon reads row IDs from shards with recorded
+build options matching the predicate options. The default
+`scalar-index.search-mode=full` retains rows outside index coverage. Spark
+evaluates the filter on candidate rows. Explicit `fast` coverage settings can
+omit unindexed rows. The `full-text-index.search-mode` setting applies to
+ranked searches. Dynamic query strings and projections use row evaluation.
+
+Java callers can build predicates with `PredicateBuilder.matchAny` and
+`matchAll` for the default analyzer. To bind table settings explicitly, use
+`builder.textMatch(index, query, all, TextMatch.options(table.coreOptions(), column))`.
 
 ## Full-Text Search
 
