@@ -29,6 +29,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.WrappedGenericArray;
 import org.apache.paimon.data.serializer.InternalArraySerializer;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldBoolAndAggFactory;
@@ -67,6 +68,7 @@ import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.HllSketchUtil;
+import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.RoaringBitmap32;
 import org.apache.paimon.utils.RoaringBitmap64;
 import org.apache.paimon.utils.TypeCheckUtils;
@@ -2225,6 +2227,220 @@ public class FieldAggregatorTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage(
                         "Nested key contains null values. Primary key fields must not be null.");
+    }
+
+    @Test
+    public void testFieldNestedUpdateAggSplitRetractPreservesDeletedKeys() {
+        RowType elementRowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "k0", DataTypes.INT()),
+                        DataTypes.FIELD(1, "k1", DataTypes.INT()),
+                        DataTypes.FIELD(2, "v", DataTypes.STRING()),
+                        DataTypes.FIELD(3, "seq", DataTypes.INT()));
+
+        FieldNestedUpdateAgg agg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.MERGE,
+                        Collections.singletonList("seq"),
+                        2);
+
+        InternalArray.ElementGetter elementGetter =
+                InternalArray.createElementGetter(elementRowType);
+
+        // 1. Retract on null accumulator produces a null-valued wrapper carrying pending deletes:
+        // merging older directly with it (or after a NULL agg) removes matching keys, and a
+        // subsequent non-null agg in the same merge retains the tombstones too.
+        Object retractedOnNull = agg.retract(null, singletonArray(row(0, 1, "old", 10)));
+        assertThat(retractedOnNull).isInstanceOf(WrappedGenericArray.class);
+        assertThat(((WrappedGenericArray) retractedOnNull).isNull()).isTrue();
+        InternalArray older =
+                (InternalArray) agg.agg(null, array(row(0, 1, "old", 10), row(0, 3, "keep", 5)));
+        assertThat(
+                        unnest(
+                                (InternalArray) agg.agg(older, agg.agg(retractedOnNull, null)),
+                                elementGetter))
+                .containsExactly(row(0, 3, "keep", 5));
+        InternalArray newer =
+                (InternalArray) agg.agg(retractedOnNull, singletonArray(row(0, 2, "new", 1)));
+        assertThat(unnest((InternalArray) agg.agg(older, newer), elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
+
+        // 2. aggReversed(newer, older) applies newer summary tombstones to older input, while a
+        // newer plain accumulator is not deleted by older input tombstones.
+        assertThat(unnest((InternalArray) agg.aggReversed(newer, older), elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
+        InternalArray laterPlainRecord =
+                (InternalArray)
+                        agg.aggReversed(singletonArray(row(0, 1, "reinserted_later", 1)), newer);
+        assertThat(unnest(laterPlainRecord, elementGetter))
+                .containsExactlyInAnyOrder(row(0, 1, "reinserted_later", 1), row(0, 2, "new", 1));
+
+        // 3. Delete-then-reinsert with smaller sequence replaces retracted older row while a stale
+        // subsequent insert is ignored by sequence comparison.
+        agg.reset();
+        Object reinsertAcc = agg.retract(null, singletonArray(row(0, 1, "old", 10)));
+        reinsertAcc = agg.agg(reinsertAcc, singletonArray(row(0, 1, "reborn", 2)));
+        reinsertAcc = agg.agg(reinsertAcc, singletonArray(row(0, 1, "stale", 1)));
+        InternalArray reinsertMerged =
+                (InternalArray)
+                        agg.agg(agg.agg(null, singletonArray(row(0, 1, "old", 10))), reinsertAcc);
+        assertThat(unnest(reinsertMerged, elementGetter)).containsExactly(row(0, 1, "reborn", 2));
+
+        // 4. Null-key strategies apply to retracted keys carried across aggregators.
+        agg.reset();
+        InternalArray nullKeyTombstone =
+                (InternalArray)
+                        agg.agg(
+                                agg.retract(null, singletonArray(row(0, null, "nullKey", 1))),
+                                singletonArray(row(0, 2, "live2", 1)));
+        FieldNestedUpdateAgg ignoreAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.IGNORE,
+                        Collections.emptyList(),
+                        Integer.MAX_VALUE);
+        assertThat(
+                        unnest(
+                                (InternalArray)
+                                        ignoreAgg.agg(
+                                                agg.agg(null, singletonArray(row(0, 1, "live", 1))),
+                                                nullKeyTombstone),
+                                elementGetter))
+                .containsExactlyInAnyOrder(row(0, 1, "live", 1), row(0, 2, "live2", 1));
+
+        FieldNestedUpdateAgg errorAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.ERROR,
+                        Collections.emptyList(),
+                        Integer.MAX_VALUE);
+        assertThatThrownBy(() -> errorAgg.agg(null, nullKeyTombstone))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(
+                        "Nested key contains null values. Primary key fields must not be null.");
+
+        // 5. InternalArraySerializer.copy and InternalRowUtils.copyArray preserve tombstones and
+        // deep-copy live nested rows.
+        agg.reset();
+        InternalArraySerializer arraySerializer = new InternalArraySerializer(elementRowType);
+        GenericRow mutableLiveRow = GenericRow.of(0, 2, BinaryString.fromString("new"), 1);
+        InternalArray withMutableRow =
+                (InternalArray)
+                        agg.agg(
+                                agg.retract(null, singletonArray(row(0, 1, "old", 10))),
+                                singletonArray(mutableLiveRow));
+        InternalArray serializerCopied = arraySerializer.copy(withMutableRow);
+        InternalArray utilsCopied = InternalRowUtils.copyArray(withMutableRow, elementRowType);
+        mutableLiveRow.setField(2, BinaryString.fromString("mutated"));
+        assertThat(unnest((InternalArray) agg.agg(older, serializerCopied), elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
+        assertThat(unnest((InternalArray) agg.agg(older, utilsCopied), elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
+
+        // 6. Amortized O(1) tombstone accumulation and independent ownership across reuse/handoff.
+        FieldNestedUpdateAgg producerAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.MERGE,
+                        Collections.singletonList("seq"),
+                        32);
+        FieldNestedUpdateAgg consumerAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.MERGE,
+                        Collections.singletonList("seq"),
+                        32);
+
+        Object liveSeed = producerAgg.agg(null, singletonArray(row(0, 0, "live", 2)));
+        InternalArray s1 =
+                (InternalArray) producerAgg.retract(liveSeed, singletonArray(row(0, 1, "d1", 1)));
+        InternalArray s2 =
+                (InternalArray) producerAgg.retract(s1, singletonArray(row(0, 2, "d2", 1)));
+        InternalArray branchedFromS1 =
+                (InternalArray) producerAgg.retract(s1, singletonArray(row(0, 3, "d3", 1)));
+        InternalArray baseRows =
+                (InternalArray)
+                        consumerAgg.agg(
+                                null,
+                                array(
+                                        row(0, 1, "k1", 1),
+                                        row(0, 2, "k2", 1),
+                                        row(0, 3, "k3", 1),
+                                        row(0, 4, "k4", 1)));
+        InternalArray consumerExtended =
+                (InternalArray)
+                        consumerAgg.retract(
+                                consumerAgg.agg(baseRows, s1), singletonArray(row(0, 4, "d4", 1)));
+
+        assertThat(unnest((InternalArray) consumerAgg.agg(baseRows, s1), elementGetter))
+                .containsExactlyInAnyOrder(
+                        row(0, 0, "live", 2),
+                        row(0, 2, "k2", 1),
+                        row(0, 3, "k3", 1),
+                        row(0, 4, "k4", 1));
+        assertThat(unnest((InternalArray) consumerAgg.agg(baseRows, s2), elementGetter))
+                .containsExactlyInAnyOrder(
+                        row(0, 0, "live", 2), row(0, 3, "k3", 1), row(0, 4, "k4", 1));
+        assertThat(unnest((InternalArray) consumerAgg.agg(baseRows, branchedFromS1), elementGetter))
+                .containsExactlyInAnyOrder(
+                        row(0, 0, "live", 2), row(0, 2, "k2", 1), row(0, 4, "k4", 1));
+        assertThat(unnest(consumerExtended, elementGetter))
+                .containsExactlyInAnyOrder(
+                        row(0, 0, "live", 2), row(0, 2, "k2", 1), row(0, 3, "k3", 1));
+
+        producerAgg.reset();
+        Object manyTombstones = producerAgg.agg(null, singletonArray(row(0, 0, "live", 2)));
+        for (int i = 1; i <= 8_000; i++) {
+            manyTombstones = producerAgg.retract(manyTombstones, singletonArray(row(0, i, "d", 1)));
+        }
+        consumerAgg.reset();
+        InternalArray olderBucket =
+                (InternalArray)
+                        consumerAgg.agg(
+                                null,
+                                array(
+                                        row(0, 0, "stale", 1),
+                                        row(0, 1, "deleted-first", 5),
+                                        row(0, 8_000, "deleted-last", 5),
+                                        row(0, 9_999, "survivor", 5)));
+        assertThat(
+                        unnest(
+                                (InternalArray) consumerAgg.agg(olderBucket, manyTombstones),
+                                elementGetter))
+                .containsExactlyInAnyOrder(row(0, 0, "live", 2), row(0, 9_999, "survivor", 5));
+
+        GenericArray plainExpected = singletonArray(row(0, 0, "live", 2));
+        assertThat(manyTombstones).isEqualTo(plainExpected);
+        assertThat(plainExpected).isEqualTo(manyTombstones);
+        assertThat(manyTombstones.hashCode()).isEqualTo(plainExpected.hashCode());
+
+        producerAgg.reset();
+        Object nullTombstoneSummary =
+                producerAgg.retract(null, singletonArray(row(0, 1, "deleted", 1)));
+        assertThat(((WrappedGenericArray) nullTombstoneSummary).isNull()).isTrue();
+        assertThat(producerAgg.aggReversed(null, null)).isNull();
+        Object reversedFromNull =
+                producerAgg.aggReversed(nullTombstoneSummary, singletonArray(row(0, 2, "add", 1)));
+        consumerAgg.reset();
+        assertThat(
+                        unnest(
+                                (InternalArray)
+                                        consumerAgg.agg(
+                                                array(row(0, 1, "old", 1), row(0, 3, "keep", 1)),
+                                                reversedFromNull),
+                                elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "add", 1), row(0, 3, "keep", 1));
     }
 
     private List<Object> unnest(InternalArray array, InternalArray.ElementGetter elementGetter) {

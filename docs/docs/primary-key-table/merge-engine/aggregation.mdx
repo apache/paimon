@@ -724,6 +724,13 @@ Neither function restores an earlier historical value.
 
 The `product` will return null for retraction message when accumulator is null.
 
+Keyed `nested_update` (with `fields.<field-name>.nested-key` configured) tracks retracted nested keys in memory across
+split merges—including when a newer split's accumulated array remains `NULL`—so that a retracted key removes matching
+elements from older records unless re-inserted by a later record (when `fields.<field-name>.count-limit` is also set,
+capacity enforcement with `nested-key` is best-effort). Binary serialization and persisted `ARRAY<ROW>` data files
+store no deletion markers, so retracted nested keys remove elements from older files only when merged together in
+memory before serialization (such as during a read or full compaction).
+
 The `collect` and `merge_map` make a best-effort attempt to handle retraction messages, but the results are not
 guaranteed to be accurate. The following behaviors may occur when processing retraction messages:
 
