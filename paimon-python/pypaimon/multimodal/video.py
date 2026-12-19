@@ -295,6 +295,15 @@ def _extract_stream_fps(stream, *, allow_fallback=False):
     return None
 
 
+def _set_output_stream_time_base(stream, time_base):
+    try:
+        stream.time_base = time_base
+    except RuntimeError:
+        # PyAV 14.2 exposes template streams as decoder contexts whose
+        # time_base cannot be set before start_encoding().
+        pass
+
+
 def _remux_raw_video(
         source,
         output_path,
@@ -417,7 +426,7 @@ def _remux_raw_video(
                     stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
                 else:
                     stream = output.add_stream(template=container.streams.video[0])
-                stream.time_base = out_tb
+                _set_output_stream_time_base(stream, out_tb)
                 output.start_encoding()
                 count = 0
                 for packet in container.demux(video=0):
@@ -472,7 +481,7 @@ def _remux_raw_video(
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
-            stream.time_base = effective_tb
+            _set_output_stream_time_base(stream, effective_tb)
             output.start_encoding()
             ratio = effective_tb / stream.time_base
             if ratio.denominator != 1:
