@@ -209,6 +209,14 @@ def test_hive_catalog_uses_warehouse_when_table_location_is_missing(tmp_path):
         assert catalog.get_table('db.t').schema().fields[0].name == 'id'
 
 
+def test_hive_catalog_missing_thrift():
+    catalog = CatalogFactory.create({
+        'metastore': 'hive', 'warehouse': '/tmp/warehouse', 'uri': 'thrift://localhost:9083'})
+    with patch.dict('sys.modules', {'thrift.transport.TTransport': None}):
+        with pytest.raises(ImportError, match=r'pypaimon\[hive\]'):
+            catalog.list_databases()
+
+
 def test_hive_catalog_validates_uri():
     for uri in ('http://localhost:9083', 'thrift://', 'thrift://user:pass@host:9083'):
         with pytest.raises(ValueError, match='URI'):

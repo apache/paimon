@@ -38,6 +38,7 @@ _INPUT_FORMAT = "org.apache.paimon.hive.mapred.PaimonInputFormat"
 _OUTPUT_FORMAT = "org.apache.paimon.hive.mapred.PaimonOutputFormat"
 _LOCATION_PROPERTY = "paimon_location"
 _SOCKET_TIMEOUT = "hive.metastore.client.socket.timeout"
+_HIVE_IMPORT_ERROR = "Hive catalog requires 'pypaimon[hive]'"
 
 
 def _unsupported(*args, **kwargs):
@@ -73,7 +74,10 @@ class HiveCatalog(Catalog):
         return _MetastoreConnection(endpoint, self._socket_timeout_ms)
 
     def _read_hms(self, operation):
-        from thrift.transport.TTransport import TTransportException
+        try:
+            from thrift.transport.TTransport import TTransportException
+        except ImportError as exc:
+            raise ImportError(_HIVE_IMPORT_ERROR) from exc
 
         last_error = None
         for endpoint in self._endpoints:
@@ -89,7 +93,7 @@ class HiveCatalog(Catalog):
         try:
             from pymetastore.hive_metastore.ttypes import NoSuchObjectException
         except ImportError as exc:
-            raise ImportError("Hive catalog requires 'pypaimon[hive]'") from exc
+            raise ImportError(_HIVE_IMPORT_ERROR) from exc
         return NoSuchObjectException
 
     @staticmethod
@@ -290,7 +294,7 @@ class _MetastoreConnection:
             from thrift.protocol import TBinaryProtocol
             from thrift.transport import TSocket, TTransport
         except ImportError as exc:
-            raise ImportError("Hive catalog requires 'pypaimon[hive]'") from exc
+            raise ImportError(_HIVE_IMPORT_ERROR) from exc
         socket = TSocket.TSocket(*self.endpoint)
         socket.setTimeout(self.timeout_ms)
         self.transport = TTransport.TBufferedTransport(socket)
