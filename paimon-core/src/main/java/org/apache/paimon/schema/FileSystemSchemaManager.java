@@ -308,9 +308,12 @@ public class FileSystemSchemaManager implements SchemaManager {
     private void validateSchema(TableSchema newSchema) {
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {
-            String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
-            SchemaValidation.validateExternalPathStrategyChange(
-                    previous.get().options().get(strategy), newSchema.options().get(strategy));
+            if (new SnapshotManager(fileIO, tableRoot, branch, null, null).latestSnapshotId()
+                    != null) {
+                String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
+                SchemaValidation.validateExternalPathStrategyChange(
+                        previous.get().options().get(strategy), newSchema.options().get(strategy));
+            }
             SchemaValidation.validateGeneratedColumnEvolution(previous.get(), newSchema);
         }
         SchemaValidation.validateTableSchema(newSchema);
