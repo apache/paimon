@@ -27,7 +27,7 @@ from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.reader.iface.record_iterator import RecordIterator
 from pypaimon.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.utils.arrow_utils import timestamp_from_ticks, zero_column_batch
 
 
 class RecordReaderToBatchAdapter(RecordBatchReader):
@@ -144,11 +144,21 @@ class _ArrowBatchIterator(RecordIterator):
         self._blob_view_lookup = blob_view_lookup
         self._vector_field_indices = vector_field_indices
 
+    @staticmethod
+    def _value(value):
+        if not isinstance(value, pa.TimestampScalar) or not value.is_valid:
+            return value.as_py()
+        try:
+            return timestamp_from_ticks(value.value, value.type)
+        except OverflowError:
+            # pandas 1.x can overflow when converting seconds, milliseconds or microseconds to nanoseconds.
+            return value.as_py()
+
     def next(self):
         if self._idx >= self._batch.num_rows:
             return None
         row_tuple = tuple(
-            self._batch.column(j)[self._idx].as_py()
+            self._value(self._batch.column(j)[self._idx])
             for j in self._data_cols
         )
         row = OffsetRow(

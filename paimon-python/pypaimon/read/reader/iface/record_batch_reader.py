@@ -28,6 +28,7 @@ from pypaimon.read.reader.iface.record_iterator import RecordIterator
 from pypaimon.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.offset_row import OffsetRow
+from pypaimon.utils.arrow_utils import timestamp_from_ticks
 
 T = TypeVar('T')
 
@@ -154,6 +155,13 @@ class RecordBatchReader(RecordReader):
             return repeat((), batch.num_rows), 0
         import polars
 
+        # Polars row iteration truncates timestamps to microseconds before key and sequence comparison.
+        timestamps = cls._nanosecond_fields(batch.schema)
+        if timestamps:
+            columns = batch.columns
+            for i, _, _ in timestamps:
+                columns[i] = columns[i].cast(pa.int64())
+            batch = RecordBatch.from_arrays(columns, names=batch.schema.names)
         table = _polars_arrow_table(batch)
         # Older Polars cannot materialize nested ROW, DECIMAL or binary arrays.
         # Polars 0.18 has iter_rows, but still loses null ROW values.
@@ -168,9 +176,33 @@ class RecordBatchReader(RecordReader):
                     # Preserve scalar row types and timezone behavior next to nested columns.
                     df = polars.from_arrow(table.select([i]))
                     columns.append([row[0] for row in cls._iter_df_rows(df)])
-            return zip(*columns), table.num_columns
-        df = polars.from_arrow(table)
-        return cls._iter_df_rows(df), df.width
+            rows, width = zip(*columns), table.num_columns
+        else:
+            df = polars.from_arrow(table)
+            rows, width = cls._iter_df_rows(df), df.width
+            if timestamps and width != table.num_columns:
+                # Old Polars keeps the last column for each duplicate name.
+                last_index = {name: i for i, name in enumerate(table.column_names)}
+                positions = {last_index[name]: i for i, name in enumerate(df.columns)}
+                timestamps = [(positions[i], name, typ) for i, name, typ in timestamps if i in positions]
+        if timestamps:
+            rows = (cls._restore_timestamps(row, timestamps) for row in rows)
+        return rows, width
+
+    @staticmethod
+    def _nanosecond_fields(schema):
+        return [(i, field.name, field.type) for i, field in enumerate(schema)
+                if pa.types.is_timestamp(field.type) and field.type.unit == 'ns']
+
+    @staticmethod
+    def _restore_timestamps(row, timestamps, offset=0):
+        values = list(row)
+        for index, _, data_type in timestamps:
+            pos = offset + index
+            ticks = values[pos]
+            if isinstance(ticks, int):
+                values[pos] = timestamp_from_ticks(ticks, data_type)
+        return tuple(values)
 
     @staticmethod
     def _iter_df_rows(df) -> Iterator[tuple]:

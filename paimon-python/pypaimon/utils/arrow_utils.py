@@ -18,6 +18,18 @@
 import pyarrow as pa
 
 
+def timestamp_from_ticks(ticks, dtype):
+    import pandas
+
+    try:
+        ts = pandas.Timestamp(ticks, unit=dtype.unit, tz=dtype.tz)
+    except pandas.errors.OutOfBoundsDatetime:
+        # The timezone offset can move a boundary value out of range.
+        ts = pandas.NaT
+    # Arrow can store the nanosecond timestamp that pandas reserves for NaT.
+    return pa.scalar(ticks, type=dtype) if ts is pandas.NaT else ts
+
+
 def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
     """Build a zero-column batch without losing its logical row count."""
     empty_struct = pa.Array.from_buffers(

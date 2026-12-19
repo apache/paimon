@@ -29,15 +29,19 @@ falling back to the file sequence number; pypaimon mirrors that via
 ``builtin_seq_comparator`` wired into ``SortMergeReaderWithMinHeap``.
 """
 
+import json
 import os
 import shutil
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 
 
 class SequenceFieldReadE2ETest(unittest.TestCase):
@@ -134,6 +138,141 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
             self._read(table),
             [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}],
         )
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_nanosecond_sequence_field(self):
+        self.pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('ts', pa.timestamp('ns')),
+            ('v', pa.int64()),
+        ])
+        table = self._create_pk_table('seq_ns', extra_options={'sequence.field': 'ts'})
+        # Only an exact tie should let the later file decide the winner.
+        self._write(table, [{'id': 1, 'ts': 1002, 'v': 12}, {'id': 2, 'ts': 1002, 'v': 21}])
+        self._write(table, [{'id': 1, 'ts': 1001, 'v': 11}, {'id': 2, 'ts': 1002, 'v': 22}])
+
+        rb = table.new_read_builder()
+        splits = rb.new_scan().plan().splits()
+        result = rb.new_read().to_arrow(splits)
+        self.assertEqual(result['v'].to_pylist(), [12, 22])
+        self.assertEqual(result['ts'].cast(pa.int64()).to_pylist(), [1002, 1002])
+        rows = rb.new_read().to_iterator(splits)
+        self.assertEqual([(r.get_field(1).value, r.get_field(2)) for r in rows], [(1002, 12), (1002, 22)])
+        self.assertEqual(self._read(table, projection=['id', 'v']), [{'id': 1, 'v': 12}, {'id': 2, 'v': 22}])
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_nanosecond_filter_after_deduplication(self):
+        self.pa_schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('ts', pa.timestamp('ns'))])
+        table = self._create_pk_table('ns_dedup')
+        self._write(table, [{'id': 1, 'ts': 1000}])
+        self._write(table, [{'id': 1, 'ts': -(2 ** 63)}])
+
+        pb = table.new_read_builder().new_predicate_builder()
+        epoch = datetime(1970, 1, 1)
+        # Only the older row matches, so filtering before deduplication would bring it back.
+        after_epoch = pb.greater_than('ts', epoch)
+        self.assertEqual(self._read(table, predicate=after_epoch), [])
+        self.assertEqual(self._read(table, ['id'], after_epoch), [])
+        before_epoch = pb.less_than('ts', epoch)
+        self.assertEqual(self._read(table, ['id'], before_epoch), [{'id': 1}])
+
+        # Only the NaT comparison needs a timestamp object, even when it runs first.
+        is_nat = pb.equal('ts', pd.NaT)
+        self.assertEqual(self._read(table, ['id'], pb.or_predicates([before_epoch, is_nat])), [{'id': 1}])
+        self.assertEqual(self._read(table, ['id'], pb.or_predicates([is_nat, before_epoch])), [{'id': 1}])
+        # The first comparison is false, so the invalid comparison must be skipped.
+        short_circuit = pb.and_predicates([after_epoch, pb.less_than('ts', pd.NaT)])
+        self.assertEqual(self._read(table, ['id'], short_circuit), [])
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_nanosecond_masking_after_merge(self):
+        self.pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False), ('ts', pa.timestamp('ns')), ('v', pa.int64())])
+        table = self._create_pk_table('ns_mask')
+        minimum = -(2 ** 63)
+        self._write(table, [{'id': 1, 'ts': 1002, 'v': 10}])
+        self._write(table, [{'id': 1, 'ts': minimum, 'v': 11}])
+
+        def masked(column, transform):
+            auth = TableQueryAuthResult(None, {column: json.dumps(transform)})
+            table.catalog_environment.table_query_auth = lambda options, identifier: (lambda select: auth)
+            rb = table.new_read_builder()
+            return rb, rb.new_scan().plan().splits()
+
+        with self.subTest(mask='ts'):
+            rb, splits = masked('ts', {'name': 'FIELD_REF', 'fieldRef': {'index': 2, 'name': 'v', 'type': 'BIGINT'}})
+            self.assertEqual([r.get_field(1) for r in rb.new_read().to_iterator(splits)], [11])
+
+        with self.subTest(mask='v'):
+            rb, splits = masked('v', {'name': 'NULL'})
+            result = rb.new_read().to_arrow(splits)
+            self.assertEqual(result['ts'].type, pa.timestamp('ns'))
+            self.assertEqual(result['ts'].cast(pa.int64()).to_pylist(), [minimum])
+            self.assertEqual(result['v'].to_pylist(), [None])
+            self.assertEqual([r.get_field(1) for r in rb.new_read().to_iterator(splits)],
+                             [pa.scalar(minimum, type=pa.timestamp('ns'))])
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_nanosecond_filter_after_blob_conversion(self):
+        self.pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('ts', pa.timestamp('ns')),
+            ('r', pa.struct([('x', pa.int32())])),
+            ('payload', pa.large_binary()),
+        ])
+        table = self._create_pk_table('ns_blob', extra_options={'blob-descriptor-field': 'payload'})
+        self._write(table, [{'id': 1, 'ts': 0, 'r': {'x': 7}}])
+        self._write(table, [
+            {'id': 1, 'ts': 1000, 'r': {'x': 7}},
+            {'id': 2, 'ts': 1000, 'r': {'x': 8}},
+            {'id': 3, 'ts': 0, 'r': {'x': 7}},
+        ])
+
+        # The nested predicate runs after the BLOB round-trip, even when payload is not projected.
+        rb = table.new_read_builder().with_projection(['ts', 'r.x'])
+        pb = rb.new_predicate_builder()
+        for predicate in (pb.equal('ts', datetime(1970, 1, 1, microsecond=1)),
+                          pb.greater_than('ts', datetime(1970, 1, 1))):
+            with self.subTest(method=predicate.method):
+                rb.with_filter(pb.and_predicates([predicate, pb.equal('r_x', 7)]))
+                splits = rb.new_scan().plan().splits()
+                result = rb.new_read().to_arrow(splits)
+                self.assertEqual(result['ts'].type, pa.timestamp('ns'))
+                self.assertEqual(result['ts'].cast(pa.int64()).to_pylist(), [1000])
+                self.assertEqual(result['r_x'].to_pylist(), [7])
+                rows = rb.new_read().to_iterator(splits)
+                self.assertEqual([(r.get_field(0).value, r.get_field(1)) for r in rows], [(1000, 7)])
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_nanosecond_merge_filter_and_aggregation(self):
+        ts = pa.timestamp('ns', tz='UTC')
+        self.pa_schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('ts', ts)])
+        minimum = -(2 ** 63)
+        table = self._create_pk_table('ns_max', 'aggregation', {'fields.ts.aggregate-function': 'max'})
+        self._write(table, [{'id': 1, 'ts': minimum}])
+        self._write(table, [{'id': 1, 'ts': 1002}])
+        self._write(table, [{'id': 2, 'ts': minimum}])
+
+        rb = table.new_read_builder()
+        pb = rb.new_predicate_builder()
+        rb.with_filter(pb.less_than('ts', datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        splits = rb.new_scan().plan().splits()
+        result = rb.new_read().to_arrow(splits)
+        self.assertEqual(result['ts'].cast(pa.int64()).to_pylist(), [1002, minimum])
+        values = [r.get_field(1) for r in rb.new_read().to_iterator(splits)]
+        literal = pa.scalar(minimum, type=ts)
+        self.assertEqual(values, [pa.scalar(1002, type=ts).as_py(), literal])
+        self.assertEqual(self._read(table, ['id'], pb.equal('ts', literal)), [{'id': 2}])
 
     # -- multiple sequence fields ----------------------------------------
 

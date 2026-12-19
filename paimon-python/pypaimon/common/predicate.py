@@ -449,6 +449,40 @@ class Predicate:
         literals = [pyarrow.scalar(t, type=field_type) for t in ticks]
         return self.testers[self.method].test_by_arrow(field, literals)
 
+    def timestamp_literals_in_units(self, field_type):
+        """Return this leaf's literals in column units, or None for object comparison."""
+        if self.method not in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
+                               'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween',
+                               'isNull', 'isNotNull'):
+            return None
+        literals = []
+        try:
+            if isinstance(self.literals, TimestampLiterals):
+                return self.literals.in_units(field_type.unit, field_type.tz is not None)
+            for value in self.literals or []:
+                if value is None or (isinstance(value, pyarrow.TimestampScalar) and not value.is_valid):
+                    literals.append(None)
+                    continue
+                if isinstance(value, pyarrow.TimestampScalar):
+                    compatible = (value.type.tz is None) == (field_type.tz is None)
+                else:
+                    compatible = (isinstance(value, datetime) and value is not pandas.NaT
+                                  and (value.utcoffset() is None) == (field_type.tz is None))
+                if not compatible:
+                    return None
+                if isinstance(value, pandas.Timestamp):
+                    value = pyarrow.scalar(value.asm8)
+                ticks = _timestamp_literal_in_field_units(value, field_type.unit)
+                if self.method in ('in', 'notIn') and not isinstance(ticks, int):
+                    # A fractional tick cannot equal any stored value.
+                    continue
+                literals.append(ticks)
+        except (OverflowError, ValueError):
+            # A timezone conversion may fail for a valid datetime at a calendar
+            # boundary. Preserve the original comparison and AND / OR short-circuit.
+            return None
+        return literals
+
 
 class RegisterMeta(ABCMeta):
     def __init__(cls, name, bases, dct):

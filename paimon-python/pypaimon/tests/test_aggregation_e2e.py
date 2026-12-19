@@ -135,6 +135,25 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         self.assertEqual(row['max_score'], 8)
         self.assertEqual(row['label'], 'c')
 
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_nanosecond_timestamp_min_max_across_commits(self):
+        ts = pa.timestamp('ns')
+        self.pa_schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('ts', ts)])
+        minimum = -(2 ** 63)
+        for agg, expected in [('min', minimum), ('max', 1000)]:
+            with self.subTest(agg=agg):
+                table = self._create_pk_table('agg_ns_{}'.format(agg), field_aggs={'ts': agg})
+                self._write(table, [{'id': 1, 'ts': minimum}])
+                self._write(table, [{'id': 1, 'ts': 1000}])
+
+                rb = table.new_read_builder()
+                result = rb.new_read().to_arrow(rb.new_scan().plan().splits())
+                self.assertEqual(result['ts'].type, ts)
+                # Check raw nanoseconds because pandas treats INT64_MIN as NaT.
+                self.assertEqual(result['ts'].cast(pa.int64()).to_pylist(), [expected])
+
     def test_multiple_aggregators_compose(self):
         table = self._create_pk_table(
             'agg_multi',
