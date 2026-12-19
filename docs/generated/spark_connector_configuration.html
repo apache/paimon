@@ -27,6 +27,30 @@ under the License.
     </thead>
     <tbody>
         <tr>
+            <td><h5>aggregate.before-lookup.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Compute eligible subtotals before an inner lookup join on append tables. Requires non-ANSI mode and disabled CBO join reordering.</td>
+        </tr>
+        <tr>
+            <td><h5>aggregate.merge-filtered.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Combine cross joins of compatible single-row aggregates over the same append inputs. Requires subquery reuse and non-ANSI mode.</td>
+        </tr>
+        <tr>
+            <td><h5>aggregate.merge-ranges.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Merge repeated scalar aggregates on different ranges of the same append table into one filtered aggregate. Requires subquery reuse and non-ANSI mode.</td>
+        </tr>
+        <tr>
+            <td><h5>decimal.compact-arithmetic.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Evaluate exact compact decimal arithmetic on append table columns using unscaled longs. Operations that can round or overflow keep Spark decimal evaluation.</td>
+        </tr>
+        <tr>
             <td><h5>format-table.repair.collect-statistics</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>

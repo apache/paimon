@@ -275,4 +275,36 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Whether to adjust the target split size based on pruned (projected) columns. "
                                     + "If enabled, split size estimation uses only the columns actually being read.");
+
+    public static final ConfigOption<Boolean> MERGE_RANGE_AGGREGATES_ENABLED =
+            key("aggregate.merge-ranges.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Merge repeated scalar aggregates on different ranges of the same append table into "
+                                    + "one filtered aggregate. Requires subquery reuse and non-ANSI mode.");
+
+    public static final ConfigOption<Boolean> MERGE_FILTERED_AGGREGATES_ENABLED =
+            key("aggregate.merge-filtered.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Combine cross joins of compatible single-row aggregates over the same append "
+                                    + "inputs. Requires subquery reuse and non-ANSI mode.");
+
+    public static final ConfigOption<Boolean> AGGREGATE_BEFORE_LOOKUP_ENABLED =
+            key("aggregate.before-lookup.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Compute eligible subtotals before an inner lookup join on append tables. Requires "
+                                    + "non-ANSI mode and disabled CBO join reordering.");
+
+    public static final ConfigOption<Boolean> COMPACT_DECIMAL_ARITHMETIC_ENABLED =
+            key("decimal.compact-arithmetic.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Evaluate exact compact decimal arithmetic on append table columns using unscaled "
+                                    + "longs. Operations that can round or overflow keep Spark decimal evaluation.");
 }

@@ -65,6 +65,8 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectPostHocResolutionRule(_ => PaimonUpdateTable)
     extensions.injectPostHocResolutionRule(_ => PaimonDeleteTable)
     extensions.injectPostHocResolutionRule(spark => PaimonMergeInto(spark))
+    extensions.injectPostHocResolutionRule(_ => MergeRangeAggregates)
+    extensions.injectPostHocResolutionRule(_ => MergeFilteredAggregates)
 
     // Spark 4.1 moved the row-level command rewrite rules (`RewriteUpdateTable` /
     // `RewriteDeleteFromTable` / `RewriteMergeIntoTable`) into the main Resolution batch and
@@ -123,6 +125,8 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     if (org.apache.spark.SPARK_VERSION >= "3.3") {
       extensions.injectOptimizerRule(_ => PushDownArrayPredicates)
     }
+    extensions.injectPreCBORule(_ => AggregateBeforeLookup)
+    extensions.injectPreCBORule(_ => CompactDecimalProduct)
     extensions.injectOptimizerRule(_ => RepartitionLateralVectorSearchInput)
     extensions.injectOptimizerRule(_ => PushDownLateralVectorSearchFilter)
     extensions.injectOptimizerRule(_ => PruneVectorRangeSearchColumns)
