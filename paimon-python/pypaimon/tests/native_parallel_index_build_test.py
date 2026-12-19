@@ -18,7 +18,6 @@
 """Parallel Rust preparation preserves shard IDs, commit ownership and REST snapshots."""
 
 import json
-import struct
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -97,8 +96,7 @@ def test_parallel_preparation_matches_serial_and_incremental_results(rest_catalo
     assert [_metadata(file) for file in files] == [_metadata(file) for file in control]
     assert [file.global_index_meta.row_range_start for file in files] == (
         [0, 4, 8, 12, 16] if kind == 'full-text' else [4, 8, 12, 16])
-    assert all(struct.unpack('>iiq', file.global_index_meta.source_meta) == (0x44454958, 1, before)
-               for file in files)
+    indexes._assert_index_source(files, before, table.table_schema.id)
     if kind != 'full-text':
         assert [vectors._bytes(table, file) for file in files] == [vectors._bytes(table, file) for file in control]
     indexes._commit(table, messages)
@@ -218,5 +216,5 @@ def test_parallel_build_obeys_rest_snapshot_response(rest_catalog, kind, respons
     else:
         assert sum(file.row_count for file in files) == (20 if kind == 'full-text' else 16)
         assert max(file.global_index_meta.row_range_end for file in files) == 19
-        assert all(struct.unpack('>iiq', file.global_index_meta.source_meta)[2] == first.id for file in files)
+        indexes._assert_index_source(files, first.id, table.table_schema.id)
     assert table.snapshot_manager().get_latest_snapshot().id == 2

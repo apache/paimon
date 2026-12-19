@@ -110,9 +110,9 @@ def test_empty_search_does_not_follow_first_commit(table):
     query = search(table)
     original_scan = DataEvolutionVectorScan.scan
 
-    def append_before_scan(scan):
+    def append_before_scan(scan, **kwargs):
         table.add(DATA)
-        return original_scan(scan)
+        return original_scan(scan, **kwargs)
 
     with patch.object(DataEvolutionVectorScan, "scan", append_before_scan):
         assert query.to_list() == []

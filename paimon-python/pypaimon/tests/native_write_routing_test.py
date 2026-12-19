@@ -327,16 +327,16 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     module.PaimonCatalog = Mock()
-    resolved = Mock(spec=['location', 'rest_table_uuid', 'branch', 'copy_with_resolved_schema'])
+    resolved = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
     module.PaimonCatalog.return_value.get_table.return_value = resolved
     resolved.location.return_value = table.table_path
-    resolved.rest_table_uuid.return_value = (
+    resolved.uuid.return_value = (
         'replacement-uuid' if invalid == 'fresh-uuid' else table.catalog_environment.uuid)
     resolved.branch.return_value = 'main'
     resolved.copy_with_resolved_schema.return_value = resolved
-    captured = Mock(spec=['location', 'rest_table_uuid', 'branch', 'copy_with_resolved_schema'])
+    captured = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
     captured.location.return_value = '/different' if invalid == 'captured-path' else table.table_path
-    captured.rest_table_uuid.return_value = (
+    captured.uuid.return_value = (
         'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
     captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
     captured.copy_with_resolved_schema.return_value = captured
