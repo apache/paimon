@@ -234,7 +234,10 @@ class HiveReadOnlyFileIO(FileIO):
         self._delegate = delegate
 
     def _resolve_for_path(self, path: str) -> FileIO:
-        delegate = self._delegate._resolve_for_path(path)
+        resolve = getattr(self._delegate, '_resolve_for_path', None)
+        if not callable(resolve):
+            return self
+        delegate = resolve(path)
         if delegate is self._delegate:
             return self
         resolved = self.__dict__.setdefault('_resolved_file_ios', {})

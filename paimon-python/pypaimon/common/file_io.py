@@ -123,9 +123,6 @@ class FileIO(ABC):
     File IO interface to read and write files.
     """
 
-    def _resolve_for_path(self, path: str) -> 'FileIO':
-        return self
-
     @abstractmethod
     def new_input_stream(self, path: str):
         pass
