@@ -25,7 +25,9 @@ import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.casting.CastFieldGetter;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.JoinedRow;
 import org.apache.paimon.data.PartitionInfo;
 import org.apache.paimon.deletionvectors.ApplyDeletionVectorReader;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
@@ -68,9 +70,11 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.FormatReaderMapping.Builder;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
+import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RoaringBitmap32;
@@ -82,18 +86,24 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static java.util.Collections.reverseOrder;
 import static java.util.Comparator.comparingLong;
@@ -101,9 +111,11 @@ import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.predicate.PredicateBuilder.excludePredicateWithFields;
 import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldNames;
+import static org.apache.paimon.table.SpecialFields.rowTypeWithRowId;
 import static org.apache.paimon.table.SpecialFields.rowTypeWithRowTracking;
 import static org.apache.paimon.types.BlobType.isBlobFileField;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
+import static org.apache.paimon.utils.DataEvolutionUtils.groupRowRangeWithoutNormalFile;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.ListUtils.isNullOrEmpty;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -130,6 +142,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
     private static final Logger LOG = LoggerFactory.getLogger(DataEvolutionSplitRead.class);
 
     private static final String ROW_SIDECAR_FORMAT = "row";
+    private static final RowType SEQUENCE_READ_TYPE = RowType.of(SpecialFields.SEQUENCE_NUMBER);
+    private static final RowType SEQUENCE_READER_TYPE = rowTypeWithRowId(SEQUENCE_READ_TYPE);
 
     /** Minimum share of a file's rows that a contiguous deletion span must cover to prune it. */
     private static final double DATA_FILE_DV_MIN_DELETED_RATIO = 0.5d;
@@ -294,6 +308,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                             }
                             DeletionVectorWithRange deletionVector =
                                     readDeletionVector(needMergeFiles, deletionVectorFactory);
+                            Range groupRange = groupRowRangeWithoutNormalFile(needMergeFiles);
                             if (fileIndexResult != null
                                     && deletionVector != null
                                     && !deletionVector.deletionVector.isEmpty()) {
@@ -309,6 +324,40 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                 if (!fileIndexResult.remain()) {
                                     return new EmptyFileRecordReader<>();
                                 }
+                            }
+                            if (groupRange != null) {
+                                List<Range> selected = selectGroupRanges(groupRange, rowRanges);
+                                if (selected.isEmpty()) {
+                                    return new EmptyFileRecordReader<>();
+                                }
+                                if (needMergeFiles.size() == 1) {
+                                    return createSingleDedicatedReader(
+                                            partition,
+                                            dataFilePathFactory,
+                                            file,
+                                            filters,
+                                            rowRanges,
+                                            readRowType,
+                                            deletionVector,
+                                            fileIndexResult);
+                                }
+                                // An empty projection can keep a physical vector reader whenever
+                                // one vector file covers every selected row.
+                                DataFileMeta coveringVector =
+                                        findCoveringVectorFile(needMergeFiles, selected);
+                                if (coveringVector == null) {
+                                    return new RowIdRangesReader(
+                                            selected, readRowType, Collections.emptyNavigableMap());
+                                }
+                                return createFileReader(
+                                        partition,
+                                        dataFilePathFactory,
+                                        coveringVector,
+                                        filters,
+                                        rowRanges,
+                                        readRowType,
+                                        deletionVector,
+                                        coveringVector == file ? fileIndexResult : null);
                             }
                             return createFileReader(
                                     partition,
@@ -404,6 +453,122 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         return reader;
     }
 
+    private RecordReader<InternalRow> createSingleDedicatedReader(
+            BinaryRow partition,
+            DataFilePathFactory pathFactory,
+            DataFileMeta file,
+            List<Predicate> filters,
+            List<Range> rowRanges,
+            RowType readRowType,
+            @Nullable DeletionVectorWithRange deletionVector,
+            @Nullable FileIndexResult fileIndexResult)
+            throws IOException {
+        RowType fileRowType =
+                schemaFetcher
+                        .apply(file.schemaId())
+                        .dataFileSchema(file.writeCols())
+                        .logicalRowType();
+        DataField missingRequiredField = findMissingRequiredField(readRowType, fileRowType);
+        boolean deferMissingFieldCheck =
+                coreOptions.scanIgnoreCorruptFile()
+                        || coreOptions.scanIgnoreLostFile()
+                        || canSkipRecords(file);
+        if (missingRequiredField != null && !deferMissingFieldCheck) {
+            DataEvolutionReadPlanner.checkMissingField(missingRequiredField);
+        }
+        if (!isBlobFile(file.fileName())) {
+            FileRecordReader<InternalRow> reader =
+                    createFileReader(
+                            partition,
+                            pathFactory,
+                            file,
+                            filters,
+                            rowRanges,
+                            readRowType,
+                            deletionVector,
+                            fileIndexResult);
+            return missingRequiredField == null ? reader : failOnRow(reader, missingRequiredField);
+        }
+
+        DataField blob = fileRowType.getField(file.writeCols().get(0));
+        int blobIndex =
+                readRowType.containsField(blob.id())
+                        ? readRowType.getFieldIndexByFieldId(blob.id())
+                        : -1;
+        int sequenceIndex = readRowType.getFieldIndex(SpecialFields.SEQUENCE_NUMBER.name());
+        if (blobIndex < 0) {
+            if (missingRequiredField != null) {
+                FileRecordReader<InternalRow> reader =
+                        createFileReader(
+                                partition,
+                                pathFactory,
+                                file,
+                                filters,
+                                rowRanges,
+                                RowType.of(blob),
+                                deletionVector,
+                                fileIndexResult);
+                return failOnRow(reader, missingRequiredField);
+            }
+            if (sequenceIndex >= 0 && !keepBlobPlaceholders) {
+                return createUnionReader(
+                        Collections.singletonList(file),
+                        partition,
+                        pathFactory,
+                        rowRanges,
+                        readRowType,
+                        deletionVector,
+                        null,
+                        null);
+            }
+            return createRowIdRangesReader(
+                    file.nonNullRowIdRange(),
+                    rowRanges,
+                    readRowType,
+                    Collections.singletonList(file));
+        }
+
+        FileRecordReader<InternalRow> reader =
+                createFileReader(
+                        partition,
+                        pathFactory,
+                        file,
+                        filters,
+                        rowRanges,
+                        readRowType,
+                        deletionVector,
+                        fileIndexResult);
+        if (missingRequiredField != null) {
+            return failOnRow(reader, missingRequiredField);
+        }
+        if (keepBlobPlaceholders) {
+            return reader;
+        }
+        InternalRow.FieldGetter blobGetter =
+                InternalRow.createFieldGetter(readRowType.getTypeAt(blobIndex), blobIndex);
+        Object placeholder = BlobFallbackRecordReader.blobPlaceholder(readRowType, blobIndex);
+        // A singleton has no older BLOB to fall back to. Keep the physical row position.
+        int fieldCount = readRowType.getFieldCount();
+        int[] projection = IntStream.range(0, fieldCount).toArray();
+        projection[blobIndex] = fieldCount;
+        if (sequenceIndex >= 0) {
+            projection[sequenceIndex] = fieldCount + 1;
+        }
+        GenericRow missingBlob = GenericRow.of(null, -1L);
+        JoinedRow joined = new JoinedRow();
+        ProjectedRow projected = ProjectedRow.from(projection);
+        return reader.transform(
+                row -> {
+                    if (blobGetter.getFieldOrNull(row) != placeholder) {
+                        return row;
+                    }
+                    DataEvolutionReadPlanner.checkMissingField(
+                            readRowType.getFields().get(blobIndex));
+                    joined.setRowKind(row.getRowKind());
+                    return projected.replaceRow(joined.replace(row, missingBlob));
+                });
+    }
+
     private RecordReader<InternalRow> createReader(IndexedSplit indexedSplit) throws IOException {
         DataSplit dataSplit = indexedSplit.dataSplit();
         List<Range> rowRanges = indexedSplit.rowRanges();
@@ -423,6 +588,134 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable BitmapIndexResult groupSelection,
             @Nullable FileReadCache metadataCache)
             throws IOException {
+        Range groupRowRange = groupRowRangeWithoutNormalFile(needMergeFiles);
+        if (groupRowRange == null) {
+            return createProjectedUnionReader(
+                    needMergeFiles,
+                    needMergeFiles,
+                    partition,
+                    dataFilePathFactory,
+                    rowRanges,
+                    readRowType,
+                    deletionVector,
+                    groupSelection,
+                    metadataCache,
+                    null,
+                    false);
+        }
+        boolean readSequences =
+                !keepBlobPlaceholders
+                        && readRowType.containsField(SpecialFields.SEQUENCE_NUMBER.id());
+        List<Range> selected = selectGroupRanges(groupRowRange, rowRanges);
+        if (selected.isEmpty()) {
+            return new EmptyFileRecordReader<>();
+        }
+        List<DataFileMeta> projectedFiles = new ArrayList<>();
+        List<DataFileMeta> hiddenBlobFiles = new ArrayList<>();
+        List<DataFileMeta> vectorFiles = new ArrayList<>();
+        for (DataFileMeta file : needMergeFiles) {
+            if (suppliesReadField(file, readRowType)) {
+                projectedFiles.add(file);
+            } else if (readSequences && isBlobFile(file.fileName())) {
+                hiddenBlobFiles.add(file);
+            }
+            if (readSequences && isVectorStoreFile(file.fileName())) {
+                vectorFiles.add(file);
+            }
+        }
+        if (projectedFiles.isEmpty() && !readSequences) {
+            DataFileMeta coveringVector = findCoveringVectorFile(needMergeFiles, selected);
+            if (coveringVector != null) {
+                return createSingleDedicatedReader(
+                        partition,
+                        dataFilePathFactory,
+                        coveringVector,
+                        null,
+                        rowRanges,
+                        readRowType,
+                        deletionVector,
+                        groupSelection);
+            }
+            return createRowIdRangesReader(groupRowRange, rowRanges, readRowType, needMergeFiles);
+        }
+
+        // A projected file can be ignored and omit rows. Resolve sequence metadata by the
+        // row ID that the projected reader actually emits.
+        RowType projectedType =
+                readSequences && !readRowType.containsField(SpecialFields.ROW_ID.id())
+                        ? rowTypeWithRowId(readRowType)
+                        : readRowType;
+        RecordReader<InternalRow> projectedReader =
+                projectedFiles.isEmpty()
+                        ? new RowIdRangesReader(
+                                selected, projectedType, Collections.emptyNavigableMap())
+                        : createProjectedUnionReader(
+                                needMergeFiles,
+                                projectedFiles,
+                                partition,
+                                dataFilePathFactory,
+                                rowRanges,
+                                projectedType,
+                                deletionVector,
+                                groupSelection,
+                                metadataCache,
+                                groupRowRange,
+                                readSequences);
+        RecordReader<InternalRow> reader =
+                readSequences
+                        ? new DataEvolutionSequenceReader(
+                                projectedReader,
+                                projectedType,
+                                readRowType.getFieldCount(),
+                                rowSequences(readRowType, vectorFiles),
+                                hiddenBlobFiles,
+                                fileIO,
+                                dataFilePathFactory,
+                                coreOptions)
+                        : projectedReader;
+        return keepBlobPlaceholders ? reader : validateRequiredBlobs(reader, readRowType);
+    }
+
+    private static RecordReader<InternalRow> validateRequiredBlobs(
+            RecordReader<InternalRow> reader, RowType readRowType) {
+        List<Consumer<InternalRow>> checks = new ArrayList<>();
+        for (int i = 0; i < readRowType.getFieldCount(); i++) {
+            DataField field = readRowType.getFields().get(i);
+            if (!isBlobFileField(field.type()) || field.type().isNullable()) {
+                continue;
+            }
+            InternalRow.FieldGetter getter = InternalRow.createFieldGetter(field.type(), i);
+            Object placeholder = BlobFallbackRecordReader.blobPlaceholder(readRowType, i);
+            checks.add(
+                    row -> {
+                        if (getter.getFieldOrNull(row) == placeholder) {
+                            DataEvolutionReadPlanner.checkMissingField(field);
+                        }
+                    });
+        }
+        return checks.isEmpty()
+                ? reader
+                : reader.transform(
+                        row -> {
+                            checks.forEach(check -> check.accept(row));
+                            return row;
+                        });
+    }
+
+    private RecordReader<InternalRow> createProjectedUnionReader(
+            List<DataFileMeta> needMergeFiles,
+            List<DataFileMeta> projectedFiles,
+            BinaryRow partition,
+            DataFilePathFactory dataFilePathFactory,
+            List<Range> rowRanges,
+            RowType readRowType,
+            @Nullable DeletionVectorWithRange deletionVector,
+            @Nullable BitmapIndexResult groupSelection,
+            @Nullable FileReadCache metadataCache,
+            @Nullable Range groupRowRange,
+            boolean readSequences)
+            throws IOException {
+        boolean nestedFieldEnabled = nestedFieldEnabledFor(needMergeFiles);
         List<DataEvolutionVectorReadPlanner.ReadRange> vectorRanges =
                 DataEvolutionVectorReadPlanner.plan(
                         needMergeFiles,
@@ -436,11 +729,12 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (vectorRanges != null) {
             List<FieldBunch> nonVectorBunches =
                     splitFieldBunches(
-                            needMergeFiles.stream()
+                            projectedFiles.stream()
                                     .filter(file -> !isVectorStoreFile(file.fileName()))
                                     .collect(Collectors.toList()),
                             file -> schemaFetcher.apply(file.schemaId()).logicalRowType(),
-                            rowRanges != null);
+                            rowRanges != null,
+                            groupRowRange);
             List<Range> selectedRanges = Range.sortAndMergeOverlap(rowRanges, true);
             List<ReaderSupplier<InternalRow>> suppliers = new ArrayList<>();
             for (DataEvolutionVectorReadPlanner.ReadRange vectorRange : vectorRanges) {
@@ -458,25 +752,41 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 // Providers are newest-first within this range. Keep fields from the same
                 // physical file together so the column planner opens that file only once.
                 vectorRange.files.forEach(file -> bunches.add(new DataBunch(file)));
+                if (bunches.isEmpty()) {
+                    suppliers.add(
+                            () ->
+                                    new RowIdRangesReader(
+                                            readRanges,
+                                            readRowType,
+                                            Collections.emptyNavigableMap()));
+                    continue;
+                }
                 suppliers.add(
                         () ->
                                 createUnionReader(
                                         bunches,
-                                        needMergeFiles,
+                                        nestedFieldEnabled,
                                         partition,
                                         dataFilePathFactory,
                                         readRanges,
                                         readRowType,
                                         deletionVector,
                                         null,
-                                        null));
+                                        null,
+                                        groupRowRange,
+                                        readSequences
+                                                ? new RowIdRangesReader(
+                                                        readRanges,
+                                                        SEQUENCE_READER_TYPE,
+                                                        Collections.emptyNavigableMap())
+                                                : null));
             }
             return ConcatRecordReader.create(suppliers);
         }
 
         List<FieldBunch> fieldsFiles =
                 splitFieldBunches(
-                        needMergeFiles,
+                        projectedFiles,
                         file -> {
                             checkArgument(
                                     isBlobFile(file.fileName())
@@ -484,30 +794,40 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     "Only blob/vector-store files need to call this method.");
                             return schemaFetcher.apply(file.schemaId()).logicalRowType();
                         },
-                        rowRanges != null);
+                        rowRanges != null,
+                        groupRowRange);
 
         return createUnionReader(
                 fieldsFiles,
-                needMergeFiles,
+                nestedFieldEnabled,
                 partition,
                 dataFilePathFactory,
                 rowRanges,
                 readRowType,
                 deletionVector,
                 groupSelection,
-                metadataCache);
+                metadataCache,
+                groupRowRange,
+                readSequences
+                        ? new RowIdRangesReader(
+                                selectGroupRanges(groupRowRange, rowRanges),
+                                SEQUENCE_READER_TYPE,
+                                Collections.emptyNavigableMap())
+                        : null);
     }
 
     private RecordReader<InternalRow> createUnionReader(
             List<FieldBunch> fieldsFiles,
-            List<DataFileMeta> needMergeFiles,
+            boolean nestedFieldEnabled,
             BinaryRow partition,
             DataFilePathFactory dataFilePathFactory,
             List<Range> rowRanges,
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileReadCache metadataCache)
+            @Nullable FileReadCache metadataCache,
+            @Nullable Range groupRowRange,
+            @Nullable RecordReader<InternalRow> sequenceReader)
             throws IOException {
 
         long rowCount = fieldsFiles.get(0).rowCount();
@@ -524,21 +844,37 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             }
         }
 
-        boolean nestedFieldEnabled = nestedFieldEnabledFor(needMergeFiles);
         Builder formatBuilder = formatBuilder(readRowType, null, nestedFieldEnabled);
         // Resolve each bunch's physically-provided (row-tracked) row type, then delegate all no-IO
         // layout planning to DataEvolutionReadPlanner; this class only resolves schemas and builds
         // readers.
         int numBunches = fieldsFiles.size();
-        RecordReader<InternalRow>[] fileRecordReaders = new RecordReader[numBunches];
+        int numReaders = sequenceReader == null ? numBunches : numBunches + 1;
+        RecordReader<InternalRow>[] fileRecordReaders = new RecordReader[numReaders];
+        // An ignored projected file or record-skipping format can leave gaps before the next
+        // surviving row. Match surviving rows by ID while reading each projected column once.
+        boolean alignBlobVersions =
+                coreOptions.scanIgnoreCorruptFile() || coreOptions.scanIgnoreLostFile();
+        boolean alignRows = alignBlobVersions || anyBunchCanSkipRecords(fieldsFiles);
+        int[] rowIdOffsets = alignRows ? new int[numReaders] : null;
 
         TableSchema[] bunchDataSchemas = new TableSchema[numBunches];
-        List<RowType> bunchAvailTypes = new ArrayList<>(numBunches);
+        List<RowType> bunchAvailTypes = new ArrayList<>(numReaders);
         for (int i = 0; i < numBunches; i++) {
             DataFileMeta first = fieldsFiles.get(i).files().get(0);
             bunchDataSchemas[i] =
                     schemaFetcher.apply(first.schemaId()).dataFileSchema(first.writeCols());
-            bunchAvailTypes.add(rowTypeWithRowTracking(bunchDataSchemas[i].logicalRowType()));
+            RowType type = bunchDataSchemas[i].logicalRowType();
+            bunchAvailTypes.add(
+                    sequenceReader == null ? rowTypeWithRowTracking(type) : rowTypeWithRowId(type));
+        }
+        if (sequenceReader != null) {
+            bunchAvailTypes.add(SEQUENCE_READ_TYPE);
+            fileRecordReaders[numBunches] = sequenceReader;
+            if (rowIdOffsets != null) {
+                rowIdOffsets[numBunches] =
+                        SEQUENCE_READER_TYPE.getFieldIndex(SpecialFields.ROW_ID.name());
+            }
         }
         DataEvolutionReadPlanner.DataEvolutionReadPlan plan =
                 new DataEvolutionReadPlanner(readRowType, bunchAvailTypes, nestedFieldEnabled)
@@ -562,61 +898,119 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         }
 
         // Build the per-bunch readers from the planned partial read row types.
-        for (int i = 0; i < numBunches; i++) {
-            List<DataField> readFields = plan.bunchReadFields.get(i);
-            if (readFields.isEmpty()) {
-                fileRecordReaders[i] = null;
-                continue;
+        Map<Integer, Integer> blobSequenceOffsets = new TreeMap<>();
+        try {
+            for (int i = 0; i < numBunches; i++) {
+                List<DataField> readFields = plan.bunchReadFields.get(i);
+                FieldBunch bunch = fieldsFiles.get(i);
+                if (sequenceReader != null
+                        && bunch instanceof BlobFileBunch
+                        && findBlobFieldIndex(new RowType(readFields)) >= 0) {
+                    readFields = new ArrayList<>(readFields);
+                    blobSequenceOffsets.put(i, readFields.size());
+                    readFields.add(SpecialFields.SEQUENCE_NUMBER);
+                }
+                if (readFields.isEmpty()) {
+                    fileRecordReaders[i] = null;
+                    continue;
+                }
+                DataFileMeta firstFile = bunch.files().get(0);
+                FileReadTarget readTarget =
+                        readTarget(
+                                firstFile,
+                                dataFilePathFactory,
+                                rowRanges,
+                                groupSelection,
+                                deletionVector);
+                String formatIdentifier = readTarget.formatIdentifier;
+                Builder targetFormatBuilder =
+                        readTarget.isPositionalRowFormat()
+                                ? positionalRowFormatBuilder(readRowType, null, nestedFieldEnabled)
+                                : formatBuilder;
+                long schemaId = firstFile.schemaId();
+                TableSchema dataSchema = bunchDataSchemas[i];
+                RowType partialReadRowType = new RowType(readFields);
+                if (rowIdOffsets != null) {
+                    if (!partialReadRowType.containsField(SpecialFields.ROW_ID.id())) {
+                        partialReadRowType = rowTypeWithRowId(partialReadRowType);
+                        readFields = partialReadRowType.getFields();
+                    }
+                    rowIdOffsets[i] = partialReadRowType.getFieldIndex(SpecialFields.ROW_ID.name());
+                }
+                List<String> cacheKey =
+                        readerCacheKey(readFields, dataSchema.fields(), nestedFieldEnabled);
+                List<DataField> fieldsToRead = readFields;
+                FormatReaderMapping formatReaderMapping =
+                        formatReaderMappings.computeIfAbsent(
+                                new FormatKey(schemaId, formatIdentifier, cacheKey),
+                                key ->
+                                        targetFormatBuilder.build(
+                                                formatIdentifier,
+                                                schema,
+                                                dataSchema,
+                                                fieldsToRead,
+                                                false));
+                fileRecordReaders[i] =
+                        new ForceSingleBatchReader(
+                                createFieldBunchReader(
+                                        partition,
+                                        bunch,
+                                        dataFilePathFactory,
+                                        formatReaderMapping,
+                                        readTarget,
+                                        rowRanges,
+                                        partialReadRowType,
+                                        deletionVector,
+                                        groupSelection,
+                                        metadataCache,
+                                        groupRowRange != null));
             }
-            FieldBunch bunch = fieldsFiles.get(i);
-            DataFileMeta firstFile = bunch.files().get(0);
-            FileReadTarget readTarget =
-                    readTarget(
-                            firstFile,
-                            dataFilePathFactory,
-                            rowRanges,
-                            groupSelection,
-                            deletionVector);
-            String formatIdentifier = readTarget.formatIdentifier;
-            Builder targetFormatBuilder =
-                    readTarget.isPositionalRowFormat()
-                            ? positionalRowFormatBuilder(readRowType, null, nestedFieldEnabled)
-                            : formatBuilder;
-            long schemaId = firstFile.schemaId();
-            TableSchema dataSchema = bunchDataSchemas[i];
-            RowType partialReadRowType = new RowType(readFields);
-            List<String> cacheKey =
-                    readerCacheKey(readFields, dataSchema.fields(), nestedFieldEnabled);
-            FormatReaderMapping formatReaderMapping =
-                    formatReaderMappings.computeIfAbsent(
-                            new FormatKey(schemaId, formatIdentifier, cacheKey),
-                            key ->
-                                    targetFormatBuilder.build(
-                                            formatIdentifier,
-                                            schema,
-                                            dataSchema,
-                                            readFields,
-                                            false));
-            fileRecordReaders[i] =
-                    new ForceSingleBatchReader(
-                            createFieldBunchReader(
-                                    partition,
-                                    bunch,
-                                    dataFilePathFactory,
-                                    formatReaderMapping,
-                                    readTarget,
-                                    rowRanges,
-                                    partialReadRowType,
-                                    deletionVector,
-                                    groupSelection,
-                                    metadataCache));
+        } catch (IOException | RuntimeException | Error failure) {
+            for (RecordReader<InternalRow> reader : fileRecordReaders) {
+                IOUtils.closeQuietly(reader);
+            }
+            throw failure;
         }
 
-        return nestedFieldEnabled
-                ? new DataEvolutionFileReader(
-                        plan.rowOffsets, plan.fieldOffsets, fileRecordReaders, plan.nested)
-                : new DataEvolutionFileReader(
-                        plan.rowOffsets, plan.fieldOffsets, fileRecordReaders);
+        if (blobSequenceOffsets.isEmpty()) {
+            return new DataEvolutionFileReader(
+                    plan.rowOffsets,
+                    plan.fieldOffsets,
+                    fileRecordReaders,
+                    nestedFieldEnabled ? plan.nested : null,
+                    rowIdOffsets);
+        }
+        int fieldCount = readRowType.getFieldCount();
+        int mergedFieldCount = fieldCount + blobSequenceOffsets.size();
+        int[] rowOffsets = Arrays.copyOf(plan.rowOffsets, mergedFieldCount);
+        int[] fieldOffsets = Arrays.copyOf(plan.fieldOffsets, mergedFieldCount);
+        int offset = fieldCount;
+        for (Map.Entry<Integer, Integer> sequence : blobSequenceOffsets.entrySet()) {
+            rowOffsets[offset] = sequence.getKey();
+            fieldOffsets[offset] = sequence.getValue();
+            offset++;
+        }
+        int sequenceIndex = readRowType.getFieldIndex(SpecialFields.SEQUENCE_NUMBER.name());
+        ProjectedRow projection =
+                new ProjectedRow(IntStream.range(0, fieldCount).toArray()) {
+                    @Override
+                    public long getLong(int pos) {
+                        long sequence = super.getLong(pos);
+                        if (pos == sequenceIndex) {
+                            for (int i = fieldCount; i < mergedFieldCount; i++) {
+                                sequence = Math.max(sequence, row.getLong(i));
+                            }
+                        }
+                        return sequence;
+                    }
+                };
+        return new DataEvolutionFileReader(
+                        rowOffsets,
+                        fieldOffsets,
+                        fileRecordReaders,
+                        nestedFieldEnabled ? Arrays.copyOf(plan.nested, mergedFieldCount) : null,
+                        rowIdOffsets)
+                .transform(projection::replaceRow);
     }
 
     private RecordReader<InternalRow> createMissingFieldsReader(
@@ -657,7 +1051,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 readRowType,
                 deletionVector,
                 groupSelection,
-                metadataCache);
+                metadataCache,
+                false);
     }
 
     private boolean nestedFieldEnabledFor(List<DataFileMeta> files) {
@@ -725,7 +1120,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileReadCache metadataCache)
+            @Nullable FileReadCache metadataCache,
+            boolean dedicatedGroup)
             throws IOException {
         if (bunch instanceof DataBunch) {
             // for data bunch, directly read the single file
@@ -747,6 +1143,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                     dataFilePathFactory,
                     formatReaderMapping,
                     rowRanges,
+                    readRowType,
                     deletionVector,
                     groupSelection);
         } else if (bunch instanceof BlobFileBunch) {
@@ -771,7 +1168,9 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                     rowRanges,
                     readRowType,
                     blobIndex,
-                    keepBlobPlaceholders);
+                    keepBlobPlaceholders
+                            || (dedicatedGroup && !readRowType.getTypeAt(blobIndex).isNullable()),
+                    coreOptions.scanIgnoreCorruptFile() || coreOptions.scanIgnoreLostFile());
         } else {
             throw new UnsupportedOperationException("Unsupported bunch type: " + bunch);
         }
@@ -783,6 +1182,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             DataFilePathFactory dataFilePathFactory,
             FormatReaderMapping formatReaderMapping,
             List<Range> rowRanges,
+            RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection)
             throws IOException {
@@ -890,7 +1290,12 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 positionalRowFormat
                         ? positionalRowFormatBuilder(readRowType, fileFilters, nestedFieldEnabled)
                         : formatBuilder(readRowType, fileFilters, nestedFieldEnabled);
-        TableSchema readerDataSchema = positionalRowFormat ? physicalDataSchema : fileSchema;
+        TableSchema readerDataSchema =
+                positionalRowFormat
+                                || isBlobFile(file.fileName())
+                                || isVectorStoreFile(file.fileName())
+                        ? physicalDataSchema
+                        : fileSchema;
         FormatReaderMapping formatReaderMapping =
                 singleFileReaderMappings.computeIfAbsent(
                         new SingleFileKey(
@@ -1979,11 +2384,19 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             List<DataFileMeta> needMergeFiles,
             Function<DataFileMeta, RowType> fileToRowType,
             boolean rowIdPushDown) {
+        return splitFieldBunches(needMergeFiles, fileToRowType, rowIdPushDown, null);
+    }
+
+    private static List<FieldBunch> splitFieldBunches(
+            List<DataFileMeta> needMergeFiles,
+            Function<DataFileMeta, RowType> fileToRowType,
+            boolean rowIdPushDown,
+            @Nullable Range groupRowRange) {
         List<FieldBunch> fieldsFiles = new ArrayList<>();
         Map<Integer, BlobFileBunch> blobBunchMap = new HashMap<>();
         Map<VectorStoreBunchKey, VectorFileBunch> vectorStoreBunchMap = new TreeMap<>();
         long rowCount = -1;
-        Range rowRange = null;
+        Range rowRange = groupRowRange;
         for (DataFileMeta file : needMergeFiles) {
             if (isBlobFile(file.fileName())) {
                 RowType rowType = fileToRowType.apply(file);
@@ -2006,6 +2419,9 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                 key -> new VectorFileBunch(expectedRowCount, rowIdPushDown))
                         .add(file);
             } else {
+                checkArgument(
+                        groupRowRange == null,
+                        "A row range should only be passed for a group without a normal file.");
                 // Normal file, just add it to the current merge split
                 fieldsFiles.add(new DataBunch(file));
                 rowCount = file.rowCount();
@@ -2015,6 +2431,208 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         fieldsFiles.addAll(blobBunchMap.values());
         fieldsFiles.addAll(vectorStoreBunchMap.values());
         return fieldsFiles;
+    }
+
+    @Nullable
+    private static DataField findMissingRequiredField(RowType readRowType, RowType fileRowType) {
+        for (DataField field : readRowType.getFields()) {
+            if (field.id() != SpecialFields.ROW_ID.id()
+                    && field.id() != SpecialFields.SEQUENCE_NUMBER.id()
+                    && !fileRowType.containsField(field.id())
+                    && !field.type().isNullable()) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    private static RecordReader<InternalRow> failOnRow(
+            FileRecordReader<InternalRow> reader, DataField missingRequiredField) {
+        return reader.transform(
+                row -> {
+                    DataEvolutionReadPlanner.checkMissingField(missingRequiredField);
+                    return row;
+                });
+    }
+
+    @Nullable
+    private DataFileMeta findCoveringVectorFile(List<DataFileMeta> files, List<Range> selected) {
+        if (selected.isEmpty()
+                || coreOptions.scanIgnoreCorruptFile()
+                || coreOptions.scanIgnoreLostFile()) {
+            return null;
+        }
+        long first = selected.get(0).from;
+        long last = selected.get(selected.size() - 1).to;
+        DataFileMeta best = null;
+        for (DataFileMeta file : files) {
+            if (!isVectorStoreFile(file.fileName())
+                    || file.rowCount() <= 0
+                    || canSkipRecords(file)) {
+                continue;
+            }
+            Range range = file.nonNullRowIdRange();
+            if (range.from <= first
+                    && range.to >= last
+                    && (best == null || file.maxSequenceNumber() > best.maxSequenceNumber())) {
+                best = file;
+            }
+        }
+        return best;
+    }
+
+    private boolean anyBunchCanSkipRecords(List<FieldBunch> fieldsFiles) {
+        for (FieldBunch bunch : fieldsFiles) {
+            for (DataFileMeta file : bunch.files()) {
+                if (canSkipRecords(file)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean canSkipRecords(DataFileMeta file) {
+        return formatDiscover
+                .discover(DataFilePathFactory.formatIdentifier(file.fileName()))
+                .canSkipRecords();
+    }
+
+    private boolean suppliesReadField(DataFileMeta file, RowType readRowType) {
+        return schemaFetcher.apply(file.schemaId()).dataFileSchema(file.writeCols()).fields()
+                .stream()
+                .anyMatch(field -> readRowType.containsField(field.id()));
+    }
+
+    private static RecordReader<InternalRow> createRowIdRangesReader(
+            Range groupRange,
+            @Nullable List<Range> rowRanges,
+            RowType readRowType,
+            List<DataFileMeta> files) {
+        List<Range> ranges = selectGroupRanges(groupRange, rowRanges);
+        return ranges.isEmpty()
+                ? new EmptyFileRecordReader<>()
+                : new RowIdRangesReader(ranges, readRowType, rowSequences(readRowType, files));
+    }
+
+    private static List<Range> selectGroupRanges(
+            Range groupRange, @Nullable List<Range> rowRanges) {
+        List<Range> ranges = Collections.singletonList(groupRange);
+        return rowRanges == null
+                ? ranges
+                : Range.and(ranges, Range.sortAndMergeOverlap(rowRanges, true));
+    }
+
+    /** Records the sequence at each boundary where the newest covering file can change. */
+    private static NavigableMap<Long, Long> rowSequences(
+            RowType readRowType, List<DataFileMeta> files) {
+        if (!readRowType.containsField(SpecialFields.SEQUENCE_NUMBER.id())) {
+            return Collections.emptyNavigableMap();
+        }
+        List<DataFileMeta> sortedFiles =
+                files.stream()
+                        .filter(file -> file.rowCount() > 0)
+                        .sorted(comparingLong(DataFileMeta::nonNullFirstRowId))
+                        .collect(Collectors.toList());
+        TreeSet<Long> boundaries = new TreeSet<>();
+        for (DataFileMeta file : sortedFiles) {
+            Range range = file.nonNullRowIdRange();
+            boundaries.add(range.from);
+            if (range.to < Long.MAX_VALUE) {
+                boundaries.add(range.to + 1);
+            }
+        }
+
+        NavigableMap<Long, Long> sequences = new TreeMap<>();
+        PriorityQueue<DataFileMeta> activeFiles =
+                new PriorityQueue<>(comparingLong(DataFileMeta::maxSequenceNumber).reversed());
+        int fileIndex = 0;
+        for (long boundary : boundaries) {
+            while (fileIndex < sortedFiles.size()
+                    && sortedFiles.get(fileIndex).nonNullFirstRowId() <= boundary) {
+                activeFiles.add(sortedFiles.get(fileIndex++));
+            }
+            while (!activeFiles.isEmpty() && activeFiles.peek().nonNullRowIdRange().to < boundary) {
+                activeFiles.poll();
+            }
+            sequences.put(
+                    boundary, activeFiles.isEmpty() ? -1L : activeFiles.peek().maxSequenceNumber());
+        }
+        return sequences;
+    }
+
+    /**
+     * Emits row-tracking metadata for the selected ranges, with missing data fields set to NULL.
+     */
+    private static class RowIdRangesReader implements RecordReader<InternalRow> {
+
+        private final List<Range> ranges;
+        private final NavigableMap<Long, Long> sequences;
+        private final int rowIdIndex;
+        private final int sequenceNumberIndex;
+        private final int fieldCount;
+        private boolean returned;
+
+        private RowIdRangesReader(
+                List<Range> ranges, RowType readRowType, NavigableMap<Long, Long> sequences) {
+            for (DataField field : readRowType.getFields()) {
+                if (field.id() != SpecialFields.ROW_ID.id()
+                        && field.id() != SpecialFields.SEQUENCE_NUMBER.id()) {
+                    DataEvolutionReadPlanner.checkMissingField(field);
+                }
+            }
+            this.ranges = ranges;
+            this.sequences = sequences;
+            this.rowIdIndex = readRowType.getFieldIndex(SpecialFields.ROW_ID.name());
+            this.sequenceNumberIndex =
+                    readRowType.getFieldIndex(SpecialFields.SEQUENCE_NUMBER.name());
+            this.fieldCount = readRowType.getFieldCount();
+        }
+
+        @Nullable
+        @Override
+        public RecordIterator<InternalRow> readBatch() {
+            if (returned) {
+                return null;
+            }
+            returned = true;
+            return new RecordIterator<InternalRow>() {
+                private int rangeIndex = 0;
+                private long nextRowId = ranges.isEmpty() ? 0 : ranges.get(0).from;
+
+                @Nullable
+                @Override
+                public InternalRow next() {
+                    if (rangeIndex >= ranges.size()) {
+                        return null;
+                    }
+                    GenericRow row = new GenericRow(fieldCount);
+                    if (rowIdIndex >= 0) {
+                        row.setField(rowIdIndex, nextRowId);
+                    }
+                    if (sequenceNumberIndex >= 0) {
+                        Map.Entry<Long, Long> sequence = sequences.floorEntry(nextRowId);
+                        row.setField(
+                                sequenceNumberIndex, sequence == null ? -1L : sequence.getValue());
+                    }
+                    if (nextRowId >= ranges.get(rangeIndex).to) {
+                        rangeIndex++;
+                        if (rangeIndex < ranges.size()) {
+                            nextRowId = ranges.get(rangeIndex).from;
+                        }
+                    } else {
+                        nextRowId++;
+                    }
+                    return row;
+                }
+
+                @Override
+                public void releaseBatch() {}
+            };
+        }
+
+        @Override
+        public void close() {}
     }
 
     /** Files for partial field. */
@@ -2060,8 +2678,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
         final List<DataFileMeta> files;
         final List<Range> ranges;
-        // The normal file owns the logical rows; a Blob column added later may physically cover
-        // only a subset of that anchor range.
+        // The group's row range: the normal file's range, or the union of the blob and
+        // vector-store files' ranges when the group has no normal file.
         @Nullable final Range expectedRowRange;
         final boolean rowIdPushdown;
 
@@ -2093,7 +2711,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 for (Range range : merged) {
                     Preconditions.checkState(
                             range.from >= expectedRowRange.from && range.to <= expectedRowRange.to,
-                            "Blob file range %s should be within normal file range %s.",
+                            "Blob file range %s should be within the group's row range %s.",
                             range,
                             expectedRowRange);
                 }

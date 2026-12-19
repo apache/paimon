@@ -69,6 +69,11 @@ public abstract class FileFormat {
     /** Validate data field type supported or not. */
     public abstract void validateDataFields(RowType rowType);
 
+    /** Returns whether readers of this format can skip individual malformed or empty records. */
+    public boolean canSkipRecords() {
+        return false;
+    }
+
     public Optional<SimpleStatsExtractor> createStatsExtractor(
             RowType type, SimpleColStatsCollector.Factory[] statsCollectors) {
         return Optional.empty();

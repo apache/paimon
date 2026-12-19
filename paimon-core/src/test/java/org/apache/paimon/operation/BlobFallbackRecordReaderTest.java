@@ -36,6 +36,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.operation.BlobFallbackRecordReader.BlobSequenceGroupRecordReader;
+import org.apache.paimon.reader.EmptyFileRecordReader;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.RecordReader;
@@ -689,6 +690,92 @@ public class BlobFallbackRecordReaderTest {
             assertThat(rowIds).containsExactly(0L, 1L, 2L, 3L, 4L);
             assertThat(sequenceNumbers).containsExactly(2L, 1L, 2L, 1L, 1L);
         }
+    }
+
+    @Test
+    public void testBlobFallbackRecordReaderAlignsByRowIdWhenGroupFileIsSkipped() throws Exception {
+        DataFileMeta oldFile = blobFile("old-file", 0, 4, 1);
+        DataFileMeta newFile = blobFile("new-file", 1, 2, 2);
+
+        // Newer file skipped (empty reader): newer group emits only gap placeholders for 0 and 3.
+        ReadResult newerSkipped =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file ->
+                                        file == newFile
+                                                ? new EmptyFileRecordReader<>()
+                                                : oneRowPerBatchReader(
+                                                        file,
+                                                        fileRows(
+                                                                file,
+                                                                null,
+                                                                Collections.emptySet())),
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true),
+                        READ_ROW_TYPE);
+        assertThat(newerSkipped.rowIds).containsExactly(0L, 1L, 2L, 3L);
+        assertThat(newerSkipped.sequenceNumbers).containsExactly(1L, 1L, 1L, 1L);
+        assertThat(newerSkipped.nullBlobRowCount).isZero();
+
+        // Older full-range file skipped: older group readBatch() returns null while newer survives.
+        ReadResult olderSkipped =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file ->
+                                        file == oldFile
+                                                ? new EmptyFileRecordReader<>()
+                                                : oneRowPerBatchReader(
+                                                        file,
+                                                        fileRows(
+                                                                file,
+                                                                null,
+                                                                Collections.emptySet())),
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true),
+                        READ_ROW_TYPE);
+        assertThat(olderSkipped.rowIds).containsExactly(1L, 2L);
+        assertThat(olderSkipped.sequenceNumbers).containsExactly(2L, 2L);
+        assertThat(olderSkipped.nullBlobRowIds).containsExactly(0L, 3L);
+        assertThat(olderSkipped.nullBlobSequenceNumbers).containsExactly(-1L, -1L);
+
+        // Newer full-range file skipped: newer group readBatch() returns null while older survives.
+        DataFileMeta newFullFile = blobFile("new-full-file", 0, 4, 2);
+        ReadResult newerFullSkipped =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFullFile, oldFile),
+                                file ->
+                                        file == newFullFile
+                                                ? new EmptyFileRecordReader<>()
+                                                : oneRowPerBatchReader(
+                                                        file,
+                                                        fileRows(
+                                                                file,
+                                                                null,
+                                                                Collections.emptySet())),
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFullFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true),
+                        READ_ROW_TYPE);
+        assertThat(newerFullSkipped.rowIds).containsExactly(0L, 1L, 2L, 3L);
+        assertThat(newerFullSkipped.sequenceNumbers).containsExactly(1L, 1L, 1L, 1L);
+        assertThat(newerFullSkipped.nullBlobRowCount).isZero();
     }
 
     private static Range enclosingRange(List<DataFileMeta> files) {

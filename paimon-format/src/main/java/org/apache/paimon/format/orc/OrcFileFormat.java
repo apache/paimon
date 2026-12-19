@@ -114,6 +114,11 @@ public class OrcFileFormat extends FileFormat implements SupportsFieldMetadata {
     }
 
     @Override
+    public boolean canSkipRecords() {
+        return OrcConf.SKIP_CORRUPT_DATA.getBoolean(readerConf);
+    }
+
+    @Override
     public Optional<SimpleStatsExtractor> createStatsExtractor(
             RowType type, SimpleColStatsCollector.Factory[] statsCollectors) {
         return Optional.of(

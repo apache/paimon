@@ -37,6 +37,7 @@ import org.apache.paimon.reader.DataEvolutionRow;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -50,6 +51,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -67,6 +69,67 @@ public class DataEvolutionFileStoreScanTest {
     public void setUp() {
         schemas = new HashMap<>();
         scanTableSchema = schemas::get;
+    }
+
+    @Test
+    public void testReadTypePruningPreservesDedicatedFileCoverageWithoutAnchor() {
+        TableSchema schema =
+                TableSchema.create(
+                        0L,
+                        Schema.newBuilder()
+                                .column("b", DataTypes.BLOB())
+                                .column("u", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                                .build());
+        ManifestEntry blob =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-blob-0.blob",
+                        0L,
+                        new String[] {"b"},
+                        new String[] {"b"},
+                        null,
+                        0L,
+                        0L,
+                        4L);
+        ManifestEntry vector =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-u.vector.json",
+                        0L,
+                        new String[] {"u"},
+                        new String[] {"u"},
+                        null,
+                        1L,
+                        2L,
+                        2L);
+        List<ManifestEntry> group = Arrays.asList(blob, vector);
+        Function<ManifestEntry, Set<Integer>> fieldIds =
+                entry -> fileFieldIds(schema, entry.file());
+
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                group,
+                                RowType.of(schema.logicalRowType().getField("u")),
+                                Collections.emptySet(),
+                                false,
+                                fieldIds))
+                .containsExactly(blob, vector);
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                group,
+                                RowType.of(schema.logicalRowType().getField("b")),
+                                Collections.emptySet(),
+                                false,
+                                fieldIds))
+                .containsExactly(blob);
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                group,
+                                RowType.of(
+                                        schema.logicalRowType().getField("b"),
+                                        SpecialFields.SEQUENCE_NUMBER),
+                                Collections.emptySet(),
+                                false,
+                                fieldIds))
+                .containsExactly(blob, vector);
     }
 
     @Test
