@@ -22,6 +22,7 @@ import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.Range;
@@ -111,6 +112,12 @@ public class OffsetGlobalIndexReader
             result = visitContainsConjunctionFallback(fieldRef, literals, localCandidates);
         }
         return result.thenApply(this::applyOffset);
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitNonFieldLeaf(
+            LeafPredicate predicate) {
+        return wrapped.visitNonFieldLeaf(predicate).thenApply(this::applyOffset);
     }
 
     @Override

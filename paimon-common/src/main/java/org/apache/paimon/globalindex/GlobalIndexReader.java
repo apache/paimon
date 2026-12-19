@@ -133,7 +133,7 @@ public interface GlobalIndexReader
     @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitNonFieldLeaf(
             LeafPredicate predicate) {
-        throw new UnsupportedOperationException();
+        return CompletableFuture.completedFuture(Optional.empty());
     }
 
     default CompletableFuture<Optional<ScoredGlobalIndexResult>> visitVectorSearch(

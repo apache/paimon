@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 
 class VectorSearchPostFilterTest {
     private static RoaringNavigableMap64 ids(long... ids) {
@@ -79,7 +80,7 @@ class VectorSearchPostFilterTest {
 
     @Test
     void multiFieldEsDoesNotInvalidateBTreeRange() {
-        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any())).thenReturn(rows(1));
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         Predicate filter =
@@ -98,7 +99,7 @@ class VectorSearchPostFilterTest {
 
     @Test
     void skipsEsBranchButKeepsBTreeMatches() {
-        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         Predicate filter =
                 PredicateBuilder.or(
@@ -117,7 +118,7 @@ class VectorSearchPostFilterTest {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         Predicate guard = builder.isNotNull(2);
         Predicate missing = builder.isNull(0);
-        GlobalIndexReader multivalue = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader multivalue = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         Mockito.when(multivalue.visitIsNotNull(Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         Mockito.when(multivalue.visitArrayContains(Mockito.any(), Mockito.any()))
@@ -136,7 +137,7 @@ class VectorSearchPostFilterTest {
     @Test
     void exactOrMatchesBatchesEqualitiesAndPairsRangeBounds() {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
-        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         Mockito.when(reader.visitIn(Mockito.any(), Mockito.any())).thenReturn(rows(1, 2));
@@ -173,7 +174,7 @@ class VectorSearchPostFilterTest {
     @ValueSource(booleans = {false, true})
     void siblingDisjunctionsShareOuterBound(boolean reverse) {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
-        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.any()))
@@ -199,7 +200,7 @@ class VectorSearchPostFilterTest {
     @ValueSource(booleans = {false, true})
     void sharedBoundKeepsIndependentBTreeMatches(boolean reverse) {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
-        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         Mockito.when(reader.visitLessOrEqual(Mockito.any(), Mockito.any()))
@@ -233,7 +234,7 @@ class VectorSearchPostFilterTest {
     @Test
     void outerBoundPreservesInBatch() {
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
-        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         Mockito.when(reader.visitBetween(Mockito.any(), Mockito.eq(1), Mockito.eq(2)))
                 .thenReturn(rows(1));
         Mockito.when(reader.visitGreaterOrEqual(Mockito.any(), Mockito.any()))
