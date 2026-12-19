@@ -32,7 +32,8 @@ def _filesystem_vector_search_supported(table):
 def _requires_lumina(table, options):
     # Lumina manifests are consumed by the optional Lumina SDK. The Rust
     # vector reader only recognizes VIndex entries, so FAST would be empty.
-    return 'lumina.index.dimension' in table.table_schema.options or 'lumina.index.dimension' in (options or {})
+    key = 'lumina.index.dimension'
+    return table.options.options.contains_key(key) or key in (options or {})
 
 
 def _native_vector_builder(builder, batch=False):
