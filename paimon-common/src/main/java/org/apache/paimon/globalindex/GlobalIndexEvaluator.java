@@ -204,7 +204,7 @@ public class GlobalIndexEvaluator implements Closeable {
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(readers.size());
         for (GlobalIndexReader reader : readers) {
-            futures.add(visitLeaf(reader, lookup));
+            futures.add(lookup.visit(reader));
         }
         return combineFieldResults(predicate, fieldId, futures);
     }
@@ -213,14 +213,6 @@ public class GlobalIndexEvaluator implements Closeable {
         return leaf.transform() instanceof ArrayFieldTransform
                 ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
                 : leaf.fieldRefOptional();
-    }
-
-    static CompletableFuture<Optional<GlobalIndexResult>> visitLeaf(
-            GlobalIndexReader reader, LeafPredicate leaf) {
-        Optional<FieldRef> field = leaf.fieldRefOptional();
-        return field.isPresent()
-                ? leaf.function().visit(reader, field.get(), leaf.literals())
-                : reader.visitNonFieldLeaf(leaf);
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf, RowType rowType) {

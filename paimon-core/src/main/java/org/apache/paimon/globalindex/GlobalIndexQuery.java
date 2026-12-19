@@ -752,8 +752,7 @@ class GlobalIndexQuery {
                 if (group.isCompositeBTree()) {
                     matches = reader.visitComposite(predicate).get();
                 } else if (predicate instanceof LeafPredicate) {
-                    matches =
-                            GlobalIndexEvaluator.visitLeaf(reader, (LeafPredicate) predicate).get();
+                    matches = predicate.visit(reader).get();
                 } else {
                     CompoundPredicate range = (CompoundPredicate) predicate;
                     Optional<RangeScan> scan = GlobalIndexEvaluator.planRange(reader, range);

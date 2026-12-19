@@ -83,6 +83,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
@@ -234,7 +235,7 @@ class GlobalIndexQueryTest {
                         dataSplit(), plan, Collections.emptyMap(), Collections.emptyList());
         IndexQuerySplit restored =
                 (IndexQuerySplit) SplitSerializer.deserialize(SplitSerializer.serialize(split));
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitIsNotNull(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
@@ -372,7 +373,7 @@ class GlobalIndexQueryTest {
                 new IndexQuerySplit(dataSplit(), plan, options.toMap(), Collections.emptyList());
         assertThat(SplitSerializer.deserialize(SplitSerializer.serialize(split))).isEqualTo(split);
 
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
@@ -699,7 +700,7 @@ class GlobalIndexQueryTest {
                         files,
                         paths,
                         new Options());
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitNotContains(any(), any()))
                 .thenReturn(
                         CompletableFuture.completedFuture(
@@ -817,7 +818,7 @@ class GlobalIndexQueryTest {
         GlobalIndexQuery and = create(indexType, rowType, PredicateBuilder.and(isNaN, equal), 1.0);
         assertThat(and).isNotNull();
 
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitIsNaN(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
@@ -880,7 +881,7 @@ class GlobalIndexQueryTest {
         for (long row = offset; row <= groupRange.to; row += 2) {
             eligible.add(row);
         }
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitEqual(any(), eq(1)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
@@ -988,7 +989,7 @@ class GlobalIndexQueryTest {
                 };
         rows.addRange(new Range(0, lastRow));
         rows.andNot(GlobalIndexResult.fromRange(new Range(2, 2)).results());
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitEqual(any(), eq(1)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
@@ -1064,7 +1065,7 @@ class GlobalIndexQueryTest {
         RowType rowType = RowType.of(DataTypes.INT());
         GlobalIndexQuery plan =
                 create(indexType, rowType, new PredicateBuilder(rowType).equal(0, 1), 1, 100, 199);
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitEqual(any(), eq(1)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
