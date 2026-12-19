@@ -26,11 +26,10 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.memory.MemorySlice;
-import org.apache.paimon.predicate.ArrayContains;
 import org.apache.paimon.predicate.ArrayContainsAll;
-import org.apache.paimon.predicate.ArraysOverlap;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.FieldRef;
-import org.apache.paimon.predicate.LeafFunction;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
@@ -94,26 +93,25 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                         fileReader, files, keySerializer, 0, totalRowCount, executor, sharedCache);
     }
 
-    public static boolean supportsArrayField(LeafFunction function, List<Object> literals) {
-        return function instanceof ArrayContains
-                || function instanceof ArraysOverlap
-                || (function instanceof ArrayContainsAll && !literals.isEmpty());
-    }
-
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
-            FieldRef fieldRef, int childFieldId, LeafFunction function, List<Object> literals) {
+    public CompletableFuture<Optional<GlobalIndexResult>> visitNonFieldLeaf(
+            LeafPredicate predicate) {
         if (!(elementType instanceof RowType)
-                || !((RowType) elementType).containsField(childFieldId)
-                || !indexedChildren.contains(childFieldId)
-                || !supportsArrayField(function, literals)) {
+                || !MultiValueGlobalIndexerFactory.supportsArrayField(predicate)) {
             return unsupported();
         }
-        boolean all = function instanceof ArrayContainsAll;
+        ArrayFieldTransform transform = (ArrayFieldTransform) predicate.transform();
+        int childFieldId = transform.fieldId();
+        if (!((RowType) elementType).containsField(childFieldId)
+                || !indexedChildren.contains(childFieldId)) {
+            return unsupported();
+        }
+        FieldRef fieldRef = transform.fieldRef();
+        boolean all = predicate.function() instanceof ArrayContainsAll;
         DataField child = ((RowType) elementType).getField(childFieldId);
         KeySerializer serializer = MultiValueGlobalIndexer.childSerializer(child.type());
         Map<BitmapGlobalIndexFormat.SerializedKey, Object> keys = new LinkedHashMap<>();
-        for (Object literal : literals) {
+        for (Object literal : predicate.literals()) {
             if (literal == null) {
                 if (all) {
                     return CompletableFuture.completedFuture(

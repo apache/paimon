@@ -23,7 +23,6 @@ import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
 import org.apache.paimon.predicate.FunctionVisitor;
-import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.TopN;
@@ -77,11 +76,6 @@ public interface GlobalIndexReader
     @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
-        return CompletableFuture.completedFuture(Optional.empty());
-    }
-
-    default CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
-            FieldRef fieldRef, int childFieldId, LeafFunction function, List<Object> literals) {
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
@@ -139,7 +133,7 @@ public interface GlobalIndexReader
     @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitNonFieldLeaf(
             LeafPredicate predicate) {
-        throw new UnsupportedOperationException();
+        return CompletableFuture.completedFuture(Optional.empty());
     }
 
     default CompletableFuture<Optional<ScoredGlobalIndexResult>> visitVectorSearch(

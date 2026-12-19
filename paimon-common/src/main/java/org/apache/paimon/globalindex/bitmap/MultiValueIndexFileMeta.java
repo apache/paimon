@@ -55,7 +55,7 @@ public final class MultiValueIndexFileMeta {
     }
 
     /** Check coverage without copying sorted bounds during planning. */
-    public static boolean containsChild(byte[] data, int fieldId) {
+    static boolean containsChild(byte[] data, int fieldId) {
         ByteBuffer buffer = readHeader(data);
         int count = readFieldCount(buffer);
         for (int i = 0; i < count; i++) {

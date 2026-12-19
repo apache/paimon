@@ -217,12 +217,10 @@ public class GlobalIndexEvaluator implements Closeable {
 
     static CompletableFuture<Optional<GlobalIndexResult>> visitLeaf(
             GlobalIndexReader reader, LeafPredicate leaf) {
-        if (leaf.transform() instanceof ArrayFieldTransform) {
-            ArrayFieldTransform transform = (ArrayFieldTransform) leaf.transform();
-            return reader.visitArrayField(
-                    transform.fieldRef(), transform.fieldId(), leaf.function(), leaf.literals());
-        }
-        return leaf.function().visit(reader, leaf.fieldRefOptional().get(), leaf.literals());
+        Optional<FieldRef> field = leaf.fieldRefOptional();
+        return field.isPresent()
+                ? leaf.function().visit(reader, field.get(), leaf.literals())
+                : reader.visitNonFieldLeaf(leaf);
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf, RowType rowType) {

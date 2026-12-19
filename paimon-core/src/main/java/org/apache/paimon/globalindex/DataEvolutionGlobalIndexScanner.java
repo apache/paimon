@@ -237,7 +237,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 pinnedSnapshot,
                 partitionFilter,
                 indexFiles.stream()
-                        .filter(file -> !isMultiFieldIndex(file) && schema.isReadable(file))
+                        .filter(
+                                file ->
+                                        !isMultiFieldIndex(file)
+                                                && schema.supportsColumnLevelCoverage(file))
                         .collect(Collectors.toList()),
                 searchMode,
                 schema);
