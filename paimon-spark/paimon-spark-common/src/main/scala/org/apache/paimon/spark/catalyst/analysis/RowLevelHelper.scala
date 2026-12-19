@@ -19,16 +19,16 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.{PostponeMergeOnRead, SparkTable}
+import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
-import org.apache.paimon.spark.commands.StoredKeyBucket
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, writesExactCharKeys}
-import org.apache.paimon.table.{BucketMode, FileStoreTable, Table}
+import org.apache.paimon.table.{FileStoreTable, Table}
 import org.apache.paimon.types.CharType
 
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, BinaryExpression, Cast, EndsWith, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, GreaterThan, GreaterThanOrEqual, If, In, InheritAnalysisRules, IsNotNull, IsNull, Length, LessThan, LessThanOrEqual, Literal, Not, Or, OuterReference, RuntimeReplaceable, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, BinaryExpression, Cast, EndsWith, EqualNullSafe, EqualTo, Expression, ExprId, GreaterThan, GreaterThanOrEqual, If, In, InheritAnalysisRules, IsNotNull, IsNull, Length, LessThan, LessThanOrEqual, Literal, Not, Or, OuterReference, RuntimeReplaceable, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, LogicalPlan, MergeIntoTable, Project, UpdateTable}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -504,32 +504,7 @@ object RowLevelHelper {
           relation.output :+ attr)
         (withBucket, attr)
     }
-    val bucketCount = table.bucketMode() match {
-      case BucketMode.HASH_FIXED => Some(Literal(table.coreOptions().bucket()))
-      case BucketMode.POSTPONE_MODE => Some(GetStructField(bucketInfo, 1))
-      case _ => None
-    }
-    val check = bucketCount
-      .map {
-        count =>
-          // Compaction can preserve a file's original bucket while rewriting a historical ORC
-          // key with its trailing spaces already removed by the reader.
-          val keys = table
-            .schema()
-            .bucketKeys()
-            .asScala
-            .map(name => relation.output.find(_.name == name).get)
-            .toSeq
-          EqualTo(
-            GetStructField(bucketInfo, 0),
-            StoredKeyBucket(
-              keys,
-              count,
-              table.schema().logicalBucketKeyType(),
-              table.coreOptions()))
-      }
-      .getOrElse(IsNotNull(bucketInfo))
-    (scan, check)
+    (scan, IsNotNull(bucketInfo))
   }
 
   private[spark] def requireCharKey(
@@ -541,6 +516,6 @@ object RowLevelHelper {
     val error = FunctionRegistry.builtin.lookupFunction(
       FunctionIdentifier("raise_error"),
       Seq(Literal(message)))
-    If(check, value, Cast(error, value.dataType))
+    If(check, value, Compatibility.cast(error, value.dataType))
   }
 }

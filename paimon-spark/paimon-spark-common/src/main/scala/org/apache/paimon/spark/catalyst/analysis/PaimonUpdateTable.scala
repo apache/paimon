@@ -115,6 +115,8 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                     toRelationAttributes,
                     assignmentUtils)
                 } else {
+                  // TODO(#12101): write back the stored value of a CHAR partition column
+                  // outside the primary key when it is assigned to itself.
                   val padded = readSidePaddedColumns(u.table, relation)
                   val pad = padReads(padded) _
                   val v1Assignments = if (padded.isEmpty) {
@@ -158,6 +160,8 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
       if (dataKeys.nonEmpty) charKeyWriteback(relation, table)
       else (relation, (_: Attribute, value: Expression) => value)
     val pad = padReads(padded) _
+    // TODO(#12101): write back the stored value of a CHAR partition column outside
+    // the primary key when it is assigned to itself.
     val assignments = update.assignments.map(a => a.copy(value = pad(a.value)))
     val aligned = assignmentUtils.alignUpdateAssignments(
       update.table.output,

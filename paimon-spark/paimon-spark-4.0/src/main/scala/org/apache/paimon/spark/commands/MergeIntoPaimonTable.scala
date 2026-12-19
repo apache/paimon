@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.Snapshot
+import org.apache.paimon.schema.TableSchema
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.{PaimonRelation, PaimonUpdateAction}
 import org.apache.paimon.spark.schema.{PaimonMetadataColumn, SparkSystemColumns}
@@ -41,6 +42,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, lit, monotonically_increasing_id, sum}
 import org.apache.spark.sql.types.{ByteType, StructField, StructType}
 
+import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 /** Command for Merge Into. */
@@ -52,7 +54,8 @@ case class MergeIntoPaimonTable(
     matchedActions: Seq[MergeAction],
     notMatchedActions: Seq[MergeAction],
     notMatchedBySourceActions: Seq[MergeAction],
-    targetDeleteOutput: Seq[Expression] = Nil)
+    targetDeleteOutput: Seq[Expression] = Nil,
+    expectedBaseSchema: Option[TableSchema] = None)
   extends PaimonRowLevelCommand {
 
   import MergeIntoPaimonTable._
@@ -87,17 +90,23 @@ case class MergeIntoPaimonTable(
   override def run(sparkSession: SparkSession): Seq[Row] = {
     // Avoid that more than one source rows match the same target row.
     checkMatchRationality(sparkSession)
-    val commitMessages = if (withPrimaryKeys) {
+    val (commitMessages, mergeWriter) = if (withPrimaryKeys) {
       performMergeForPkTable(sparkSession)
     } else {
-      SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, relation, sparkSession)
-      performMergeForNonPkTable(sparkSession)
+      val writeTable = SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(
+        table,
+        relation,
+        sparkSession,
+        expectedBaseSchema)
+      val mergeWriter = createWriter(writeTable)
+      (performMergeForNonPkTable(sparkSession, mergeWriter), mergeWriter)
     }
-    writer.commit(commitMessages, Snapshot.Operation.MERGE)
+    mergeWriter.commit(commitMessages, Snapshot.Operation.MERGE)
     Seq.empty[Row]
   }
 
-  private def performMergeForPkTable(sparkSession: SparkSession): Seq[CommitMessage] = {
+  private def performMergeForPkTable(
+      sparkSession: SparkSession): (Seq[CommitMessage], PaimonSparkWriter) = {
     val rows = constructChangedRows(
       sparkSession,
       createDataset(sparkSession, filteredTargetPlan),
@@ -106,11 +115,13 @@ case class MergeIntoPaimonTable(
     val charKeys =
       if (targetDeleteOutput.isEmpty) Set.empty[String] else charPrimaryKeysForWriteback(table)
     val dataKeyGuard = charKeys.exists(key => !table.partitionKeys().contains(key))
+    val primaryKeys =
+      if (targetDeleteOutput.isEmpty) Set.empty[String] else table.primaryKeys().asScala.toSet
     val needsCharKeyCheck = (matchedActions ++ notMatchedBySourceActions).exists {
       case PaimonUpdateAction(_, assignments) =>
         dataKeyGuard || assignments.exists {
           case Assignment(key: Attribute, value) =>
-            charKeys.contains(key.name) && !key.semanticEquals(value)
+            primaryKeys.contains(key.name) && !key.semanticEquals(value)
           case _ => false
         }
       case _: DeleteAction => dataKeyGuard
@@ -119,7 +130,7 @@ case class MergeIntoPaimonTable(
     val guardBeforeEvolution =
       needsCharKeyCheck &&
         OptionUtils.writeMergeSchemaEnabled() &&
-        table.schema() != table.schemaManager().latestOrThrow("Missing MERGE target schema.")
+        expectedBaseSchema.isDefined
     if (guardBeforeEvolution) {
       // Evaluating the action projection can reject a row whose stored key cannot be preserved.
       // Materialize this exact write input before publishing the evolved schema.
@@ -129,8 +140,13 @@ case class MergeIntoPaimonTable(
       if (guardBeforeEvolution) {
         rows.count()
       }
-      SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, relation, sparkSession)
-      writer.write(rows)
+      val writeTable = SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(
+        table,
+        relation,
+        sparkSession,
+        expectedBaseSchema)
+      val mergeWriter = createWriter(writeTable)
+      (mergeWriter.write(rows), mergeWriter)
     } finally {
       if (guardBeforeEvolution) {
         rows.unpersist()
@@ -145,7 +161,9 @@ case class MergeIntoPaimonTable(
     }
   }
 
-  private def performMergeForNonPkTable(sparkSession: SparkSession): Seq[CommitMessage] = {
+  private def performMergeForNonPkTable(
+      sparkSession: SparkSession,
+      mergeWriter: PaimonSparkWriter): Seq[CommitMessage] = {
     // todo: find a more universal way to make read snapshot consistent.
     val readSnapshot = table.snapshotManager().latestSnapshot()
     val targetDS = createDataset(sparkSession, filteredTargetPlan)
@@ -180,14 +198,14 @@ case class MergeIntoPaimonTable(
         val dvDS = ds.where(
           s"$ROW_KIND_COL = ${RowKind.DELETE.toByteValue} or $ROW_KIND_COL = ${RowKind.UPDATE_AFTER.toByteValue}")
         val deletionVectors = collectDeletionVectors(dataFilePathToMeta, dvDS, sparkSession)
-        val indexCommitMsg = writer.persistDeletionVectors(deletionVectors, readSnapshot)
+        val indexCommitMsg = mergeWriter.persistDeletionVectors(deletionVectors, readSnapshot)
 
         // Step4: filter rows that should be written as the inserted/updated data.
         val toWriteDS = ds
           .where(
             s"$ROW_KIND_COL = ${RowKind.INSERT.toByteValue} or $ROW_KIND_COL = ${RowKind.UPDATE_AFTER.toByteValue}")
           .drop(FILE_PATH_COLUMN, ROW_INDEX_COLUMN)
-        val addCommitMessage = writer.write(toWriteDS)
+        val addCommitMessage = mergeWriter.write(toWriteDS)
 
         // Step5: commit index and data commit messages
         addCommitMessage ++ indexCommitMsg
@@ -258,12 +276,12 @@ case class MergeIntoPaimonTable(
       val rowTrackingNull = col(ROW_ID_COLUMN).isNull
       val addCommitMessageBuilder = Seq.newBuilder[CommitMessage]
       if (writeRowTracking) {
-        val rowTrackingWriter = writer.withRowTracking()
+        val rowTrackingWriter = mergeWriter.withRowTracking()
         addCommitMessageBuilder ++= rowTrackingWriter.write(toWriteDS.filter(rowTrackingNotNull))
-        addCommitMessageBuilder ++= writer.write(
+        addCommitMessageBuilder ++= mergeWriter.write(
           toWriteDS.filter(rowTrackingNull).drop(ROW_ID_COLUMN, SEQUENCE_NUMBER_COLUMN))
       } else {
-        addCommitMessageBuilder ++= writer.write(toWriteDS)
+        addCommitMessageBuilder ++= mergeWriter.write(toWriteDS)
       }
 
       val addCommitMessage = addCommitMessageBuilder.result()

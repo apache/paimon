@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, In
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{CharType, DataType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 
 /**
  * MERGE INTO schema evolution (merge-schema=true). Computes the evolved schema in memory and
@@ -80,16 +80,15 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     val fileStoreTable = v2Table.getTable.asInstanceOf[FileStoreTable]
     // Keep declared types for new fields, including CHAR/VARCHAR types exposed as STRING by
     // Spark. The core merge decides whether to keep or widen the types of existing fields.
+    val targetDataCols = relation.output.filterNot(_.isMetadataCol)
     val sourceSchema = StructType(
       merge.sourceTable.output
         .filter(a => scopedNames.exists(n => resolver(n, a.name)))
         .map {
           a =>
-            val dataType = if (relation.output.exists(t => resolver(t.name, a.name))) {
-              a.dataType
-            } else {
-              CharVarcharUtils.getRawType(a.metadata).getOrElse(a.dataType)
-            }
+            val targetType = targetDataCols.find(t => resolver(t.name, a.name)).map(_.dataType)
+            val rawType = CharVarcharUtils.getRawType(a.metadata).getOrElse(a.dataType)
+            val dataType = sourceTypeForEvolution(targetType, a.dataType, rawType, resolver)
             StructField(a.name, dataType, a.nullable)
         })
     // Compute the evolved schema in memory only; the actual schema commit is deferred to execution
@@ -287,6 +286,55 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       case other => other
     }
     PaimonMergeActionTags.carryFromStar(action, rebuilt)
+  }
+
+  private def sourceTypeForEvolution(
+      targetType: Option[DataType],
+      sourceDataType: DataType,
+      sourceRawType: DataType,
+      resolver: Resolver): DataType = {
+    targetType match {
+      case None => sourceRawType
+      case Some(target) =>
+        (target, sourceDataType, sourceRawType) match {
+          case (targetStruct: StructType, dataStruct: StructType, rawStruct: StructType)
+              if dataStruct.fields.length == rawStruct.fields.length =>
+            val mergedFields = dataStruct.fields.zip(rawStruct.fields).map {
+              case (df, rf) =>
+                val targetField = targetStruct.fields.find(tf => resolver(tf.name, df.name))
+                val mergedType = sourceTypeForEvolution(
+                  targetField.map(_.dataType),
+                  df.dataType,
+                  rf.dataType,
+                  resolver)
+                StructField(df.name, mergedType, df.nullable)
+            }
+            StructType(mergedFields)
+          case (targetArr: ArrayType, dataArr: ArrayType, rawArr: ArrayType) =>
+            ArrayType(
+              sourceTypeForEvolution(
+                Some(targetArr.elementType),
+                dataArr.elementType,
+                rawArr.elementType,
+                resolver),
+              dataArr.containsNull)
+          case (targetMap: MapType, dataMap: MapType, rawMap: MapType) =>
+            MapType(
+              sourceTypeForEvolution(
+                Some(targetMap.keyType),
+                dataMap.keyType,
+                rawMap.keyType,
+                resolver),
+              sourceTypeForEvolution(
+                Some(targetMap.valueType),
+                dataMap.valueType,
+                rawMap.valueType,
+                resolver),
+              dataMap.valueContainsNull
+            )
+          case _ => sourceDataType
+        }
+    }
   }
 
   private def hasSourceBoundKey(action: MergeAction, merge: MergeIntoTable): Boolean = {

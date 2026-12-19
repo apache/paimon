@@ -238,6 +238,187 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon Update: a CHAR key compacted from ORC must match its dynamic bucket index") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='-1', 'file.format'='orc',
+                  |  'dynamic-bucket.target-row-num'='3',
+                  |  'dynamic-bucket.assigner-parallelism'='1', 'write-only'='true',
+                  |  'num-levels'='2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10), ('b', 10), ('c', 10)")
+      spark.sql("INSERT INTO T VALUES ('a', 11), ('b', 11), ('c', 11)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql(s"CALL paimon.sys.compact(table => '$dbName0.T')")
+
+      val splits = loadTable("T").newReadBuilder().newScan().plan().splits().asScala
+      val files = splits.flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
+      assert(files.nonEmpty && files.forall(_.fileName().endsWith(".parquet")))
+
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      Seq(
+        "UPDATE T SET v = 20 WHERE substring(k, 1, 1) = 'b'",
+        """MERGE INTO T USING (SELECT 'b  ' AS k, 30 AS v) s ON T.k = s.k
+          |WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v""".stripMargin
+      ).foreach {
+        statement =>
+          assertThatThrownBy(() => spark.sql(statement).collect())
+            .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      }
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+      checkAnswer(
+        spark.sql("SELECT rtrim(k), v, __paimon_bucket FROM T"),
+        Seq(Row("a", 11, 0), Row("b", 11, 0), Row("c", 11, 0)))
+    }
+  }
+
+  Seq(false, true).foreach {
+    partitioned =>
+      test(
+        s"Paimon Update: Parquet CHAR keys keep their dynamic bucket (partitioned=$partitioned)") {
+        assume(gteqSpark3_4)
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+          val (partitionColumn, partitionedBy, partitionKey, p) =
+            if (partitioned) ("p INT, ", "PARTITIONED BY (p)", "p,", "1, ") else ("", "", "", "")
+          spark.sql(s"""
+                       |CREATE TABLE T (${partitionColumn}k CHAR(3), v INT) $partitionedBy
+                       |TBLPROPERTIES ('primary-key'='${partitionKey}k', 'bucket'='-1',
+                       |  'file.format'='parquet', 'dynamic-bucket.target-row-num'='3',
+                       |  'dynamic-bucket.assigner-parallelism'='1', 'write-only'='true',
+                       |  'num-levels'='2')
+                       |""".stripMargin)
+          spark.sql(s"INSERT INTO T VALUES ($p'a', 10), ($p'b', 10), ($p'c', 10)")
+          spark.sql(s"INSERT INTO T VALUES ($p'a', 11), ($p'b', 11), ($p'c', 11)")
+          spark.sql(s"CALL paimon.sys.compact(table => '$dbName0.T')")
+
+          spark.sql("UPDATE T SET v = 20 WHERE substring(k, 1, 1) = 'b'")
+          // A second UPDATE on the same row reads RowKind.UPDATE_AFTER through MergeFileSplitRead
+          // and must still match the dynamic bucket hash index.
+          spark.sql("UPDATE T SET v = 25 WHERE substring(k, 1, 1) = 'b'")
+          val (source, on) = if (partitioned) ("1 AS p, ", "T.p = s.p AND ") else ("", "")
+          spark.sql(s"""MERGE INTO T USING (SELECT $source'c  ' AS k, 30 AS v) s
+                       |ON ${on}T.k = s.k
+                       |WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v""".stripMargin)
+          checkAnswer(
+            spark.sql("SELECT k, v, __paimon_bucket FROM T"),
+            Seq(Row("a  ", 11, 0), Row("b  ", 25, 0), Row("c  ", 30, 0)))
+        }
+      }
+  }
+
+  test("Paimon Update: Parquet row updates in a mixed ORC and Parquet dynamic-bucket split") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='-1', 'file.format'='orc',
+                  |  'dynamic-bucket.target-row-num'='100',
+                  |  'dynamic-bucket.assigner-parallelism'='1', 'write-only'='true',
+                  |  'num-levels'='2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10), ('c', 10)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql("INSERT INTO T VALUES ('b', 10)")
+
+      val splits = loadTable("T").newReadBuilder().newScan().plan().splits().asScala
+      assertThat(splits.size).isEqualTo(1)
+      val files = splits.head.asInstanceOf[DataSplit].dataFiles().asScala
+      assert(files.exists(_.fileName().endsWith(".orc")))
+      assert(files.exists(_.fileName().endsWith(".parquet")))
+
+      spark.sql("UPDATE T SET v = 20 WHERE substring(k, 1, 1) = 'b'")
+      checkAnswer(
+        spark.sql("SELECT k, v, __paimon_bucket FROM T ORDER BY k"),
+        Seq(Row("a  ", 10, 0), Row("b  ", 20, 0), Row("c  ", 10, 0)))
+
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(
+        () => spark.sql("UPDATE T SET v = 30 WHERE substring(k, 1, 1) = 'a'").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+    }
+  }
+
+  test("Paimon Update: clustered mixed split preserves per-key provenance under value filter") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), c INT, v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='1', 'file.format'='orc',
+                  |  'pk-clustering-override'='true', 'clustering.columns'='c',
+                  |  'deletion-vectors.enabled'='true', 'deletion-vectors.merge-on-read'='true')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 1, 10), ('c', 3, 30)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('write-only'='true', 'file.format'='parquet')")
+      spark.sql("INSERT INTO T VALUES ('b', 2, 20)")
+
+      val splits = loadTable("T").newReadBuilder().newScan().plan().splits().asScala
+      assertThat(splits.size).isEqualTo(1)
+      val files = splits.head.asInstanceOf[DataSplit].dataFiles().asScala
+      assert(files.exists(f => f.level() > 0 && f.fileName().endsWith(".orc")))
+      assert(files.exists(f => f.level() == 0 && f.fileName().endsWith(".parquet")))
+
+      spark.sql("UPDATE T SET v = 22 WHERE v = 20")
+      checkAnswer(
+        spark.sql("SELECT k, c, v, __paimon_bucket FROM T ORDER BY k"),
+        Seq(Row("a  ", 1, 10, 0), Row("b  ", 2, 22, 0), Row("c  ", 3, 30, 0)))
+
+      spark.sql("UPDATE T SET v = 23 WHERE substring(k, 1, 1) = 'b'")
+      checkAnswer(
+        spark.sql("SELECT k, c, v, __paimon_bucket FROM T ORDER BY k"),
+        Seq(Row("a  ", 1, 10, 0), Row("b  ", 2, 23, 0), Row("c  ", 3, 30, 0)))
+
+      // An L1 ORC row and a Parquet L0 row shadowing the same stored key must still fail under a
+      // value filter.
+      val snapshotBeforeOrcUpdate = loadTable("T").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(() => spark.sql("UPDATE T SET v = 99 WHERE v = 10").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId())
+        .isEqualTo(snapshotBeforeOrcUpdate)
+
+      writeWithJavaApi("T", GenericRow.of(BinaryString.fromString("a"), Int.box(1), Int.box(15)))
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(() => spark.sql("UPDATE T SET v = 99 WHERE v = 15").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+    }
+  }
+
+  test("Paimon Update: multi-bucket dynamic MERGE accepts Parquet CHAR keys in every bucket") {
+    assume(gteqSpark3_4)
+    withTable("S") {
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.shuffle.partitions" -> "4") {
+        spark.sql("""
+                    |CREATE TABLE T (k CHAR(6), v INT)
+                    |TBLPROPERTIES ('primary-key'='k', 'bucket'='-1', 'file.format'='parquet',
+                    |  'dynamic-bucket.target-row-num'='32',
+                    |  'dynamic-bucket.assigner-parallelism'='4',
+                    |  'write-only'='true', 'num-levels'='2')
+                    |""".stripMargin)
+        spark.sql("INSERT INTO T SELECT CAST(id AS STRING), 10 FROM range(256)")
+        spark.sql("CREATE TABLE S (k CHAR(6), v INT)")
+        spark.sql("INSERT INTO S SELECT CAST(id AS STRING), 20 FROM range(256)")
+
+        val bucketsBefore =
+          spark.sql("SELECT count(DISTINCT __paimon_bucket) FROM T").collect().head.getLong(0)
+        assert(bucketsBefore > 1)
+
+        spark.sql("""
+                    |MERGE INTO T t USING S s ON t.k = s.k
+                    |WHEN MATCHED THEN UPDATE SET v = s.v
+                    |""".stripMargin)
+        checkAnswer(
+          spark.sql("SELECT count(DISTINCT __paimon_bucket), count(*), sum(v) FROM T"),
+          Row(bucketsBefore, 256L, 5120L))
+      }
+    }
+  }
+
   test("Paimon Update: partial struct assignment preserves stored CHAR sibling bytes") {
     assume(gteqSpark3_4)
     withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
@@ -334,14 +515,92 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
                   |               'postpone.default-bucket-num'='8')
                   |""".stripMargin)
       spark.sql("INSERT INTO T VALUES ('a', 10)")
-      checkAnswer(spark.sql("SELECT __paimon_char_key_bucket.totalBuckets FROM T"), Row(8))
+      checkAnswer(spark.sql("SELECT __paimon_char_key_bucket IS NOT NULL FROM T"), Row(true))
       val update = "UPDATE T SET v = 20"
       checkAnswer(updateRows(update), Row("a  ", 20))
 
       withSparkSQLConf("spark.paimon.postpone.merge-on-read" -> "true") {
         val updated = updateRows(update)
         assert(updated.queryExecution.sparkPlan.exists(_.isInstanceOf[PostponeMergeOnReadExec]))
+        assertThatThrownBy(() => updated.collect())
+          .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
       }
+    }
+  }
+
+  test("Paimon Update: rescaled fixed-bucket partition preserves stored CHAR primary keys") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (p INT, k CHAR(3), v INT)
+                  |PARTITIONED BY (p)
+                  |TBLPROPERTIES ('primary-key'='p,k', 'bucket'='4', 'file.format'='parquet')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO T VALUES
+                  |  (1, 'a', 10), (1, 'b', 20), (1, 'c', 30), (1, 'd', 40), (1, 'e', 50)
+                  |""".stripMargin)
+      spark.sql(s"CALL paimon.sys.create_branch('$dbName0.T', 'fb')")
+      spark.sql("""
+                  |INSERT INTO `T$branch_fb` VALUES
+                  |  (2, 'a', 10), (2, 'b', 20), (2, 'c', 30), (2, 'd', 40), (2, 'e', 50)
+                  |""".stripMargin)
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('bucket' = '8', 'scan.fallback-branch' = 'fb')")
+
+      checkAnswer(
+        updateRows("UPDATE T SET v = v + 1 WHERE p = 1"),
+        Seq(
+          Row(1, "a  ", 11),
+          Row(1, "b  ", 21),
+          Row(1, "c  ", 31),
+          Row(1, "d  ", 41),
+          Row(1, "e  ", 51))
+      )
+
+      spark.sql("UPDATE T SET v = v + 1 WHERE p = 2")
+      checkAnswer(
+        spark.sql("SELECT p, k, v FROM T WHERE p = 2 ORDER BY k"),
+        Seq(
+          Row(2, "a  ", 11),
+          Row(2, "b  ", 21),
+          Row(2, "c  ", 31),
+          Row(2, "d  ", 41),
+          Row(2, "e  ", 51))
+      )
+    }
+  }
+
+  test("Paimon Update: fallback branch with different bucket mode verifies CHAR keys per branch") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (p INT, k CHAR(3), v INT)
+                  |PARTITIONED BY (p)
+                  |TBLPROPERTIES ('primary-key'='p,k', 'bucket'='-1', 'file.format'='parquet')
+                  |""".stripMargin)
+      spark.sql(s"CALL paimon.sys.create_branch('$dbName0.T', 'fb')")
+      spark.sql("""
+                  |ALTER TABLE `T$branch_fb` SET TBLPROPERTIES (
+                  |  'bucket' = '8',
+                  |  'file.format' = 'orc',
+                  |  'write-only' = 'true',
+                  |  'num-levels' = '2'
+                  |)
+                  |""".stripMargin)
+      spark.sql("INSERT INTO `T$branch_fb` VALUES (1, 'a', 10)")
+      spark.sql("INSERT INTO `T$branch_fb` VALUES (1, 'a', 11)")
+      spark.sql("ALTER TABLE `T$branch_fb` SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql("CALL paimon.sys.compact(table => '`T$branch_fb`')")
+      spark.sql("INSERT INTO `T$branch_fb` VALUES (2, 'b', 20)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('scan.fallback-branch' = 'fb')")
+
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(() => spark.sql("UPDATE T SET v = 12 WHERE p = 1").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+
+      spark.sql("UPDATE T SET v = 21 WHERE p = 2")
+      checkAnswer(spark.sql("SELECT p, k, v FROM T WHERE p = 2"), Row(2, "b  ", 21))
     }
   }
 
@@ -721,19 +980,31 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
     // Paimon's Java API stores a CHAR value as given; Spark pads it on read since 3.4, and the
     // UPDATE must see the same value as a SELECT.
     assume(gteqSpark3_4)
-    withTable("t") {
-      sql("""CREATE TABLE t (id INT, p CHAR(3), v INT) PARTITIONED BY (p)
-            |TBLPROPERTIES ('primary-key' = 'id,p', 'bucket' = '1')""".stripMargin)
-      writeWithJavaApi("t", GenericRow.of(1, BinaryString.fromString("x"), 10))
+    Seq(
+      "'primary-key' = 'id,p', 'bucket' = '1'",
+      "'bucket' = '-1'",
+      "'bucket' = '-1', 'deletion-vectors.enabled' = 'true'",
+      "'bucket' = '2', 'bucket-key' = 'id'"
+    ).foreach {
+      props =>
+        withTable("t") {
+          sql(
+            s"CREATE TABLE t (id INT, p CHAR(3), v INT) PARTITIONED BY (p) TBLPROPERTIES ($props)")
+          writeWithJavaApi("t", GenericRow.of(1, BinaryString.fromString("x"), 10))
 
-      sql("UPDATE t SET v = 20 WHERE id = 1 AND length(p) = 1")
-      checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x  ", 10)))
+          sql("UPDATE t SET v = 20 WHERE id = 1 AND length(p) = 1")
+          checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x  ", 10)))
 
-      sql("UPDATE t SET v = length(p) WHERE p = 'x'")
-      checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x  ", 3)))
+          sql("UPDATE t SET v = length(p) WHERE p = 'x'")
+          checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x  ", 3)))
+          // A row whose partition is not assigned stays in the partition as stored.
+          withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+            checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x", 3)))
+          }
 
-      sql("UPDATE t SET P = P, v = 20 WHERE id = 1 AND length(p) = 3")
-      checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x  ", 20)))
+          sql("UPDATE t SET P = P, v = 20 WHERE id = 1 AND length(p) = 3")
+          checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(1, "x  ", 20)))
+        }
     }
   }
 

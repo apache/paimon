@@ -150,6 +150,104 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  for (mergeEngine <- Seq("deduplicate", "partial-update")) {
+    test(
+      s"Paimon Delete: dynamic bucket rejects legacy ORC CHAR keys compacted to Parquet ($mergeEngine)") {
+      assume(gteqSpark3_4)
+      withTable("char_target") {
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+          sql(s"""
+                 |CREATE TABLE char_target (k CHAR(3), v INT)
+                 |TBLPROPERTIES (
+                 |  'primary-key' = 'k',
+                 |  'bucket' = '-1',
+                 |  'file.format' = 'orc',
+                 |  'merge-engine' = '$mergeEngine',
+                 |  'dynamic-bucket.initial-buckets' = '1',
+                 |  'dynamic-bucket.assigner-parallelism' = '1'
+                 |)
+                 |""".stripMargin)
+          sql("INSERT INTO char_target VALUES ('a', 10), ('b', 10)")
+          sql("INSERT INTO char_target VALUES ('a', 11)")
+          sql("ALTER TABLE char_target SET TBLPROPERTIES ('file.format' = 'parquet')")
+          sql("CALL paimon.sys.compact(table => 'char_target')")
+
+          val snapshotId = loadTable("char_target").snapshotManager().latestSnapshotId()
+          val buckets = sql("SELECT k, __paimon_bucket FROM char_target ORDER BY k").collect().toSeq
+
+          assertThatThrownBy(() => sql("DELETE FROM char_target WHERE k = 'a'").collect())
+            .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+          assertThat(loadTable("char_target").snapshotManager().latestSnapshotId())
+            .isEqualTo(snapshotId)
+          checkAnswer(
+            sql("SELECT k, v FROM char_target ORDER BY k"),
+            Seq(Row("a  ", 11), Row("b  ", 10)))
+          checkAnswer(sql("SELECT k, __paimon_bucket FROM char_target ORDER BY k"), buckets)
+        }
+      }
+    }
+  }
+
+  for (mergeEngine <- Seq("deduplicate", "partial-update")) {
+    test(s"Paimon Delete: dynamic bucket accepts Parquet CHAR keys ($mergeEngine)") {
+      assume(gteqSpark3_4)
+      withTable("char_target") {
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+          sql(s"""
+                 |CREATE TABLE char_target (k CHAR(3), v INT)
+                 |TBLPROPERTIES (
+                 |  'primary-key' = 'k',
+                 |  'bucket' = '-1',
+                 |  'file.format' = 'parquet',
+                 |  'merge-engine' = '$mergeEngine',
+                 |  'dynamic-bucket.initial-buckets' = '1',
+                 |  'dynamic-bucket.assigner-parallelism' = '1'
+                 |)
+                 |""".stripMargin)
+          sql("INSERT INTO char_target VALUES ('a', 10), ('b', 20)")
+          if (mergeEngine == "partial-update") {
+            sql("CALL paimon.sys.compact(table => 'char_target')")
+          }
+          sql("DELETE FROM char_target WHERE k = 'a'")
+          withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+            checkAnswer(sql("SELECT k, v FROM char_target"), Seq(Row("b  ", 20)))
+          }
+        }
+      }
+    }
+  }
+
+  test("Paimon Delete: file rewrite preserves Parquet CHAR keys in compacted postpone buckets") {
+    assume(gteqSpark3_4)
+    withTable("char_target") {
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+        sql("""
+              |CREATE TABLE char_target (k CHAR(3), v INT)
+              |TBLPROPERTIES (
+              |  'primary-key' = 'k',
+              |  'bucket' = '-2',
+              |  'postpone.batch-write-fixed-bucket' = 'false',
+              |  'postpone.default-bucket-num' = '1',
+              |  'file.format' = 'parquet',
+              |  'merge-engine' = 'partial-update'
+              |)
+              |""".stripMargin)
+        withSparkSQLConf("spark.sql.legacy.charVarcharAsString" -> "true") {
+          sql("INSERT INTO char_target VALUES ('a', 1), ('b', 2)")
+        }
+        // Compact without read-side padding so the stored keys stay unpadded.
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+          sql("CALL sys.compact(table => 'char_target')")
+        }
+        sql("DELETE FROM char_target WHERE v = 1")
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+          sql("CALL sys.compact(table => 'char_target')")
+          checkAnswer(sql("SELECT k, v FROM char_target"), Seq(Row("b", 2)))
+        }
+      }
+    }
+  }
+
   test("Paimon Delete: row-level CHAR partition predicates match SELECT") {
     assume(gteqSpark3_4)
     withTable("t") {
@@ -215,6 +313,8 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
         sql("INSERT INTO t VALUES (1, 'x', 'bad'), (2, 'x', '12')")
         sql("DELETE FROM t WHERE q = 'bad'")
 
+        // A STRING partition condition has no CHAR padding to strip, so it never takes the CHAR
+        // truncate path.
         val stringCondition = "CAST(regexp_extract(q, '(.*)', 1) AS INT) = 12"
         checkAnswer(sql(s"SELECT id FROM t WHERE $stringCondition"), Seq(Row(2)))
         sql(s"DELETE FROM t WHERE $stringCondition")

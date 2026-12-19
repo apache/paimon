@@ -186,7 +186,11 @@ abstract class PaimonSparkTableBase(val table: Table)
         PaimonMetadataColumn.PARTITION(partitionType),
         PaimonMetadataColumn.BUCKET
       ))
-    table match {
+    val underlyingTable = table match {
+      case known: KnownSplitsTable => known.origin()
+      case other => other
+    }
+    underlyingTable match {
       case storeTable: FileStoreTable
           if !PostponeMergeOnRead.usesCustomSource(storeTable) &&
             PaimonMetadataColumn.charPrimaryKeysForWriteback(storeTable).nonEmpty =>
