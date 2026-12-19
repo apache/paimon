@@ -38,7 +38,7 @@ from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
 _NATIVE_READ_FILE_FORMATS = frozenset({
     CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
     CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
-    CoreOptions.FILE_FORMAT_MOSAIC,
+    CoreOptions.FILE_FORMAT_MOSAIC, CoreOptions.FILE_FORMAT_VORTEX,
 })
 _NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
 _NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
