@@ -173,10 +173,30 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             @Nullable KvConsumer rawConsumer,
             KvConsumer mergedConsumer)
             throws IOException {
+        forEach(keyComparator, mergeFunction, rawConsumer, mergedConsumer, true);
+    }
+
+    /**
+     * Like {@link #forEach(Comparator, MergeFunction, KvConsumer, KvConsumer)}.
+     *
+     * @param rawInput whether the buffered records are input records, see {@link
+     *     ReducerMergeFunctionWrapper#ReducerMergeFunctionWrapper(MergeFunction, boolean)}.
+     */
+    public void forEach(
+            Comparator<InternalRow> keyComparator,
+            MergeFunction<KeyValue> mergeFunction,
+            @Nullable KvConsumer rawConsumer,
+            KvConsumer mergedConsumer,
+            boolean rawInput)
+            throws IOException {
         // TODO do not use iterator
         MergeIterator mergeIterator =
                 new MergeIterator(
-                        rawConsumer, buffer.sortedIterator(), keyComparator, mergeFunction);
+                        rawConsumer,
+                        buffer.sortedIterator(),
+                        keyComparator,
+                        mergeFunction,
+                        rawInput);
         while (mergeIterator.hasNext()) {
             mergedConsumer.accept(mergeIterator.next());
         }
@@ -187,7 +207,8 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             Comparator<InternalRow> keyComparator, MergeFunction<KeyValue> mergeFunction)
             throws IOException {
         MergeIterator mergeIterator =
-                new MergeIterator(null, buffer.sortedIterator(), keyComparator, mergeFunction);
+                new MergeIterator(
+                        null, buffer.sortedIterator(), keyComparator, mergeFunction, true);
         return new RecordReader<KeyValue>() {
 
             private boolean read;
@@ -253,12 +274,13 @@ public class SortBufferWriteBuffer implements WriteBuffer {
                 @Nullable KvConsumer rawConsumer,
                 MutableObjectIterator<BinaryRow> kvIter,
                 Comparator<InternalRow> keyComparator,
-                MergeFunction<KeyValue> mergeFunction)
+                MergeFunction<KeyValue> mergeFunction,
+                boolean rawInput)
                 throws IOException {
             this.rawConsumer = rawConsumer;
             this.kvIter = kvIter;
             this.keyComparator = keyComparator;
-            this.mergeFunctionWrapper = new ReducerMergeFunctionWrapper(mergeFunction);
+            this.mergeFunctionWrapper = new ReducerMergeFunctionWrapper(mergeFunction, rawInput);
             this.requireCopy = mergeFunction.requireCopy();
 
             int totalFieldCount = keyType.getFieldCount() + 2 + valueType.getFieldCount();

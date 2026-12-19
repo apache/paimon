@@ -135,6 +135,10 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
         return mergeFunction.getResult();
     }
 
+    MergeFunction<KeyValue> wrapped() {
+        return mergeFunction;
+    }
+
     @Override
     public boolean requireCopy() {
         return true;

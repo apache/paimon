@@ -73,7 +73,9 @@ public class SortBufferLocalMerger implements LocalMerger {
                     InternalRow row = kv.value();
                     row.setRowKind(kv.valueKind());
                     consumer.accept(row);
-                });
+                },
+                // the writer merges the output again, so keep the fields it still reads
+                false);
     }
 
     @Override

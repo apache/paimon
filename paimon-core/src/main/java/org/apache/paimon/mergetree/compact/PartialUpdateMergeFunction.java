@@ -142,6 +142,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private long latestSequenceNumber;
     private GenericRow row;
     private KeyValue reused;
+    private KeyValue reusedSingleInput;
     private boolean currentDeleteRow;
     private boolean notNullColumnFilled;
 
@@ -454,6 +455,51 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     @Override
     public boolean requireCopy() {
         return false;
+    }
+
+    /**
+     * Returns the result of a single {@link RowKind#INSERT} or {@link RowKind#UPDATE_AFTER} input
+     * record of a key, which skips the nullable fields of a sequence group whose ordering fields
+     * are all null, like {@link #add} does. Returns the record itself if nothing is skipped.
+     */
+    KeyValue singleInputRecord(KeyValue kv) {
+        if (!kv.isAdd()) {
+            return kv;
+        }
+        InternalRow value = kv.value();
+        GenericRow result = null;
+        for (WrapperWithFieldIndex<FieldsComparator> comparator : fieldSeqComparators) {
+            int field = comparator.fieldIndex;
+            if (isSequenceField[field] || !nullables[field] || value.isNullAt(field)) {
+                continue;
+            }
+            if (!allNull(value, comparator.getValue().compareFields())) {
+                continue;
+            }
+            if (result == null) {
+                result = new GenericRow(getters.length);
+                for (int i = 0; i < getters.length; i++) {
+                    result.setField(i, getters[i].getFieldOrNull(value));
+                }
+            }
+            result.setField(field, null);
+        }
+        if (result == null) {
+            return kv;
+        }
+        if (reusedSingleInput == null) {
+            reusedSingleInput = new KeyValue();
+        }
+        return reusedSingleInput.replace(kv.key(), kv.sequenceNumber(), kv.valueKind(), result);
+    }
+
+    private static boolean allNull(InternalRow row, int[] fields) {
+        for (int field : fields) {
+            if (!row.isNullAt(field)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static MergeFunctionFactory<KeyValue> factory(

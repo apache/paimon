@@ -20,6 +20,8 @@ package org.apache.paimon.mergetree.compact;
 
 import org.apache.paimon.KeyValue;
 
+import javax.annotation.Nullable;
+
 /**
  * Wrapper for {@link MergeFunction}s which works like a reducer.
  *
@@ -32,12 +34,30 @@ import org.apache.paimon.KeyValue;
 public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValue> {
 
     private final MergeFunction<KeyValue> mergeFunction;
+    @Nullable private final PartialUpdateMergeFunction partialUpdate;
 
     private KeyValue initialKv;
     private boolean isInitialized;
 
     public ReducerMergeFunctionWrapper(MergeFunction<KeyValue> mergeFunction) {
+        this(mergeFunction, false);
+    }
+
+    /**
+     * @param rawInput whether the records are input records which have not been merged yet. For
+     *     partial-update, the only input record of a key then skips its null sequence groups, see
+     *     {@link PartialUpdateMergeFunction#singleInputRecord}.
+     */
+    public ReducerMergeFunctionWrapper(MergeFunction<KeyValue> mergeFunction, boolean rawInput) {
         this.mergeFunction = mergeFunction;
+        MergeFunction<KeyValue> unwrapped =
+                mergeFunction instanceof LookupMergeFunction
+                        ? ((LookupMergeFunction) mergeFunction).wrapped()
+                        : mergeFunction;
+        this.partialUpdate =
+                rawInput && unwrapped instanceof PartialUpdateMergeFunction
+                        ? (PartialUpdateMergeFunction) unwrapped
+                        : null;
     }
 
     /** Resets the {@link MergeFunction} helper to its default state. */
@@ -69,6 +89,11 @@ public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValu
     /** Get current value of the {@link MergeFunction} helper. */
     @Override
     public KeyValue getResult() {
-        return isInitialized ? mergeFunction.getResult() : initialKv;
+        if (isInitialized) {
+            return mergeFunction.getResult();
+        }
+        return partialUpdate == null || initialKv == null
+                ? initialKv
+                : partialUpdate.singleInputRecord(initialKv);
     }
 }
