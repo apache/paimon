@@ -450,11 +450,12 @@ class PaimonDatasetReader(ABC):
         """Return fully assembled frames for one batch."""
         return self._get_items(indices, return_batch=False, share_memory=False)
 
-    def _get_batch(self, indices, share_memory):
+    def _get_batch(self, indices, share_memory, *, padding_key_format=_padding_key_format):
         return self._get_items(
-            indices, return_batch=True, share_memory=share_memory)
+            indices, return_batch=True, share_memory=share_memory, padding_key_format=padding_key_format)
 
-    def _get_items(self, indices, return_batch, share_memory, *, excluded=()):
+    def _get_items(self, indices, return_batch, share_memory, *, excluded=(),
+                   padding_key_format=_padding_key_format):
         dataset_indices = [
             _normalize_index(index, len(self)) for index in indices
         ]
@@ -587,7 +588,8 @@ class PaimonDatasetReader(ABC):
                                      and all(value is None for value in values) else values)
                     else:
                         item[key] = torch.stack(values)
-            item.update(plan["padding"])
+            for key, mask in plan["padding"].items():
+                item[padding_key_format % key] = mask
             if self.image_transforms is not None:
                 for key in self._visual_keys:
                     if item.get(key) is not None and key not in getattr(self, "_depth_keys", ()):
@@ -689,7 +691,7 @@ class PaimonDatasetReader(ABC):
                     min(max(index + delta, begin), end - 1)
                     for delta in deltas
                 ]
-                padding[self._padding_key_format % key] = torch.BoolTensor([
+                padding[key] = torch.BoolTensor([
                     not begin <= index + delta < end for delta in deltas
                 ])
         return {"index": index, "windows": windows, "padding": padding}
@@ -946,6 +948,8 @@ def _official_dataset_type(name):
 class _LeRobotDataset:
     """Map-style facade shared by the single-source and combined readers."""
 
+    _padding_key_format = PaimonDatasetReader._padding_key_format
+
     def __new__(cls, *args, **kwargs):
         _require_dataset_python()
         if cls is PaimonLeRobotDataset:
@@ -1128,7 +1132,8 @@ class _LeRobotDataLoaderAdapter:
         return self.dataset[index]
 
     def __getitems__(self, indices):
-        return self.dataset.reader._get_batch(indices, self.share_memory)
+        return self.dataset.reader._get_batch(
+            indices, self.share_memory, padding_key_format=self.dataset._padding_key_format)
 
     @property
     def return_uint8(self):

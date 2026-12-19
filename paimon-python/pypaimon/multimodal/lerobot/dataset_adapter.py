@@ -161,7 +161,7 @@ class _PaimonDatasetInit:
                 self.meta = _DatasetMetadata(self.reader.meta, depth_output_unit)
             depth_units = image_depth_units(self.meta)
             # Newer LeRobot processors and policies expect pad.time.<feature>.
-            padding_format = self.reader._padding_key_format
+            padding_format = self._padding_key_format
             if hasattr(constants, "PAD_TIME"):
                 padding_format = constants.PAD_TIME + ".%s"
             for key in getattr(self.reader, "delta_timestamps", None) or ():
@@ -173,7 +173,7 @@ class _PaimonDatasetInit:
                 self.reader.close()
             raise
         self.reader.meta = self.meta
-        self.reader._padding_key_format = padding_format
+        self._padding_key_format = padding_format
         self.reader._depth_keys = self.meta.depth_keys
         self.reader._image_depth_units = depth_units
         self.reader._depth_output_unit = depth_output_unit
@@ -198,6 +198,30 @@ class PaimonLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _SingleDataset):
     """LeRobot Dataset backed by one Paimon source."""
 
     _paimon_init = _SingleDataset.__init__
+
+    def _ensure_reader(self):
+        reader = super()._ensure_reader()
+        if self._padding_key_format == reader._padding_key_format or not reader.delta_timestamps:
+            return reader
+        return _TemporalReader(reader, self._padding_key_format)
+
+
+class _TemporalReader:
+    """Apply adapter-specific mask names without mutating a shared reader."""
+
+    def __init__(self, reader, padding_key_format):
+        self._reader = reader
+        self._padding_key_format = padding_key_format
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+    def get_item(self, index):
+        return self.get_items([index])[0]
+
+    def get_items(self, indices):
+        return self._reader._get_items(
+            indices, return_batch=False, share_memory=False, padding_key_format=self._padding_key_format)
 
 
 class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
@@ -344,7 +368,8 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             local_indices = [index for _, index in positions]
             if self._excluded:
                 items = dataset.reader._get_items(
-                    local_indices, return_batch=False, share_memory=False, excluded=self._excluded)
+                    local_indices, return_batch=False, share_memory=False, excluded=self._excluded,
+                    padding_key_format=dataset._padding_key_format)
             else:
                 items = dataset.__getitems__(local_indices)
             for (position, _), item in zip(positions, items):

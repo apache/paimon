@@ -392,6 +392,29 @@ def test_temporal_padding_keys(tmp_path, combined, padding_format):
         assert samples[1][state].tolist() == [True, False, False]
 
 
+def test_adapter_keeps_supplied_reader_padding_keys(tmp_path, padding_format):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", frames=8))
+    reader = _PaimonTableDatasetReader(
+        conn.get_table("robot_frames"), delta_timestamps={"action": [0, .1, .2]})
+    legacy = "action_is_pad"
+    key = padding_format.format("action")
+    expected = [False, True, True]
+    assert reader.get_item(3)[legacy].tolist() == expected
+    with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        assert reader.get_item(3)[legacy].tolist() == expected
+        for sample in (dataset[3], dataset[3:4][0], *dataset.__getitems__([3, 3])):
+            assert sample[key].tolist() == expected
+            assert {k for k in sample if k in {legacy, "pad.time.action"}} == {key}
+        batch = next(iter(dataset.to_dataloader(batch_size=4, num_workers=0)))
+        assert batch[key][3].tolist() == expected
+        for sample in reader.get_items([3, 3]):
+            assert sample[legacy].tolist() == expected
+            assert "pad.time.action" not in sample
+
+
 def test_temporal_padding_key_conflict(tmp_path, padding_format):
     from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
 

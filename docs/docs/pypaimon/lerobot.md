@@ -713,6 +713,9 @@ at 10 FPS has the mask `[False, True, True]`.
 The mask key follows the installed LeRobot API. Versions exposing
 `lerobot.utils.constants.PAD_TIME` use `pad.time.action` for this example.
 Older versions, including 0.7.1, use `action_is_pad`. Only one key is emitted.
+This convention applies to single samples, batches and `to_dataloader()`.
+If you pass an existing `PaimonDatasetReader` to `PaimonLeRobotDataset`,
+direct calls to the reader still return `action_is_pad`.
 If a requested mask key matches an existing feature, the LeRobot 0.7 adapter
 raises `ValueError` at dataset construction to avoid overwriting that feature.
 
