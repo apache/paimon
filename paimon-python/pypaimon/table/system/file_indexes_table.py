@@ -71,7 +71,7 @@ def _file_predicate(predicate: Predicate) -> Optional[Predicate]:
     index = _FILE_NAMES.index(predicate.field)
     # NOT IN with a Python None never matches, regardless of the other literals.
     if predicate.method == 'notIn' and any(v is None for v in predicate.literals):
-        return predicate.new_index(index)
+        return PredicateBuilder.always_false()
 
     expected = int if predicate.field == 'bucket' else str
     literals = []
