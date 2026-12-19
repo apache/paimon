@@ -51,7 +51,7 @@ jobs:
           base=7c0277845d364afde60f0de18f54ecfbee65763a
           fixes=(
             e80f9a43292ed1847a6bd4129d770b4433533140  # apache/paimon-rust#1749
-            caf3040f5a18ca59ae1f94489175026803b32abd  # apache/paimon-rust#1752
+            df7505c0e1d384eca24db9871fd29f0dddccb0e3  # apache/paimon-rust#1752
             feb5d3f9727fa8bf99fc0304ce409724418b6cd1  # apache/paimon-rust#1753
           )
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

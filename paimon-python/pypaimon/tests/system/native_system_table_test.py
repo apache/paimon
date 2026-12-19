@@ -54,11 +54,12 @@ def _read_with_native_result(result=None, error=None):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
                 native = create.return_value
                 native.location.return_value = '/warehouse/db.db/t'
-                reader = native.new_system_read.return_value
+                reader = native._new_system_read_with_catalog_location.return_value
                 reader.read.return_value = result
                 reader.read.side_effect = error
                 table = try_read_native_system_table(_table())
-                reader.with_file_path_root.assert_called_once_with('file:/warehouse/db.db/t')
+                native._new_system_read_with_catalog_location.assert_called_once_with(
+                    'files', 'file:/warehouse/db.db/t')
                 return table
 
 

@@ -40,14 +40,18 @@ def try_read_native_system_table(system_table):
     # Capture the full result for the existing in-memory SystemSplit. Reading
     # or pickling that split never recreates REST credentials or file IO.
     native = _native_table(base)
-    read = native.new_system_read(name)
+    catalog_location = None
     if name in ('files', 'file_key_ranges', 'file_indexes'):
         # Use the catalog URI in output and predicates. Keep the decoded
         # physical root and literal partition escapes for FileIO.
         root = str(base.table_path)
         if root.startswith('file:') and not native.location().startswith('file:'):
             from pypaimon.utils.path import resolve_path
-            read.with_file_path_root(resolve_path(root, '.'))
+            catalog_location = resolve_path(root, '.')
+    if catalog_location is None:
+        read = native.new_system_read(name)
+    else:
+        read = native._new_system_read_with_catalog_location(name, catalog_location)
     if name == 'file_indexes' and system_table._file_filter is not None:
         from pypaimon.execution.native.read.builder import _predicate_to_native
         read.with_filter(_predicate_to_native(system_table._file_filter))
