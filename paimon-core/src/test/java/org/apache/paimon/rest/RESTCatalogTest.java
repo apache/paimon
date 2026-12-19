@@ -6014,7 +6014,13 @@ public abstract class RESTCatalogTest extends CatalogTestBase {
         maskConstant(identifier, "secret");
 
         for (String suffix :
-                Arrays.asList("files", "file_key_ranges", "row_ranges", "binlog", "statistics")) {
+                Arrays.asList(
+                        "files",
+                        "file_key_ranges",
+                        "row_ranges",
+                        "binlog",
+                        "statistics",
+                        "physical_files_size")) {
             Identifier sysId =
                     Identifier.create(
                             identifier.getDatabaseName(),
