@@ -160,6 +160,20 @@ class PaimonSparkTestBase
     paimonCatalog.getTable(Identifier.create(dbName, tableName)).asInstanceOf[FileStoreTable]
   }
 
+  /** Writes `rows` through Paimon's batch writer, bypassing Spark's write-side CHAR padding. */
+  protected def writeWithJavaApi(tableName: String, rows: GenericRow*): Unit = {
+    val builder = loadTable(tableName).newBatchWriteBuilder()
+    val write = builder.newWrite()
+    val commit = builder.newCommit()
+    try {
+      rows.foreach(row => write.write(row))
+      commit.commit(write.prepareCommit())
+    } finally {
+      write.close()
+      commit.close()
+    }
+  }
+
   protected def createRelationV2(tableName: String): DataSourceV2Relation = {
     val sparkTable = SparkTable(loadTable(tableName))
     DataSourceV2Relation.create(

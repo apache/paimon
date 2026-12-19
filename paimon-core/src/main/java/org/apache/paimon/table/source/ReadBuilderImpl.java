@@ -26,6 +26,7 @@ import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.TopN;
+import org.apache.paimon.reader.LimitRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReader.RecordIterator;
@@ -365,47 +366,23 @@ public class ReadBuilderImpl implements ReadBuilder {
             if (filterPresent && !filterExecutedByReader) {
                 return reader;
             }
-            // Stop reading once the limit is reached (return EOF), rather than filtering and
-            // draining the rest of the data.
-            return new RecordReader<InternalRow>() {
-                private long count;
-
-                @Nullable
-                @Override
-                public RecordIterator<InternalRow> readBatch() throws IOException {
-                    if (count >= limit) {
+            if (limit <= 0) {
+                return new RecordReader<InternalRow>() {
+                    @Nullable
+                    @Override
+                    public RecordIterator<InternalRow> readBatch() {
                         return null;
                     }
-                    RecordIterator<InternalRow> batch = reader.readBatch();
-                    if (batch == null) {
-                        return null;
+
+                    @Override
+                    public void close() throws IOException {
+                        reader.close();
                     }
-                    return new RecordIterator<InternalRow>() {
-                        @Nullable
-                        @Override
-                        public InternalRow next() throws IOException {
-                            if (count >= limit) {
-                                return null;
-                            }
-                            InternalRow row = batch.next();
-                            if (row != null) {
-                                count++;
-                            }
-                            return row;
-                        }
-
-                        @Override
-                        public void releaseBatch() {
-                            batch.releaseBatch();
-                        }
-                    };
-                }
-
-                @Override
-                public void close() throws IOException {
-                    reader.close();
-                }
-            };
+                };
+            }
+            // Stop reading once the limit is reached while preserving FileRecordIterator and
+            // CHAR key provenance through LimitRecordReader.
+            return new LimitRecordReader<>(reader, limit);
         }
     }
 }
