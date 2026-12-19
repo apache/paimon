@@ -19,7 +19,6 @@
 package org.apache.paimon.table.format;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -93,7 +92,7 @@ public class FormatBatchWriteBuilder implements BatchWriteBuilder {
                 formatTablePartitionOnlyValueInPath,
                 table.defaultPartName(),
                 overwrite,
-                Identifier.fromString(table.fullName()),
+                table.identifier(),
                 staticPartition,
                 syncHiveUri,
                 table.catalogContext(),

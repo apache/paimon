@@ -98,7 +98,7 @@ public class AllTablesTable implements ReadonlyTable {
         for (Pair<Table, TableSnapshot> pair : tables) {
             Table table = pair.getKey();
             TableSnapshot snapshot = pair.getValue();
-            Identifier identifier = Identifier.fromString(table.fullName());
+            Identifier identifier = table.identifier();
             Map<String, String> options = table.options();
             rows.add(
                     GenericRow.of(

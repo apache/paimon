@@ -200,19 +200,80 @@ public class Identifier implements Serializable {
         return new Identifier(db, object);
     }
 
+    /** Parse a database and an object, preserving dots in the object name. */
     public static Identifier fromString(String fullName) {
+        return fromString(fullName, false);
+    }
+
+    /**
+     * Parse a qualified name using the last dot for multi-level namespaces and the first dot
+     * otherwise. Use {@link #create(String, String)} when the database and object are already
+     * known, since either may contain dots.
+     */
+    public static Identifier fromString(String fullName, boolean multiLevelNamespace) {
         checkArgument(
                 !StringUtils.isNullOrWhitespaceOnly(fullName), "fullName cannot be null or empty");
 
-        String[] paths = fullName.split("\\.", 2);
-
-        if (paths.length != 2) {
-            throw new IllegalArgumentException(
-                    String.format(
-                            "Cannot get splits from '%s' to get database and object", fullName));
+        if (multiLevelNamespace && fullName.indexOf('`') >= 0) {
+            return parseQuotedIdentifier(fullName);
         }
 
-        return new Identifier(paths[0], paths[1]);
+        // A branch name may contain dots (for example, orders$branch_release.v1).
+        int suffix =
+                multiLevelNamespace
+                        ? fullName.indexOf(SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX)
+                        : -1;
+        int end = suffix < 0 ? fullName.length() : suffix;
+        int separator =
+                multiLevelNamespace ? fullName.lastIndexOf('.', end - 1) : fullName.indexOf('.');
+        checkArgument(
+                separator >= 0, "Cannot get splits from '%s' to get database and object", fullName);
+        if (multiLevelNamespace) {
+            checkArgument(
+                    separator > 0
+                            && separator < end - 1
+                            && !fullName.startsWith(".")
+                            && !fullName.substring(0, end).contains(".."),
+                    "Invalid multi-level identifier: %s",
+                    fullName);
+        }
+        return new Identifier(fullName.substring(0, separator), fullName.substring(separator + 1));
+    }
+
+    // Keep dots in quoted components and branch names. A doubled backtick is literal.
+    private static Identifier parseQuotedIdentifier(String name) {
+        StringBuilder decoded = new StringBuilder();
+        boolean quoted = false;
+        boolean branch = false;
+        int separator = -1;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '`') {
+                if (quoted && i + 1 < name.length() && name.charAt(i + 1) == '`') {
+                    decoded.append('`');
+                    i++;
+                } else {
+                    quoted = !quoted;
+                }
+                continue;
+            }
+            if (!quoted && name.startsWith(SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX, i)) {
+                branch = true;
+            }
+            if (!quoted && !branch && c == '.') {
+                checkArgument(
+                        decoded.length() > separator + 1,
+                        "Invalid multi-level identifier: %s",
+                        name);
+                separator = decoded.length();
+            }
+            decoded.append(c);
+        }
+        checkArgument(
+                !quoted && separator > 0 && separator < decoded.length() - 1,
+                "Invalid multi-level identifier: %s",
+                name);
+        return create(decoded.substring(0, separator), decoded.substring(separator + 1));
     }
 
     @Override
