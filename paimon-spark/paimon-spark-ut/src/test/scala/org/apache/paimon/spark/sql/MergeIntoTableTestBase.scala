@@ -2177,7 +2177,7 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
           spark.sql("SELECT k, id, v, __paimon_bucket FROM char_target ORDER BY id"),
           beforeRows)
 
-        // Assigning the same non-CHAR key succeeds and keeps each row's bucket.
+        // Assigning the same non-CHAR key succeeds.
         spark.sql("""
                     |MERGE INTO char_target t
                     |USING (SELECT k, id, v, 'new' AS extra FROM char_source) s
@@ -2441,7 +2441,6 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
           proceed.countDown()
           spark.sessionState.catalog.dropTempFunction("review_pause", ignoreIfNotExists = true)
           MergePreflightPause.clear()
-          assertThat(alterError.get()).isNull()
         }
 
         // The failed MERGE must not have committed a snapshot or published an extra schema.

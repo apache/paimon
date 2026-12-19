@@ -370,14 +370,14 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
         spark.sql("SELECT k, c, v, __paimon_bucket FROM T ORDER BY k"),
         Seq(Row("a  ", 1, 10, 0), Row("b  ", 2, 23, 0), Row("c  ", 3, 30, 0)))
 
-      // An L1 ORC row and a Parquet L0 row shadowing the same stored key must still fail under a
-      // value filter.
+      // An L1 ORC row must still fail under a value filter.
       val snapshotBeforeOrcUpdate = loadTable("T").snapshotManager().latestSnapshotId()
       assertThatThrownBy(() => spark.sql("UPDATE T SET v = 99 WHERE v = 10").collect())
         .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
       assertThat(loadTable("T").snapshotManager().latestSnapshotId())
         .isEqualTo(snapshotBeforeOrcUpdate)
 
+      // So must an L1 ORC row shadowed by a Parquet L0 row with the same decoded key.
       writeWithJavaApi("T", GenericRow.of(BinaryString.fromString("a"), Int.box(1), Int.box(15)))
       val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
       assertThatThrownBy(() => spark.sql("UPDATE T SET v = 99 WHERE v = 15").collect())
@@ -515,7 +515,7 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
                   |               'postpone.default-bucket-num'='8')
                   |""".stripMargin)
       spark.sql("INSERT INTO T VALUES ('a', 10)")
-      checkAnswer(spark.sql("SELECT __paimon_char_key_bucket IS NOT NULL FROM T"), Row(true))
+      checkAnswer(spark.sql("SELECT __paimon_char_key_bucket = __paimon_bucket FROM T"), Row(true))
       val update = "UPDATE T SET v = 20"
       checkAnswer(updateRows(update), Row("a  ", 20))
 

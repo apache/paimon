@@ -380,8 +380,8 @@ public class ReadBuilderImpl implements ReadBuilder {
                     }
                 };
             }
-            // Stop reading once the limit is reached while preserving FileRecordIterator and
-            // CHAR key provenance through LimitRecordReader.
+            // Stop reading once the limit is reached. LimitRecordReader keeps a batch's file
+            // positions or its vector scores, not both, and keeps its CHAR key provenance.
             return new LimitRecordReader<>(reader, limit);
         }
     }

@@ -169,8 +169,11 @@ class PaimonSparkTestBase
       rows.foreach(row => write.write(row))
       commit.commit(write.prepareCommit())
     } finally {
-      write.close()
-      commit.close()
+      try {
+        write.close()
+      } finally {
+        commit.close()
+      }
     }
   }
 
