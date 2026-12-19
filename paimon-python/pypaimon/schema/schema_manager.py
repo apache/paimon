@@ -1064,6 +1064,13 @@ class SchemaManager:
         """Create a copy of SchemaManager for a different branch."""
         return SchemaManager(self.file_io, self.table_path, branch_name, table=self._table)
 
+    def _direct_oss_listing(self) -> bool:
+        # Do not load optional OSS backends when opening a local table.
+        if not self.schema_path.startswith("oss://"):
+            return False
+        from pypaimon.filesystem.oss_file_io import OssFileIO
+        return isinstance(self.file_io, OssFileIO) and not self.file_io._legacy_oss_mode()
+
     def latest(self) -> Optional['TableSchema']:
         try:
             native = self._native_table()
@@ -1074,6 +1081,14 @@ class SchemaManager:
                 return None
 
             max_version = max(versions)
+            if self._direct_oss_listing() and max_version not in self.schema_cache:
+                # The listing already confirms the file exists. It may still
+                # disappear between listing and opening it.
+                try:
+                    content = self.file_io.read_file_utf8(self._to_schema_path(max_version))
+                except FileNotFoundError:
+                    return None
+                self.schema_cache[max_version] = TableSchema.from_json(content)
             return self.get_schema(max_version)
         except Exception as e:
             raise RuntimeError(f"Failed to load schema from path: {self.schema_path}") from e
@@ -1178,7 +1193,8 @@ class SchemaManager:
         native = self._native_table()
         if native is not None:
             return native.list_schema_ids(branch=self.branch)
-        if not self.file_io.exists(self.schema_path):
+        # OSS FileSelector allows missing directories except in legacy mode.
+        if not self._direct_oss_listing() and not self.file_io.exists(self.schema_path):
             return []
 
         statuses = self.file_io.list_status(self.schema_path)

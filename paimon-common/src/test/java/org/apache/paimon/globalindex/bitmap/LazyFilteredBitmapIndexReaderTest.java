@@ -81,6 +81,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -757,7 +758,7 @@ public class LazyFilteredBitmapIndexReaderTest {
         if (withOtherIndex) {
             // An independent index can still provide a partial result for the lower bound.
             FieldRef field = new FieldRef(0, dataField.name(), dataType);
-            GlobalIndexReader other = mock(GlobalIndexReader.class);
+            GlobalIndexReader other = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
             when(other.visitRange(field, str("A"), str("D"), false, false))
                     .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
             when(other.visitGreaterThan(field, str("A")))
@@ -1057,6 +1058,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         2,
                         executor,
+                        dataType,
                         null)) {
             assertRows(
                     reader.visitArrayContainsAll(
@@ -1088,6 +1090,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         2,
                         newDirectExecutorService(),
+                        dataType,
                         new GlobalIndexCache(4096, 0))) {
             assertRows(
                     reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
@@ -1139,6 +1142,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         3,
                         newDirectExecutorService(),
+                        dataType,
                         cache)) {
             assertRows(reader.visitArraysOverlap(fieldRef, keys).join(), 0L, 1L, 2L);
             assertThat(reads.getAndSet(0)).isEqualTo(4);
