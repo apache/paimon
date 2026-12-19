@@ -170,7 +170,13 @@ public class DataEvolutionVectorScan implements VectorScan {
                 vectorCoverage.add(meta.rowRange());
             }
             // An all-null range still supplies coverage, but has no vectors to search or score.
-            if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
+            if (files.stream().anyMatch(CentroidIndexMeta::isEmptyRouter)
+                    && files.stream()
+                            .allMatch(
+                                    file ->
+                                            CentroidIndexMeta.isEmptyRouter(file)
+                                                    || CentroidIndexMeta.isEmptyFullTextIndex(
+                                                            file))) {
                 continue;
             }
             String type = entry.getKey().getRight();

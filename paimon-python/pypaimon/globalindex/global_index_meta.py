@@ -42,8 +42,7 @@ class GlobalIndexMeta:
         return _is_centroid_index(self.index_meta)
 
     def is_centroid_router(self) -> bool:
-        return self.index_meta is not None and self.index_meta.startswith(
-            (CENTROID_INDEX_MAGIC + b"\x01R", CENTROID_INDEX_MAGIC + b"\x02R"))
+        return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, GlobalIndexMeta):

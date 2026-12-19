@@ -155,7 +155,9 @@ public final class CentroidIndexFieldAppender {
         for (List<IndexManifestEntry> group : groups) {
             GlobalIndexMeta meta = group.get(0).indexFile().globalIndexMeta();
             int[] oldFieldIds = meta.extraFieldIds();
-            Set<Integer> oldFullTextFields = CentroidIndexFields.fullTextFields(group);
+            Set<Integer> oldFullTextFields =
+                    CentroidIndexFields.fullTextFields(
+                            group.stream().map(IndexManifestEntry::indexFile));
             CentroidIndexFields.checkExistingTypes(oldFieldIds, oldFullTextFields, requestedFields);
             List<DataField> addedFields =
                     requestedFields.keySet().stream()
@@ -167,7 +169,8 @@ public final class CentroidIndexFieldAppender {
             if (addedFields.isEmpty()) {
                 for (IndexManifestEntry entry : group) {
                     IndexFileMeta file = entry.indexFile();
-                    if (!CentroidIndexMeta.isScalarIndex(file)) {
+                    if (!CentroidIndexMeta.isScalarIndex(file)
+                            || CentroidIndexMeta.isEmptyFullTextIndex(file)) {
                         continue;
                     }
                     CentroidIndexFile descriptor =
@@ -213,7 +216,7 @@ public final class CentroidIndexFieldAppender {
                 if (descriptor.routingModel()) {
                     checkState(nlist == -1, "Duplicate centroid router.");
                     nlist = descriptor.nlist();
-                } else {
+                } else if (!CentroidIndexMeta.isEmptyFullTextIndex(file)) {
                     ScalarBatch batch =
                             batches.computeIfAbsent(
                                     descriptor.rowIdOffset(), ignored -> new ScalarBatch());
@@ -235,11 +238,22 @@ public final class CentroidIndexFieldAppender {
                         batch.vectorCount = Math.addExact(batch.vectorCount, file.rowCount());
                     }
                 }
-                retained.add(
-                        withExtraFields(file, extraFieldIds, sourceMeta, fullTextFields, paths));
+                retained.add(withExtraFields(file, extraFieldIds, sourceMeta));
             }
             IndexManifestEntry first = group.get(0);
             checkState(nlist >= 0, "Missing centroid routing model.");
+            if (nlist == 0) {
+                Set<Integer> addedFullTextFields = new HashSet<>(fullTextFields);
+                addedFullTextFields.removeAll(oldFullTextFields);
+                retained.addAll(
+                        CentroidIndexFields.writeEmptyFullTextIndexes(
+                                table,
+                                meta.rowRange(),
+                                fields,
+                                indexType,
+                                addedFullTextFields,
+                                sourceMeta));
+            }
             for (ScalarBatch batch : batches.values()) {
                 checkState(
                         batch.vectorCount > 0

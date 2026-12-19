@@ -167,7 +167,7 @@ Each centroid file has a descriptor with a 30-byte header in `GlobalIndexMeta.in
 | Byte offset | Size in bytes | Field |
 | --- | --- | --- |
 | 0 | 8 | ASCII marker `PAIMCENT` |
-| 8 | 1 | Numeric format version `1`, or `2` for Full Text files and their router |
+| 8 | 1 | Numeric format version `1` |
 | 9 | 1 | ASCII role `R`, `S`, `B`, or `T` |
 | 10 | 4 | Outer `nlist` for `R`, zero-based centroid ID for `S`, or scalar field ID for `B` and `T`, stored as a big-endian `int32` |
 | 14 | 8 | Row ID offset from `_ROW_RANGE_START` to the batch's first row ID as a big-endian `int64`. Routers use zero. |
@@ -177,10 +177,10 @@ The role determines the payload starting at byte 30.
 
 | Role | Payload |
 | --- | --- |
-| `R` (router) | Build-time distance metric in UTF-8. Version 2 prefixes the metric with a big-endian `int32` Full Text field count followed by that many big-endian `int32` field IDs. |
+| `R` (vector router) | Build-time vector distance metric in UTF-8. |
 | `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards end at the header. |
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
-| `T` (Full Text) | Full Text build options as a UTF-8 JSON object. |
+| `T` (Full Text) | Full Text build options as a UTF-8 JSON object for a populated batch. |
 
 The router, vector shards, and scalar index files all share the complete manifest range
 `[_ROW_RANGE_START, _ROW_RANGE_END]`. Each shard and scalar index file uses the row IDs in its own batch,
@@ -190,8 +190,8 @@ results.
 
 ### Router and Vector Shard Files
 
-An all-null vector range has one router entry with outer `nlist=0` and a zero-byte
-router file. In other ranges, the router defines centroid IDs from `0` through
+An all-null vector range has one vector router entry with outer `nlist=0` and a zero-byte
+router file. In other ranges, the vector router defines centroid IDs from `0` through
 `nlist - 1`. Each populated centroid has one vector shard file per batch that assigns it rows.
 Each of these files has a manifest entry with a positive row count. A centroid ID absent from the manifest represents
 an empty shard. Empty centroids still count toward the requested probe width.
@@ -214,8 +214,9 @@ loaded model's centroid count matches the manifest.
 
 Each batch with indexed vectors has one [Bitmap](./bitmap#file-format) or [Full Text](./full-text)
 file per field in `_EXTRA_FIELD_IDS`. The build schema ID in `_SOURCE_META` identifies the
-field type. Full Text files index non-null strings of rows with indexed vectors. A range
-with no vectors has no scalar index files.
+field type. Full Text files index non-null strings of rows with indexed vectors. For an
+all-null vector range, each Full Text field has a zero-byte file. Its `T` descriptor
+records the field ID so the first populated batch can build the Full Text index.
 
 For a vector assigned to centroid `c`, the scalar index stores the position
 `c * batch_size + (row_id - batch_start)`. Paimon evaluates a scalar predicate per batch

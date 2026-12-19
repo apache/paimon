@@ -304,7 +304,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                                         "Missing centroid router."));
                 GlobalIndexMeta meta = router.globalIndexMeta();
                 List<DataField> extras = meta.getExtraFields(rowType);
-                Set<Integer> fullTextFields = CentroidIndexMeta.fullTextFields(meta);
+                Set<Integer> fullTextFields = CentroidIndexFields.fullTextFields(template.stream());
                 validateScalarFields(CentroidIndexFields.scalarFields(extras, fullTextFields));
                 checkArgument(
                         extras.isEmpty()
@@ -507,7 +507,9 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         if (!build.replaced.isEmpty()) {
             List<IndexFileMeta> retained = new ArrayList<>();
             for (IndexFileMeta file : build.replaced) {
-                if (reuseRouter || !CentroidIndexMeta.isRoutingModel(file)) {
+                if (reuseRouter
+                        || (!CentroidIndexMeta.isRoutingModel(file)
+                                && !CentroidIndexMeta.isEmptyFullTextIndex(file))) {
                     retained.add(CentroidIndexMeta.extendRange(file, context.indexRange.to));
                 }
             }
@@ -523,7 +525,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         if (payload == null) {
             // Record coverage so an all-null interval also satisfies index visibility checks.
             if (!reuseRouter) {
-                messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta));
+                writeEmptyRange(context, indexer, routerSourceMeta, messages);
             }
             return messages;
         }
@@ -566,11 +568,35 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                             .collect();
             messages.addAll(CommitMessageSerializer.deserializeAll(results));
             if (!reuseRouter) {
-                messages.add(writeRouter(context, indexer, payload, nlist, routerSourceMeta));
+                if (results.isEmpty()) {
+                    writeEmptyRange(context, indexer, routerSourceMeta, messages);
+                } else {
+                    messages.add(writeRouter(context, indexer, payload, nlist, routerSourceMeta));
+                }
             }
             return messages;
         } finally {
             broadcast.destroy();
+        }
+    }
+
+    private static void writeEmptyRange(
+            BuildContext context,
+            CentroidVectorGlobalIndexer indexer,
+            @Nullable byte[] sourceMeta,
+            List<CommitMessage> messages)
+            throws IOException {
+        messages.add(writeRouter(context, indexer, new byte[0], 0, sourceMeta));
+        List<IndexFileMeta> fullTextFiles =
+                CentroidIndexFields.writeEmptyFullTextIndexes(
+                        context.table,
+                        context.indexRange,
+                        context.indexFields,
+                        context.indexType,
+                        context.fullTextFields,
+                        sourceMeta);
+        if (!fullTextFiles.isEmpty()) {
+            messages.add(context.message(fullTextFiles));
         }
     }
 
@@ -606,8 +632,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                         CentroidIndexMeta.router(
                                                 indexer.writeRoutingModel(
                                                         io, modelFilePath, payload),
-                                                nlist,
-                                                context.fullTextFields)),
+                                                nlist)),
                                 sourceMeta)
                         .get(0);
         return context.message(Collections.singletonList(modelMeta));

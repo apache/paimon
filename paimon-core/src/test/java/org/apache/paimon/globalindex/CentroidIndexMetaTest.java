@@ -138,7 +138,7 @@ class CentroidIndexMetaTest {
                 CentroidIndexMeta.shard(new ResultEntry("f", 1, new byte[] {42}), 3, 0, 1).meta();
         assertThatThrownBy(() -> CentroidIndexMeta.decode(path, 10, 1, Arrays.copyOf(meta, 18)))
                 .hasMessageContaining("Truncated");
-        meta[8] = 3;
+        meta[8] = 2;
         assertThatThrownBy(() -> CentroidIndexMeta.decode(path, 10, 1, meta))
                 .hasMessageContaining("version");
         meta[8] = 1;
@@ -179,21 +179,12 @@ class CentroidIndexMetaTest {
     }
 
     @Test
-    void persistsFullTextFieldsOnAnEmptyRouterAndDecodesTextFiles() {
-        byte[] metric = new byte[] {'l', '2'};
-        ResultEntry router =
-                CentroidIndexMeta.router(
-                        new ResultEntry("router", 0, metric), 0, Collections.singleton(7));
-        GlobalIndexMeta meta = new GlobalIndexMeta(0, 10, 1, new int[] {4, 7}, router.meta(), null);
-        assertThat(CentroidIndexMeta.fullTextFields(meta)).containsExactly(7);
-        assertThat(CentroidIndexMeta.decode(path, 0, 0, router.meta()).metadata())
-                .containsExactly(metric);
-        assertThat(CentroidIndexMeta.matchesIndexFields(meta, Collections.singletonList(1)))
-                .isTrue();
-
+    void fullTextUsesItsOwnRoleInV1() {
         ResultEntry index =
                 CentroidIndexMeta.fullTextIndex(
                         new ResultEntry("text", 2, new byte[] {'{', '}'}), 7, 3, 4);
+        assertThat(index.meta()[8]).isEqualTo((byte) 1);
+        assertThat(index.meta()[9]).isEqualTo((byte) 'T');
         CentroidIndexFile decoded =
                 (CentroidIndexFile) CentroidIndexMeta.decode(path, 100, 2, index.meta());
         assertThat(decoded.scalarIndex()).isTrue();
@@ -202,5 +193,19 @@ class CentroidIndexMetaTest {
         assertThat(decoded.rowIdOffset()).isEqualTo(3);
         assertThat(decoded.rowRangeSize()).isEqualTo(4);
         assertThat(decoded.metadata()).containsExactly((byte) '{', (byte) '}');
+
+        ResultEntry empty =
+                CentroidIndexMeta.fullTextIndex(new ResultEntry("empty", 0, null), 7, 0, 11);
+        IndexFileMeta file =
+                new IndexFileMeta(
+                        "ivf-flat",
+                        "empty",
+                        0,
+                        0,
+                        new GlobalIndexMeta(0, 10, 1, new int[] {4, 7}, empty.meta()),
+                        null);
+        assertThat(CentroidIndexMeta.fullTextFieldId(file)).hasValue(7);
+        assertThat(CentroidIndexMeta.isEmptyFullTextIndex(file)).isTrue();
+        assertThat(CentroidIndexMeta.isRoutingModel(file)).isFalse();
     }
 }

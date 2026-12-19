@@ -316,6 +316,25 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       val content = table.rowType().getFieldIndex("content")
       val tenant = table.rowType().getFieldIndex("tenant")
       val all = predicates.matchAll(content, "orchard apple")
+      def files(partition: Int): Seq[IndexFileMeta] = table
+        .store()
+        .newIndexFileHandler()
+        .scan(table.snapshotManager().latestSnapshot(), "ivf-flat")
+        .asScala
+        .filter(_.partition().getInt(0) == partition)
+        .map(_.indexFile())
+        .toSeq
+      def routerMeta(partition: Int): Seq[Byte] = files(partition)
+        .find(CentroidIndexMeta.isRoutingModel)
+        .get
+        .globalIndexMeta()
+        .indexMeta()
+        .toSeq
+      def append(): Unit = {
+        runSql(
+          """CALL sys.add_global_index_shards(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+            |partitions=>'p=0', options=>'ivf-flat.dimension=2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')""".stripMargin)
+      }
       def nearest(filter: Predicate): Set[Int] = {
         val matches = loadTable("T")
           .newVectorSearchBuilder()
@@ -333,6 +352,15 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           .toSet
       }
 
+      val routers = Seq(routerMeta(0), routerMeta(1))
+      val header = "PAIMCENT".getBytes(StandardCharsets.US_ASCII).toSeq ++ Seq(1.toByte, 'R'.toByte)
+      val metric = "l2".getBytes(StandardCharsets.UTF_8).toSeq
+      assert(routers.forall(meta => meta.take(10) == header && meta.drop(30) == metric))
+      val emptyIndex = files(0).find(CentroidIndexMeta.isEmptyFullTextIndex).get
+      assert(files(0).size == 2)
+      assert(
+        CentroidIndexMeta.fullTextFieldId(emptyIndex).getAsInt ==
+          table.rowType().getField("content").id())
       assert(nearest(predicates.matchAny(content, "plum lime")) == Set(1))
       assert(nearest(all) == Set(3))
       assert(nearest(PredicateBuilder.and(all, predicates.equal(tenant, Int.box(0)))) == Set(2))
@@ -344,16 +372,24 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           |extra_fields=>'{"note":"full-text"}')""".stripMargin)
       assert(
         nearest(predicates.matchAny(table.rowType().getFieldIndex("note"), "target")) == Set(2))
+      assert(files(0).count(CentroidIndexMeta.isEmptyFullTextIndex) == 2)
+      assert(Seq(routerMeta(0), routerMeta(1)) == routers)
       runSql(
         """CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
           |extra_fields=>'{"note":"full-text"}')""".stripMargin)
 
-      // The empty router carries the field types needed to build its first populated batch.
-      runSql("INSERT INTO T VALUES (5, array(0.5f, 0.0f), 'orchard apple', 0, 'new', 0)")
-      runSql(
-        """CALL sys.add_global_index_shards(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
-          |partitions=>'p=0', options=>'ivf-flat.dimension=2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')""".stripMargin)
-      assert(nearest(all) == Set(5))
+      runSql("INSERT INTO T VALUES (5, NULL, 'orchard apple', 0, 'new', 0)")
+      append()
+      assert(Seq(routerMeta(0), routerMeta(1)) == routers)
+      assert(
+        files(0).filter(CentroidIndexMeta.isEmptyFullTextIndex).map(_.fileName()) ==
+          Seq(emptyIndex.fileName()))
+      assert(nearest(all) == Set(3))
+
+      runSql("INSERT INTO T VALUES (6, array(0.5f, 0.0f), 'orchard apple', 0, 'new', 0)")
+      append()
+      assert(files(0).forall(file => !CentroidIndexMeta.isEmptyFullTextIndex(file)))
+      assert(nearest(all) == Set(6))
       assert(nearest(PredicateBuilder.and(all, predicates.equal(tenant, Int.box(1)))) == Set(3))
     }
   }
