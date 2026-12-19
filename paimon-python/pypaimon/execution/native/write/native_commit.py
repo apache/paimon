@@ -31,22 +31,11 @@ from pypaimon.write.commit_message_serializer import (
 )
 
 
-def native_messages_supported(table, messages, *, for_commit=False) -> bool:
+def native_messages_supported(table, messages) -> bool:
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
                 or message.compact_index_adds or message.compact_index_deletes):
-            return False
-        # Python checks retained field IDs and centroid groups against each
-        # publication attempt for changes to existing Data Evolution rows.
-        if (for_commit and table.options.data_evolution_enabled()
-                and any(file.first_row_id is not None for file in message.new_files + message.deleted_files)):
-            return False
-        if for_commit and any(entry.index_file.global_index_meta is not None
-                              and entry.index_file.global_index_meta.is_centroid_index()
-                              for entry in message.index_adds + message.index_deletes):
-            # Java checks intervening COMPACT snapshots and complete centroid
-            # groups during publication. Keep those checks on each Python CAS attempt.
             return False
         partition = tuple(message.partition)
         for file in message.new_files + message.changelog_files:
@@ -62,7 +51,9 @@ def native_messages_supported(table, messages, *, for_commit=False) -> bool:
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Return a native committer only when its publication protocol matches Python."""
-    if not _rest_catalog_supported(table) or not native_runtime_available():
+    if not native_runtime_available():
+        return None
+    if not _native_catalog_supported(table):
         return None
     native_table = create_native_write_table(table)
     if native_table is None:
@@ -75,6 +66,11 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     # Append commits use the stream committer with the Python writer's identity;
     # Python enforces each mode's lifecycle and empty-commit rules.
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
+
+
+def _native_catalog_supported(table):
+    from pypaimon.execution.native.table import _filesystem_table_supported
+    return _rest_catalog_supported(table) or _filesystem_table_supported(table)
 
 
 def _rest_catalog_supported(table):
@@ -121,14 +117,17 @@ def _rest_source_uuid(table):
 
 def _native_rest_table(table, schema_json):
     from pypaimon_rust.datafusion import PaimonCatalog as NativeCatalog
-    from pypaimon.execution.native.table import _native_table, _validate_native_fuse_binding
+    from pypaimon.execution.native.table import _native_table, _table_catalog, _validate_native_fuse_binding
 
     identifier = _validate_native_fuse_binding(table) or table.identifier
     catalog_options = _native_write_options(table, _catalog_options(table))
-    native_table = NativeCatalog(catalog_options, config_required=False).get_table((
+    catalog = _table_catalog(table, catalog_options)
+    if catalog is None:
+        catalog = NativeCatalog(catalog_options, config_required=False)
+    native_table = catalog.get_table((
         identifier.get_database_name(), identifier.get_object_name()))
     if (native_table.location() != table.table_path
-            or native_table.rest_table_uuid() != _rest_source_uuid(table)):
+            or native_table.uuid() != _rest_source_uuid(table)):
         return None
     if identifier != table.identifier:
         native_table = native_table.copy({'branch': table.current_branch()})
@@ -142,7 +141,7 @@ def _native_rest_table(table, schema_json):
         # The fresh lookup above still refuses a replaced table or FileIO route.
         native_table = _native_table(table, for_write=True)
         if (native_table.location() != table.table_path
-                or native_table.rest_table_uuid() != _rest_source_uuid(table)
+                or native_table.uuid() != _rest_source_uuid(table)
                 or native_table.branch() != table.current_branch()):
             return None
     return native_table.copy_with_resolved_schema(schema_json)
@@ -183,16 +182,30 @@ def create_native_write_table(table):
         if not _rest_catalog_supported(table):
             return None
         return _native_rest_table(table, schema_json)
-    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
-        return None
     file_io_options = _resolved_schema_file_io_options(table)
     if file_io_options is None:
+        return None
+    from pypaimon.execution.native.table import (
+        _native_table, _path_table_supported, _rest_external_table_supported,
+        _retain_filesystem_table, _retain_path_table, _table_catalog)
+    if _rest_external_table_supported(table):
+        return _native_table(table, for_write=True).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
+    write_options = _native_write_options(table, file_io_options)
+    if _path_table_supported(table):
+        return _retain_path_table(table, write_options).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
+    catalog = _table_catalog(table, write_options)
+    if catalog is not None:
+        return _retain_filesystem_table(table, catalog).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
+    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
         return None
     return NativeTable.from_resolved_schema(
         table.table_path, schema_json,
         database=table.identifier.get_database_name(),
         table=table.identifier.get_table_name(), branch=table.current_branch(),
-        options=_native_write_options(table, file_io_options))
+        options=write_options)
 
 
 def to_native_commit_messages(table, messages):

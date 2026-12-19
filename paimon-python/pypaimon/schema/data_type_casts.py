@@ -107,7 +107,7 @@ def _root(data_type) -> str:
             return BINARY
         if t == "BLOB":
             return BLOB
-        if t.startswith("TIMESTAMP_LTZ"):
+        if t.startswith("TIMESTAMP_LTZ") or t.endswith(" WITH LOCAL TIME ZONE"):
             return TIMESTAMP_LTZ
         if t.startswith("TIMESTAMP"):
             return TIMESTAMP

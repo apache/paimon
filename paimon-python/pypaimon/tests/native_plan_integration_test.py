@@ -154,7 +154,10 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._assert_matches('pk_t')
 
     def test_pk_equal_to_partition_key_falls_back(self):
-        # Rust rejects empty trimmed PK schemas; Python must retain its supported behavior.
+        # Legacy Python catalogs allowed schemas for which Java's
+        # TableSchema.trimmedPrimaryKeys() rejects the empty trimmed key.
+        from pypaimon.common.options.config import CatalogOptions
+        self.cat.catalog_context.options.set(CatalogOptions.NATIVE_ENABLED, False)
         self.cat.create_table('default.pkpart_t', Schema.from_pyarrow_schema(
             self.schema, partition_keys=['k'], primary_keys=['k'], options={'bucket': '1'}), False)
         self._write('pkpart_t', [{'k': 1, 'v': 'a1'}, {'k': 2, 'v': 'b1'}])
@@ -188,7 +191,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
     def test_first_row_batch_scan_uses_native_plan(self):
         self.cat.create_table('default.fr_t', Schema.from_pyarrow_schema(
             self.schema, primary_keys=['k'],
-            options={'bucket': '1', 'merge-engine': 'first-row'}), False)
+            options={'bucket': '1', 'merge-engine': 'first-row', 'write-only': 'true'}), False)
         self._write('fr_t', [{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}])
         self._write('fr_t', [{'k': 1, 'v': 'X'}, {'k': 3, 'v': 'c'}])  # k=1 stays 'a'
         self._assert_matches('fr_t')
@@ -227,6 +230,34 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self.assertEqual(rows, [{'k': 2}, {'k': 3}])
         self.assertEqual(streamed, rows)
         self.assertTrue(builder.explain().native_planned)
+
+    def test_native_constants_null_comparisons_not_like_and_nan(self):
+        self.schema = pa.schema([('k', pa.int64()), ('v', pa.string()), ('score', pa.float64())])
+        self.cat.create_table('default.filters', Schema.from_pyarrow_schema(self.schema), False)
+        self._write('filters', [
+            {'k': 1, 'v': 'apple', 'score': float('nan')},
+            {'k': 2, 'v': None, 'score': None},
+            {'k': 3, 'v': 'other', 'score': float('inf')},
+        ])
+        table = self.cat.get_table('default.filters').copy({
+            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        pb = table.new_read_builder().new_predicate_builder()
+        with patch('pypaimon.read.read_dispatch._python_scan_execution',
+                   side_effect=AssertionError('Python scan fallback')), \
+                patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+                      side_effect=AssertionError('Python read fallback')):
+            all_splits = table.new_read_builder().new_scan().plan().splits()
+            for predicate, expected in [
+                (pb.always_true(), [1, 2, 3]), (pb.always_false(), []),
+                (pb.not_equal('k', None), []), (pb.not_between('k', 2, None), []),
+                (pb.not_like('v', 'a%'), [3]), (pb.is_nan('score'), [1]),
+                (pb.or_predicates([pb.equal('v', None), pb.is_nan('score')]), [1]),
+            ]:
+                with self.subTest(predicate=predicate):
+                    builder = table.new_read_builder().with_filter(predicate).with_projection(['k'])
+                    for splits in (builder.new_scan().plan().splits(), all_splits):
+                        actual = builder.new_read().to_arrow(splits).column('k').to_pylist()
+                        self.assertEqual(sorted(actual), expected)
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
@@ -1084,7 +1115,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
-    def test_filesystem_blob_view_without_limit_stays_on_python_reader(self):
+    def test_filesystem_blob_view_uses_native_catalog_after_copy_and_restore(self):
         schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
         options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
         self.cat.create_table('default.fs_blob_source',
@@ -1114,14 +1145,12 @@ class NativePlanIntegrationTest(unittest.TestCase):
         view = view.copy({
             'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
         })
-        builder = view.new_read_builder()
-        plan = builder.new_scan().plan()
-        self.assertTrue(builder.explain().native_planned)
-        with patch('pypaimon.execution.native.read.table_read.native_read',
-                   side_effect=AssertionError('native view read should not run')) as native:
-            self.assertEqual(builder.new_read().to_arrow(plan.splits()).to_pylist(),
-                             [{'id': 10, 'payload': b'from-source'}])
-        native.assert_not_called()
+        for current in (view, pickle.loads(pickle.dumps(view)),
+                        view.copy({'data-evolution.enabled': 'false'})):
+            builder = current.new_read_builder()
+            plan = builder.new_scan().plan()
+            self.assertTrue(builder.explain().native_planned)
+            self.assertEqual(self._native_rows(builder, plan), [{'id': 10, 'payload': b'from-source'}])
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')

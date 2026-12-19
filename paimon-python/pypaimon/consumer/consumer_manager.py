@@ -52,10 +52,17 @@ class ConsumerManager:
     CONSUMER_PREFIX = "consumer-"
 
     def __init__(self, file_io, table_path: str,
-                 branch: Optional[str] = None):
+                 branch: Optional[str] = None, *, table=None):
         self._file_io = file_io
         self._table_path = table_path
         self._branch = _normalize_branch(branch)
+        self._table = table
+
+    def _native_manager(self):
+        if self._table is None or self._table.file_io is not self._file_io:
+            return None
+        native = self._table._native_metadata_table()
+        return None if native is None else native.consumer_manager(branch=self._branch)
 
     @staticmethod
     def _validate_consumer_id(consumer_id: str) -> None:
@@ -98,21 +105,37 @@ class ConsumerManager:
 
     def consumer(self, consumer_id: str) -> Optional[Consumer]:
         """Get consumer state, or None if not found."""
+        native = self._native_manager()
+        if native is not None:
+            self._validate_consumer_id(consumer_id)
+            next_snapshot = native.get(consumer_id)
+            return None if next_snapshot is None else Consumer(next_snapshot)
         path = self._consumer_path(consumer_id)
         return Consumer.from_path(self._file_io, path)
 
     def reset_consumer(self, consumer_id: str, consumer: Consumer) -> None:
         """Write or update consumer state."""
+        native = self._native_manager()
+        if native is not None:
+            self._validate_consumer_id(consumer_id)
+            return native.reset(consumer_id, consumer.next_snapshot)
         path = self._consumer_path(consumer_id)
         self._file_io.overwrite_file_utf8(path, consumer.to_json())
 
     def delete_consumer(self, consumer_id: str) -> None:
         """Delete a consumer."""
+        native = self._native_manager()
+        if native is not None:
+            self._validate_consumer_id(consumer_id)
+            return native.delete(consumer_id)
         path = self._consumer_path(consumer_id)
         self._file_io.delete_quietly(path)
 
     def min_next_snapshot(self) -> Optional[int]:
         """Get minimum next snapshot among all consumers."""
+        native = self._native_manager()
+        if native is not None:
+            return native.min_next_snapshot()
         consumer_ids = self._list_consumer_ids()
         if not consumer_ids:
             return None
@@ -127,6 +150,9 @@ class ConsumerManager:
 
     def expire(self, expire_datetime: datetime) -> None:
         """Delete consumers with modification time before expire_datetime."""
+        native = self._native_manager()
+        if native is not None:
+            return native.expire(int(expire_datetime.timestamp() * 1000))
         consumer_dir = self._consumer_directory()
         if not self._file_io.exists(consumer_dir):
             return
@@ -144,10 +170,16 @@ class ConsumerManager:
 
     def list_all_ids(self) -> List[str]:
         """List all consumer IDs."""
+        native = self._native_manager()
+        if native is not None:
+            return native.list_all_ids()
         return self._list_consumer_ids()
 
     def consumers(self) -> Dict[str, int]:
         """Get all consumers as a dict mapping consumer_id to next_snapshot."""
+        native = self._native_manager()
+        if native is not None:
+            return native.list_all()
         consumer_ids = self._list_consumer_ids()
         consumers = {}
         for consumer_id in consumer_ids:
@@ -174,6 +206,12 @@ class ConsumerManager:
         excluding_re = (
             re.compile(excluding_pattern) if excluding_pattern else None
         )
+        native = self._native_manager()
+        if native is not None:
+            # Rust matches both patterns in full. Preserve the Python prefix
+            # exclusion and keep a literal empty inclusion from defaulting to all.
+            exclude = f"(?:{excluding_pattern})(?s:.*)" if excluding_pattern else None
+            return native.clear(f"(?:{including_pattern})", exclude)
         consumer_ids = self._list_consumer_ids()
 
         for consumer_id in consumer_ids:
@@ -196,4 +234,4 @@ class ConsumerManager:
         Returns:
             A new ConsumerManager instance with the specified branch
         """
-        return ConsumerManager(self._file_io, self._table_path, branch)
+        return ConsumerManager(self._file_io, self._table_path, branch, table=self._table)

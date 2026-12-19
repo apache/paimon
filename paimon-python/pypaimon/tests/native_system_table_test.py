@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -91,8 +91,16 @@ def _canonical(table, name):
 
 @pytest.mark.parametrize('name', sorted(_NATIVE_TABLES))
 @pytest.mark.parametrize('empty', [True, False])
-def test_rest_system_table_parity_and_no_python_materialization(source, name, empty):
-    catalog, table, _ = source
+@pytest.mark.parametrize('metastore', ['rest', 'filesystem'])
+def test_system_table_parity_and_no_python_materialization(request, tmp_path, metastore, name, empty):
+    if metastore == 'rest':
+        catalog, table, _ = request.getfixturevalue('source')
+    else:
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true'})
+        catalog.create_database('default', True)
+        catalog.create_table('default.metadata', Schema.from_pyarrow_schema(
+            SCHEMA, partition_keys=['pt'], options={'metadata.stats-mode': 'full'}), False)
+        table = catalog.get_table('default.metadata')
     if not empty:
         _append(table, [{'id': 1, 'value': 'old', 'pt': 'a'},
                         {'id': 2, 'value': None, 'pt': None}])
@@ -109,6 +117,26 @@ def test_rest_system_table_parity_and_no_python_materialization(source, name, em
         assert actual.num_rows > 0
     assert actual.schema == expected.schema
     assert _canonical(actual, name) == _canonical(expected, name)
+
+
+def test_file_indexes_push_file_predicates_before_opening_sidecars(tmp_path):
+    from pypaimon.tests.system.file_indexes_table_test import V2, _commit_file, _create_table
+    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri()})
+    _create_table(catalog)
+    with _commit_file(catalog) as first:
+        first.embedded_index = V2
+    with _commit_file(catalog, pt='other') as second:
+        second.extra_files = ['missing.index']
+    system = catalog.get_table('db.t$file_indexes')
+    paths = _read(catalog.get_table('db.t$files')).to_pylist()
+    path = next(row['file_path'] for row in paths if row['partition'] == '{a/b}')
+    pb = PredicateBuilder(system.row_type().fields)
+    with patch.object(type(system), '_build_arrow_table', side_effect=AssertionError('Python index reader')):
+        result = _read(system, ['column_name', 'index_type'], pb.equal('file_path', path))
+        assert sorted(zip(*result.to_pydict().values())) == [
+            ('id', 'bitmap'), ('id', 'bloom-filter'), ('列🙂', 'bitmap'), ('列🙂', 'custom')]
+        with pytest.raises(OSError, match='missing.index'):
+            _read(system)
 
 
 def test_projection_filter_limit_and_pickled_split(source):

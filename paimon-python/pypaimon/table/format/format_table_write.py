@@ -24,7 +24,7 @@ from pypaimon.table.format.format_table import FormatTable
 
 
 class FormatTableWrite:
-    """Public batch writer for a format table's Python execution backend."""
+    """Public batch writer for a format table."""
 
     def __init__(
         self,
@@ -32,11 +32,13 @@ class FormatTableWrite:
         overwrite: bool = False,
         static_partitions: Optional[Dict[str, str]] = None,
     ):
-        from pypaimon.execution.python.write.format_table_write import PythonFormatTableWrite
-
-        # Format tables have a Python-only write implementation. Select it here
-        # so unsupported options still fail before an overwrite can delete data.
-        self._execution = PythonFormatTableWrite(table, overwrite, static_partitions)
+        from pypaimon.execution.native.file_table import native_enabled
+        if native_enabled(table, write=True):
+            from pypaimon.execution.native.format_table import NativeFormatTableWrite
+            self._execution = NativeFormatTableWrite(table, overwrite, static_partitions)
+        else:
+            from pypaimon.execution.python.write.format_table_write import PythonFormatTableWrite
+            self._execution = PythonFormatTableWrite(table, overwrite, static_partitions)
 
     @property
     def table(self):
@@ -47,17 +49,16 @@ class FormatTableWrite:
         self._execution.table = table
 
     def write_arrow(self, data: pyarrow.Table) -> None:
-        from pypaimon.execution.python.write.format_table_write import _write_arrow
-
-        return _write_arrow(self, data)
+        for batch in data.to_batches():
+            self.write_arrow_batch(batch)
 
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
         return self._execution.write_arrow_batch(data)
 
     def write_pandas(self, df) -> None:
-        from pypaimon.execution.python.write.format_table_write import _write_pandas
-
-        return _write_pandas(self, df)
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        schema = PyarrowFieldParser.from_paimon_schema(self.table.fields)
+        self.write_arrow_batch(pyarrow.RecordBatch.from_pandas(df, schema=schema))
 
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return self._execution.prepare_commit()

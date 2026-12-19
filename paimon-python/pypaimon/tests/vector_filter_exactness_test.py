@@ -64,15 +64,18 @@ def query(table, predicate, batch=False):
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
-def test_btree_string_filters_follow_java_exactness_before_top_k(table, caplog, pattern, batch, mode, refine):
+@pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.native_plan)])
+def test_btree_string_filters_follow_java_exactness_before_top_k(table, native, caplog, pattern, batch, mode, refine):
     scalar_index(table)
     table.raw_table = table.raw_table.copy({
+        "read.native.enabled": str(native).lower(),
         "vector-index.search-mode": mode, "global-index.filter.refine-from-data": str(refine).lower()})
     result = query(table, "name LIKE '%s'" % pattern, batch).to_list()
     candidate_only = pattern == "%zeta%"
     expected = [{"id": 1}] if refine or not candidate_only else []
     assert result == ([expected, expected] if batch else expected)
-    assert ("global-index.filter.refine-from-data=true" in caplog.text) == (candidate_only and not refine)
+    if not native:
+        assert ("global-index.filter.refine-from-data=true" in caplog.text) == (candidate_only and not refine)
 
 
 @pytest.mark.parametrize("kind, predicate", [
@@ -114,16 +117,18 @@ def test_bitmap_string_filters_obey_search_refinement(table, method, literal, ba
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
-def test_mixed_btree_and_bitmap_obey_search_refinement(table, batch, mode, refine):
+@pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.native_plan)])
+def test_mixed_btree_and_bitmap_obey_search_refinement(table, native, batch, mode, refine):
     scalar_index(table, "btree")
     scalar_index(table, "bitmap")
     table.raw_table = table.raw_table.copy({
+        "read.native.enabled": str(native).lower(),
         "vector-index.search-mode": mode, "global-index.filter.refine-from-data": str(refine).lower()})
     verify = AbstractVectorSearchReadImpl._matching_candidate_rows
     with patch.object(AbstractVectorSearchReadImpl, "_matching_candidate_rows",
                       autospec=True, side_effect=verify) as read:
         result = query(table, "name LIKE '%zeta%'", batch).to_list()
-        assert read.call_count == (1 if refine else 0)
+        assert read.call_count == (1 if refine and not native else 0)
     expected = [{"id": 1}] if refine else []
     assert result == ([expected, expected] if batch else expected)
 
@@ -154,6 +159,25 @@ def test_unsupported_leaf_and_same_field_conjunction_can_be_refined(table, predi
     assert query(table, predicate).to_list() == [{"id": 1}]
 
 
+@pytest.mark.native_plan
+def test_native_candidate_verification_uses_the_planned_snapshot(table):
+    scalar_index(table)
+    table.raw_table = table.raw_table.copy({"read.native.enabled": "true",
+                                            "global-index.filter.refine-from-data": "true",
+                                            "global-index.column-update-action": "DROP_PARTITION_INDEX"})
+    raw = table.raw_table
+    predicate = raw.new_read_builder().new_predicate_builder().like("name", "%zeta%")
+    builder = (raw.new_vector_search_builder().with_vector_column("embedding")
+               .with_query_vector([0., 1.]).with_filter(predicate).with_limit(1))
+    plan = builder.new_vector_search_scan().scan()
+    table.update("id = 1", {"name": "changed"})
+    with patch.object(AbstractVectorSearchReadImpl, "_matching_candidate_rows",
+                      side_effect=AssertionError("Python candidate verification")):
+        assert list(builder.new_vector_search_read().read_plan(plan).results()) == [1]
+        assert builder.execute_local().is_empty()
+
+
+@pytest.mark.python_read
 def test_commit_before_candidate_verification_keeps_snapshot(table):
     scalar_index(table)
     table.raw_table = table.raw_table.copy({"global-index.filter.refine-from-data": "true",

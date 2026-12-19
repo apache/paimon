@@ -15,9 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
 
 from pypaimon.common.file_io import FileIO
+
+if TYPE_CHECKING:
+    from pypaimon.table.object.object_table import ObjectTable
 
 
 @dataclass(frozen=True)
@@ -30,3 +34,5 @@ class ObjectSplit:
 
     file_io: FileIO
     location: str
+    _table: Optional["ObjectTable"] = field(default=None, repr=False, compare=False)
+    _native_split: Optional[Any] = field(default=None, repr=False, compare=False)

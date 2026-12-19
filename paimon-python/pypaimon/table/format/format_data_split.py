@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Any
 
 
@@ -26,6 +26,8 @@ class FormatDataSplit:
     file_path: str
     file_size: int
     partition: Optional[Dict[str, Any]] = None  # partition column name -> value
+
+    _native_split: Optional[Any] = field(default=None, repr=False, compare=False)
 
     def data_path(self) -> str:
         return self.file_path

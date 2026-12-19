@@ -139,10 +139,26 @@ class TimeTravelUtil:
                 required manager is not provided
         """
 
+        values = options.to_map()
+        selectors = {key: values[key] for key in SCAN_KEYS if key in values}
+        if not selectors:
+            return None
+
+        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        if (type(snapshot_manager) is SnapshotManager and type(tag_manager) is TagManager
+                and snapshot_manager._table is not None and snapshot_manager._table is tag_manager._table
+                and snapshot_manager.branch == tag_manager.branch == snapshot_manager._table.current_branch()
+                and tag_manager.file_io is snapshot_manager.file_io):
+            native = snapshot_manager._native_history_table()
+            if native is not None:
+                from pypaimon.catalog.native_catalog import _options_to_native, table_call
+                return snapshot_manager._from_native(table_call(native.snapshot_for_scan,
+                                                                _options_to_native(selectors)))
+
         # Java adaptScanVersion resolves tags before watermark prefixes and ids.
         # Work on a copy so table.copy() retains its original effective options.
         if options.contains_key(CoreOptions.SCAN_VERSION.key()):
-            values = dict(options.to_map())
+            values = dict(values)
             version = options.get(CoreOptions.SCAN_VERSION)
             values.pop(CoreOptions.SCAN_VERSION.key())
             tag = tag_manager.get(version)

@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import threading
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -26,7 +25,7 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.table.source.search_types import FullTextScanPlan
 from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
-from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
+from pypaimon.table.source import search_dispatch
 from pypaimon.utils.range import Range
 
 SCHEMA = pa.schema([
@@ -88,33 +87,26 @@ def test_hybrid_builder_pins_snapshot_before_routes_start(table):
     builder = table.raw_table.new_hybrid_search_builder().with_limit(1)
     builder.add_vector_route("embedding", [0, 0], limit=1)
     builder.add_vector_route("embedding", [1, 0], limit=1)
-    original_scan = DataEvolutionVectorScan.scan
-    snapshots = []
-    lock = threading.Lock()
-
-    def scan_and_commit(scan):
-        with lock:
-            plan = original_scan(scan)
-            if not snapshots:
-                table.delete("id = 1")
-            snapshots.append(plan.snapshot().id)
-            return plan
-
-    with patch.object(DataEvolutionVectorScan, "scan", scan_and_commit):
-        result = builder.execute_local()
-    assert snapshots == [1, 1]
+    routes = builder.route_builders()
+    results = []
+    for route in routes:
+        if not results:
+            table.delete("id = 1")
+        results.append(builder.to_route_result(route, route.execute_local()))
+    assert [route.search_builder._table._read_snapshot.id for route in routes] == [1, 1]
+    result = builder.rank(results)
     assert list(result.results()) == [0]
 
 
 def test_empty_search_does_not_follow_first_commit(table):
     query = search(table)
-    original_scan = DataEvolutionVectorScan.scan
+    execute = search_dispatch.execute_vector_search
 
-    def append_before_scan(scan):
+    def append_before_scan(*args, **kwargs):
         table.add(DATA)
-        return original_scan(scan)
+        return execute(*args, **kwargs)
 
-    with patch.object(DataEvolutionVectorScan, "scan", append_before_scan):
+    with patch.object(search_dispatch, "execute_vector_search", append_before_scan):
         assert query.to_list() == []
     assert query.to_list() == [{"id": 1, "category": "allowed"}]
 
@@ -156,6 +148,7 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
         assert query.to_list() == [{"id": 1, "category": "allowed"}]
 
 
+@pytest.mark.python_read
 def test_full_text_plan_pins_live_rows_and_raw_fallback_without_leaking_to_read(table):
     table.add(DATA)
     snapshot = table.raw_table.snapshot_manager().get_latest_snapshot()

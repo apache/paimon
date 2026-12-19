@@ -86,6 +86,26 @@ def _compare(table, text='Paimon', limit=10):
     return rows
 
 
+@pytest.mark.parametrize('text', ['Paimon', 'no match'])
+@pytest.mark.parametrize('direct', [False, True])
+def test_filesystem_pk_full_text_uses_rust(golden_catalog, text, direct):
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    table = golden_catalog.get_table('default.test_pk_full_text_golden')
+    if direct:
+        table = FileStoreTable.from_path(table.table_path)
+    _compare(table, text)
+    builder = _builder(table.copy({'read.native.enabled': 'true'}), text)
+    with patch('pypaimon.table.source.search_dispatch._python_full_text_scan',
+               side_effect=AssertionError('Python full-text scan')), \
+            patch('pypaimon.table.source.search_dispatch._python_full_text_read',
+                  side_effect=AssertionError('Python full-text read')):
+        plan = builder.new_full_text_scan().scan()
+        result = builder.new_full_text_read().read_plan(plan)
+        assert result.snapshot_id == plan.snapshot_id
+        assert result.positions == builder.execute_local().positions
+
+
 @pytest.mark.parametrize('snapshot', [None, 1, 5, 8])
 @pytest.mark.parametrize('text', ['Paimon', 'Flink', 'no match'])
 @pytest.mark.parametrize('limit', [1, 10])
@@ -160,7 +180,7 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
         reader = _native(table)
         reader.with_filter(_predicate_to_native(table.new_read_builder().new_predicate_builder().equal('id', 1)))
         with pytest.raises(NotImplementedError,
-                           match='full-text row filters require a row-tracked Parquet append table'):
+                           match='[Ff]ull-text row filters require a row-tracked append table'):
             reader.new_full_text_read()
     elif case == 'kind':
         changed = table.copy({'pk-full-text.index.columns': ''})

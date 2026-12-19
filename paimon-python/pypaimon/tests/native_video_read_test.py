@@ -134,11 +134,11 @@ def test_native_update_of_normal_columns_keeps_packed_video_frames(tmp_path, nat
     commit = builder.new_commit()
     try:
         assert any(file.first_row_id is not None for message in messages for file in message.new_files)
-        with patch('pypaimon.execution.native.write.commit.NativeTableCommit.commit',
-                   side_effect=AssertionError('Retained row IDs require Python publication')):
+        with patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
+                   side_effect=AssertionError('Python commit fallback')):
             commit.commit(messages)
-        assert commit._native_commit is None
-        assert commit._python_commit is not None
+        assert commit._native_commit is not None
+        assert commit._python_commit is None
     finally:
         commit.close()
     after = _read(table, True)[0].to_pylist()

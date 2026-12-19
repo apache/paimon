@@ -891,7 +891,10 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             stack.enter_context(_recover_failed_append(connection, table_name))
         tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
-        commit = table.raw_table.new_batch_write_builder().new_commit()
+        # Initial import owns the index snapshots and verifies each component's
+        # publication. Keep automatic maintenance out of that sequence.
+        frames = table.raw_table if append else table.raw_table.copy({'write-only': 'true'})
+        commit = frames.new_batch_write_builder().new_commit()
         stack.callback(commit.close)
         episode_builder = tables["episodes"].new_batch_write_builder()
         episode_commit = episode_builder.new_commit()

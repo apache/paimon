@@ -78,6 +78,7 @@ def search(table, batch=False, refine=False, **kwargs):
     return query.select(['id']).limit(3).to_list()
 
 
+@pytest.mark.python_write
 @pytest.mark.parametrize('index_type', VINDEX_IDENTIFIERS)
 @pytest.mark.parametrize('all_deleted', [False, True])
 def test_build_preserves_physical_ids_after_deletion(tmp_path, index_type, all_deleted):

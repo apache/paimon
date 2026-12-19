@@ -17,6 +17,7 @@
 
 import json
 import os
+import pickle
 import sys
 import tarfile
 
@@ -93,23 +94,56 @@ def test_java_primary_key_vector_index(catalog):
     assert filtered_rows.column("id").to_pylist() == [3]
 
 
-def test_java_primary_key_vector_refinement_uses_persisted_metric(catalog):
+@pytest.mark.native_plan
+@pytest.mark.parametrize("selected", [None, 3, 999])
+def test_native_primary_key_batch_preserves_positions_and_query_order(catalog, monkeypatch, selected):
+    from pypaimon.table.source import search_dispatch
+
+    def forbid(*args, **kwargs):
+        pytest.fail("Primary-key batch search fell back to Python")
+
+    monkeypatch.setattr(search_dispatch, "_python_vector_scan", forbid)
+    monkeypatch.setattr(search_dispatch, "_python_vector_read", forbid)
+    table = catalog.get_table("default.test_pk_vector_golden").copy({"read.native.enabled": "true"})
+    queries = [[1., 0., 0., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.]]
+
+    def configure(builder):
+        if selected is not None:
+            builder.with_filter(table.new_read_builder().new_predicate_builder().equal("id", selected))
+        return builder.with_vector_column("embedding").with_limit(2)
+
+    expected = [configure(table.new_vector_search_builder()).with_query_vector(query).execute_local()
+                for query in queries]
+    batch = configure(table.new_batch_vector_search_builder()).with_query_vectors(queries)
+    plan = batch.new_vector_search_scan().scan()
+    reader = batch.new_batch_vector_search_read()
+    for results in (batch.execute_batch_local(), reader.read_batch_plan(pickle.loads(pickle.dumps(plan)))):
+        assert len(results) == len(queries)
+        for actual, reference in zip(results, expected):
+            assert actual.snapshot_id == reference.snapshot_id == plan.snapshot_id
+            assert actual.positions == reference.positions
+            assert _read_search_result(table, actual).equals(_read_search_result(table, reference))
+            if selected == 999:
+                assert not actual.positions
+
+
+@pytest.mark.parametrize("metric,scores", [
+    ("l2", [1.0, 1 / 1.02, 1 / 3]),
+    ("inner_product", [1.0, 0.9, 0.0]),
+    ("cosine", [1.0, 0.9 / (0.82 ** 0.5), 0.0]),
+])
+def test_java_primary_key_vector_refinement_uses_table_metric(catalog, metric, scores):
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden")
-
-    def search(read_table):
-        return (read_table.new_vector_search_builder()
-                .with_vector_column("embedding")
-                .with_query_vector([1.0, 0.0, 0.0, 0.0])
-                .with_limit(3)
-                .with_option("ivf.refine_factor", "2")
-                .execute_local())
-
-    expected = search(table).positions
-    assert expected
-    for metric in ("l2", "inner_product", "cosine"):
-        changed = table.copy({"fields.embedding.distance.metric": metric})
-        assert search(changed).positions == expected
+    table = catalog.get_table("default.test_pk_vector_golden").copy({
+        "fields.embedding.distance.metric": metric})
+    result = (table.new_vector_search_builder()
+              .with_vector_column("embedding")
+              .with_query_vector([1.0, 0.0, 0.0, 0.0])
+              .with_limit(3)
+              .with_option("ivf.refine_factor", "2")
+              .execute_local())
+    assert [p.row_position for p in result.positions] == [0, 1, 2]
+    assert [p.score for p in result.positions] == pytest.approx(scores)
 
 
 def test_java_primary_key_full_text_index(catalog):
@@ -146,10 +180,11 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
-    assert result.positions[0].score == _compute_score(
-        _PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
+    assert result.positions[0].score == pytest.approx(_compute_score(
+        _PreparedQuery(query, metric), rows.column("embedding")[0].as_py()))
 
 
+@pytest.mark.python_read
 def test_java_primary_key_vector_refinement_matches_scalar(catalog):
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
@@ -173,6 +208,7 @@ def test_java_primary_key_vector_refinement_matches_scalar(catalog):
     assert fast.call_count > 0
 
 
+@pytest.mark.python_read
 def test_java_primary_key_raw_vectors_match_scalar(catalog):
     from dataclasses import replace
     from unittest import mock

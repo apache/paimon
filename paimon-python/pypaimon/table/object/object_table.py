@@ -45,10 +45,12 @@ class ObjectTable(Table):
         options: Optional[Dict[str, str]] = None,
         comment: Optional[str] = None,
     ):
+        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        self.catalog_environment = CatalogEnvironment.empty()
         self.file_io = file_io
         self.identifier = identifier
         self._table_schema = table_schema
-        self._location = location.rstrip("/")
+        self._location = location
         self._options = options or dict(table_schema.options)
         self.comment = comment
         self.partition_keys: List[str] = []
@@ -69,7 +71,15 @@ class ObjectTable(Table):
         self._table_schema = value
 
     def location(self) -> str:
-        return self._location
+        return self._location.rstrip("/") or "/"
+
+    @property
+    def table_path(self) -> str:
+        from pypaimon.catalog.native_catalog import native_filesystem_path
+        return native_filesystem_path(self._location)
+
+    def current_branch(self) -> str:
+        return self.identifier.get_branch_name_or_default()
 
     def options(self) -> Dict[str, str]:
         return self._options
@@ -77,7 +87,7 @@ class ObjectTable(Table):
     def copy(self, dynamic_options: Dict[str, str]) -> "ObjectTable":
         new_options = dict(self._options)
         new_options.update(dynamic_options or {})
-        return ObjectTable(
+        table = ObjectTable(
             file_io=self.file_io,
             identifier=self.identifier,
             table_schema=self._table_schema,
@@ -85,6 +95,8 @@ class ObjectTable(Table):
             options=new_options,
             comment=self.comment,
         )
+        table.catalog_environment = self.catalog_environment
+        return table
 
     def new_read_builder(self):
         from pypaimon.table.object.object_read_builder import ObjectReadBuilder

@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
 import logging
 import os
 import re
@@ -42,7 +41,9 @@ class FileSystemBranchManager(BranchManager):
         snapshot_manager: SnapshotManager,
         tag_manager: TagManager,
         schema_manager: SchemaManager,
-        current_branch: str = "main"
+        current_branch: str = "main",
+        *,
+        table=None,
     ):
         """
         Initialize FileSystemBranchManager.
@@ -61,6 +62,25 @@ class FileSystemBranchManager(BranchManager):
         self.tag_manager = tag_manager
         self.schema_manager = schema_manager
         self.current_branch = self._normalize_branch(current_branch)
+        self._table = table
+
+    def _native_table(self):
+        if self._table is None or self._table.file_io is not self.file_io:
+            return None
+        return self._table._native_metadata_table(filesystem_only=True)
+
+    @staticmethod
+    def invalidate_fast_forward_cache(file_io, table_path, identifier):
+        # Rust invalidates its own FileIO. Python readers can also have cached
+        # snapshot and schema files that the fast-forward will replace.
+        if isinstance(file_io, CachingFileIO):
+            root = BranchManager.branch_path(table_path, identifier.get_branch_name_or_default())
+            try:
+                for directory in (f'{root}/snapshot', f'{root}/schema'):
+                    if file_io.exists(directory):
+                        file_io.invalidate_cache(entry.path for entry in file_io.list_status(directory))
+            except OSError as exc:
+                raise RuntimeError(f"Failed to invalidate cached metadata for {identifier}") from exc
 
     @staticmethod
     def _normalize_branch(branch: str) -> str:
@@ -134,6 +154,11 @@ class FileSystemBranchManager(BranchManager):
         if ignore_if_exists and self.branch_exists(branch_name):
             return
 
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.create_branch, branch_name, tag_name)
+
         self._validate_branch(branch_name)
 
         if tag_name is None:
@@ -192,6 +217,11 @@ class FileSystemBranchManager(BranchManager):
         """
         if BranchManager.is_main_branch(branch_name):
             raise ValueError("The main branch cannot be deleted.")
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.drop_branch, branch_name)
+
         if not self.branch_exists(branch_name):
             raise ValueError(f"Branch name '{branch_name}' doesn't exist.")
 
@@ -237,6 +267,11 @@ class FileSystemBranchManager(BranchManager):
         except ValueError as e:
             raise ValueError(f"Invalid target branch name: {e}")
 
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.rename_branch, from_branch, to_branch)
+
         # Check if from_branch exists
         if not self.branch_exists(from_branch):
             raise ValueError(f"Source branch '{from_branch}' doesn't exist.")
@@ -275,6 +310,13 @@ class FileSystemBranchManager(BranchManager):
         """
         BranchManager.fast_forward_validate(branch_name, self.current_branch)
         
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            identifier = self._table.identifier
+            self.invalidate_fast_forward_cache(self.file_io, self.table_path, identifier)
+            return table_call(native.fast_forward, branch_name)
+
         if not self.branch_exists(branch_name):
             raise ValueError(f"Branch name '{branch_name}' doesn't exist.")
         
@@ -315,20 +357,11 @@ class FileSystemBranchManager(BranchManager):
                                   if schema_id >= earliest_snapshot.schema_id}
             delete_paths.extend(self.schema_manager._to_schema_path(schema_id)
                                 for schema_id in removed_schema_ids)
-            max_tag_schema_id = -1
             if self.file_io.exists(self.tag_manager.tag_directory()):
                 for tag_name in set(self.tag_manager.list_tags()) - branch_tags:
                     tag = self.tag_manager.get_or_throw(tag_name)
                     if tag.id >= earliest_snapshot.id:
                         delete_paths.append(self.tag_manager.tag_path(tag_name))
-                    else:
-                        max_tag_schema_id = max(max_tag_schema_id, tag.schema_id)
-
-            retained_snapshots = {snapshot_id: path for snapshot_id, path in main_snapshots.items()
-                                  if snapshot_id < earliest_snapshot.id}
-            protected_schemas = self._protected_schemas(
-                branch_schema_manager, main_schema_ids & branch_schema_ids, removed_schema_ids,
-                retained_snapshots, max_tag_schema_id)
 
             if isinstance(self.file_io, CachingFileIO):
                 # Clear replaced and removed paths, including IDs a later commit may reuse.
@@ -343,7 +376,7 @@ class FileSystemBranchManager(BranchManager):
             # Install schemas before snapshots which may reference them.
             # This operation is not a multi-file transaction.
             self.schema_manager.schema_cache.clear()
-            for schema_id in sorted(branch_schema_ids - protected_schemas):
+            for schema_id in sorted(branch_schema_ids):
                 self.file_io.copy_file(
                     branch_schema_manager._to_schema_path(schema_id),
                     self.schema_manager._to_schema_path(schema_id), overwrite=True)
@@ -358,10 +391,11 @@ class FileSystemBranchManager(BranchManager):
                 if not self.file_io.delete(path) and self.file_io.exists(path):
                     raise IOError(f"Failed to delete metadata file {path}")
 
-            # Branch hints do not describe the older history retained on main.
+            # Java's replaceFromBranch keeps older snapshots addressable but
+            # moves EARLIEST to the start of the replacement history.
             self.file_io.overwrite_file_utf8(
                 f"{self.snapshot_manager.snapshot_dir}/EARLIEST",
-                str(min(retained_snapshots.keys() | branch_snapshots.keys())))
+                str(earliest_snapshot.id))
             self.file_io.overwrite_file_utf8(
                 self.snapshot_manager.latest_file, str(max(branch_snapshots)))
             
@@ -374,32 +408,6 @@ class FileSystemBranchManager(BranchManager):
                 f"Exception occurs when fast forward '{branch_name}' "
                 f"(directory in {self.branch_path(branch_name)}): {e}"
             ) from e
-
-    def _protected_schemas(self, branch_schemas, shared_ids, removed_ids, retained_snapshots, max_schema_id):
-        # Read persisted metadata directly: a cached definition may predate a fast-forward.
-        file_io = self.file_io._delegate if isinstance(self.file_io, CachingFileIO) else self.file_io
-        candidates = shared_ids | removed_ids
-        highest_candidate = max(candidates, default=-1)
-        for snapshot_id in sorted(retained_snapshots, reverse=True):
-            if max_schema_id >= highest_candidate:
-                break
-            snapshot = json.loads(file_io.read_file_utf8(retained_snapshots[snapshot_id]))
-            max_schema_id = max(max_schema_id, snapshot["schemaId"])
-
-        # A retained snapshot or tag can still read data files written under older schemas.
-        protected = set()
-        for schema_id in sorted(candidates):
-            if schema_id > max_schema_id:
-                break
-            if schema_id in shared_ids:
-                main = file_io.read_file_utf8(self.schema_manager._to_schema_path(schema_id))
-                branch = file_io.read_file_utf8(branch_schemas._to_schema_path(schema_id))
-                if main == branch or json.loads(main) == json.loads(branch):
-                    protected.add(schema_id)
-                    continue
-            raise ValueError(f"schema {schema_id} is needed by retained snapshots or tags on "
-                             f"'{self.current_branch}' and cannot be replaced or removed")
-        return protected
 
     def _snapshot_paths(self, manager: SnapshotManager):
         paths = {}
@@ -420,6 +428,11 @@ class FileSystemBranchManager(BranchManager):
         Returns:
             True if branch exists, False otherwise
         """
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.branch_exists, branch_name)
+
         branch_path = self.branch_path(branch_name)
         return self._file_exists(branch_path)
 
@@ -444,6 +457,11 @@ class FileSystemBranchManager(BranchManager):
         Returns:
             List of branch names
         """
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.list_branches)
+
         branch_dir = self._branch_directory()
         result = []
 

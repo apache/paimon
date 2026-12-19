@@ -289,6 +289,14 @@ class SplitSerializerTest(unittest.TestCase):
 
         self.assertEqual(serialize_split_v1(split), frame)
 
+    def test_unpublished_file_uses_java_default_snapshot(self):
+        fields = self._partition_fields()
+        split = deserialize_split_v1(_GOLDEN_DATA_SPLIT_V1, fields)
+        split.snapshot_id = None
+
+        self.assertEqual(deserialize_split_v1(serialize_split_v1(split), fields).snapshot_id, 0)
+        self.assertIsNone(split.snapshot_id)
+
     def test_v8_is_upgraded_to_v9_without_losing_reader_metadata(self):
         fields = self._partition_fields()
         split = deserialize_split_v1(_GOLDEN_DATA_SPLIT_V1, fields)

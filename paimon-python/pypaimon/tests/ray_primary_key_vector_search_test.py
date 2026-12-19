@@ -65,6 +65,29 @@ def builder(table, limit=2, options=None):
             .with_options(options or {}))
 
 
+@pytest.mark.native_plan
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+def test_native_primary_key_tasks_match_local(table, ray_cluster, batch, refine):
+    table = table.copy({"read.native.enabled": "true"})
+    request = (batch_builder if batch else builder)(table, options={"ivf.refine_factor": "2"} if refine else {})
+    with patch("pypaimon.table.source.search_dispatch._python_vector_read",
+               side_effect=AssertionError("Python vector reader")):
+        plan = request.new_vector_search_scan().scan()
+        reader = request.new_batch_vector_search_read() if batch else request.new_vector_search_read()
+        read = reader.read_batch_plan if batch else reader.read_plan
+        expected = read(plan)
+        executor = RaySearchTaskExecutor(concurrency=2)
+        with patch.object(RaySearchTaskExecutor, "map", autospec=True,
+                          side_effect=RaySearchTaskExecutor.map) as submit:
+            actual = read(plan, executor=executor)
+        assert submit.called
+        expected = expected if batch else [expected]
+        actual = actual if batch else [actual]
+        assert [r.positions for r in actual] == [r.positions for r in expected]
+        assert all(r.snapshot_id == plan.snapshot_id for r in actual)
+
+
 @pytest.mark.parametrize("refine", [False, True])
 @pytest.mark.parametrize("pre_filter", [None, "id >= 3", "id = 999"])
 def test_indexed_query_matches_local(table, ray_cluster, refine, pre_filter):
@@ -288,7 +311,8 @@ def _append_vector(table, key, level=0):
 def test_empty_index_ranges_skip_bucket_dispatch(table, batch, append_level):
     predicate = table.new_read_builder().new_predicate_builder()
     if append_level is not None:
-        _append_vector(table, 5, level=append_level)
+        # The fixture assigns levels explicitly. Compaction would replace the APPEND file.
+        _append_vector(table.copy({"write-only": "true"}), 5, level=append_level)
         table = table.copy({"deletion-vectors.merge-on-read": "true", "vector-index.search-mode": "fast"})
         condition = predicate.is_not_in("id", [1, 2, 3, 4])
     else:
@@ -443,7 +467,7 @@ def test_local_raw_search_reads_index_metrics_on_caller_thread(table, batch):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_empty_row_id_filter_preserves_metric_for_raw_bucket(table, ray_cluster, batch):
+def test_empty_row_id_filter_uses_table_metric_for_raw_bucket(table, ray_cluster, batch):
     table = table.copy({"fields.embedding.pk-vector.distance.metric": "cosine"})
     plan = two_bucket_plan(table)
     indexed, raw = plan.splits()
@@ -456,8 +480,8 @@ def test_empty_row_id_filter_preserves_metric_for_raw_bucket(table, ray_cluster,
         results = (reader.read_batch_plan(plan, executor=executor) if batch
                    else [reader.read_plan(plan, executor=executor)])
         assert {p.bucket for result in results for p in result.positions} == {1}
-        # The persisted inner product is 0.9, while cosine would give ~0.994.
-        assert results[0].positions[1].score == pytest.approx(0.9)
+        # This bucket contains raw rows, so use the table's cosine metric.
+        assert results[0].positions[1].score == pytest.approx(0.9 / (0.82 ** 0.5))
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -510,7 +534,7 @@ def test_worker_failure_propagates_and_reader_can_be_reused(table, ray_cluster, 
 
 @pytest.mark.parametrize("refine", [False, True])
 @pytest.mark.parametrize("batch", [False, True])
-def test_mixed_index_and_raw_buckets_share_persisted_metric(table, ray_cluster, refine, batch):
+def test_mixed_index_and_raw_buckets_match_local_search(table, ray_cluster, refine, batch):
     table = table.copy({"fields.embedding.distance.metric": "cosine"})
     original = two_bucket_plan(table)
     first, second = original.splits()

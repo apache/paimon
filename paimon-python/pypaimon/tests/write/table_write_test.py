@@ -1270,7 +1270,7 @@ class TableWriteTest(unittest.TestCase):
         result = read_builder.new_read().to_arrow(splits)
         self.assertEqual(1, result.num_rows)
 
-    def test_postpone_variant_key_reopens_and_scans(self):
+    def test_postpone_rejects_variant_primary_key(self):
         from pypaimon.data.generic_variant import GenericVariant
 
         identifier = 'default.test_postpone_variant_key'
@@ -1280,17 +1280,9 @@ class TableWriteTest(unittest.TestCase):
             pa.field('key', variant_array.type, nullable=False),
             pa.field('value', pa.string()),
         ])
-        table = self._create_postpone_table(
-            identifier, pa_schema, primary_keys=['key'])
-        data = pa.Table.from_arrays(
-            [variant_array, pa.array(['v'])], schema=pa_schema)
-        self._commit_arrow(table, data, fixed_bucket=True)
-
-        reopened = self.catalog.get_table(identifier)
-        read_builder = reopened.new_read_builder()
-        splits = read_builder.new_scan().plan().splits()
-        result = read_builder.new_read().to_arrow(splits)
-        self.assertEqual(1, result.num_rows)
+        with self.assertRaisesRegex(ValueError, "VARIANT type of primary key field 'key' is unsupported"):
+            self._create_postpone_table(identifier, pa_schema, primary_keys=['key'])
+        self.assertNotIn('test_postpone_variant_key', self.catalog.list_tables('default'))
 
     @parameterized.expand([('mod',), ('hive',)])
     @pytest.mark.python_write

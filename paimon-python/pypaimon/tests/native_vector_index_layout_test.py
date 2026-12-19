@@ -51,10 +51,7 @@ CENTROID = {**RANGE, 'ivf-flat.sharding': 'centroid', 'ivf-flat.centroid.nlist':
 
 @pytest.fixture(autouse=True)
 def vector_layout_runtime():
-    sdk = pytest.importorskip('pypaimon_rust.datafusion')
-    if not (hasattr(sdk.VectorSearchBuilder, 'with_multi_vector')
-            and hasattr(sdk.GlobalIndexBuildPlan, 'replacement_messages')):
-        pytest.skip('Requires centroid and MultiVector APIs in pypaimon-rust')
+    pytest.importorskip('pypaimon_rust.datafusion')
 
 
 @pytest.fixture
@@ -160,8 +157,13 @@ def test_bitmap_plan_does_not_raw_score_rows_outside_probed_shards(filesystem_ca
     assert _ids(table, reader.read_plan(VectorSearchScanPlan(splits, plan.snapshot()))) == [2]
 
 
-def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalog):
+@pytest.mark.parametrize('direct', [False, True])
+def test_filesystem_range_search_uses_native_candidate_filtering(filesystem_catalog, direct):
+    from pypaimon.table.file_store_table import FileStoreTable
+
     table = _table(filesystem_catalog, partitioned=True)
+    if direct:
+        table = FileStoreTable.from_path(table.table_path)
     rows = [dict(id=i, embedding=[i / 1000, 0], status=None, tenant=1, pt=0) for i in range(50)]
     rows += [dict(id=i, embedding=[i, 0], status=None, tenant=1, pt=0) for i in range(100, 150)]
     indexes._append(table, rows + [dict(ROWS[0], pt=1)], SCHEMA)
@@ -169,16 +171,30 @@ def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalo
     p = table.new_read_builder().new_predicate_builder()
     builder = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 1))
-    reader = builder.new_vector_search_read()
-    plan = builder.new_vector_search_scan().scan()
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
-    assert _ids(table, reader.read(iter(plan.splits()))) == [100, 101, 102]
-    assert _ids(table, reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot()))) == [100, 101, 102]
+    # Without an exact scalar index Java filters ANN candidates. One probe
+    # sees only the nearby cluster, which has no matching id.
+    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+               side_effect=AssertionError('Python manifest scan')), \
+            patch('pypaimon.table.source.search_dispatch._python_vector_scan',
+                  side_effect=AssertionError('Python vector scan')), \
+            patch('pypaimon.table.source.search_dispatch._python_vector_read',
+                  side_effect=AssertionError('Python vector read')):
+        reader = builder.new_vector_search_read()
+        plan = builder.new_vector_search_scan().scan()
+        assert plan.splits()
+        assert builder.execute_local().is_empty()
+        assert reader.read(iter(plan.splits())).is_empty()
+        assert reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot())).is_empty()
+        wide = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
+                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 4)
+                .with_option('vector-index.post-filter.candidates-factor', 40))
+        assert _ids(table, wide.execute_local()) == [100, 101, 102]
 
     # A centroid build in another partition cannot change the selected range's reader.
     table.create_global_index('embedding', 'ivf-flat', partitions={'pt': 1}, options=CENTROID)
-    assert _ids(table, reader.read_plan(plan)) == [100, 101, 102]
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
+    assert reader.read_plan(plan).is_empty()
+    assert builder.execute_local().is_empty()
+    assert _ids(table, wide.execute_local()) == [100, 101, 102]
 
     # A query over both layouts uses Java's candidate post-filter semantics.
     mixed = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
@@ -193,7 +209,11 @@ def test_filesystem_hybrid_search_after_centroid_rebuild(filesystem_catalog):
     indexes._append(table, ROWS, SCHEMA)
     table.create_global_index('embedding', 'ivf-flat', options=RANGE)
     builder = table.new_hybrid_search_builder().with_limit(1).add_vector_route('embedding', [0, 0], 1)
-    assert _ids(table, builder.execute_local()) == [0]
+    with patch('pypaimon.execution.python.read.search.hybrid_search.execute',
+               side_effect=AssertionError('Python hybrid search')), \
+            patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+                  side_effect=AssertionError('Python manifest scan')):
+        assert _ids(table, builder.execute_local()) == [0]
     table.create_global_index('embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
     assert _ids(table, builder.execute_local()) == [0]
     predicate = table.new_read_builder().new_predicate_builder().is_null('status')
@@ -225,11 +245,12 @@ def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
     assert standalone.new_vector_search_read().read_plan(captured).is_empty()
 
 
-def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog):
+@pytest.mark.parametrize('format_', ['parquet', 'avro', 'row', 'mosaic', 'vortex'])
+def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog, format_):
     from pypaimon.execution.native.table import _native_table
     from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
-    table = _table(filesystem_catalog)
+    table = _table(filesystem_catalog, **{'file.format': format_})
     indexes._append(table, ROWS, SCHEMA)
     table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     build = _native_table(table).new_global_index_build_builder()
@@ -299,12 +320,13 @@ def test_rebuild_replaces_centroid_generation_and_drop_removes_bitmaps(catalog, 
     assert indexes._files(table) == []
 
 
-def test_drop_matches_centroid_bitmap_fields_with_older_runtime(rest_catalog):
+def test_native_drop_matches_centroid_bitmap_fields(rest_catalog):
     table = _table(rest_catalog[0])
     indexes._append(table, ROWS, SCHEMA)
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap'}) == 4
-    with patch('pypaimon_rust.datafusion.GlobalIndexBuildPlan', object):
+    with patch('pypaimon.execution.python.globalindex.drop_global_index.build_global_index_drop',
+               side_effect=AssertionError('Python drop ran')):
         assert table.drop_global_index('embedding', 'ivf-flat') == 4
     assert indexes._files(table) == []
 

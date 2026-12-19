@@ -46,7 +46,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'catalog.native.enabled': 'false'})
 catalog.create_database('default', True)
 catalog.create_table('default.data', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int32()), ('p', pa.string()), ('value', pa.int64())]),
@@ -83,7 +83,7 @@ assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon.execution
 
 
 def _table(tmp_path, partition_name='p'):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': 'false'})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), (partition_name, pa.string()), ('value', pa.int64())]),

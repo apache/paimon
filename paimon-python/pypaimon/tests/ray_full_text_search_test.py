@@ -28,6 +28,7 @@ pytest.importorskip("paimon_ftindex")
 import pypaimon.multimodal as pm
 from pypaimon.tests import ray_vector_search_test as ray_fixtures
 from pypaimon.tests import full_text_scalar_filter_test as text_fixtures
+from pypaimon.execution.native.read import search_execution
 from pypaimon.execution.python.read.search import distributed_full_text_search as module
 
 ray_cluster = ray_fixtures.ray_cluster
@@ -52,8 +53,12 @@ def test_index_raw_filters_and_scores(docs, ray_cluster, predicate, concurrency)
     with patch.object(RaySearchTaskExecutor, "map", record):
         assert query.to_list(execution="ray", concurrency=concurrency) == expected
     if predicate is None:
-        assert ("_search_index", 1) in dispatched
-        assert ("_search_raw", 1) in dispatched
+        if docs.raw_table.options.native_read_enabled():
+            # Rust plans separate indexed and unindexed tasks with one worker.
+            assert dispatched == [("_execute_task", 1), ("_execute_task", 1)]
+        else:
+            assert ("_search_index", 1) in dispatched
+            assert ("_search_raw", 1) in dispatched
 
 
 @pytest.mark.parametrize("ranker", ["rrf", "weighted_score", "mrr"])
@@ -89,7 +94,9 @@ def test_multiple_index_shards_and_worker_failure(docs, ray_cluster):
     docs.raw_table.copy({"deletion-vectors.enabled": "false"}).create_global_index("text", "full-text")
     query = docs.search("paimon", column="text").select(["id"]).with_score().order_by_score()
     assert query.to_list(execution="ray", concurrency=2) == query.to_list()
-    with patch.object(module, "_search_index", _fail_index):
+    target = ((search_execution, "_execute_task") if docs.raw_table.options.native_read_enabled()
+              else (module, "_search_index"))
+    with patch.object(*target, _fail_index):
         with pytest.raises(Exception, match="injected full-text failure"):
             query.to_arrow(execution="ray", concurrency=1)
     assert query.to_list(execution="ray") == query.to_list()
@@ -121,6 +128,7 @@ def test_prefilter_and_deletion_vector_reads_stay_off_driver(docs, ray_cluster, 
         assert query.to_list(execution="ray", concurrency=2) == expected
 
 
+@pytest.mark.python_read
 def test_shared_scalar_indexes_are_evaluated_once(tmp_path, ray_cluster):
     import pyarrow as pa
 

@@ -15,19 +15,24 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List
+from typing import Dict, List, Optional
 
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
 from pypaimon.table.format.format_table import FormatTable
 
 
 class FormatTableCommit:
-    """Public commit API for the Python-only format-table implementation."""
+    """Publish or discard the files prepared by a format table writer."""
 
-    def __init__(self, table: FormatTable):
-        from pypaimon.execution.python.write.format_table_commit import PythonFormatTableCommit
-
-        self._execution = PythonFormatTableCommit(table)
+    def __init__(self, table: FormatTable, overwrite: bool = False,
+                 static_partitions: Optional[Dict[str, str]] = None):
+        from pypaimon.execution.native.file_table import native_enabled
+        if native_enabled(table, write=True):
+            from pypaimon.execution.native.format_table import NativeFormatTableCommit
+            self._execution = NativeFormatTableCommit(table, overwrite, static_partitions)
+        else:
+            from pypaimon.execution.python.write.format_table_commit import PythonFormatTableCommit
+            self._execution = PythonFormatTableCommit(table)
 
     @property
     def table(self):

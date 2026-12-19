@@ -497,6 +497,11 @@ def test_query_auth_cannot_be_disabled_dynamically(rest_catalog, copy_method, en
     catalog.create_table("default.auth", Schema.from_pyarrow_schema(
         schema, options={"query-auth.enabled": enabled}), False)
     table = catalog.get_table("default.auth")
+    # Java Schema stores options as strings. A Python-only server can also
+    # round-trip the original bool. Copies must leave the loaded value intact.
+    persisted = table.table_schema.options["query-auth.enabled"]
+    assert persisted == enabled or (enabled is True and persisted == "true")
+    assert table.options.query_auth_enabled
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     commit = builder.new_commit()
@@ -524,7 +529,7 @@ def test_query_auth_cannot_be_disabled_dynamically(rest_catalog, copy_method, en
         assert result.to_pydict() == {"dept": ["eng"], "secret": [None]}
         with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
             copied.new_vector_search_builder().new_vector_search_scan()
-    assert table.table_schema.options["query-auth.enabled"] == enabled
+    assert table.table_schema.options["query-auth.enabled"] == persisted
 
 
 @pytest.mark.parametrize("copy_method", ["copy", "copy_without_time_travel"])

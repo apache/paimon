@@ -229,7 +229,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
     def test_pk_first_row_add_column(self):
         s0 = pa.schema([self._pk('id', pa.int64(), nullable=False),
                         ('v', pa.string())])
-        table = self._create('pk_first_row', s0, 'first-row')
+        table = self._create('pk_first_row', s0, 'first-row', extra={'write-only': 'true'})
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 'v': ['first']}, schema=s0))
 
@@ -356,10 +356,10 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         ])
         table = self.catalog.get_table('default.pk_rename_trailing_sequence')
         self.assertEqual(self._read_sorted(table), [{'id': 1, 'stamp': 10, 'v': 'early'}])
-        self.assertEqual(table.table_schema.options['sequence.field'], 'stamp,')
+        self.assertEqual(table.table_schema.options['sequence.field'], 'stamp')
         self.assertEqual(table.options.sequence_field(), ['stamp'])
 
-    def test_pk_rename_rejects_conflicting_sequence_field_bindings(self):
+    def test_pk_rename_preserves_java_sequence_field_binding(self):
         nbsp_ts = '\u00a0ts'
         schema = pa.schema([self._pk('id', pa.int64(), nullable=False),
                             ('t0', pa.int64()), (nbsp_ts, pa.int64()),
@@ -380,18 +380,21 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                         'id': [1], 't0': [5], nbsp_ts: [java_ts], 'ts': [python_ts], 'amount': [amount],
                     }, schema=schema))
 
-                expected = [{'id': 1, 't0': 5, nbsp_ts: 9, 'ts': 99, 'amount': 900}]
+                # Java's String.trim keeps NBSP, so the first row has the greater sequence.
+                expected = [{'id': 1, 't0': 5, nbsp_ts: 10, 'ts': 1, 'amount': 100}]
                 self.assertEqual(self._read_sorted(table), expected)
                 schema_id = table.table_schema.id
-                with self.assertRaisesRegex(RuntimeError, 'Ambiguous sequence.field rename'):
-                    self.catalog.alter_table('default.' + name, [SchemaChange.rename_column(nbsp_ts, new_name)])
+                self.catalog.alter_table('default.' + name, [SchemaChange.rename_column(nbsp_ts, new_name)])
 
                 table = self.catalog.get_table('default.' + name)
-                self.assertEqual(table.table_schema.id, schema_id)
-                self.assertEqual(table.table_schema.options['sequence.field'], sequence_field)
+                self.assertEqual(table.table_schema.id, schema_id + 1)
+                self.assertEqual(table.options.sequence_field(), ['t0', new_name])
+                expected[0][new_name] = expected[0].pop(nbsp_ts)
                 self.assertEqual(self._read_sorted(table), expected)
 
     def test_pk_rename_to_empty_sequence_field_name(self):
+        # Only the legacy Python catalog accepts empty column names.
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'catalog.native.enabled': 'false'})
         schema = pa.schema([self._pk('id', pa.int64(), nullable=False), ('t0', pa.int64()),
                             ('ts', pa.int64()), ('v', pa.string())])
         table = self._create('pk_rename_empty_sequence', schema, 'partial-update', extra={
@@ -415,6 +418,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         self.assertEqual(table.options.sequence_field(), ['t0', ''])
 
     def test_pk_rename_non_trailing_sequence_field_to_empty(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'catalog.native.enabled': 'false'})
         name = 'non_trailing_empty_sequence'
         schema = pa.schema([self._pk('id', pa.int64(), nullable=False), ('ts', pa.int64()),
                             ('t0', pa.int64()), ('other_ts', pa.int64())])

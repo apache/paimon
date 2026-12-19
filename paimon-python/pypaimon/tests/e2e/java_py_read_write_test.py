@@ -308,11 +308,11 @@ class JavaPyReadWriteTest(unittest.TestCase):
             ('t', pa.time32('ms'))
         ])
 
-        schema = Schema.from_pyarrow_schema(
-            pa_schema,
-            partition_keys=['category'],
-            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format}
-        )
+        options = {'dynamic-partition-overwrite': 'false', 'file.format': file_format}
+        if file_format == 'orc':
+            # The native writer emits ORC TIMESTAMP_INSTANT for TIMESTAMP_LTZ.
+            options['orc.timestamp-ltz.legacy.type'] = 'false'
+        schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=['category'], options=options)
 
         table_name = f'default.mixed_test_append_tablep_{file_format}'
         self.catalog.create_table(table_name, schema, False)
@@ -845,10 +845,9 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'k': ['k_updated'] * len(row_ids),
         })
         msgs = tu.update_by_arrow_with_row_id(update_data)
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaises((ValueError, RuntimeError)) as cm:
             wb.new_commit().commit(msgs)
-        self.assertIn("'k'", str(cm.exception))
-        self.assertIn("Conflicted columns", str(cm.exception))
+        self.assertRegex(str(cm.exception), r"""Conflicted columns.*['"]k['"]""")
 
         table_drop = table.copy(
             {'global-index.column-update-action': 'DROP_PARTITION_INDEX'}
@@ -2044,6 +2043,15 @@ class JavaPyReadWriteTest(unittest.TestCase):
         import subprocess
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
+
+        def payloads():
+            reader = table.new_read_builder()
+            data = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+            return table_sort_by(data, 'f0')['f2'].to_pylist()
+
+        expected = payloads()
+        self.assertEqual(200, len(expected))
+        expected[50] = b'blob50-updated'
         snapshot_before = table.new_read_builder().new_scan().plan().snapshot_id
 
         wb = table.new_batch_write_builder()
@@ -2073,12 +2081,14 @@ class JavaPyReadWriteTest(unittest.TestCase):
         snapshot_after = table.new_read_builder().new_scan().plan().snapshot_id
         self.assertGreater(snapshot_after, snapshot_before)
 
+        # Java accepts a dedicated BLOB file contained in one normal range.
+        # Compaction enlarged that range without removing any row IDs.
         tc = wb.new_commit()
         try:
-            with self.assertRaises(RuntimeError):
-                tc.commit(stale_commit_msgs)
+            tc.commit(stale_commit_msgs)
         finally:
             tc.close()
+        self.assertEqual(expected, payloads())
 
     @parameterized.expand(get_file_format_params())
     def test_read_data_evolution_table(self, file_format):

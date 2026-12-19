@@ -52,6 +52,8 @@ class CatalogContext:
     def with_options(self, options: Options):
         if isinstance(options, dict):
             options = Options(options)
+        if options is self.options:
+            return self
         max_size = options.get(CatalogOptions.CACHE_BLOB_INDEX_MAX_SIZE).get_bytes()
         cache = (
             self.blob_index_cache
@@ -65,3 +67,13 @@ class CatalogContext:
             self.fallback_io_loader,
             cache,
         )
+
+    def native_catalog_enabled(self):
+        return self.options is not None and self.options.get(CatalogOptions.NATIVE_ENABLED)
+
+    def native_catalog(self, metastore, options=None):
+        """Resolve lazily so catalog construction also works without the extension."""
+        if not self.native_catalog_enabled():
+            return None
+        from pypaimon.catalog.native_catalog import native_catalog
+        return native_catalog(self, metastore, options)

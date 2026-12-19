@@ -224,6 +224,7 @@ class SingleVectorParallelReadTest(BatchModeMixin, DataEvolutionTestBase, unitte
         assert len(expected) == 2
         assert query(2) == expected
 
+    @pytest.mark.python_read
     def test_nan_last_in_either_split_completion_order(self) -> None:
         table = self._create_table(partition_keys=["pt"]).copy({"read.parallelism": "2"})
         nan = float("nan")

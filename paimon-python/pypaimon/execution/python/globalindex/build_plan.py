@@ -177,11 +177,14 @@ def split_by_global_index_shard(
 
     groups = {}
     for split in splits:
-        key = (partition_key(split.partition), split.bucket)
+        # Java's DataSplit.Builder defaults to 0 for synthetic build inputs.
+        snapshot_id = getattr(split, "snapshot_id", None) or 0
+        key = (partition_key(split.partition), split.bucket, snapshot_id)
         if key not in groups:
             groups[key] = {
                 "partition": split.partition,
                 "bucket": split.bucket,
+                "snapshot_id": snapshot_id,
                 "files": [],
             }
         for file in split.files:
@@ -224,6 +227,7 @@ def split_by_global_index_shard(
                         shard_end,
                         group["partition"],
                         group["bucket"],
+                        group["snapshot_id"],
                         row_ranges_to_build,
                     )
                     current_group = [file]
@@ -237,6 +241,7 @@ def split_by_global_index_shard(
                     shard_end,
                     group["partition"],
                     group["bucket"],
+                    group["snapshot_id"],
                     row_ranges_to_build,
                 )
 
@@ -255,6 +260,7 @@ def append_shard_split(
     shard_end,
     partition,
     bucket,
+    snapshot_id,
     row_ranges_to_build,
 ):
     group_start = min(file.row_id_range().from_ for file in files)
@@ -275,6 +281,7 @@ def append_shard_split(
         files=list(files),
         partition=partition,
         bucket=bucket,
+        snapshot_id=snapshot_id,
         raw_convertible=False,
     )
     for task_range in task_ranges:
@@ -324,5 +331,6 @@ def copy_split_with_files(split, files):
         files=list(files),
         partition=split.partition,
         bucket=split.bucket,
+        snapshot_id=getattr(split, "snapshot_id", None) or 0,
         raw_convertible=getattr(split, "raw_convertible", False),
     )

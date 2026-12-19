@@ -18,7 +18,7 @@
 import os
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import numpy as np
 import pyarrow as pa
@@ -33,7 +33,7 @@ import pypaimon.multimodal as pm
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
+from pypaimon.table.source.search_dispatch import python_search_reader
 
 
 SCHEMA = pa.schema([
@@ -111,6 +111,7 @@ def test_raw_search_matches_exact_top_k(table, ray_cluster, metric, concurrency)
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.python_read
 def test_indexed_search_and_raw_fallback_use_persisted_metric(table, ray_cluster, metric, refine):
     add_rows(table, VECTORS)
     build_index(table, metric)
@@ -133,6 +134,41 @@ def test_indexed_search_and_raw_fallback_use_persisted_metric(table, ray_cluster
         assert ids(query.to_arrow(execution="ray", concurrency=2)) == expected
     assert ("_search_index_split", 2) in observed
     assert any(name == "_search_raw_split" and count > 0 for name, count in observed)
+
+
+@pytest.mark.native_plan
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
+@pytest.mark.parametrize("refine", [False, True])
+def test_native_index_and_raw_search_tasks_keep_the_planned_snapshot(table, ray_cluster, batch, metric, refine):
+    from pypaimon.execution.native.read.search_execution import _execute_task
+
+    table.raw_table = table.raw_table.copy({"read.native.enabled": "true"})
+    add_rows(table, VECTORS)
+    build_index(table, metric)
+    add_rows(table, [[1., 1.], [-1., 2.]], 6)
+    options = {"refine_factor": "2"} if refine else {}
+    queries = [[1., 1.], [-1., 2.]]
+    search = (table.search_vectors(queries, options=options) if batch else table.search(queries[0], options=options))
+    query = search.select(["id"]).limit(3)
+    expected = query.to_list()
+    original = RaySearchTaskExecutor.map
+    dispatched = []
+
+    def record(executor, tasks, ordered=False):
+        operation, _, payloads = task_parts(tasks)
+        assert operation is _execute_task
+        assert all(isinstance(payload, bytes) for payload in payloads)
+        dispatched.append(len(payloads))
+        if len(dispatched) == 2:
+            # Publish between the indexed and raw stages. Neither the raw
+            # workers nor optional refinement can follow the new snapshot.
+            add_rows(table, [[1., 1.]], 8)
+        return original(executor, tasks, ordered=ordered)
+
+    with patch.object(RaySearchTaskExecutor, "map", record):
+        assert query.to_list(execution="ray", concurrency=2) == expected
+    assert dispatched == ([2, 1, 1] if refine else [2, 1])
 
 
 def test_filters_deletions_and_column_updates(table, ray_cluster):
@@ -201,13 +237,14 @@ def test_query_pins_worker_reads_and_lookup_but_can_be_reused(table, ray_cluster
 
 def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search([1., 1.]).select(["id"])
-    scan = DataEvolutionVectorScan.scan
+    capture = type(query)._for_execution
 
-    def append_before_scan(search_scan):
+    def append_after_capture(request):
+        pinned = capture(request)
         add_rows(table, [[1., 1.]])
-        return scan(search_scan)
+        return pinned
 
-    with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
+    with patch.object(type(query), "_for_execution", append_after_capture), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):
         result = query.to_arrow(execution="ray")
     assert result.schema.names == ["id"]
@@ -287,13 +324,21 @@ def test_failure_cancels_outstanding_tasks(ordered, ray_cluster):
     def fail(context, item):
         if item == 0:
             raise ValueError("injected search failure")
-        import time
-        time.sleep(30)
+        return item
 
-    with patch.object(ray, "cancel", wraps=ray.cancel) as cancel:
+    submitted = []
+
+    def first_failure(refs, **kwargs):
+        # ray.get still observes the real worker exception. Pick it first
+        # without sleeping in, or sending an interrupt to, a shared worker.
+        submitted.extend(refs)
+        return refs[:1], refs[1:]
+
+    with patch.object(ray, "wait", first_failure), patch.object(ray, "cancel") as cancel:
         with pytest.raises(ValueError, match="injected search failure"):
             list(execute_tasks(fail, None, [0, 1, 2], 2, {}, ordered=ordered))
-        assert cancel.call_count == 2
+        assert len(submitted) == 2
+        assert cancel.call_args_list == [call(ref) for ref in submitted]
 
 
 @pytest.mark.parametrize("ordered", [False, True])
@@ -303,16 +348,19 @@ def test_map_tasks_bounds_submissions_and_cancels_on_early_close(ordered, ray_cl
 
     wait = ray.wait
     counts = []
+    pending = []
 
     def record_wait(refs, **kwargs):
         counts.append(len(refs))
-        return wait(refs, **kwargs)
+        ready, remaining = wait(refs, **kwargs)
+        pending[:] = remaining
+        return ready, remaining
 
-    with patch.object(ray, "wait", record_wait), patch.object(ray, "cancel", wraps=ray.cancel) as cancel:
+    with patch.object(ray, "wait", record_wait), patch.object(ray, "cancel") as cancel:
         with closing(execute_tasks(echo, None, list(range(10)), 2, {}, ordered=ordered)) as tasks:
             next(tasks)
         assert counts == [2] or (ordered and counts == [2, 1])
-        assert cancel.call_count == 2 - len(counts)
+        assert cancel.call_args_list == [call(ref) for ref in pending]
 
 
 def test_refinement_uses_global_candidates(table):
@@ -321,7 +369,7 @@ def test_refinement_uses_global_candidates(table):
 
     add_rows(table, [[0., 1.], [10., 1.], [20., 1.], [1., 1.]])
     query = table.search([1., 1.], options={"refine_factor": "2"}).limit(1)._for_execution()
-    reader = query._vector_search_builder(query).new_vector_search_read()
+    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2, None)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(2, 3, [index_file])]
@@ -349,7 +397,7 @@ def test_duplicate_scores_keep_plan_order(table):
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     query = table.search([1., 1.]).limit(2)._for_execution()
-    reader = query._vector_search_builder(query).new_vector_search_read()
+    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(0, 3, [index_file])]
@@ -369,7 +417,7 @@ def test_metric_mismatch_fails_even_when_one_shard_has_no_hits(table):
     from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
 
     query = table.search([1., 1.])
-    reader = query._vector_search_builder(query).new_vector_search_read()
+    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     closed = []
 
@@ -413,6 +461,7 @@ def test_rejects_nonfinite_query_before_dispatch(table, value):
         table.search([value, 1.]).to_arrow(execution="ray")
 
 
+@pytest.mark.python_read
 def test_nan_scores_fail_before_worker_top_k(table, ray_cluster):
     add_rows(table, [[1., 1.], [float("nan"), 1.], [10., 1.]])
     # NaN may be discarded by a local heap. Validate before that truncation,
@@ -422,6 +471,7 @@ def test_nan_scores_fail_before_worker_top_k(table, ray_cluster):
 
 
 @pytest.mark.parametrize("first_value", [float("nan"), 1.0], ids=["nan", "tie"])
+@pytest.mark.python_read
 def test_single_vector_top_k_in_either_split_order(table, ray_cluster, first_value):
     add_rows(table, [[first_value, 1.]])
     add_rows(table, [[1., 1.]], start=1)

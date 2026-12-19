@@ -347,7 +347,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
                     'data-evolution.enabled': 'true',
                     'row-tracking.enabled': 'true',
                     'metadata.stats-mode': 'full',
-                    'target-file-row-num': '10',
+                    'target-file-row-num': '10', 'write-only': 'true',
                     'source.split.target-size': '1kb',
                 },
             )

@@ -29,6 +29,7 @@ from pypaimon.tests.search_execution_test_helpers import task_parts
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.read.table_read import TableRead
+from pypaimon.table.source.search_dispatch import python_search_reader
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.ray_vector_search_test import VECTORS, add_rows, build_index
 
@@ -40,6 +41,7 @@ QUERIES = [[1., 1.], [-1., 2.], [1., 1.]]
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
 @pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.python_read
 def test_batch_refinement_reads_vectors_only_on_workers(table, ray_cluster, metric, concurrency):
     add_rows(table, VECTORS[:3])
     add_rows(table, VECTORS[3:], 3)
@@ -71,7 +73,7 @@ def test_batch_refinement_reads_vectors_only_on_workers(table, ray_cluster, metr
 def test_worker_shares_stream_and_keeps_per_query_membership(table, fail_read):
     queries = [[1., 1.], [10., 1.], [1., 1.]]
     query = table.search_vectors(queries)
-    reader = query._batch_vector_search_builder(query).new_batch_vector_search_read()
+    reader = python_search_reader(query._batch_vector_search_builder(query).new_batch_vector_search_read())
     schema = pa.schema([("_ROW_ID", pa.int64()), ("embedding", pa.list_(pa.float32(), 2))])
     closed = []
 
@@ -102,7 +104,7 @@ def test_worker_shares_stream_and_keeps_per_query_membership(table, fail_read):
 
 def test_empty_candidates_do_not_plan_or_dispatch(table):
     query = table.search_vectors(QUERIES, options={"refine_factor": "2"})
-    reader = query._batch_vector_search_builder(query).new_batch_vector_search_read()
+    reader = python_search_reader(query._batch_vector_search_builder(query).new_batch_vector_search_read())
     distributed = search_module.DistributedBatchVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     with patch.object(distributed, "_plan_raw_read", side_effect=AssertionError("empty read")), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):
@@ -111,6 +113,7 @@ def test_empty_candidates_do_not_plan_or_dispatch(table):
     assert all(result.results().is_empty() for result in results)
 
 
+@pytest.mark.python_read
 def test_commit_between_selection_and_refinement_keeps_snapshot(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)

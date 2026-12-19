@@ -329,7 +329,7 @@ class NativePlanCapabilitiesTest(unittest.TestCase):
         for bucket in ('1', '-1'):
             with self.subTest(bucket=bucket):
                 table = self._create('first_row_' + bucket, {
-                    'bucket': bucket, 'merge-engine': 'first-row',
+                    'bucket': bucket, 'merge-engine': 'first-row', 'write-only': 'true',
                     'source.split.target-size': '1b',
                     'source.split.open-file-cost': '1b',
                 }, primary_keys=['k'])

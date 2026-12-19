@@ -17,6 +17,7 @@
 
 from typing import Dict, Optional
 
+from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
 from pypaimon.table.format.format_table import FormatTable
 
@@ -27,10 +28,16 @@ class FormatTableScan:
         self,
         table: FormatTable,
         partition_filter: Optional[Dict[str, str]] = None,
+        predicate: Optional[Predicate] = None,
     ):
         self.table = table
+        self.predicate = predicate
         self.partition_filter = partition_filter  # optional equality filter
 
     def plan(self) -> Plan:
-        from pypaimon.execution.python.read.format_table_scan import plan
+        from pypaimon.execution.native.file_table import native_enabled
+        if native_enabled(self.table):
+            from pypaimon.execution.native.format_table import plan
+        else:
+            from pypaimon.execution.python.read.format_table_scan import plan
         return plan(self)

@@ -1700,8 +1700,10 @@ class DataEvolutionSplitRead(SplitRead):
                         i for r in selected for i in range(r.from_, r.to + 1))
                 seq = SpecialFields.SEQUENCE_NUMBER
                 if seq.id in read_ids:
-                    # Use the newest covering file, even when its data columns are not projected.
-                    sequence_plan = self._vector_read_ranges([(f, {seq.id}) for f in need_merge_files], logical_range)
+                    # Java takes tracking fields from the first covering bunch.
+                    # BLOB columns precede vectors, including unprojected columns.
+                    sequence_plan = self._vector_read_ranges(
+                        [(f, {seq.id}) for f in need_merge_files], logical_range, tracking=True)
                     system_columns[seq.name] = (
                         providers[0][0].max_sequence_number
                         for ranges, providers in self._distribute_row_ranges(sequence_plan, selected)
@@ -1814,9 +1816,14 @@ class DataEvolutionSplitRead(SplitRead):
     @staticmethod
     def _vector_read_ranges(
             vector_files: List[Tuple[DataFileMeta, Set[int]]],
-            logical_range: Range) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
+            logical_range: Range, tracking=False) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
         """Plan row ranges over which each vector field has the same newest file."""
-        candidates = sorted(vector_files, key=lambda entry: DataEvolutionSplitRead._vector_file_order(entry[0]))
+        def priority(entry):
+            file = entry[0]
+            return (tracking and DataFileMeta.is_vector_file(file.file_name),
+                    DataEvolutionSplitRead._vector_file_order(file))
+
+        candidates = sorted(vector_files, key=priority)
         projected_ids = set().union(*(field_ids for _, field_ids in candidates))
         boundaries = {logical_range.from_: [], logical_range.to + 1: []}
         for i, (file, _) in enumerate(candidates):

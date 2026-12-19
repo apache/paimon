@@ -100,7 +100,7 @@ def native_protocol(monkeypatch):
     module = 'pypaimon.execution.native.write.native_index_build'
     core = Mock()
     shards = [SimpleNamespace(ordinal=ordinal) for ordinal in range(3)]
-    core.plan.return_value = SimpleNamespace(shards=lambda: shards)
+    core.plan.return_value = SimpleNamespace(shards=lambda: shards, replacement_messages=lambda: [])
     core.build_shard.side_effect = lambda shard: ['message-' + str(shard.ordinal)]
     native_table = SimpleNamespace(new_global_index_build_builder=lambda: core)
     sdk = ModuleType('pypaimon_rust.datafusion')
@@ -111,7 +111,7 @@ def native_protocol(monkeypatch):
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', sdk)
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     with patch(module + '.native_runtime_available', return_value=True), \
-            patch(module + '._rest_catalog_supported', return_value=True), \
+            patch(module + '._native_catalog_supported', return_value=True), \
             patch(module + '._native_table', return_value=native_table), \
             patch(module + '.from_native_commit_messages', side_effect=lambda table, messages: messages), \
             patch('pypaimon.execution.python.globalindex.create_global_index.PythonGlobalIndexBuilder',
@@ -158,7 +158,7 @@ def test_native_ray_plan_permission_failure_does_not_select_python(tmp_path, nat
 
 def test_native_ray_empty_plan_does_not_submit_or_select_python(tmp_path, native_protocol):
     core, _, scheduler = native_protocol
-    core.plan.return_value = SimpleNamespace(shards=lambda: [])
+    core.plan.return_value = SimpleNamespace(shards=lambda: [], replacement_messages=lambda: [])
     assert _request(tmp_path).build(execution='ray', concurrency=2) == []
     core.plan.assert_called_once_with()
     core.build.assert_not_called()

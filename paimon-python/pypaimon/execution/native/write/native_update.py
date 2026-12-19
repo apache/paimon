@@ -23,9 +23,9 @@ from datetime import date, datetime, time
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.execution.native.table import _native_query_auth_supported, _native_variant_write_supported
+from pypaimon.execution.native.table import _native_query_auth_supported
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, VectorType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -38,8 +38,8 @@ from pypaimon.write.row_utils import _contains_blob_value, value_for_arrow
 
 
 def _native_update_formats_supported(table):
-    return (table.options.file_format() == 'parquet'
-            and (not table.options.with_vector_format() or table.options.vector_file_format() == 'parquet'
+    return (table.options.file_format() in ('parquet', 'row', 'avro', 'mosaic', 'vortex', 'orc')
+            and (not table.options.with_vector_format() or table.options.vector_file_format() in ('parquet', 'vortex')
                  or not any(isinstance(field.type, VectorType) for field in table.table_schema.fields)))
 
 
@@ -123,8 +123,9 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     if columns is not None:
         update.with_update_type(columns)
     read = read_builder.new_read()
+    read_type = runtime_read_type(RowType(True, read_builder.read_type()))
     writer = update.new_shard_updator(
-        shard, shard_count, read_type=json.dumps(RowType(True, read_builder.read_type()).to_dict()))
+        shard, shard_count, read_type=json.dumps(read_type.to_dict()))
     return NativeShardTableUpdator(table, read, writer)
 
 
@@ -257,8 +258,7 @@ def _native_update_columns_supported(table, columns):
     if type(table) is not FileStoreTable:
         return False
     names = set(table.field_names if columns is None else columns)
-    return (not names.intersection(table.options.video_frame_fields())
-            and _native_variant_write_supported(table, names))
+    return not names.intersection(table.options.video_frame_fields())
 
 
 def _temporal_row_key_supported(value, data_type):
@@ -315,7 +315,13 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
         if any(row[name] != encoded[index].as_py() for index, row in enumerate(rows)):
             return None
         encoded_keys[name] = encoded
-    batches = []
+    batches = _encode_upsert_rows(rows, fields, schema, table, blob_rows, encoded_keys)
+    # A BLOB collection can be a one-shot iterator. Defer consuming it until
+    # the native writer is selected and a Python retry is no longer possible.
+    return batches if blob_rows is not None else list(batches)
+
+
+def _encode_upsert_rows(rows, fields, schema, table, blob_rows, encoded_keys):
     start = 0
     while start < len(rows):
         names = set(rows[start])
@@ -334,17 +340,14 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
                              [value_for_arrow(row[field.name], field) for row in rows[start:end]])
                 for field in selected
             }, schema=batch_schema)
-        batches.append(batch)
+        yield batch
         start = end
-    return batches
 
 
 def create_native_upsert(table, commit_user, data, keys, columns):
     """Prepare one core upsert from Arrow columns or named row values."""
-    if (table.options.video_frame_fields() or not _native_update_columns_supported(table, columns)
-            or not _native_variant_write_supported(table)):
-        # Unmatched inserts write the full schema, including packed video or
-        # shredded VARIANT columns outside the selected update columns.
+    if table.options.video_frame_fields() or not _native_update_columns_supported(table, columns):
+        # Unmatched inserts write the full schema, including any packed video columns.
         return None
     native_table = _native_row_id_table(table)
     if native_table is None:
@@ -574,9 +577,10 @@ class NativeTableUpsert:
 
     def upsert(self):
         try:
+            data = list(self.data) if self.blob_rows is not None else self.data
             return from_native_commit_messages(
                 self.table,
-                self.writer.upsert_by_arrow_with_key(self.data, self.keys))
+                self.writer.upsert_by_arrow_with_key(data, self.keys))
         finally:
             if self.blob_rows is not None:
                 self.blob_rows.clear()

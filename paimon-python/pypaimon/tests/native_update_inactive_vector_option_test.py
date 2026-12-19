@@ -47,7 +47,7 @@ _ROWS = [dict(id=i, pt='a', value=i * 10, payload=('blob-%d' % i).encode()) for 
 
 @pytest.mark.parametrize('vector,format_,expected', [
     (False, 'orc', True), (False, 'parquet', True),
-    (True, 'orc', False), (True, 'parquet', True),
+    (True, 'orc', False), (True, 'parquet', True), (True, 'vortex', True), (True, 'VORTEX', True),
 ])
 def test_update_format_gate_checks_only_active_vector_fields(tmp_path, vector, format_, expected):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -155,15 +155,14 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, n
     assert all(file.file_name.endswith(('.parquet', '.blob')) and '.vector.' not in file.file_name for file in files)
     retained_row_ids = any(file.first_row_id is not None for file in files)
     assert retained_row_ids == (not operation.endswith('delete'))
-    native_publication = native and not retained_row_ids
     commit = builder.new_commit()
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
-                     if native_publication else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
+                     if native else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages, 7) if stream else commit.commit(messages)
-        assert (commit._native_commit is not None) == native_publication
-        assert (commit._python_commit is None) == native_publication
+        assert (commit._native_commit is not None) == native
+        assert (commit._python_commit is None) == native
     finally:
         commit.close()
     actual = [{key: value for key, value in row.items() if key != '_ROW_ID'} for row in _read(table)]

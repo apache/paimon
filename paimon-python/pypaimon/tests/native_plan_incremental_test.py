@@ -203,7 +203,8 @@ def test_primary_key_shards_preserve_all_selected_commits(native, catalog):
 @pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
 def test_raw_primary_key_incremental_shards_preserve_file_events(native, catalog, engine, dv):
     table = _table(catalog, 'raw_pk_shards', True, {
-        'bucket': '1', 'merge-engine': engine,
+        # Each write must contribute exactly one physical event snapshot.
+        'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
         'deletion-vectors.enabled': str(dv).lower(),
         'source.split.target-size': '1b',
     })
@@ -303,7 +304,8 @@ def test_invalid_timestamp_window_is_rejected_even_for_empty_tables(catalog, win
     ('partial-update', False), ('first-row', False)])
 def test_incremental_includes_l0_across_merge_engines(catalog, native, engine, dv):
     table = _table(catalog, 'engines', True, {
-        'bucket': '1', 'merge-engine': engine,
+        # Keep both versions at L0 for the incremental reader.
+        'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
         'deletion-vectors.enabled': str(dv).lower(), 'source.split.target-size': '1b'})
     _write(table, 100, [{'k': 1, 'v': 'old'}])
     _write(table, 200, [{'k': 1, 'v': 'new'}])
@@ -645,6 +647,28 @@ def _read_incremental_options(table, options, configure_scanner=False):
         assert not scan.file_scanner.skip_level0
     plan = scan.plan()
     return plan, builder.new_read().to_arrow(plan.splits()).to_pylist()
+
+
+@pytest.mark.native_plan
+@pytest.mark.parametrize('options', [
+    {'incremental-between': '1,2'},
+    {'incremental-between': 'lo,hi', 'incremental-between-tag-to-snapshot': 'true'},
+    {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'delta'},
+])
+def test_native_event_window_does_not_use_python_scanner(catalog, options):
+    pytest.importorskip('pypaimon_rust')
+    table = _table(catalog, 'native_window', options={
+        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    _write(table, 100, [{'k': 1, 'v': 'base'}])
+    table.create_tag('lo')
+    _write(table, 200, [{'k': 2, 'v': 'change'}])
+    table.create_tag('hi')
+    with patch('pypaimon.read.read_dispatch._python_scan_execution',
+               side_effect=AssertionError('native event window fell back to Python')):
+        plan, rows = _read_incremental_options(table, options)
+    assert plan.snapshot_id == 2
+    assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+    assert rows == [{'k': 2, 'v': 'change'}]
 
 
 @pytest.mark.parametrize('primary_key', [False, True])

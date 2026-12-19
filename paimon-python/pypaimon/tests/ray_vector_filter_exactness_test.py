@@ -38,6 +38,7 @@ table = fixtures.table
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.python_read
 def test_ray_applies_exact_row_filter_before_worker_top_k(table, ray_cluster, batch, mode, refine):
     scalar_index(table)
     table.raw_table = table.raw_table.copy({
@@ -94,6 +95,20 @@ def test_ray_applies_exact_row_filter_before_worker_top_k(table, ray_cluster, ba
     assert actual == ([expected, expected] if batch else expected)
     # The whole batch shares a single verification read in its index task.
     assert calls == ([[0, 1, 2]] if refine else [])
+
+
+@pytest.mark.native_plan
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+def test_native_ray_scalar_filter_and_refinement(table, ray_cluster, batch, refine):
+    scalar_index(table)
+    table.raw_table = table.raw_table.copy({
+        "read.native.enabled": "true", "global-index.filter.refine-from-data": str(refine).lower()})
+    with patch.object(AbstractVectorSearchReadImpl, "_matching_candidate_rows",
+                      side_effect=AssertionError("Python candidate verification")):
+        result = query(table, "name LIKE '%zeta%'", batch).to_list(execution="ray", concurrency=2)
+    expected = [{"id": 1}] if refine else []
+    assert result == ([expected, expected] if batch else expected)
 
 
 @pytest.mark.parametrize("batch", [False, True])

@@ -27,6 +27,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.utils.path import resolve_path
 
 
 # Java FileIndexFormat.createWriter wrote bitmap (3 bytes), bloom-filter (2 bytes),
@@ -52,12 +53,14 @@ def catalog(tmp_path):
     return catalog
 
 
-def _create_table(catalog):
+def _create_table(catalog, extra_options=None):
     catalog.create_database('db', False)
+    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'false',
+               'read.native.enabled': 'true'}
+    options.update(extra_options or {})
     schema = Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('列🙂', pa.int32()), ('pt', pa.string())]),
-        partition_keys=['pt'], options={'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                                        'read.native.enabled': 'true'})
+        partition_keys=['pt'], options=options)
     catalog.create_table('db.t', schema, False)
 
 
@@ -114,6 +117,29 @@ def test_file_indexes(catalog, tmp_path, container, storage):
             ('id', 'bitmap', 3, False), ('id', 'bloom-filter', 2, False),
             ('列🙂', 'bitmap', 0, True), ('列🙂', 'custom', 0, False)]]
     assert sorted(zip(*result.to_pydict().values())) == sorted(expected)
+
+
+def test_catalog_uri_with_absolute_data_directory(tmp_path):
+    warehouse = (tmp_path / 'warehouse space').as_uri()
+    data_directory = tmp_path / 'relocated'
+    catalog = CatalogFactory.create({'warehouse': warehouse})
+    _create_table(catalog, {'data-file.path-directory': data_directory.as_posix()})
+    with _commit_file(catalog) as file:
+        file.extra_files = ['data-1.index']
+        (data_directory / 'pt=a%2Fb' / 'bucket-0' / 'data-1.index').write_bytes(V2)
+
+    data_root = resolve_path(warehouse, data_directory.as_posix())
+    bucket = data_root + '/pt=a%2Fb/bucket-0/'
+    file_path = bucket + file.file_name
+    files = catalog.get_table('db.t$files').new_read_builder()
+    file_paths = files.new_read().to_arrow(files.new_scan().plan().splits()).column('file_path').to_pylist()
+    assert file_paths == [file_path]
+
+    builder = catalog.get_table('db.t$file_indexes').new_read_builder()
+    predicate = builder.new_predicate_builder().equal('file_path', file_paths[0])
+    result = _read(catalog, predicate).to_pydict()
+    assert result['file_path'] == [file_path] * 4
+    assert result['index_file_path'] == [bucket + 'data-1.index'] * 4
 
 
 @pytest.mark.parametrize('separator', ['#', '?'])

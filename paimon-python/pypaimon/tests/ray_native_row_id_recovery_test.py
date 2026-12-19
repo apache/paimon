@@ -47,7 +47,7 @@ def test_partition_scoped_recovery_with_native_plan(native_rest_catalog):
 
 @pytest.mark.parametrize('logical_conflict', [False, True])
 @pytest.mark.parametrize('rename', [False, True])
-def test_schema_recovery_publishes_retained_row_ids_with_python(native_rest_catalog, logical_conflict, rename):
+def test_schema_recovery_publishes_retained_row_ids_in_rust(native_rest_catalog, logical_conflict, rename):
     ray = pytest.importorskip('ray')
     initialized_here = not ray.is_initialized()
     if initialized_here:
@@ -85,40 +85,26 @@ def test_schema_recovery_publishes_retained_row_ids_with_python(native_rest_cata
                 commit.commit(concurrent)
             finally:
                 commit.close()
-        # Publish a physical compaction using the existing test fixture. Keep
-        # Native enabled while Python validates the recovered retained IDs.
+        # Use the Python fixture only to construct the competing compaction.
         tables._compact_all_data_files(current.copy({'commit.native.enabled': 'false'}))
         latest = current.snapshot_manager().get_latest_snapshot()
         assert baseline.schema_id != latest.schema_id
         from pypaimon.execution.native.write.commit import NativeTableCommit
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
-        from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts
-
-        python_calls = []
-        original = FileStoreCommit.commit
-
-        def python_commit(commit, *args, **kwargs):
-            assert commit.table.options.native_commit_enabled()
-            python_calls.append(commit)
-            return original(commit, *args, **kwargs)
-
-        with patch.object(FileStoreCommit, 'commit', new=python_commit), patch.object(
-            NativeTableCommit, 'commit',
-            side_effect=AssertionError('Retained row IDs require Python publication'),
-        ), patch.object(
-            NativeTableCommit, 'check_row_id_conflicts',
-            side_effect=AssertionError('Cross-schema checks are not supported by the native checker'),
-        ), patch(
-            'pypaimon.execution.python.write.commit.row_id_conflict.check_row_id_conflicts',
-            wraps=check_row_id_conflicts,
-        ) as logical_check:
+        with patch.object(FileStoreCommit, 'commit', side_effect=AssertionError('Python publication')), \
+                patch('pypaimon.execution.python.write.commit.row_id_conflict.check_row_id_conflicts',
+                      side_effect=AssertionError('Python conflict check')), \
+                patch.object(NativeTableCommit, 'check_row_id_conflicts', autospec=True,
+                             side_effect=NativeTableCommit.check_row_id_conflicts) as logical_check, \
+                patch.object(NativeTableCommit, 'commit', autospec=True,
+                             side_effect=NativeTableCommit.commit) as publish:
             if logical_conflict:
                 with pytest.raises(RuntimeError, match="multiple 'MERGE INTO'"):
                     _commit_update_messages(table, messages, num_partitions=2)
             else:
                 _commit_update_messages(table, messages, num_partitions=2)
         logical_check.assert_called_once()
-        assert len(python_calls) == (0 if logical_conflict else 1)
+        assert publish.call_count == (0 if logical_conflict else 1)
         read = current.copy({'scan.native-plan.enabled': 'true'}).new_read_builder()
         rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pydict()
         assert rows[column] == ([10, 100, 10, 10] if logical_conflict else [99, 10, 10, 10])
@@ -131,7 +117,7 @@ def test_schema_recovery_publishes_retained_row_ids_with_python(native_rest_cata
 
 
 @pytest.mark.parametrize('change', ['rename', 'recreate', 'add_child'])
-def test_nested_schema_recovery_publishes_retained_row_ids_with_python(native_rest_catalog, change):
+def test_nested_schema_recovery_publishes_retained_row_ids_in_rust(native_rest_catalog, change):
     ray = pytest.importorskip('ray')
     initialized_here = not ray.is_initialized()
     if initialized_here:
@@ -155,25 +141,16 @@ def test_nested_schema_recovery_publishes_retained_row_ids_with_python(native_re
         from pypaimon.execution.native.write.commit import NativeTableCommit
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
-        python_calls = []
-        original = FileStoreCommit.commit
-
-        def python_commit(commit, *args, **kwargs):
-            assert commit.table.options.native_commit_enabled()
-            python_calls.append(commit)
-            return original(commit, *args, **kwargs)
-
-        with patch.object(FileStoreCommit, 'commit', new=python_commit), patch.object(
-            NativeTableCommit, 'commit',
-            side_effect=AssertionError('Retained row IDs require Python publication'),
-        ):
+        with patch.object(FileStoreCommit, 'commit', side_effect=AssertionError('Python publication')), \
+                patch.object(NativeTableCommit, 'commit', autospec=True,
+                             side_effect=NativeTableCommit.commit) as publish:
             if change != 'rename':
                 error = 'cannot restore a dropped field' if change == 'recreate' else 'cannot expand ROW field'
                 with pytest.raises(RuntimeError, match=error):
                     _commit_update_messages(table, messages, num_partitions=2)
             else:
                 _commit_update_messages(table, messages, num_partitions=2)
-        assert len(python_calls) == (1 if change == 'rename' else 0)
+        assert publish.call_count == (1 if change == 'rename' else 0)
         assert current.snapshot_manager().get_latest_snapshot().id == before_snapshot + (1 if change == 'rename' else 0)
         read = current.copy({'scan.native-plan.enabled': 'true'}).new_read_builder()
         rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pydict()

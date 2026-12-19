@@ -54,9 +54,10 @@ def _publish_reassigned_partition(table, partition_value):
     token = str(uuid4())
     manifests = manifest_file.rolling_write(reassigned, 1 << 30, 'manifest-' + token)
     base, delta = 'manifest-list-' + token + '-0', 'manifest-list-' + token + '-1'
-    manifest_list.write(base, manifests)
-    manifest_list.write(delta, [])
+    base_size = manifest_list.write(base, manifests)
+    delta_size = manifest_list.write(delta, [])
     snapshot = replace(latest, id=latest.id + 1, base_manifest_list=base,
+                       base_manifest_list_size=base_size, delta_manifest_list_size=delta_size,
                        delta_manifest_list=delta, delta_record_count=0,
                        commit_user='video-reassign-test', commit_identifier=0,
                        commit_kind='OVERWRITE', time_millis=latest.time_millis + 1,
@@ -68,9 +69,11 @@ def _publish_reassigned_partition(table, partition_value):
 @pytest.mark.parametrize('concurrent_change', ['same_partition', 'other_partition', 'append'])
 def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, concurrent_change):
     conn = pm.connect(options={'warehouse': str(tmp_path / 'warehouse')})
+    # The CAS race is injected at the Python snapshot publisher.
     table = conn.create_table('images', schema=pa.schema([
         ('pt', pa.string()), ('id', pa.int32()), ('image', pa.large_binary())]),
-        partitioned=['pt'], options={'file.format': 'parquet'})
+        partitioned=['pt'], options={'file.format': 'parquet',
+                                     'commit.native.enabled': str(phase != 'commit_cas').lower()})
     for group in range(4):
         table.add([{'pt': 'a' if group % 2 == 0 else 'b', 'id': i, 'image': bytes([i])}
                    for i in range(group * 2, group * 2 + 2)])

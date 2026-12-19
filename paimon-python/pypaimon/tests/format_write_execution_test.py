@@ -107,17 +107,18 @@ def test_format_write_public_types_and_partitioned_rolling(tmp_path):
 
     writer.write_arrow(pa.table({'id': [1, 2, 3, 4, 5], 'pt': ['a', 'a', 'b', 'b', 'b']}))
     messages = writer.prepare_commit()
+    commit.commit(messages)
     paths = messages[0].written_paths
     assert sorted(pq.ParquetFile(path).metadata.num_rows for path in paths) == [1, 2, 2]
     assert _rows(paths) == [1, 2, 3, 4, 5]
     assert writer.prepare_commit() == messages
-    commit.commit(messages)
     with pytest.raises(RuntimeError, match='only one commit'):
         commit.commit(messages)
     writer.close()
     commit.close()
 
 
+@pytest.mark.python_write
 def test_format_overwrite_and_explicit_abort_keep_other_files(tmp_path):
     table = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
@@ -156,6 +157,7 @@ def test_format_writer_retains_eager_row_limit_validation(tmp_path, value):
     assert not Path(table.location()).exists()
 
 
+@pytest.mark.python_write
 def test_format_writer_checks_parquet_options_at_construction(tmp_path):
     table = _table(tmp_path, {'parquet.write-page-index.enabled': 'true'})
     with patch.object(pa, '__version__', '12.0.1'):
@@ -201,12 +203,15 @@ def test_format_batch_write_public_overrides_are_honored(tmp_path, input_method,
     getattr(writer, input_method)(value)
     assert len(batches) == 1
     assert batches[0].to_pydict() == data.to_pydict()
-    assert _rows(writer.prepare_commit()[0].written_paths) == [1, 2]
+    messages = writer.prepare_commit()
+    table.new_batch_write_builder().new_commit().commit(messages)
+    assert _rows(messages[0].written_paths) == [1, 2]
     writer.close()
 
 
 @pytest.mark.parametrize('file_format, content', [
-    (Format.PARQUET, b'not a data file'), (Format.ORC, b'not a data file'), (Format.CSV, b'a,b\n1,2,3\n')])
+    (Format.PARQUET, b'not a data file'), (Format.ORC, b'not a data file'), pytest.param(
+        Format.CSV, b'a,b\n1,2,3\n', marks=pytest.mark.python_read)])
 def test_format_read_raises_on_unreadable_file(tmp_path, file_format, content):
     table = _table(tmp_path)
     table._format = file_format
@@ -237,6 +242,8 @@ def test_format_reads_zero_byte_files_like_java(tmp_path, file_format, readable)
 def _table_with_partition(tmp_path, pa_schema, fmt):
     table = _table(tmp_path, pa_schema=pa_schema)
     table._format = fmt
+    if fmt == Format.CSV:
+        table.options()['csv.include-header'] = 'true'
     directory = Path(table.location()) / 'pt=a'
     directory.mkdir(parents=True)
     return table, directory
@@ -336,13 +343,19 @@ def test_format_read_float_partition_literal(tmp_path):
 def test_format_read_timestamp_partition_literal(tmp_path, unit, tz, year, suffix):
     schema = pa.schema([('id', pa.int64()), ('pt', pa.timestamp(unit, tz=tz))])
     table = _table(tmp_path, pa_schema=schema)
+    if tz:
+        # The Python decoder additionally accepts offsets in directory names.
+        # Java uses a local timestamp without an offset for LTZ partitions.
+        table.options()['read.native.enabled'] = 'false'
+    # Java's legacy Timestamp.toString() omits zero seconds.
+    clock = f' 00:00:00{suffix}' if tz else 'T00:00'
     for day in [1, 2]:
-        directory = Path(table.location()) / f'pt={year}-01-0{day} 00:00:00{suffix}'
+        directory = Path(table.location()) / f'pt={year}-01-0{day}{clock.replace(":", "%3A") if not tz else clock}'
         directory.mkdir(parents=True)
         pq.write_table(pa.table({'id': [day]}), directory / 'data.parquet')
     builder = table.new_read_builder()
     all_splits = builder.new_scan().plan().splits()
-    literal = f'{year}-01-01 00:00:00{suffix}'
+    literal = f'{year}-01-01{clock}'
     predicate = parse_where_clause(f"pt = '{literal}'", table.fields)
     builder.with_filter(predicate).with_projection(['id'])
     assert builder.new_read().to_arrow(all_splits).to_pydict() == {'id': [1]}
@@ -372,6 +385,7 @@ def test_format_read_csv_preserves_string_fields(tmp_path):
     writer = table.new_batch_write_builder().new_write()
     codes = ['001', '101', None, '', 'NULL']
     writer.write_arrow(pa.table({'id': [1, 2, 3, 4, 5], 'code': codes, 'pt': ['01'] * 5}))
+    table.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
     writer.close()
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
@@ -409,6 +423,7 @@ def test_format_read_csv_binary(tmp_path):
 
 
 @pytest.mark.parametrize('ts', ['2025-01-01 00:00:00.123Z', '2025-01-01 08:00:00.123+08:00'])
+@pytest.mark.python_read
 def test_format_read_csv_timestamp_ltz(tmp_path, ts):
     schema = pa.schema([('id', pa.int64()), ('ts', pa.timestamp('ms', tz='UTC')), ('pt', pa.string())])
     table, directory = _table_with_partition(tmp_path, schema, Format.CSV)
@@ -496,7 +511,10 @@ def test_format_read_csv_null_markers(tmp_path, rows, codes):
 
 
 @pytest.mark.parametrize('fmt', [Format.CSV, Format.JSON, Format.PARQUET])
-@pytest.mark.parametrize('clock', [time(1, 2, 3, 123000), time(1, 2, 3, 123456)])
+@pytest.mark.parametrize('clock', [
+    time(1, 2, 3, 123000),
+    pytest.param(time(1, 2, 3, 123456), marks=[pytest.mark.python_read, pytest.mark.python_write]),
+])
 def test_format_read_date_and_time(tmp_path, fmt, clock):
     time_type = pa.time64('us') if clock.microsecond % 1000 else pa.time32('ms')
     schema = pa.schema([('id', pa.int64()), ('d', pa.date32()), ('t', time_type), ('pt', pa.string())])
@@ -510,23 +528,28 @@ def test_format_read_date_and_time(tmp_path, fmt, clock):
         writer = table.new_batch_write_builder().new_write()
         writer.write_arrow(pa.table({'id': [1, 2], 'd': [date(2024, 1, 1), None],
                                      't': [clock, None], 'pt': ['a', 'a']}, schema=schema))
+        table.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
         writer.close()
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
     assert builder.new_read().to_arrow(splits)['t'].to_pylist() == [clock, None]
     builder.with_projection(['id'])
-    for where in ["d = '2024-01-01'", f"t = '{clock}'", f"t IN ('{clock}')", "t < '01:02:03.123457'"]:
+    for where in ["d = '2024-01-01'", f"t = '{clock}'", f"t IN ('{clock}')", "t < '01:02:03.124'"]:
         builder.with_filter(parse_where_clause(where, table.fields))
         assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [1]}
 
 
 @pytest.mark.parametrize('fmt', [Format.CSV, Format.JSON, Format.PARQUET])
+# PyArrow preserves sub-millisecond TIME values. Java stores milliseconds.
+@pytest.mark.python_read
 def test_format_read_date_and_time_scalars(tmp_path, fmt):
     schema = Schema([DataField(0, 'id', AtomicType('BIGINT')), DataField(1, 't', AtomicType('TIME(9)')),
                      DataField(2, 'd', AtomicType('DATE')), DataField(3, 'pt', AtomicType('STRING'))],
                     partition_keys=['pt'])
     table = _table(tmp_path, schema=schema)
     table._format = fmt
+    if fmt == Format.CSV:
+        table.options()['csv.include-header'] = 'true'
     directory = Path(table.location()) / 'pt=a'
     directory.mkdir(parents=True)
     ticks = [1000000, 1000001, None]
@@ -559,6 +582,8 @@ def test_format_read_date_and_time_scalars(tmp_path, fmt):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Windows does not allow colons in partition directory names')
+# PyArrow preserves sub-millisecond TIME values. Java stores milliseconds.
+@pytest.mark.python_read
 def test_format_read_json_time_array(tmp_path):
     schema = Schema([DataField(0, 'id', AtomicType('BIGINT')),
                      DataField(1, 'times', ArrayType(True, AtomicType('TIME(6)'))),
@@ -582,6 +607,8 @@ def test_format_read_json_time_array(tmp_path):
 
 
 @pytest.mark.parametrize('fmt', [Format.JSON, Format.PARQUET])
+# PyArrow preserves sub-millisecond TIME values. Java stores milliseconds.
+@pytest.mark.python_read
 def test_format_read_time_array_nanoseconds(tmp_path, fmt):
     schema = Schema([DataField(0, 'id', AtomicType('BIGINT')),
                      DataField(1, 'times', ArrayType(True, AtomicType('TIME(9)')))])
@@ -618,7 +645,7 @@ def test_format_read_json_skips_unused_fields(tmp_path):
     assert builder.with_projection(['pt']).new_read().to_arrow(splits).to_pydict() == {'pt': ['a', 'a']}
     builder.with_projection(['id']).with_filter(pb.equal('d', date(2025, 1, 1)))
     assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [1]}
-    with pytest.raises(binascii.Error):
+    with pytest.raises((binascii.Error, RuntimeError), match="Base64|base64"):
         builder.with_projection(['b']).new_read().to_arrow(splits)
 
 
@@ -673,10 +700,11 @@ def test_format_read_json_java_quoted_values(tmp_path):
     (pa.binary(), '"AQI"', b'\x01\x02'),
     (pa.list_(pa.timestamp('ns')), '["2025-01-02 03:04:05.123456789"]',
      [pd.Timestamp('2025-01-02 03:04:05.123456789')]),
-    (pa.timestamp('ms', tz='UTC'), '"2025-01-02 03:04:05.123"',
-     pd.Timestamp('2025-01-02 03:04:05.123', tz='UTC')),
-    (pa.timestamp('ms', tz='UTC'), '"2025-01-02 11:04:05.123+08:00"',
-     pd.Timestamp('2025-01-02 03:04:05.123', tz='UTC')),
+    # Python's legacy decoder assumes UTC and accepts an explicit UTC offset.
+    pytest.param(pa.timestamp('ms', tz='UTC'), '"2025-01-02 03:04:05.123"',
+                 pd.Timestamp('2025-01-02 03:04:05.123', tz='UTC'), marks=pytest.mark.python_read),
+    pytest.param(pa.timestamp('ms', tz='UTC'), '"2025-01-02 11:04:05.123+08:00"',
+                 pd.Timestamp('2025-01-02 03:04:05.123', tz='UTC'), marks=pytest.mark.python_read),
 ])
 def test_format_read_json_java_types(tmp_path, data_type, raw, expected):
     schema = pa.schema([('v', data_type), ('pt', pa.string())])
@@ -759,6 +787,7 @@ def test_format_read_replaces_filter_and_respects_explicit_partitions(partitione
     assert builder.new_read().to_pandas(splits).empty
 
 
+@pytest.mark.python_read
 def test_format_scan_raises_listing_errors(tmp_path):
     table = _table(tmp_path)
     with patch.object(type(table.file_io), 'list_status', side_effect=OSError('connection reset')):
@@ -766,6 +795,7 @@ def test_format_scan_raises_listing_errors(tmp_path):
             table.new_read_builder().new_scan().plan()
 
 
+@pytest.mark.python_read
 def test_format_scan_skips_directory_that_vanishes_after_listing(tmp_path):
     table = _table(tmp_path)
     for pt in ('a', 'b'):

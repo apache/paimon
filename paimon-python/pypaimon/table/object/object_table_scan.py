@@ -16,6 +16,7 @@
 # under the License.
 
 from pypaimon.read.plan import Plan
+from pypaimon.table.object.object_split import ObjectSplit
 
 
 class ObjectTableScan:
@@ -30,5 +31,8 @@ class ObjectTableScan:
         self.table: ObjectTable = table
 
     def plan(self) -> Plan:
-        from pypaimon.execution.python.read.object_table_scan import plan
-        return plan(self)
+        from pypaimon.execution.native.file_table import native_enabled
+        if native_enabled(self.table):
+            from pypaimon.execution.native.object_table import plan
+            return plan(self.table)
+        return Plan(_splits=[ObjectSplit(self.table.file_io, self.table.location(), self.table)])

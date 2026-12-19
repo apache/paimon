@@ -384,6 +384,7 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             partition=owning_split.partition,
             bucket=owning_split.bucket,
             raw_convertible=True,
+            snapshot_id=self.snapshot_id,
         )
         # Keep _ROW_ID as a row-count anchor. If every requested column was
         # added after the original file was written, reading only those

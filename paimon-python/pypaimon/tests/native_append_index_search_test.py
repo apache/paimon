@@ -23,6 +23,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
@@ -148,3 +150,56 @@ def test_native_append_full_text_routes_apply_scalar_filters(rest_catalog, famil
     assert set(actual) == wanted
     # A matching text document still has to satisfy the scalar predicate.
     assert 1 not in actual
+
+
+def _indexed_filesystem_table(tmp_path, format_):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    table = indexes._create(catalog, schema=SCHEMA, options={
+        'file.format': format_, 'data-evolution.enabled': 'false', 'read.native.enabled': 'true',
+        'full-text-index.search-mode': 'fast', 'vector-index.search-mode': 'fast',
+        'scalar-index.search-mode': 'full',
+    })
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.Table.from_pylist(ROWS, schema=SCHEMA))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    with patch.object(PythonGlobalIndexBuilder, 'build', side_effect=AssertionError('Python index build')):
+        table.create_global_index('content', index_type='full-text')
+        table.create_global_index('embedding', index_type='ivf-flat', options={
+            'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'l2'})
+    return table
+
+
+@pytest.mark.parametrize('format_', ['parquet', 'orc', 'avro', 'row', 'mosaic', 'vortex', 'Parquet'])
+def test_filesystem_append_search_uses_native_indexes(tmp_path, format_):
+    _assert_native_search(_indexed_filesystem_table(tmp_path, format_))
+
+
+def test_rest_external_table_search_uses_native_indexes(tmp_path, rest_catalog):
+    table = _indexed_filesystem_table(tmp_path, 'parquet')
+    catalog, _ = rest_catalog
+    catalog.create_table('default.external', Schema(options={'path': table.table_path}), False)
+    external = catalog.get_table('default.external')
+    assert external.catalog_environment.catalog_loader is None
+    _assert_native_search(external)
+
+
+def _assert_native_search(table):
+    with _native_only():
+        for family, expected in [('full-text', {0, 3}), ('vector', {0, 2, 3}), ('hybrid-mixed', {0, 2, 3})]:
+            result = _builder(table, family, row_filter=True).execute_local()
+            assert set(_scores(result)) == expected
+
+    # The public scan and read APIs must accept the same filters as execute_local.
+    query = _builder(table, 'full-text', row_filter=True)
+    with patch('pypaimon.table.source.search_dispatch._python_full_text_scan',
+               side_effect=AssertionError('Python full-text scan')), patch(
+            'pypaimon.table.source.search_dispatch._python_full_text_read',
+            side_effect=AssertionError('Python full-text read')):
+        plan = query.new_full_text_scan().scan()
+        assert set(_scores(query.new_full_text_read().read_plan(plan))) == {0, 3}

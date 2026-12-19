@@ -372,7 +372,8 @@ def _write_datasplit_body(writer: _Writer, split: DataSplit):
         if split.bucket_path is not None else _common_bucket_path(files))
     writer.i64(_SPLIT_MAGIC)
     writer.i32(_SPLIT_VERSION)
-    writer.i64(-1 if split.snapshot_id is None else split.snapshot_id)
+    # Java's DataSplit defaults to 0 for staged files without a scanned snapshot.
+    writer.i64(0 if split.snapshot_id is None else split.snapshot_id)
     partition = _serialized_row(split.partition)
     writer.i32(len(partition))
     writer.take(partition)

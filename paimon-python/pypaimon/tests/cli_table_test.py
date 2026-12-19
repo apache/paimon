@@ -471,14 +471,14 @@ class CliTableTest(unittest.TestCase):
         for command in ('read', 'explain'):
             for target, snapshot_id, message in (
                     (empty, '1', 'not found'), (identifier, '2', 'not found'), (identifier, '3', 'Schema 99'),
-                    (identifier, '4', 'does not contain a schema ID'),
+                    (identifier, '4', 'does not contain a schema ID|snapshot JSON invalid'),
                     (identifier + '$snapshots', '3', 'FileStoreTable')):
                 with self.subTest(command=command, target=target, snapshot_id=snapshot_id):
                     out, err, code = self._run_table_command(command, target, '--snapshot-id', snapshot_id)
                     self.assertEqual(('', 1), (out, code))
                     self.assertIn(target, err)
                     self.assertIn(snapshot_id, err)
-                    self.assertIn(message, err)
+                    self.assertRegex(err, message)
             with patch.object(SnapshotManager, 'get_snapshot_by_id', side_effect=OSError('metadata unavailable')):
                 out, err, code = self._run_table_command(command, identifier, '--snapshot-id', '3')
                 self.assertEqual(('', 1), (out, code))
@@ -789,7 +789,9 @@ class CliTableTest(unittest.TestCase):
                 raise PermissionError('access denied')
             return original(io, path)
 
-        with patch.object(type(file_io), 'read_file_utf8', autospec=True, side_effect=denied_read):
+        # This test injects an error into Python FileIO.
+        with patch('pypaimon.catalog.catalog_context.CatalogContext.native_catalog_enabled', return_value=False), \
+                patch.object(type(file_io), 'read_file_utf8', autospec=True, side_effect=denied_read):
             for command in (('get', '--schema-id', '2'), ('get', '--snapshot-id', '5'), ('list-schemas',)):
                 with self.subTest(command=command):
                     out, err, code = self._run_table_command(command[0], identifier, *command[1:])

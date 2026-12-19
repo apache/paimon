@@ -53,4 +53,4 @@ class FormatBatchWriteBuilder:
         )
 
     def new_commit(self) -> FormatTableCommit:
-        return FormatTableCommit(table=self.table)
+        return FormatTableCommit(self.table, self._overwrite, self._static_partition)

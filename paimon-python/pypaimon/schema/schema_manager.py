@@ -25,18 +25,16 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
-    apply_add_column_directive, apply_directives,
+    apply_add_column_directive, apply_directives, parse_add_column_comment,
     remove_dropped_directive_options)
 from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
-                                        VectorType,
-                                        is_array_blob_type, is_blob_file_field,
-                                        is_blob_file_type, is_blob_type,
-                                        is_map_blob_type, reassign_field_id)
+                                        VectorType, is_blob_file_field, is_blob_file_type,
+                                        is_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
@@ -50,12 +48,6 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.special_fields import SpecialFields
 
 
-# Python strips these control characters at field boundaries; the native reader keeps them.
-_PYTHON_ONLY_SEQUENCE_PADDING = re.compile(r"^\s*[\x1c-\x1f]|[\x1c-\x1f]\s*$")
-# Java's String.trim() removes characters up to U+0020.
-_JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
-
-
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
     for i, field in enumerate(fields):
         if field.name == field_name:
@@ -63,34 +55,17 @@ def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]
     return None
 
 
-def _extract_row_data_fields(data_type, out_fields: List[DataField],
-                             field_names: List[str], token_pos: int) -> int:
-    """Collect the immediate sub-fields reachable from *data_type* into
-    *out_fields* and return the path depth consumed. A ROW contributes its
-    fields (depth 1); an ARRAY/MAP is transparent and descends into its
-    element/value, consuming the ``element``/``value`` path token -- the
-    consumed token is validated so an unknown step cannot silently mutate
-    the schema; anything else contributes nothing (depth 1)."""
+def _extract_row_data_fields(data_type, out_fields: List[DataField]) -> int:
+    """Match SchemaManagerUtils.extractRowDataFields. Each ARRAY or MAP
+    consumes a placeholder in the path, independent of its spelling.
+    """
     if isinstance(data_type, RowType):
         out_fields.extend(data_type.fields)
-        return 1
-    if isinstance(data_type, ArrayType):
-        _assert_wrapper_token(field_names, token_pos, 'element')
-        return _extract_row_data_fields(
-            data_type.element, out_fields, field_names, token_pos + 1) + 1
-    if isinstance(data_type, MapType):
-        _assert_wrapper_token(field_names, token_pos, 'value')
-        return _extract_row_data_fields(
-            data_type.value, out_fields, field_names, token_pos + 1) + 1
+    elif isinstance(data_type, ArrayType):
+        return _extract_row_data_fields(data_type.element, out_fields) + 1
+    elif isinstance(data_type, MapType):
+        return _extract_row_data_fields(data_type.value, out_fields) + 1
     return 1
-
-
-def _assert_wrapper_token(field_names: List[str], token_pos: int, expected: str):
-    # A path that ends inside the wrappers (token_pos out of range) is the
-    # update-the-wrapped-type-itself case, handled by the caller's overflow
-    # branch; only a present-but-wrong token is rejected.
-    if token_pos < len(field_names) and field_names[token_pos] != expected:
-        raise ColumnNotExistException('.'.join(field_names))
 
 
 def _wrap_new_row_type(data_type, nested_fields: List[DataField]):
@@ -154,8 +129,7 @@ def _update_intermediate_column(new_fields, previous_fields, depth, prev_depth,
         if field.name != field_names[depth]:
             continue
         nested_fields: List[DataField] = []
-        new_depth = depth + _extract_row_data_fields(
-            field.type, nested_fields, field_names, depth + 1)
+        new_depth = depth + _extract_row_data_fields(field.type, nested_fields)
         _update_intermediate_column(
             nested_fields, new_fields, new_depth, depth, field_names, update_last_fn)
         field = new_fields[i]
@@ -203,6 +177,10 @@ def _handle_update_column_default_value(
 def _handle_update_column_comment(
     change: UpdateColumnComment, new_fields: List[DataField]
 ):
+    if parse_add_column_comment(change.new_comment) is not None:
+        raise ValueError("Should not alter existing field's type through column directives: "
+                         + change.new_comment)
+
     def update_func(field: DataField, depth: int) -> DataField:
         return DataField(
             field.id, field.name, field.type, change.new_comment, field.default_value
@@ -469,7 +447,7 @@ def _assert_not_renaming_blob_column(
     for field in new_fields:
         if field.name == field_name and is_blob_file_field(field):
             raise ValueError(
-                f"Cannot rename BLOB, ARRAY<BLOB> or MAP<X, BLOB> column: [{field_name}]"
+                f"Cannot rename BLOB column: [{field_name}]"
             )
 
 
@@ -485,9 +463,6 @@ def _validate_blob_fields(
 
     blob_field_names = {field.name for field in fields if is_blob_file_field(field)}
     scalar_blob_field_names = {field.name for field in fields if is_blob_type(field.type)}
-    array_blob_field_names = {field.name for field in fields if is_array_blob_type(field.type)}
-    map_blob_fields = [field for field in fields if is_map_blob_type(field.type)]
-    map_blob_field_names = {field.name for field in map_blob_fields}
 
     for field in fields:
         if not is_blob_file_type(field.type) and _contains_blob_type(field.type):
@@ -525,33 +500,20 @@ def _validate_blob_fields(
             f"Invalid fields: {sorted(non_scalar_video_fields)}"
         )
 
-    all_inline_fields = descriptor_fields.union(view_fields)
-    non_blob_inline_fields = all_inline_fields.difference(scalar_blob_field_names)
-    if non_blob_inline_fields:
-        nested_inline_fields = sorted(
-            non_blob_inline_fields.intersection(
-                array_blob_field_names.union(map_blob_field_names)
-            )
-        )
-        if nested_inline_fields:
-            raise ValueError(
-                "ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{}'. "
-                "Invalid inline blob fields: {}".format(
-                    CoreOptions.BLOB_FIELD.key(), nested_inline_fields
+    for option, names in ((CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), descriptor_fields),
+                          (CoreOptions.BLOB_VIEW_FIELD.key(), view_fields)):
+        for name in sorted(names):
+            if name not in scalar_blob_field_names:
+                raise ValueError(
+                    f"Field '{name}' in '{option}' must be a BLOB field in table schema. "
+                    f"ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{CoreOptions.BLOB_FIELD.key()}'."
                 )
-            )
-        raise ValueError(
-            "Fields in 'blob-descriptor-field' or 'blob-view-field' must be blob fields "
-            "in schema. Non-BLOB fields: {}".format(sorted(non_blob_inline_fields))
-        )
+            if option == CoreOptions.BLOB_VIEW_FIELD.key() and name in descriptor_fields:
+                raise ValueError(
+                    f"Field '{name}' in '{option}' can not also be in '{CoreOptions.BLOB_DESCRIPTOR_FIELD.key()}'."
+                )
 
-    overlapping_inline_fields = descriptor_fields.intersection(view_fields)
-    if overlapping_inline_fields:
-        raise ValueError(
-            "Fields in 'blob-descriptor-field' and 'blob-view-field' must not overlap. "
-            "Overlapping fields: {}".format(sorted(overlapping_inline_fields))
-        )
-
+    all_inline_fields = descriptor_fields.union(view_fields)
     overlapping_video_fields = video_fields.intersection(all_inline_fields)
     if overlapping_video_fields:
         raise ValueError(
@@ -828,6 +790,10 @@ def _validate_columns_and_keys(schema: Schema):
         if not set(keys) <= set(names):
             raise ValueError(
                 f"Table column {names} should include all {included} {keys}")
+    for field in schema.fields:
+        if (field.name in schema.primary_keys and isinstance(field.type, AtomicType)
+                and field.type.type == 'VARIANT'):
+            raise ValueError(f"The VARIANT type of primary key field '{field.name}' is unsupported.")
 
 
 def _validate_sequence_field_option(value: Optional[str]) -> None:
@@ -1069,7 +1035,7 @@ def _external_schema_type_key(data_type: DataType):
 
 class SchemaManager:
 
-    def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH):
+    def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH, *, table=None):
         from pypaimon.branch.branch_manager import BranchManager
         self.schema_prefix = "schema-"
         self.file_io = file_io
@@ -1077,6 +1043,16 @@ class SchemaManager:
         self.branch = BranchManager.normalize_branch(branch)
         self.schema_path = f"{self.branch_path}/schema"
         self.schema_cache = {}
+        self._table = table
+
+    def _native_table(self):
+        if self._table is None or self._table.file_io is not self.file_io:
+            return None
+        return self._table._native_metadata_table()
+
+    @staticmethod
+    def _from_native(schema):
+        return None if schema is None else TableSchema.from_json(schema.to_json())
 
     @property
     def branch_path(self) -> str:
@@ -1086,7 +1062,7 @@ class SchemaManager:
 
     def copy_with_branch(self, branch_name: str) -> 'SchemaManager':
         """Create a copy of SchemaManager for a different branch."""
-        return SchemaManager(self.file_io, self.table_path, branch_name)
+        return SchemaManager(self.file_io, self.table_path, branch_name, table=self._table)
 
     def _direct_oss_listing(self) -> bool:
         # Do not load optional OSS backends when opening a local table.
@@ -1097,6 +1073,9 @@ class SchemaManager:
 
     def latest(self) -> Optional['TableSchema']:
         try:
+            native = self._native_table()
+            if native is not None:
+                return self._from_native(native.latest_schema(branch=self.branch))
             versions = self._list_versioned_files()
             if not versions:
                 return None
@@ -1120,6 +1099,9 @@ class SchemaManager:
         Missing IDs (deleted on disk after expiry, for instance) are
         skipped.
         """
+        native = self._native_table()
+        if native is not None:
+            return [self._from_native(schema) for schema in native.list_schemas(branch=self.branch)]
         ids = sorted(self._list_versioned_files())
         schemas: List['TableSchema'] = []
         for schema_id in ids:
@@ -1196,6 +1178,9 @@ class SchemaManager:
         return f"{self.schema_path.rstrip('/')}/{self.schema_prefix}{schema_id}"
 
     def get_schema(self, schema_id: int) -> Optional[TableSchema]:
+        native = self._native_table()
+        if native is not None:
+            return self._from_native(native.get_schema(schema_id, branch=self.branch))
         if schema_id not in self.schema_cache:
             schema_path = self._to_schema_path(schema_id)
             if not self.file_io.exists(schema_path):
@@ -1205,6 +1190,9 @@ class SchemaManager:
         return self.schema_cache[schema_id]
 
     def _list_versioned_files(self) -> List[int]:
+        native = self._native_table()
+        if native is not None:
+            return native.list_schema_ids(branch=self.branch)
         # OSS FileSelector allows missing directories except in legacy mode.
         if not self._direct_oss_listing() and not self.file_io.exists(self.schema_path):
             return []
@@ -1292,9 +1280,8 @@ class SchemaManager:
 
         for change in changes:
             if isinstance(change, SetOption):
-                # compare against the accumulated options so repeated changes to
-                # the same key in one batch apply in order
-                old_value = new_options.get(change.key)
+                # SchemaManagerUtils compares every SET with the pre-alter schema.
+                old_value = old_options.get(change.key)
                 unchanged = (_option_text(old_value) == _option_text(change.value)
                              or _is_unchanged_normalized_key(
                                  change.key, old_value, change.value, old_table_schema))
@@ -1419,7 +1406,6 @@ class SchemaManager:
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
             parsed_names = CoreOptions.from_dict(new_options).sequence_field()
-            original_names = {field.name for field in sequence_option_fields}
             final_names = {field.id: field.name for field in new_fields}
             sequence_names = {
                 field.name: final_names[field.id] for field in sequence_option_fields
@@ -1431,40 +1417,13 @@ class SchemaManager:
                 parsed_names.append("")
 
             for i, old_name in enumerate(parsed_names):
-                entry = sequence_fields[i]
-                # Preserve Java bindings to column names with whitespace Python strips.
-                java_name = entry.strip(_JAVA_TRIM_CHARACTERS)
-                java_final_name = sequence_names.get(java_name)
-                if java_final_name is not None and java_name != java_name.strip():
-                    if java_final_name == java_name:
-                        continue
-                    if (not java_final_name or "," in java_final_name
-                            or java_final_name != java_final_name.strip(_JAVA_TRIM_CHARACTERS)):
-                        raise ValueError(
-                            f"Cannot preserve Java sequence.field binding for {java_name!r} "
-                            f"after rename to {java_final_name!r}"
-                        )
-                    # The final name of the original Python field follows its ID.
-                    if (old_name in original_names
-                            and java_final_name.strip() != sequence_names.get(old_name)):
-                        raise ValueError(
-                            f"Ambiguous sequence.field rename from {java_name!r} to {java_final_name!r} "
-                            f"would change the existing Python binding for {old_name!r}"
-                        )
-                    sequence_fields[i] = java_final_name
+                new_name = sequence_names.get(old_name, old_name)
+                if new_name == old_name:
                     continue
-
-                new_name = sequence_names.get(old_name)
-                if new_name is None or (old_name != entry and (
-                    _PYTHON_ONLY_SEQUENCE_PADDING.search(entry)
-                    or _PYTHON_ONLY_SEQUENCE_PADDING.search(new_name)
-                )):
-                    sequence_fields[i] = rename_mappings.get(entry, entry)
-                elif new_name != old_name and (
-                    old_name == entry or ("," not in new_name and new_name == new_name.strip())
-                ):
-                    # A space keeps an empty field name even at the end of the list.
-                    sequence_fields[i] = new_name or " "
-            new_options[sequence_field] = ",".join(sequence_fields)
+                if "," in new_name or new_name != new_name.strip(JAVA_TRIM_CHARACTERS):
+                    raise ValueError(f"Cannot represent column '{new_name}' in '{sequence_field}'.")
+                # A space keeps an empty field name even at the end of a legacy schema's list.
+                sequence_fields[i] = new_name or " "
+            new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
 
         return new_options

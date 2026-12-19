@@ -180,6 +180,7 @@ def test_parquet_changelog_with_orc_data(tmp_path):
     assert column.has_offset_index
 
 
+@pytest.mark.python_write
 def test_format_overwrite_checks_support_before_deleting(tmp_path):
     table = _table(tmp_path, 'format_table', None)
     _write(table, 'format_table', _data())
@@ -242,6 +243,8 @@ def test_vector_parquet_indexes_and_round_trip(tmp_path, file_format, setting):
 
 def test_vector_parquet_rejects_unsupported_arrow_before_output(tmp_path):
     table, data = _vector_table(tmp_path, 'orc', 'true')
+    # Only the Python writer depends on the PyArrow page-index API.
+    table = table.copy({'write.native.enabled': 'false'})
     with patch.object(pa, '__version__', '12.0.1'), \
             patch.object(table.file_io, 'write_parquet',
                          wraps=table.file_io.write_parquet) as write_parquet, \

@@ -29,17 +29,19 @@ from pypaimon.execution.native.read.system_table import try_read_native_system_t
 
 def _table(name='files', enabled=True):
     return SimpleNamespace(
-        base_table=SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: enabled)),
+        base_table=SimpleNamespace(
+            table_path='file:///warehouse/db.db/t',
+            options=SimpleNamespace(native_read_enabled=lambda: enabled)),
         system_table_name=lambda: name,
         row_type=lambda: RowType(False, [DataField(0, 'id', AtomicType('INT', nullable=False))]))
 
 
-@pytest.mark.parametrize('reason', ['disabled', 'old-binding', 'custom-io', 'unknown-table'])
+@pytest.mark.parametrize('reason', ['disabled', 'no-runtime', 'custom-io', 'unknown-table'])
 def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
     table = _table('unknown' if reason == 'unknown-table' else 'files', enabled=reason != 'disabled')
     with patch('pypaimon.execution.native.read.system_table.native_runtime_available',
-               return_value=reason != 'old-binding'):
-        with patch('pypaimon.execution.native.read.system_table._rest_catalog_supported',
+               return_value=reason != 'no-runtime'):
+        with patch('pypaimon.execution.native.read.system_table._native_catalog_supported',
                    return_value=reason != 'custom-io'):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
                 assert try_read_native_system_table(table) is None
@@ -48,12 +50,17 @@ def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
 
 def _read_with_native_result(result=None, error=None):
     with patch('pypaimon.execution.native.read.system_table.native_runtime_available', return_value=True):
-        with patch('pypaimon.execution.native.read.system_table._rest_catalog_supported', return_value=True):
+        with patch('pypaimon.execution.native.read.system_table._native_catalog_supported', return_value=True):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
-                read = create.return_value.new_system_read.return_value.read
-                read.return_value = result
-                read.side_effect = error
-                return try_read_native_system_table(_table())
+                native = create.return_value
+                native.location.return_value = '/warehouse/db.db/t'
+                reader = native._new_system_read_with_catalog_location.return_value
+                reader.read.return_value = result
+                reader.read.side_effect = error
+                table = try_read_native_system_table(_table())
+                native._new_system_read_with_catalog_location.assert_called_once_with(
+                    'files', 'file:/warehouse/db.db/t')
+                return table
 
 
 def test_native_read_failure_is_propagated():

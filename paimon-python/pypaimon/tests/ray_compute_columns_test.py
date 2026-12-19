@@ -49,7 +49,8 @@ def ray_cluster():
 @pytest.fixture
 def frames(tmp_path, request):
     connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    options = {"file.format": "parquet", "deletion-vectors.enabled": "true"}
+    # The assertions count publications and require disjoint source groups.
+    options = {"file.format": "parquet", "deletion-vectors.enabled": "true", "write-only": "true"}
     dedicated_vector = getattr(request, "param", False)
     if dedicated_vector:
         options["vector.file.format"] = "parquet"

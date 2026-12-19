@@ -30,8 +30,6 @@ class Plan:
     snapshot_id: Optional[int] = field(default=None)
     _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
     _native_stats: Any = field(default=None, repr=False, compare=False)
-    # A LIMIT hint deferred until after Native row-position selection.
-    _stats_limit: Optional[int] = field(default=None, repr=False, compare=False)
 
     def splits(self) -> List[Split]:
         return self._splits
@@ -57,8 +55,6 @@ class Plan:
         counters = self._scan_stats.planning_counters
         counters.update(final_splits=len(self._splits), splits_after_limit=len(self._splits),
                         final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))
-        if self._stats_limit is not None:
-            counters['limit'] = self._stats_limit
 
     def _with_splits(self, splits):
         stats = self._scan_stats

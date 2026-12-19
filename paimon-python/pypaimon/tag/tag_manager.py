@@ -39,7 +39,7 @@ class TagManager:
     Tags are essentially named snapshots that can be used for time travel queries.
     """
 
-    def __init__(self, file_io: FileIO, table_path: str, branch: str = "main"):
+    def __init__(self, file_io: FileIO, table_path: str, branch: str = "main", *, table=None):
         """
         Initialize TagManager.
         
@@ -51,6 +51,20 @@ class TagManager:
         self.file_io = file_io
         self.table_path = table_path.rstrip('/')
         self.branch = self._normalize_branch(branch)
+        self._table = table
+
+    def _native_table(self):
+        if (self._table is None or self._table.file_io is not self.file_io
+                or self.branch != self._table.current_branch()):
+            return None
+        return self._table._native_metadata_table()
+
+    @staticmethod
+    def _native_snapshot(snapshot, time_retained):
+        from pypaimon.catalog.native_catalog import validate_tag_retention
+        from pypaimon_rust.datafusion import Snapshot as NativeSnapshot
+        validate_tag_retention(time_retained)
+        return NativeSnapshot._from_json(JSON.to_json(snapshot))
 
     @staticmethod
     def _normalize_branch(branch: str) -> str:
@@ -75,6 +89,10 @@ class TagManager:
 
     def tag_exists(self, tag_name: str) -> bool:
         """Check if a tag exists."""
+        native = self._native_table()
+        if native is not None:
+            return native.tag_exists(tag_name)
+
         path = self.tag_path(tag_name)
         return self.file_io.exists(path)
 
@@ -90,6 +108,11 @@ class TagManager:
         """
         if not tag_name or tag_name.isspace():
             raise ValueError("Tag name shouldn't be blank.")
+
+        native = self._native_table()
+        if native is not None:
+            content = native.get_tag_json(tag_name)
+            return None if content is None else JSON.from_json(content, Tag)
 
         path = self.tag_path(tag_name)
         if not self.file_io.exists(path):
@@ -139,6 +162,12 @@ class TagManager:
         if not tag_name or tag_name.isspace():
             raise ValueError("Tag name shouldn't be blank.")
 
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.create_tag, tag_name, ignore_if_exists=ignore_if_exists,
+                              time_retained=time_retained, snapshot=self._native_snapshot(snapshot, time_retained))
+
         if self.tag_exists(tag_name):
             if ignore_if_exists:
                 return
@@ -148,6 +177,10 @@ class TagManager:
 
     def list_tags(self):
         """List all tags."""
+        native = self._native_table()
+        if native is not None:
+            return native.list_tag_names()
+
         result = []
         for tag_file in self.file_io.list_status(self.tag_directory()):
             tag_file_name = None
@@ -219,6 +252,10 @@ class TagManager:
         if not tag_name or tag_name.isspace():
             raise ValueError("Tag name shouldn't be blank.")
 
+        native = self._native_table()
+        if native is not None:
+            return native.delete_tag(tag_name)
+
         tag = self.get(tag_name)
         if tag is None:
             logger.warning(f"Tag '{tag_name}' doesn't exist.")
@@ -249,6 +286,12 @@ class TagManager:
         if not tag_name or tag_name.isspace():
             raise ValueError("Tag name shouldn't be blank.")
 
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.replace_tag, tag_name, time_retained=time_retained,
+                              snapshot=self._native_snapshot(snapshot, time_retained))
+
         if not self.tag_exists(tag_name):
             raise ValueError(f"Tag '{tag_name}' doesn't exist.")
 
@@ -272,6 +315,11 @@ class TagManager:
 
         if not new_name or new_name.isspace():
             raise ValueError("New tag name shouldn't be blank.")
+
+        native = self._native_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.rename_tag, old_name, new_name)
 
         # Check if old tag exists
         if not self.tag_exists(old_name):

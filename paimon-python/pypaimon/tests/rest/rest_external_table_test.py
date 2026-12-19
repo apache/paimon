@@ -85,7 +85,13 @@ def _write(table, values, native=False):
     try:
         assert isinstance(writer, NativeTableWrite) == native
         writer.write_arrow(pa.table({'id': pa.array(values, pa.int64())}))
-        commit.commit(writer.prepare_commit())
+        if native:
+            with patch('pypaimon.execution.python.write.table_commit.create_python_commit',
+                       side_effect=AssertionError('Unexpected Python commit fallback')):
+                commit.commit(writer.prepare_commit())
+            assert commit._native_commit is not None
+        else:
+            commit.commit(writer.prepare_commit())
     finally:
         writer.close()
         commit.close()
@@ -146,7 +152,12 @@ def test_external_snapshots_use_filesystem(external_table, native, existing_snap
         _write(filesystem, [3])
         expected.append(3)
         assert _rows(table, native) == expected
-        latest = table.snapshot_manager().get_latest_snapshot()
+        with ExitStack() as stack:
+            if native:
+                stack.enter_context(patch(
+                    'pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+                    side_effect=AssertionError('Unexpected Python snapshot read')))
+            latest = table.snapshot_manager().get_latest_snapshot()
         assert latest.id == 3 + int(existing_snapshot)
         assert latest.uuid == filesystem.snapshot_manager().get_latest_snapshot().uuid
         load_snapshot.assert_not_called()
@@ -182,8 +193,11 @@ def test_external_native_writer_uses_resolved_filesystem_schema(external_table):
     table = catalog.get_table('default.external')
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
+    handle = module.Table.from_resolved_schema.return_value
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
+        assert create_native_write_table(table) is handle.copy_with_resolved_schema.return_value
+        assert create_native_write_table(table) is handle.copy_with_resolved_schema.return_value
+    module.Table.from_resolved_schema.assert_called_once()
     args, kwargs = module.Table.from_resolved_schema.call_args
     assert args[0] == table.table_path
     assert json.loads(args[1])['fields'] == json.loads(

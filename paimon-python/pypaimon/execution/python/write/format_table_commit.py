@@ -49,12 +49,16 @@ class PythonFormatTableCommit:
         self._committed = False
 
     def commit(self, commit_messages: List[FormatTableCommitMessage]) -> None:
+        if any(msg._native_messages is not None for msg in commit_messages):
+            raise ValueError('Staged format files require a native committer')
         if self._committed:
             raise RuntimeError("FormatTableCommit supports only one commit.")
         self._committed = True
         return
 
     def abort(self, commit_messages: List[FormatTableCommitMessage]) -> None:
+        if any(msg._native_messages is not None for msg in commit_messages):
+            raise ValueError('Staged format files require a native committer')
         for msg in commit_messages:
             for path in msg.written_paths:
                 try:

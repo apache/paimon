@@ -19,7 +19,7 @@
 
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
-from pypaimon.execution.native.table import (_native_table)
+from pypaimon.execution.native.table import NATIVE_READ_FILE_FORMATS, _filesystem_table_supported, _native_table
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.file_store_table import FileStoreTable
@@ -34,13 +34,13 @@ def _native_full_text_builder(builder, require_limit=True):
     reject_search_under_query_auth(table)
     if (type(table) is not FileStoreTable
             or not table.options.native_read_enabled()
-            or table.options.file_format() != 'parquet'
+            or table.options.file_format() not in NATIVE_READ_FILE_FORMATS
             or not native_runtime_available()):
         return None
-    if not (_rest_catalog_supported(table) or (getattr(builder, '_native_hybrid_route', False)
-                                               and _filesystem_vector_search_supported(table))):
-        return None
     primary_key = builder._primary_key_full_text_definition() is not None
+    if not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table)
+            or (primary_key and _filesystem_table_supported(table))):
+        return None
     if not primary_key and (not table.options.row_tracking_enabled()
                             or table.is_primary_key_table):
         return None

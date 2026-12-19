@@ -29,6 +29,7 @@ import tempfile
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pytest
 
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
@@ -228,6 +229,9 @@ class GlobalIndexBuildTest(
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'global-index.enabled': 'true',
+        # These tests exercise the Python index writers and their file layouts.
+        # Native builder tests override this option explicitly.
+        'write.native.enabled': 'false', 'write-only': 'true',
         'bucket': '-1',
         'file.format': 'parquet',
     }
@@ -369,7 +373,7 @@ class GlobalIndexBuildTest(
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                         patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                        patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
+                        patch.object(native_index_build, '_native_catalog_supported', return_value=True), \
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                         patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
                     self.assertEqual([], request.build())
@@ -431,7 +435,7 @@ class GlobalIndexBuildTest(
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                 patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
+                patch.object(native_index_build, '_native_catalog_supported', return_value=True), \
                 patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                 patch.object(native_index_build, 'from_native_commit_messages',
                              side_effect=lambda table, messages: messages):
@@ -1015,6 +1019,7 @@ class GlobalIndexBuildTest(
             table.path_factory().global_index_path_factory().to_path(
                 entry.index_file.file_name)))
 
+    @pytest.mark.python_read
     def test_create_vindex_streaming_failure_cleans_resources(self):
 
         schema = pa.schema([('embedding', pa.list_(pa.float32()))])
@@ -1430,7 +1435,7 @@ class GlobalIndexBuildTest(
         # Rejected before building, so no index snapshot is committed.
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
 
-    def test_create_vindex_global_index_rejects_generic_unsupported_tables(self):
+    def test_row_tracking_rejects_fixed_buckets(self):
         schema = pa.schema([
             ('id', pa.int32()),
             ('embedding', pa.list_(pa.float32())),
@@ -1442,31 +1447,18 @@ class GlobalIndexBuildTest(
         with self.assertRaisesRegex(ValueError, 'it only support bucket = -1'):
             self._create_table(pa_schema=schema, options=bucket_options)
 
-        dv_options = dict(self.table_options)
-        dv_options['deletion-vectors.enabled'] = 'true'
-        dv_table = self._create_table(pa_schema=schema, options=dv_options)
-        with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-            dv_table.copy({'data-evolution.enabled': 'false'}).create_global_index(
-                'embedding',
-                index_type='ivf-flat',
-                options={'ivf-flat.dimension': '2'},
-            )
-        with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-            dv_table.create_global_index('embedding', index_type=FULL_TEXT_IDENTIFIER)
-
-    def test_build_options_cannot_change_table_deletion_vector_eligibility(self):
-        for enabled in (False, True):
-            with self.subTest(deletion_vectors=enabled):
-                table_options = dict(self.table_options)
-                table_options['deletion-vectors.enabled'] = str(enabled).lower()
-                table = self._create_table(options=table_options)
-                build_options = {'deletion-vectors.enabled': str(not enabled).lower()}
-                if enabled:
-                    with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options)
-                else:
-                    self.assertEqual([], GlobalIndexBuilder(
-                        table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options).build())
+    def test_row_tracked_generic_build_accepts_deletion_vectors(self):
+        schema = pa.schema([('name', pa.string()), ('embedding', pa.list_(pa.float32()))])
+        for evolution in (False, True):
+            with self.subTest(data_evolution=evolution):
+                options = {**self.table_options, 'deletion-vectors.enabled': 'true',
+                           'data-evolution.enabled': str(evolution).lower()}
+                table = self._create_table(pa_schema=schema, options=options)
+                for column, kind, build_options in [
+                        ('name', FULL_TEXT_IDENTIFIER, {}),
+                        ('embedding', 'ivf-flat', {'ivf-flat.dimension': '2'})]:
+                    builder = GlobalIndexBuilder(table, column, index_type=kind, options=build_options)
+                    self.assertEqual([], builder.build())
 
     def test_vindex_native_options_follow_java_mapping(self):
         data_type = ArrayType(True, AtomicType('FLOAT'))
@@ -1628,11 +1620,13 @@ class GlobalIndexBuildTest(
 
     def test_sorted_build_splits_omit_deletion_vectors_like_java(self):
         split = _FakeSplit([_FakeFile('a', 0, 2), _FakeFile('b', 4, 2)])
+        split.snapshot_id = 7
         deletion_files = [object(), object()]
         split.data_deletion_files = deletion_files
         splits = _split_one_by_contiguous_row_range(split)
         self.assertEqual([['a'], ['b']], [[file.file_name for file in s.files] for s in splits])
         self.assertTrue(all(s.data_deletion_files is None for s in splits))
+        self.assertEqual([7, 7], [s.snapshot_id for s in splits])
         # Planning a physical build must not alter the original query split.
         self.assertIs(split.data_deletion_files, deletion_files)
 
@@ -1644,6 +1638,7 @@ class GlobalIndexBuildTest(
         ])
 
         shards = _split_by_global_index_shard([split], 4)
+        self.assertTrue(all(shard.snapshot_id == 0 for shard, _ in shards))
 
         self.assertEqual(
             [
@@ -1662,9 +1657,11 @@ class GlobalIndexBuildTest(
         split = _FakeSplit([
             _FakeFile('a', 0, 100),
         ])
+        split.snapshot_id = 11
 
         shards = _split_by_global_index_shard(
             [split], 100, [Range(0, 9), Range(90, 99)])
+        self.assertEqual([11, 11], [shard.snapshot_id for shard, _ in shards])
 
         self.assertEqual(
             [

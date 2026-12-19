@@ -16,6 +16,7 @@
 # under the License.
 
 import glob
+import json
 import os
 import shutil
 import tempfile
@@ -877,9 +878,9 @@ class ReaderBasicTest(unittest.TestCase):
 
         snapshot_path = os.path.join(self.warehouse, f"{db_name}.db", table_name, "snapshot", "snapshot-2")
         with open(snapshot_path, 'r', encoding='utf-8') as file:
-            content = ''.join(file.readlines())
-            self.assertTrue(content.__contains__('\"totalRecordCount\": 6'))
-            self.assertTrue(content.__contains__('\"deltaRecordCount\": 3'))
+            snapshot = json.load(file)
+            self.assertEqual(6, snapshot['totalRecordCount'])
+            self.assertEqual(3, snapshot['deltaRecordCount'])
 
     @parameterized.expand([
         ('parquet', 'zstd'),
@@ -1395,6 +1396,7 @@ class ReaderBasicTest(unittest.TestCase):
         schema_large_cost = Schema.from_pyarrow_schema(
             pa_schema,
             options={
+                'write-only': 'true',
                 CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb',
                 CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(): '64mb'
             }
@@ -1424,7 +1426,7 @@ class ReaderBasicTest(unittest.TestCase):
         # Test with default open_file_cost (4MB) - should generate fewer splits
         schema_default = Schema.from_pyarrow_schema(
             pa_schema,
-            options={CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb'}
+            options={'write-only': 'true', CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb'}
         )
         self.catalog.create_table('default.test_split_open_file_cost_default', schema_default, False)
         table_default = self.catalog.get_table('default.test_split_open_file_cost_default')
@@ -1455,7 +1457,7 @@ class ReaderBasicTest(unittest.TestCase):
             f"{len(splits_default)} splits with default")
 
     def test_create_table_with_invalid_type(self):
-        """Test create_table raises ValueError when table type is not 'table'."""
+        """An unknown table type is unsupported, as in Java TableType."""
         from pypaimon.common.options.core_options import CoreOptions
 
         pa_schema = pa.schema([
@@ -1469,12 +1471,8 @@ class ReaderBasicTest(unittest.TestCase):
             options={CoreOptions.TYPE.key(): 'view'}  # Invalid type, should be "table"
         )
 
-        # Attempt to create table should raise ValueError
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaisesRegex(NotImplementedError, '(?i)unknown table type: view'):
             self.catalog.create_table('default.test_invalid_type', schema_with_invalid_type, False)
-
-        # Verify the error message contains the expected text
-        self.assertIn("Table Type", str(context.exception))
 
     def test_read_batch_size_config(self):
         from pypaimon.common.options.core_options import CoreOptions

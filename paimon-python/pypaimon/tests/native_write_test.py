@@ -66,7 +66,9 @@ def test_native_write_is_default_and_can_be_disabled():
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('sequence', ['missing', 'id,id', 'id,,pt'])
 def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequence):
-    table = _table(tmp_path, primary_key=True, table_options={'sequence.field': sequence})
+    # Invalid sequence fields are rejected at CREATE by the native catalog.
+    # A dynamic override still needs to be checked before selecting a writer.
+    table = _table(tmp_path, primary_key=True).copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
     # A usable native backend must not bypass validation. This also runs when
@@ -130,17 +132,17 @@ def test_batch_native_write_commits_through_both_committers(
 
 
 @requires_native
-@pytest.mark.parametrize('evolution', [False, True])
+@pytest.mark.parametrize('evolution,file_format', [(False, 'parquet'), (True, 'parquet'), (True, 'orc')])
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('element_type', [pa.float32(), pa.float64()])
 @pytest.mark.parametrize('child_name', ['item', 'element', ''])
 def test_native_vector_write_preserves_slices_and_nulls(
-        native_rest_catalog, evolution, streaming, element_type, child_name):
+        native_rest_catalog, evolution, file_format, streaming, element_type, child_name):
     schema = pa.schema([
         ('id', pa.int32()), ('embedding', pa.list_(pa.field(child_name, element_type), 2)),
     ])
     options = {
-        'file.format': 'parquet',
+        'file.format': file_format,
         'write.native.enabled': 'true', 'commit.native.enabled': 'true',
         'row-tracking.enabled': str(evolution).lower(),
         'data-evolution.enabled': str(evolution).lower(),
@@ -171,7 +173,7 @@ def test_native_vector_write_preserves_slices_and_nulls(
 
 @requires_native
 @pytest.mark.parametrize('streaming', [False, True])
-def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_catalog, streaming):
+def test_native_vortex_vector_write(native_rest_catalog, streaming):
     schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
     native_rest_catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
         'write.native.enabled': 'true', 'row-tracking.enabled': 'true',
@@ -181,8 +183,18 @@ def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert not isinstance(writer, NativeTableWrite)
-        assert table.snapshot_manager().get_latest_snapshot() is None
+        assert isinstance(writer, NativeTableWrite)
+        data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
+        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Vortex fallback')):
+            writer.write_arrow(data)
+        messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
+        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
+        commit = builder.new_commit()
+        try:
+            commit.commit(messages, 7) if streaming else commit.commit(messages)
+        finally:
+            commit.close()
+        assert _rows(table) == data.to_pylist()
     finally:
         writer.close()
 
@@ -540,9 +552,9 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
 def test_unavailable_native_writer_falls_back_before_table_reconstruction(tmp_path):
     table = _table(tmp_path)
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=False), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
+            patch('pypaimon.execution.native.write.native_write.create_native_write_table') as reconstruct:
         writer = table.new_batch_write_builder().new_write()
+    reconstruct.assert_not_called()
     assert not isinstance(writer, NativeTableWrite)
     writer.close()
 
@@ -567,24 +579,134 @@ def test_custom_prefix_uses_native_writer(tmp_path, primary_key):
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
 
 
-def test_external_data_paths_fall_back_before_native_write(tmp_path):
-    table = _table(tmp_path).copy({
-        'data-file.external-paths': 'file://' + str(tmp_path / 'external')})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
+@requires_native
+@pytest.mark.parametrize('format_', ['avro', 'row', 'orc', 'mosaic', 'vortex'])
+@pytest.mark.parametrize('mode', ['append', 'pk', 'data-evolution', 'changelog'])
+def test_native_write_uses_configured_formats(tmp_path, format_, mode):
+    options = {'file.format': format_}
+    if mode == 'data-evolution':
+        options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    if mode == 'changelog':
+        options = {'changelog-producer': 'input', 'changelog-file.format': format_}
+    table = _table(tmp_path, primary_key=mode in ('pk', 'changelog'), table_options=options)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    assert isinstance(writer, NativeTableWrite)
+    try:
+        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Python writer')), \
+                patch('pypaimon.write.backend_dispatch.python_commit', side_effect=AssertionError('Python commit')):
+            writer.write_arrow_batch(_batch([2, 1], ['b', 'a']))
+            messages = writer.prepare_commit()
+            files = [f for message in messages for f in (
+                message.changelog_files if mode == 'changelog' else message.new_files)]
+            assert files and all(f.file_name.endswith('.' + format_) for f in files)
+            commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
+
+
+@requires_native
+@pytest.mark.parametrize('options,layout', [
+    ({}, b'vortex.stats'),
+    ({'vortex.write.edition': 'core2026.08.3', 'vortex.compact-encodings': 'true'}, b'vortex.zoned'),
+])
+def test_native_vortex_write_edition(tmp_path, options, layout):
+    table = _table(tmp_path, table_options={'file.format': 'vortex', **options})
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        batch = _batch(range(10000), ['a'] * 10000)
+        writer.write_arrow_batch(batch)
+        messages = writer.prepare_commit()
+        # Inspect the physical layout identifier, as in the Rust writer test.
+        with table.file_io.new_input_stream(messages[0].new_files[0].file_path) as stream:
+            assert layout in stream.read()
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == batch.to_pylist()
+
+
+@requires_native
+@pytest.mark.parametrize("codec", ["none", "zlib", "snappy", "lz4", "zstd", "lzo"])
+def test_native_orc_nested_columns(tmp_path, codec):
+    schema = pa.schema([
+        ('id', pa.int64()),
+        ('items', pa.list_(pa.int32())),
+        ('attributes', pa.map_(pa.string(), pa.int32())),
+        ('nested', pa.struct([('name', pa.string()), ('numbers', pa.list_(pa.int32()))])),
+    ])
+    batch = pa.record_batch([
+        [0, 1, 2, 3], [[0], [7, None, 8], [], None],
+        [[('zero', 0)], [('x', 1), ('y', None)], [], None],
+        [None, {'name': 'foo', 'numbers': [2, 3]}, None, {'name': None, 'numbers': []}],
+    ], schema=schema).slice(1)
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'file.format': 'orc', 'orc.compress': codec,
+        'write.native.enabled': 'true', 'read.native.enabled': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python ORC writer')):
+            writer.write_arrow_batch(batch)
+            commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    with patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+               side_effect=AssertionError('Python ORC reader')):
+        assert _rows(table) == batch.to_pylist()
+    if codec != 'lzo':
+        import pyarrow.orc as orc
+        path, = tmp_path.rglob('*.orc')
+        assert orc.ORCFile(str(path)).read().to_pylist() == batch.to_pylist()
+
+
+@requires_native
+def test_native_orc_lzo_input_changelog(tmp_path):
+    table = _table(tmp_path, primary_key=True, table_options={
+        'changelog-producer': 'input', 'changelog-file.format': 'orc', 'changelog-file.compression': 'lzo'})
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python ORC changelog')):
+            writer.write_arrow_batch(_batch(range(1000), ['a'] * 1000))
+            messages = writer.prepare_commit()
+        assert messages[0].changelog_files[0].file_name.endswith('.orc')
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert len(_rows(table)) == 1000
+
+
+@requires_native
+@pytest.mark.parametrize('options', [
+    {'changelog-file.format': 'orc', 'changelog-file.compression': 'invalid-codec'},
+    {'changelog-file.format': 'lance'},
+])
+def test_unsupported_input_changelog_chooses_python_before_writing(tmp_path, options):
+    table = _table(tmp_path, primary_key=True, table_options={'changelog-producer': 'input', **options})
+    writer = table.new_batch_write_builder().new_write()
     assert not isinstance(writer, NativeTableWrite)
     writer.close()
-
-
-def test_unsupported_primary_key_write_falls_back_before_native_reconstruction(tmp_path):
-    table = _table(tmp_path, primary_key=True).copy({'changelog-file.format': 'orc'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
+    # An overwrite never writes INPUT changelogs.
+    builder = table.new_batch_write_builder()
+    builder.overwrite({})
+    writer = builder.new_write()
+    assert isinstance(writer, NativeTableWrite)
     writer.close()
 
 
@@ -601,25 +723,33 @@ def test_native_write_validates_input_schema_before_writing(tmp_path):
     writer.abort()
 
 
-@pytest.mark.parametrize('engine', ['partial-update', 'aggregation'])
-def test_deletion_vectors_with_merge_engine_fall_back(tmp_path, engine):
-    table = _table(tmp_path).copy({
-        'deletion-vectors.enabled': 'true', 'merge-engine': engine})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
-
-
-def test_data_evolution_row_sidecar_falls_back_before_native_write(tmp_path):
-    table = _table(tmp_path).copy({
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'data-evolution.row-sidecar.enabled': 'true'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+@requires_native
+@pytest.mark.parametrize('feature', ['external', 'row-sidecar', 'partial-update', 'aggregation'])
+def test_copy_overrides_keep_native_writer(tmp_path, feature):
+    primary_key = feature in ('partial-update', 'aggregation')
+    if primary_key:
+        options = {'deletion-vectors.enabled': 'true', 'deletion-vectors.merge-on-read': 'true',
+                   'merge-engine': feature}
+    elif feature == 'row-sidecar':
+        options = {'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+                   'data-evolution.row-sidecar.enabled': 'true'}
+    else:
+        options = {'data-file.external-paths': (tmp_path / 'external').as_uri(),
+                   'data-file.external-paths.strategy': 'round-robin'}
+    table = _table(tmp_path, primary_key=primary_key).copy(options)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        messages = writer.prepare_commit()
+        data_file = messages[0].new_files[0]
+        if feature == 'external':
+            assert '/external/' in data_file.external_path
+        if feature == 'row-sidecar':
+            assert data_file.extra_files == [data_file.file_name + '.row']
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == [{'id': 1, 'pt': 'a'}]

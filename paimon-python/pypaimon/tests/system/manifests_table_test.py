@@ -160,28 +160,30 @@ class ManifestsTableTest(unittest.TestCase):
         self.assertEqual(["{2, 2024-01-02}"],
                          arrow_table.column("max_partition_stats").to_pylist())
 
-    def test_partition_stats_stay_null_for_a_float_partition(self):
-        # Java prints these with Double.toString, whose output depends on the
-        # JVM version, so the columns keep the NULL they had before
+    def test_float_partition_stats(self):
         self._write_partition("d", "DOUBLE",
                               pa.array([1.5, 2.5], type=pa.float64()))
-        arrow_table = _read(self.catalog.get_table("db.d$manifests"))
+        table = self.catalog.get_table("db.d$manifests")
+        arrow_table = _read(table)
         self.assertEqual(1, arrow_table.num_rows)
-
-        self.assertEqual([None],
+        # The Python formatter omits these types. Core uses Java's string casts.
+        native = table.base_table.options.native_read_enabled()
+        self.assertEqual(["{1.5}" if native else None],
                          arrow_table.column("min_partition_stats").to_pylist())
-        self.assertEqual([None],
+        self.assertEqual(["{2.5}" if native else None],
                          arrow_table.column("max_partition_stats").to_pylist())
 
-    def test_partition_stats_stay_null_for_a_binary_partition(self):
+    def test_binary_partition_stats(self):
         self._write_partition("b", "BYTES",
                               pa.array([b"a", b"b"], type=pa.binary()))
-        arrow_table = _read(self.catalog.get_table("db.b$manifests"))
+        table = self.catalog.get_table("db.b$manifests")
+        arrow_table = _read(table)
         self.assertEqual(1, arrow_table.num_rows)
-
-        self.assertEqual([None],
+        # The Python formatter omits these types. Core uses Java's string casts.
+        native = table.base_table.options.native_read_enabled()
+        self.assertEqual(["{a}" if native else None],
                          arrow_table.column("min_partition_stats").to_pylist())
-        self.assertEqual([None],
+        self.assertEqual(["{b}" if native else None],
                          arrow_table.column("max_partition_stats").to_pylist())
 
     def test_decimal_partition_stats_carry_the_full_scale(self):

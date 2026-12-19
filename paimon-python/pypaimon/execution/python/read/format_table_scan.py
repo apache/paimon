@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from urllib.parse import unquote
 from typing import Dict, List, Optional
 
 import pyarrow.fs as pafs
@@ -68,7 +69,7 @@ def _list_data_files_recursive(
             part_value = name
             if not partition_only_value and "=" in name:
                 part_value = name.split("=", 1)[1]
-            child_parts = rel_path_parts + [part_value]
+            child_parts = rel_path_parts + [unquote(part_value)]
             if len(child_parts) <= len(partition_keys):
                 sub_splits = _list_data_files_recursive(
                     file_io,

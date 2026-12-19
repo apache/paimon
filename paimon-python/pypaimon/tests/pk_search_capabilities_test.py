@@ -64,7 +64,16 @@ def pk_table(tmp_path):
 
 @pytest.mark.parametrize("projection", [None, [], ["id"], ["id", "id"], ["missing"]])
 @pytest.mark.parametrize("post_filter", [None, "id >= 3"])
-def test_pk_batch_physical_lookup_matches_single_queries(pk_table, projection, post_filter):
+@pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.native_plan)])
+def test_pk_batch_physical_lookup_matches_single_queries(pk_table, projection, post_filter, native, monkeypatch):
+    if native:
+        def forbid(*args, **kwargs):
+            pytest.fail("Unexpected Python primary-key lookup")
+
+        pk_table = pk_table.copy({"read.native.enabled": "true", "scan.native-plan.enabled": "true"})
+        monkeypatch.setattr("pypaimon.execution.native.read.table_read.NativeTableRead._fallback", forbid)
+        monkeypatch.setattr("pypaimon.table.source.search_dispatch._python_vector_read", forbid)
+
     vectors = [[1., 0., 0., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.]]
 
     def configure(query):

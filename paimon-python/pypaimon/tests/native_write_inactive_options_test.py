@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Unused changelog format options do not prevent native Parquet writes."""
+"""Only active changelog formats affect native writer selection."""
 
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
@@ -74,13 +74,19 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 
 
 @pytest.mark.parametrize('stream,partition', [(False, None), (True, None), (True, {})])
-def test_active_non_parquet_input_changelog_keeps_existing_fallback(
-        native_rest_catalog, stream, partition):
-    table = _table(native_rest_catalog, True, 'input')
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table') as create:
-        assert create_native_write(table, 'job', static_partition=partition, stream=stream) is None
-    create.assert_not_called()
+@_NATIVE
+def test_active_avro_input_changelog_uses_native_writer(native_rest_catalog, stream, partition):
+    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+
+    table = _table(native_rest_catalog, True, 'input').copy({'write.native.enabled': 'true'})
+    writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
+    assert writer is not None
+    try:
+        writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='a', value=10)], schema=_SCHEMA))
+        messages = writer.prepare_commit(1 if stream else BATCH_COMMIT_IDENTIFIER)
+        assert [file.file_name.rsplit('.', 1)[-1] for m in messages for file in m.changelog_files] == ['avro']
+    finally:
+        writer.close()
 
 
 def _write(table, rows, stream=False, overwrite=None):

@@ -18,7 +18,6 @@
 """Attach distributed task execution to Python search readers."""
 
 from contextlib import contextmanager
-import math
 
 
 @contextmanager
@@ -49,8 +48,3 @@ def create_distributed_reader(reader, executor):
     if getattr(reader, '_new_distributed_reader', None) is None:
         raise ValueError("This reader does not support distributed search.")
     return reader._new_distributed_reader(executor)
-
-
-def validate_query_vectors(queries):
-    if not all(math.isfinite(float(value)) for query in queries for value in query):
-        raise ValueError("Ray vector search requires a finite query vector.")

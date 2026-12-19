@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Build Rust index files on REST tables and consume them through Python APIs."""
+"""Build Rust index files and consume them through Python APIs."""
 
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
@@ -73,7 +73,10 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
 
 
 def _append(table, rows, schema=SCHEMA):
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    # The partitioned fixtures assert Python's physical row-id order. Vortex
+    # fixtures use the Rust writer and require no separate vortex Python wheel.
+    native = table.options.file_format() == 'vortex'
+    builder = table.copy({'write.native.enabled': str(native).lower()}).new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
@@ -93,6 +96,13 @@ def _commit(table, messages):
 
 def _files(table):
     return [entry.index_file for entry in IndexFileHandler(table).scan(None)]
+
+
+def _assert_index_source(files, snapshot_id, schema_id):
+    for file in files:
+        source = DataEvolutionIndexSourceMeta.deserialize(file.global_index_meta.source_meta)
+        assert source.scan_snapshot_id == snapshot_id
+        assert source.source_schema_id == schema_id
 
 
 def _message_files(messages):
@@ -121,6 +131,25 @@ def _build(table, kind, column='name', **kwargs):
 def _delete(table, ids):
     builder = table.new_batch_write_builder()
     _commit(table, builder.new_update().delete_by_row_id(ids))
+
+
+@pytest.mark.parametrize('kind', ['btree', 'bitmap'])
+@pytest.mark.parametrize('format_', ['parquet', 'avro', 'row', 'orc', 'mosaic', 'vortex'])
+def test_filesystem_build_and_drop_without_python_execution(tmp_path, kind, format_):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true'})
+    catalog.create_database('default', True)
+    table = _create(catalog, options={'commit.native.enabled': 'true', 'read.native.enabled': 'true',
+                                      'file.format': format_})
+    _append(table, ROWS)
+    with patch.object(PythonGlobalIndexBuilder, 'build', side_effect=AssertionError('Python build ran')), \
+            patch('pypaimon.execution.python.globalindex.drop_global_index.build_global_index_drop',
+                  side_effect=AssertionError('Python drop ran')):
+        count = table.create_global_index('id', index_type=kind)
+        assert count > 0
+        assert len(_files(table)) == count
+        assert table.drop_global_index('id', index_type=kind) == count
+        assert _files(table) == []
+    assert _ids(table) == [1, 2, 3, 4, 5]
 
 
 @pytest.mark.python_plan
@@ -514,10 +543,7 @@ def test_append_and_unrelated_column_changes_do_not_invalidate_staged_index(rest
     table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower()})
     _append(table, ROWS)
     messages = _build(table, kind)
-    for file in _message_files(messages):
-        source = DataEvolutionIndexSourceMeta.deserialize(file.global_index_meta.source_meta)
-        assert source.scan_snapshot_id == 1
-        assert source.source_schema_id in (None, table.table_schema.id)
+    _assert_index_source(_message_files(messages), 1, table.table_schema.id)
     updater = table.new_batch_write_builder().new_update()
     _commit(table, updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'id': pa.array([10], pa.int32())})))
     _append(table, [{'id': 6, 'name': 'a', 'pt': 0}])

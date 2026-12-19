@@ -17,6 +17,7 @@
 
 """MERGE must match, select actions and stage files in native core."""
 
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -414,7 +415,9 @@ def test_table_source_resolves_filesystem_blob_views_before_merge(tmp_path, nati
     _write_rows(source, schema, [dict(id=1, payload=reference)])
     target = catalog.get_table('db.target')
     builder = target.new_batch_write_builder()
-    messages = builder.new_update().merge_into(source, on=['id'], when_not_matched=[WhenNotMatched('*')])
+    with (patch('pypaimon.execution.python.write.merge_into._normalize_source',
+                side_effect=AssertionError('Python BLOB view lookup')) if native else nullcontext()):
+        messages = builder.new_update().merge_into(source, on=['id'], when_not_matched=[WhenNotMatched('*')])
     builder.new_commit().commit(messages)
     reader = target.new_read_builder()
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [
@@ -433,21 +436,19 @@ def test_native_table_source_rejects_invalid_scan_options(tmp_path):
     assert _rows(target) == [dict(id=1, value=10, name='old')]
 
 
-def test_native_merge_falls_back_for_creation_time_source(tmp_path):
-    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-
+@pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
+def test_native_merge_respects_source_creation_time(tmp_path, key):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
-    source = _append_table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
-
-    assert create_native_merge_into(
-        target, source, ['id'], [], [WhenNotMatched('*')],
-        'merge', BATCH_COMMIT_IDENTIFIER) is not None
-
-    source = source.copy({'scan.file-creation-time-millis': '1'})
-    assert create_native_merge_into(
-        target, source, ['id'], [], [WhenNotMatched('*')],
-        'merge', BATCH_COMMIT_IDENTIFIER) is None
+    source = _append_table(tmp_path / 'source', [dict(id=2, value=11, name='new')])
+    with patch('pypaimon.execution.python.write.merge_into._normalize_source',
+               side_effect=AssertionError('Python source materialization')):
+        for time, expected_ids in [('9223372036854775807', [1]), ('1', [1, 2])]:
+            builder = target.new_batch_write_builder()
+            messages = builder.new_update().merge_into(
+                source.copy({key: time}), on=['id'], when_not_matched=[WhenNotMatched('*')])
+            if messages:
+                builder.new_commit().commit(messages)
+            assert [row['id'] for row in _rows(target)] == expected_ids
 
 
 def test_native_table_source_keeps_its_selected_branch(tmp_path):

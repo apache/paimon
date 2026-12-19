@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 
@@ -191,7 +192,8 @@ class ShardTableUpdatorTest(unittest.TestCase):
         )
         name = self._create_unique_table_name()
         self.catalog.create_table(name, schema, False)
-        table = self.catalog.get_table(name)
+        # Keep the file groups stable across the ten independent shard commits.
+        table = self.catalog.get_table(name).copy({'write-only': 'true'})
 
         # Step 2: Write initial data for a, b, c columns only
         for i in range(1000):
@@ -283,7 +285,8 @@ class ShardTableUpdatorTest(unittest.TestCase):
         )
         name = self._create_unique_table_name()
         self.catalog.create_table(name, schema, False)
-        table = self.catalog.get_table(name)
+        # Keep the file groups stable across the ten independent shard commits.
+        table = self.catalog.get_table(name).copy({'write-only': 'true'})
 
         # Step 2: Write initial data for a, b, c columns only
         for i in range(1000):
@@ -615,6 +618,7 @@ class ShardTableUpdatorTest(unittest.TestCase):
             % actual_columns
         )
 
+    @pytest.mark.python_commit
     def test_shard_update_enables_conflict_detection(self):
         table_schema = pa.schema([
             ('a', pa.int32()),

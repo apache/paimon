@@ -31,14 +31,21 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 _CREATION_STEP_MILLIS = 3_600_000
 
 
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+def native_plan(request):
+    if request.param:
+        pytest.importorskip('pypaimon_rust.datafusion')
+    return request.param
+
+
 @pytest.fixture(params=['append', 'pk'])
-def catalog(tmp_path, request):
+def catalog(tmp_path, request, native_plan):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     options = {
         'write.native.enabled': 'false',
         'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
+        'scan.native-plan.enabled': str(native_plan).lower(),
         'source.split.target-size': '1 b',
         'source.split.open-file-cost': '1 b',
     }
@@ -86,7 +93,12 @@ def _set_snapshot_time(catalog, snapshot_id, time_millis):
 def _read(catalog, options):
     table = catalog.get_table('default.t').copy(options)
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan()
+    scan = builder.new_scan()
+    plan = scan.plan()
+    if table.options.native_plan_enabled():
+        assert scan._execution._is_native
+        files = scan._execution.plan_files(False, False)
+        assert files is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -126,6 +138,57 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
 
     assert rows == [{'id': 2, 'v': 'second'}]
     assert plan.snapshot_id == staged['second_id']
+
+
+@pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
+def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_plan, key, monkeypatch):
+    from pypaimon.utils.data_evolution_utils import is_dedicated
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    data = pa.table({
+        'id': [10, 11],
+        'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+        'image': pa.array([b'a', b'b'], pa.large_binary()),
+    })
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'vector.file.format': 'parquet',
+        'scan.native-plan.enabled': str(native_plan).lower(),
+        'read.native.enabled': str(native_plan).lower(),
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        messages = writer.prepare_commit()
+        # Both timestamps predate the first snapshot. Only the BLOB and
+        # vector files meet the inclusive cutoff, as in Java's file filter.
+        for message in messages:
+            for file in message.new_files:
+                millis = 1_000_000_000_000 + (_CREATION_STEP_MILLIS if is_dedicated(file) else 0)
+                file.creation_time = Timestamp.from_epoch_millis(millis)
+        threshold = max(f.creation_time_epoch_millis() for m in messages for f in m.new_files)
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+
+    reader = table.copy({key: str(threshold)}).new_read_builder().with_projection(
+        ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
+    scan = reader.new_scan()
+    splits = scan.plan().splits()
+    assert all(is_dedicated(f) for split in splits for f in split.files)
+    if native_plan:
+        from pypaimon.execution.native.read.table_read import NativeTableRead
+        assert scan._execution._is_native
+        monkeypatch.setattr(NativeTableRead, '_fallback', lambda self, reason, *a, **kw: pytest.fail(reason))
+    assert reader.new_read().to_arrow(splits).to_pydict() == {
+        'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
+        '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [1, 1],
+    }
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):

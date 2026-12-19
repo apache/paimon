@@ -37,7 +37,7 @@ class BlockNative(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockNative())
 from pypaimon import CatalogFactory, Schema
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'catalog.native.enabled': 'false'})
 catalog.create_database('default', True)
 catalog.create_table('default.records', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int64()), ('value', pa.string())]), options={
@@ -75,6 +75,8 @@ assert filtered.new_read().to_arrow(filtered.new_scan().plan().splits()).to_pyli
     {'id': 1, 'value': 'changed'}]
 assert table.drop_global_index('value', 'btree', dry_run=True) > 0
 assert table.drop_global_index('value', 'btree') > 0
+direct = type(table).from_path(table.table_path, {'catalog.native.enabled': 'false'})
+assert direct.snapshot_manager().get_latest_snapshot().id == table.snapshot_manager().get_latest_snapshot().id
 assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon_rust')) for name in sys.modules)
 """
     result = subprocess.run(

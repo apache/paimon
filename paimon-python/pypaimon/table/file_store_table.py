@@ -56,7 +56,33 @@ class FileStoreTable(Table):
         self.total_buckets = self.options.bucket()
 
         self.schema_manager = SchemaManager(
-            file_io, table_path, branch=self.current_branch())
+            file_io, table_path, branch=self.current_branch(),
+            table=self if type(self) is FileStoreTable else None)
+
+    def _native_table(self, *, for_write=False):
+        """Return this view's process-local Rust table, including resolved read options."""
+        from pypaimon.execution.native.table import _native_table
+        return _native_table(self, for_write=for_write)
+
+    def _native_metadata_table(self, *, filesystem_only=False):
+        """Use the same native table for metadata operations and reads."""
+        environment = self.catalog_environment
+        if type(environment) is CatalogEnvironment and environment._native_path_table is not None:
+            from pypaimon.execution.native.table import _path_table_supported
+            return self._native_table() if _path_table_supported(self) else None
+        context = environment.catalog_context()
+        if context is None or not context.native_catalog_enabled():
+            return None
+        from pypaimon.execution.native.table import _catalog_metastore, _rest_external_table_supported, _table_catalog
+
+        if _rest_external_table_supported(self):
+            from pypaimon.execution.native.runtime import native_runtime_available
+            return self._native_table() if native_runtime_available() else None
+
+        loader = environment.catalog_loader
+        if filesystem_only and _catalog_metastore(loader) != 'filesystem':
+            return None
+        return self._native_table() if _table_catalog(self, None) is not None else None
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
@@ -65,7 +91,15 @@ class FileStoreTable(Table):
         This is useful for reading tables created by Java without going through a catalog.
         ``file_io_options`` configures storage access; use ``copy`` for table read options.
         """
-        file_io = FileIO.get(table_path, Options(file_io_options or {}))
+        from pypaimon.common.options.config import CatalogOptions
+
+        options = Options(file_io_options or {})
+        file_io = FileIO.get(table_path, options)
+        if options.get(CatalogOptions.NATIVE_ENABLED):
+            from pypaimon.execution.native.table import _open_path_table
+            table = _open_path_table(cls, file_io, table_path)
+            if table is not None:
+                return table
         schema_manager = SchemaManager(file_io, table_path)
         table_schema = schema_manager.latest()
 
@@ -92,7 +126,8 @@ class FileStoreTable(Table):
     def consumer_manager(self):
         """Get the consumer manager for this table."""
         from pypaimon.consumer.consumer_manager import ConsumerManager
-        return ConsumerManager(self.file_io, self.table_path, self.current_branch())
+        return ConsumerManager(self.file_io, self.table_path, self.current_branch(),
+                               table=self if type(self) is FileStoreTable else None)
 
     def snapshot_manager(self):
         """Get the snapshot manager for this table."""
@@ -102,12 +137,14 @@ class FileStoreTable(Table):
             self.table_path,
             self.current_branch(),
             self.catalog_environment.snapshot_loader(),
+            table=self if type(self) is FileStoreTable else None,
         )
 
     def tag_manager(self):
         """Get the tag manager for this table."""
         from pypaimon import TagManager
-        return TagManager(self.file_io, self.table_path, self.current_branch())
+        return TagManager(self.file_io, self.table_path, self.current_branch(),
+                          table=self if type(self) is FileStoreTable else None)
 
     def branch_manager(self):
         """Get the branch manager for this table."""
@@ -130,7 +167,8 @@ class FileStoreTable(Table):
             self.snapshot_manager(),
             self.tag_manager(),
             self.schema_manager,
-            current_branch
+            current_branch,
+            table=self if type(self) is FileStoreTable else None,
         )
 
     def changelog_manager(self):
@@ -150,6 +188,10 @@ class FileStoreTable(Table):
             ValueError: If from_branch or to_branch is blank, from_branch doesn't exist,
                        or to_branch already exists
         """
+        native = self._native_metadata_table(filesystem_only=True)
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.rename_branch, from_branch, to_branch)
         branch_mgr = self.branch_manager()
         branch_mgr.rename_branch(from_branch, to_branch)
 
@@ -174,6 +216,11 @@ class FileStoreTable(Table):
             ValueError: If no snapshot exists or tag already exists (when ignore_if_exists=False)
         """
 
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call, validate_tag_retention
+            validate_tag_retention(time_retained)
+            return table_call(native.create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
         snapshot_mgr = self.snapshot_manager()
 
         if snapshot_id is not None:
@@ -198,6 +245,10 @@ class FileStoreTable(Table):
         Returns:
             True if tag was deleted, False if tag didn't exist
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.delete_tag, tag_name)
         tag_mgr = self.tag_manager()
         return tag_mgr.delete_tag(tag_name)
 
@@ -208,8 +259,21 @@ class FileStoreTable(Table):
         Returns:
             List of name of tag
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            return native.list_tag_names()
         tag_mgr = self.tag_manager()
         return tag_mgr.list_tags()
+
+    def _native_rollback_table(self):
+        environment = self.catalog_environment
+        versioned = environment.catalog_loader is not None and environment.supports_version_management
+        if versioned:
+            from pypaimon.execution.native.table import _resolved_rest_table_response
+            # Never reload a replacement table or send another branch's UUID.
+            if _resolved_rest_table_response(self) is None:
+                return None
+        return self._native_metadata_table(filesystem_only=not versioned)
 
     def rollback_to(self, target):
         """Rollback table to the given snapshot ID (int) or tag name (str).
@@ -227,16 +291,26 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If the target doesn't exist or type is unsupported.
         """
-        from pypaimon.table.instant import Instant
-
         if not isinstance(target, (int, str)):
             raise ValueError("Unsupported rollback target type: {}".format(type(target)))
 
+        native = self._native_rollback_table()
+        if native is not None:
+            from pypaimon_rust.datafusion import Instant
+            from pypaimon.catalog.native_catalog import table_call
+            instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
+            try:
+                return table_call(native.rollback_to, instant)
+            except Exception as exc:
+                if not self.catalog_environment.supports_version_management:
+                    raise
+                raise RuntimeError(f"Failed to rollback table {self.identifier}: {exc}") from exc
+
         table_rollback = self.catalog_environment.catalog_table_rollback()
         if table_rollback is not None:
+            from pypaimon.table.instant import Instant
             instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
-            table_rollback.rollback_to(instant)
-            return
+            return table_rollback.rollback_to(instant)
 
         if isinstance(target, int):
             self._rollback_to_snapshot(target)
@@ -280,6 +354,11 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If no snapshot exists at or before the given timestamp.
         """
+        native = self._native_rollback_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.rollback_to_timestamp, timestamp_millis)
+
         snapshot_mgr = self.snapshot_manager()
         snapshot = snapshot_mgr.earlier_or_equal_time_mills(timestamp_millis)
         if snapshot is None:
@@ -300,6 +379,10 @@ class FileStoreTable(Table):
             ValueError: If old_name or new_name is blank, old_name doesn't exist,
                        or new_name already exists
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call
+            return table_call(native.rename_tag, old_name, new_name)
         tag_mgr = self.tag_manager()
         tag_mgr.rename_tag(old_name, new_name)
 
@@ -322,6 +405,11 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If tag doesn't exist, or snapshot doesn't exist
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.catalog.native_catalog import table_call, validate_tag_retention
+            validate_tag_retention(time_retained)
+            return table_call(native.replace_tag, tag_name, snapshot_id, time_retained)
         if snapshot_id is None:
             snapshot = self.snapshot_manager().get_latest_snapshot()
             if snapshot is None:
@@ -600,13 +688,18 @@ class FileStoreTable(Table):
             snapshot = TimeTravelUtil.try_travel_to_snapshot(
                 options, self.tag_manager(), self.snapshot_manager()
             )
-            if snapshot is None:
-                return None
-            historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
-            return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
-                historical_schema, options, dynamic_option_keys))
         except Exception:
             return None
+        if snapshot is None:
+            return None
+
+        # Java catches failures when resolving the selector only. Once it has
+        # resolved a snapshot, loading a different schema would change the read.
+        historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
+        if historical_schema is None:
+            raise RuntimeError(f"Missing schema {snapshot.schema_id} for snapshot {snapshot.id}")
+        return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
+            historical_schema, options, dynamic_option_keys))
 
     @staticmethod
     def _exclude_current_schema_field_options(

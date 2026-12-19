@@ -68,7 +68,7 @@ def _write(table, data):
 
 
 def test_python_blob_view_lookup_keeps_native_upstream_in_python(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': 'false'})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('picture', pa.large_binary())])
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -98,7 +98,7 @@ def test_python_blob_view_lookup_keeps_native_upstream_in_python(tmp_path):
 @pytest.fixture
 def search_table(tmp_path, request):
     primary_key = getattr(request, 'param', False)
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': 'false'})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('text', pa.string()),
                         ('embedding', pa.list_(pa.float32()))])
@@ -153,7 +153,9 @@ def test_python_search_dependency_reads_keep_real_rows_in_python(search_table, p
 @pytest.mark.parametrize('path', ['raw-vector', 'rerank-vector', 'residual', 'raw-full-text'])
 @pytest.mark.parametrize('captured', [False, True])
 def test_python_primary_key_search_dependency_reads_keep_python(search_table, path, captured):
-    table = search_table
+    # Raw PK rows and refinement use the table metric. With the default
+    # inner product, the zero query would give both rows the same score.
+    table = search_table.copy_without_time_travel({'fields.embedding.pk-vector.distance.metric': 'l2'})
     if captured:
         table = table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
     scan = table.copy_without_time_travel({
@@ -162,7 +164,7 @@ def test_python_primary_key_search_dependency_reads_keep_python(search_table, pa
     plan = PrimaryKeyVectorScanPlan(1, [PrimaryKeyVectorSearchSplit(
         split, (), tuple(file.file_name for file in split.files), {}) for split in splits])
     column = table.field_dict['embedding']
-    reader = PrimaryKeyVectorRead(table, 2, column, [0., 0.], options={'metric': 'l2'})
+    reader = PrimaryKeyVectorRead(table, 2, column, [0., 0.])
     with _forbid_native():
         if path == 'raw-vector':
             candidates = list(reader._raw_candidates(plan))

@@ -3147,7 +3147,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as overlap_context:
             self.catalog.create_table(
                 'test_db.blob_overlap_reject', overlap_schema, False)
-        self.assertIn("must not overlap", str(overlap_context.exception))
+        self.assertIn("Field 'picture' in 'blob-view-field' can not also be in 'blob-descriptor-field'",
+                      str(overlap_context.exception))
 
         unknown_options = dict(base_options)
         unknown_options.update({'blob-view-field': 'missing_picture'})
@@ -3155,7 +3156,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as unknown_context:
             self.catalog.create_table(
                 'test_db.blob_unknown_reject', unknown_schema, False)
-        self.assertIn("must be blob fields", str(unknown_context.exception))
+        self.assertIn("Field 'missing_picture' in 'blob-view-field'", str(unknown_context.exception))
+        self.assertIn("BLOB field in table schema", str(unknown_context.exception))
 
     def test_blob_view_prescan_with_limit(self):
         """Test that limit is correctly pushed down to prescan reader.
@@ -3313,7 +3315,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             return original_preload(lookup_self, view_structs)
 
         limit = 3
-        read_builder = target_table.new_read_builder()
+        # This test inspects the Python preloader's input, including its size.
+        read_builder = target_table.copy({'read.native.enabled': 'false'}).new_read_builder()
         read_builder.with_limit(limit)
         with mock.patch.object(BlobViewLookup, 'preload', autospec=True,
                                side_effect=capturing_preload):
@@ -5249,7 +5252,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 False
             )
         self.assertIn(
-            'Cannot rename BLOB, ARRAY<BLOB> or MAP<X, BLOB> column',
+            'Cannot rename BLOB column: [blob_col]',
             str(ctx.exception),
         )
 
@@ -5602,7 +5605,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             target_writer.prepare_commit())
         target_writer.close()
 
-        raw_table = target_table.copy({'data-evolution.enabled': 'false'})
+        # Exercise RawFileSplitRead and observe its Python split selection.
+        raw_table = target_table.copy({'data-evolution.enabled': 'false', 'read.native.enabled': 'false'})
         self.assertFalse(raw_table.options.data_evolution_enabled())
 
         read_builder = raw_table.new_read_builder()

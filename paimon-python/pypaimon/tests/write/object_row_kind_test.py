@@ -88,8 +88,8 @@ def assert_backend(writer, native):
     assert isinstance(writer, NativeTableWrite) == native
     if native:
         assert writer._python_writer is None
-        assert writer._native_writer is not None
-        assert type(writer._native_writer).__module__ == 'pypaimon_rust.datafusion'
+        from pypaimon_rust import BatchTableWrite, StreamTableWrite
+        assert isinstance(writer._native_writer, (BatchTableWrite, StreamTableWrite))
 
 
 def physical_rows(table, messages):
@@ -123,9 +123,8 @@ def test_object_delete_across_commits(tmp_path, native, bucket, options):
         tmp_path, native, bucket, {'postpone.default-bucket-num': '1', **options}
     )
     if 'rowkind.field' in options:
-        # Creation retains explicit nulls; table.copy() would remove this key.
-        assert 'rowkind.field' in table.options.options.to_map()
-        assert table.options.options.to_map()['rowkind.field'] is None
+        # A null option is unset in a string-valued catalog.
+        assert table.options.options.to_map().get('rowkind.field') is None
     for kind in (RowKind.INSERT, RowKind.DELETE):
         builder = new_builder(table, fixed=bucket == '-2')
         writer, commit = builder.new_write(), builder.new_commit()

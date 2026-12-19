@@ -413,12 +413,13 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.alter_table(
             identifier, [SchemaChange.set_option("target-file-size", "10mb")], False)
 
-        # repeated changes to the same option in one batch apply in order
+        # Like Java SchemaManagerUtils, a SET equal to the pre-alter value
+        # is ignored even when an earlier change in the batch wrote the key.
         catalog.alter_table(identifier, [
             SchemaChange.set_option("target-file-size", "20mb"),
             SchemaChange.set_option("target-file-size", "10mb")], False)
         table = catalog.get_table(identifier)
-        self.assertEqual(table.table_schema.options.get("target-file-size"), "10mb")
+        self.assertEqual(table.table_schema.options.get("target-file-size"), "20mb")
         catalog.alter_table(identifier, [
             SchemaChange.remove_option("target-file-size"),
             SchemaChange.set_option("target-file-size", "10mb")], False)
@@ -522,11 +523,12 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.create_table(identifier, schema, False)
 
         # TIME precision changes have no executor in either reader backend.
-        with self.assertRaisesRegex(RuntimeError, "no executable cast"):
+        with self.assertRaisesRegex(RuntimeError, r"Column type t\[.*\] cannot be converted to"):
             catalog.alter_table(
                 identifier,
                 [SchemaChange.update_column_type("t", AtomicType("TIME(1)"))],
                 False)
+        self.assertEqual(catalog.get_table(identifier).fields[1].type.type, "TIME(3)")
 
         # INT -> DECIMAL(12, 2) is executable in both reader backends.
         catalog.alter_table(

@@ -200,7 +200,7 @@ class NativeVectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         self._build(table)
         for batch in (False, True):
             builder = self._builder(table, batch).with_option('metric', 'l2')
-            with self.assertRaisesRegex(ValueError, "Query vector metric 'l2'.*index metric 'inner_product'"):
+            with self.assertRaisesRegex(ValueError, r"(?i)Query vector metric .*l2.*index metric .*inner_?product"):
                 self._execute(builder, batch)
 
     def test_incompatible_shard_metrics_are_rejected(self):

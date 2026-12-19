@@ -132,6 +132,10 @@ def list_partitions_from_file_system(
         for _, stats in sorted_partitions
     ]
 
+    return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
+
+
+def _page_partitions(partitions, max_results, page_token, partition_name_pattern):
     # Apply pattern filter with proper regex escaping.
     if partition_name_pattern:
         # Escape special regex chars except '*', then replace '*' with '.*'.

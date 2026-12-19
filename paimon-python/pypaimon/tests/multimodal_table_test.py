@@ -238,7 +238,8 @@ class MultimodalTableTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     alter(changes)
                 self.assertEqual(0, self.conn.catalog.get_table(identifier).table_schema.id)
-        alter([C.update_column_comment("image", "__VIDEO_FRAME_FIELD")])
+        with self.assertRaisesRegex(RuntimeError, "column directives"):
+            alter([C.update_column_comment("image", "__VIDEO_FRAME_FIELD")])
         self.assertNotIn("video-frame-field", self.conn.catalog.get_table(identifier).table_schema.options)
         alter([C.add_column("video", AtomicType("BYTES"), "__VIDEO_FRAME_FIELD")])
         alter([C.add_column("second", AtomicType("BLOB"), "__VIDEO_FRAME_FIELD")])
@@ -1353,7 +1354,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual("DECIMAL(12, 2)", types_by_name["amount"])
         self.assertEqual("DATE", types_by_name["dt"])
         self.assertEqual("TIMESTAMP(6)", types_by_name["created_at"])
-        self.assertEqual("TIMESTAMP_LTZ(6)", types_by_name["created_ltz"])
+        self.assertEqual("TIMESTAMP(6) WITH LOCAL TIME ZONE", types_by_name["created_ltz"])
         self.assertEqual("ARRAY<STRING>", types_by_name["tags"])
         self.assertEqual("MAP<STRING NOT NULL, INT>", types_by_name["attrs"])
         self.assertEqual("ROW<rank: INT>", types_by_name["meta"])

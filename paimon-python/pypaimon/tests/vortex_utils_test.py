@@ -206,7 +206,7 @@ class VortexUtilsTest(unittest.TestCase):
         data = pa.table({'id': [1], 'embedding': pa.array([[1, 2]], type=pa.list_(pa.float32(), 2))})
         catalog.create_table('db.t', Schema.from_pyarrow_schema(data.schema, options={'file.format': 'vortex'}),
                              False)
-        table = catalog.get_table('db.t')
+        table = catalog.get_table('db.t').copy({'write.native.enabled': 'false'})
         writer = table.new_batch_write_builder().new_write()
         path = 'hdfs://cluster/warehouse/partial.vortex'
         stream = _FailingVortexOutput()
@@ -305,7 +305,7 @@ class VortexUtilsTest(unittest.TestCase):
         pa_schema = pa.schema([('id', pa.int64())])
         catalog.create_table('db.t', Schema.from_pyarrow_schema(
             pa_schema, options={'file.format': 'vortex', 'vortex.compact-encodings': 'true'}), False)
-        table = catalog.get_table('db.t')
+        table = catalog.get_table('db.t').copy({'write.native.enabled': 'false'})
 
         with mock.patch.object(vortex_utils, 'write_vortex_file',
                                wraps=vortex_utils.write_vortex_file) as write:
@@ -346,7 +346,7 @@ class VortexUtilsTest(unittest.TestCase):
         pa_schema = pa.schema([('id', pa.int64())])
         catalog.create_table('db.t', Schema.from_pyarrow_schema(
             pa_schema, options=dict(options, **{'file.format': 'vortex'})), False)
-        table = catalog.get_table('db.t')
+        table = catalog.get_table('db.t').copy({'write.native.enabled': 'false'})
 
         with mock.patch.object(vortex_utils, 'write_vortex_file',
                                wraps=vortex_utils.write_vortex_file) as write:

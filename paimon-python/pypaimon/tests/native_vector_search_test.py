@@ -76,6 +76,21 @@ def _single(table, query=(1, 0), limit=3):
     return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector(query).with_limit(limit)
 
 
+def test_lumina_search_selects_its_index_reader_before_execution(vector_table):
+    # Java Lumina indexes require the optional Lumina reader. A FAST scan
+    # through VIndex would return an empty result for these files.
+    table = vector_table.copy({'read.native.enabled': 'true', 'vector-index.search-mode': 'fast',
+                               'lumina.index.dimension': '2'})
+    builder = _single(table)
+    with patch('pypaimon.execution.native.read.native_vector_search._native_table',
+               side_effect=AssertionError('VIndex was selected')), \
+            patch('pypaimon.execution.python.read.search.factories.new_vector_scan') as scan, \
+            patch('pypaimon.execution.python.read.search.factories.new_vector_read') as reader:
+        assert builder.execute_local() is reader.return_value.read_plan.return_value
+        reader.return_value.read_plan.assert_called_once_with(scan.return_value.scan.return_value)
+    assert table.options.native_read_enabled()
+
+
 def _scores(result):
     getter = result.score_getter()
     return {row_id: getter(row_id) for row_id in result.results()}
@@ -216,6 +231,18 @@ def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered
     from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
     with patch.object(PrimaryKeyVectorRead, 'read_plan', side_effect=AssertionError('Python PK search ran')):
         result = configure(native).execute_local()
+        batch = (native.new_batch_vector_search_builder().with_vector_column('embedding')
+                 .with_query_vectors([[1, 0, 0, 0], [1, 0, 0, 0]]).with_limit(2))
+        if filtered:
+            batch.with_filter(predicate)
+        if refine:
+            batch.with_option('ivf.refine_factor', '2')
+        results = batch.execute_batch_local()
+    assert len(results) == 2
+    for item in results:
+        assert item._native_result is not None
+        assert item.positions == result.positions
+        assert item.snapshot_id == result.snapshot_id
     assert isinstance(result, PrimaryKeyScoredResult)
     assert result.snapshot_id == expected.snapshot_id
     assert [(p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in result.positions] == [

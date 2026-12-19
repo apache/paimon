@@ -33,8 +33,8 @@ from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
-from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+from pypaimon.table.source.search_dispatch import python_search_reader
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.ray_vector_search_test import VECTORS, add_rows, build_index, ids
 
@@ -65,8 +65,7 @@ def test_raw_batch_shares_split_tasks(table, ray_cluster, metric, concurrency):
 
     def record(executor, tasks, ordered=False):
         worker, context, items = task_parts(tasks)
-        if worker is search_module._search_batch_raw_split:
-            dispatched.append(len(items))
+        dispatched.append(len(items))
         return original(executor, tasks, ordered=ordered)
 
     with patch.object(RaySearchTaskExecutor, "map", record):
@@ -77,6 +76,7 @@ def test_raw_batch_shares_split_tasks(table, ray_cluster, metric, concurrency):
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "inner_product"])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.python_read
 def test_indexed_batch_and_raw_fallback_use_persisted_metric(table, ray_cluster, metric, refine):
     add_rows(table, VECTORS)
     build_index(table, metric)
@@ -122,7 +122,7 @@ def test_native_query_blocks_and_shared_final_lookup(table, ray_cluster):
 @pytest.mark.parametrize("fail_read", [False, True])
 def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read):
     query = table.search_vectors(QUERIES)
-    reader = query._batch_vector_search_builder(query).new_batch_vector_search_read()
+    reader = python_search_reader(query._batch_vector_search_builder(query).new_batch_vector_search_read())
     schema = pa.schema([("_ROW_ID", pa.int64()), ("embedding", pa.list_(pa.float32(), 2))])
     closed = []
 
@@ -228,13 +228,14 @@ def test_snapshot_and_retained_tag(table, ray_cluster, selector):
 
 def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search_vectors(QUERIES).select(["id"])
-    scan = DataEvolutionVectorScan.scan
+    capture = type(query)._for_execution
 
-    def append_before_scan(search_scan):
+    def append_after_capture(request):
+        pinned = capture(request)
         add_rows(table, [[1., 1.]])
-        return scan(search_scan)
+        return pinned
 
-    with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
+    with patch.object(type(query), "_for_execution", append_after_capture), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):
         results = query.to_arrow(execution="ray")
     assert len(results) == 3
@@ -245,7 +246,7 @@ def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
 def test_global_candidates_and_duplicate_precedence(table):
     add_rows(table, [[0., 1.], [10., 1.], [20., 1.], [1., 1.]])
     query = table.search_vectors([[1., 1.], [20., 1.]], options={"refine_factor": "2"}).limit(1)._for_execution()
-    reader = query._batch_vector_search_builder(query).new_batch_vector_search_read()
+    reader = python_search_reader(query._batch_vector_search_builder(query).new_batch_vector_search_read())
     distributed = search_module.DistributedBatchVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(0, 3, [index_file])]
@@ -270,7 +271,7 @@ def test_global_candidates_and_duplicate_precedence(table):
 
 def test_metric_mismatch_in_empty_shard_closes_tasks(table):
     query = table.search_vectors(QUERIES)
-    reader = query._batch_vector_search_builder(query).new_batch_vector_search_read()
+    reader = python_search_reader(query._batch_vector_search_builder(query).new_batch_vector_search_read())
     distributed = search_module.DistributedBatchVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     closed = []
 
@@ -291,7 +292,7 @@ def test_metric_mismatch_in_empty_shard_closes_tasks(table):
 def test_index_reader_is_reused_and_closed_between_query_blocks(table, fail_second_block):
     queries = [[1., 1.]] * 65
     query = table.search_vectors(queries)
-    reader = query._batch_vector_search_builder(query).new_batch_vector_search_read()
+    reader = python_search_reader(query._batch_vector_search_builder(query).new_batch_vector_search_read())
     native = Mock()
     sizes = []
 

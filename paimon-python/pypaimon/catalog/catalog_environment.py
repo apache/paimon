@@ -32,6 +32,7 @@ from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
 class CatalogEnvironment:
 
+    _native_path_table = None
     _READ_VIA_OPTION = RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER
 
     def __init__(
@@ -147,7 +148,7 @@ class CatalogEnvironment:
         Returns:
             A new CatalogEnvironment instance
         """
-        return CatalogEnvironment(
+        environment = CatalogEnvironment(
             identifier=identifier,
             uuid=self.uuid if identifier == self.identifier else None,
             catalog_loader=self.catalog_loader,
@@ -155,6 +156,10 @@ class CatalogEnvironment:
             rest_table_response=getattr(self, 'rest_table_response', None),
             catalog_context=self._catalog_context
         )
+        # A path table keeps the same FileIO when changing branches. The
+        # resolved schema and the read snapshot remain local to each view.
+        environment._native_path_table = self._native_path_table
+        return environment
 
     @staticmethod
     def empty() -> 'CatalogEnvironment':

@@ -178,7 +178,10 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/format_table_read.py",
             "pypaimon/execution/python/read/format_table_scan.py",
             "pypaimon/execution/python/read/object_table_read.py",
-            "pypaimon/execution/python/read/object_table_scan.py",
+            "pypaimon/table/object/object_table_scan.py",
+            "pypaimon/execution/native/file_table.py",
+            "pypaimon/execution/native/format_table.py",
+            "pypaimon/execution/native/object_table.py",
             "pypaimon/table/system/system_table_read.py",
             "pypaimon/table/system/system_table_scan.py",
             "pypaimon/execution/python/merge_engine_dispatch.py",
@@ -220,6 +223,7 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/execution/python/read/object_table_scan.py",
             "pypaimon/execution/python/write/external_path_provider.py",
             "pypaimon/execution/python/read/predicate_json_parser.py",
             "pypaimon/execution/python/write/merge_condition.py",
@@ -340,8 +344,8 @@ class PackagingTest(unittest.TestCase):
                 supported = Version(python_version) >= Version("3.10")
                 self.assertEqual(1 if supported else 0, len(active))
                 if supported:
-                    self.assertNotIn("0.4.0", active[0].specifier)
-                    self.assertIn("0.5.0", active[0].specifier)
+                    self.assertNotIn("0.5.0", active[0].specifier)
+                    self.assertIn("0.6.0", active[0].specifier)
 
     def test_dev_group_reuses_product_extras(self):
         resolve = runpy.run_path(str(self.source / "dev/install.py"))["resolve_group"]

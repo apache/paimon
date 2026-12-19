@@ -17,7 +17,6 @@
 
 """The common Rust index builder prepares full-text and vector indexes over REST."""
 
-import struct
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -119,8 +118,7 @@ def test_prepare_partition_then_commit_and_query(rest_catalog, kind, native_comm
     assert {message.partition for message in messages} == {(1,)}
     assert {file.index_type for file in files} == {kind}
     assert sum(file.row_count for file in files) == 16
-    assert all(struct.unpack('>iiq', file.global_index_meta.source_meta)
-               == (0x44454958, 1, before) for file in files)
+    index_tests._assert_index_source(files, before, table.table_schema.id)
     index_tests._commit(table, messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1
     assert _build(table, builder) == []
@@ -169,6 +167,34 @@ def test_indexed_column_changes_reject_messages_and_preserve_files(rest_catalog,
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert all(table.file_io.exists(index_tests._path(table, file))
                for file in index_tests._message_files(messages))
+
+
+@pytest.mark.parametrize('kind', ['full-text', 'ivf-flat'])
+@pytest.mark.parametrize('evolution', [True, False])
+@pytest.mark.parametrize('deleted,expected', [([0, 2], [1, 3]), ([0, 1, 2, 3], [])])
+def test_generic_index_covers_physical_rows_and_search_uses_live_rows(
+        rest_catalog, kind, evolution, deleted, expected):
+    catalog, _ = rest_catalog
+    table = index_tests._create(catalog, schema=SCHEMA, options={
+        'deletion-vectors.enabled': 'true', 'read.native.enabled': 'true',
+        'full-text-index.search-mode': 'fast', 'vector-index.search-mode': 'fast',
+    })
+    index_tests._append(table, [dict(row, name='paimon lake') for row in ROWS[:4]], schema=SCHEMA)
+    index_tests._delete(table, deleted)
+    table = table.copy({'data-evolution.enabled': str(evolution).lower()})
+    column = 'name' if kind == 'full-text' else 'embedding'
+    with patch.object(PythonGlobalIndexBuilder, 'build', side_effect=AssertionError('Python index build')):
+        messages = GlobalIndexBuilder(table, column, index_type=kind, options=_options(kind, 2)).build()
+    files = index_tests._message_files(messages)
+    assert sorted((file.global_index_meta.row_range_start, file.global_index_meta.row_range_end,
+                   file.row_count) for file in files) == [(0, 1, 2), (2, 3, 2)]
+    index_tests._commit(table, messages)
+    if kind == 'full-text':
+        query = table.new_full_text_search_builder().with_query('name', '{"match":{"query":"paimon"}}')
+    else:
+        query = (table.new_vector_search_builder().with_vector_column('embedding')
+                 .with_query_vector([0., 0.]).with_options({'ivf.nprobe': '1'}))
+    assert sorted(query.with_limit(4).execute_local().results()) == expected
 
 
 def test_python_full_text_build_delegates_to_common_native_entry(rest_catalog):
