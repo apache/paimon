@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pickle
 from types import SimpleNamespace
 import threading
 from unittest.mock import patch
@@ -24,7 +25,7 @@ import pytest
 
 pytest.importorskip('pymetastore')
 from pymetastore.hive_metastore import ThriftHiveMetastore
-from pymetastore.hive_metastore.ttypes import NoSuchObjectException
+from pymetastore.hive_metastore.ttypes import NoSuchObjectException, UnknownDBException
 from thrift.protocol import TBinaryProtocol
 from thrift.transport import TSocket, TTransport
 
@@ -140,6 +141,7 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
             with patch.object(LocalFileIO, 'get_file_size', side_effect=AssertionError('unexpected stat')):
                 assert ManifestListManager(table).read_delta(snapshot)
             assert any(path.endswith(snapshot.delta_manifest_list) for path, _ in catalog._cache_manager._cache)
+            table = pickle.loads(pickle.dumps(table))
         snapshots = catalog.get_table('db.t$snapshots').new_read_builder()
         rows = snapshots.new_read().to_arrow(snapshots.new_scan().plan().splits())
         assert rows.column('snapshot_id').to_pylist() == [1]
@@ -159,13 +161,15 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
             assert builder.new_read().to_arrow(plan.splits()).to_pydict() == {
                 'id': [1, 2]}
             if cache_enabled and not native:
-                cache = catalog._cache_manager
+                cache = table.file_io._cache_manager
                 with patch.object(cache, 'get_block', wraps=cache.get_block) as lookup, \
                         patch.object(CachingInputStream, '_read_remote', side_effect=AssertionError('cache miss')):
                     assert builder.new_read().to_arrow(plan.splits()).to_pydict() == {'id': [1, 2]}
                 assert any(args[0].endswith('.' + file_format) for args, _ in lookup.call_args_list)
         with pytest.raises(NotImplementedError, match='read-only'):
             table.file_io.new_output_stream(source.table_path + '/data/check.' + file_format)
+        with pytest.raises(NotImplementedError, match='read-only'):
+            table.file_io.check_or_mkdirs(source.table_path)
         with pytest.raises(TableNotExistException):
             catalog.get_table('db.other')
         with pytest.raises(TableNotExistException):
@@ -224,12 +228,22 @@ def test_hive_catalog_uses_warehouse_when_table_location_is_missing(tmp_path):
         assert catalog.get_table('db.t').schema().fields[0].name == 'id'
 
 
+def test_hive_database_dropped_during_list_tables():
+    catalog = CatalogFactory.create({'metastore': 'hive', 'warehouse': '/tmp/warehouse', 'uri': 'thrift://host'})
+    catalog._test_metastore = FakeMetastore(None)
+    with patch.object(HiveCatalog, '_metastore', fake_connection), \
+            patch.object(catalog._test_metastore, 'get_table_objects_by_name', side_effect=UnknownDBException()):
+        with pytest.raises(DatabaseNotExistException):
+            catalog.list_tables('db')
+
+
 def test_hive_catalog_rejects_presigning_before_storage_access():
     from pypaimon.catalog.hive_catalog import HiveReadOnlyFileIO
     from pypaimon.common.options import Options
 
     root = 'oss://bucket/table'
-    file_io = HiveReadOnlyFileIO(root, Options({}), None)
+    file_io = HiveReadOnlyFileIO(root, Options({'warehouse': '/tmp/warehouse'}), None)
+    assert file_io.is_object_store()
     descriptor = SimpleNamespace(uri=root + '/data.blob')
     with patch.object(file_io, '_get_fileio') as resolve:
         with pytest.raises(NotImplementedError, match='read-only'):
@@ -247,8 +261,12 @@ def test_hive_catalog_missing_thrift():
             catalog.list_databases()
 
 
-def test_hive_catalog_validates_uri():
+def test_hive_catalog_validates_options():
     options = {'metastore': 'hive', 'warehouse': '/tmp/warehouse'}
+    for key in ('warehouse', 'uri'):
+        for value in (None, '', '  '):
+            with pytest.raises(ValueError, match=key):
+                CatalogFactory.create({**options, 'uri': 'thrift://host', key: value})
     assert CatalogFactory.create(dict(options, uri='thrift://host'))._endpoints == [('host', 9083)]
     for uri in ('http://localhost:9083', 'thrift://', 'thrift://user:pass@host:9083', 'thrift://host:0'):
         with pytest.raises(ValueError, match='URI'):

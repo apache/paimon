@@ -23,6 +23,7 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
 from pypaimon.catalog.database import Database
+from pypaimon.common.file_io import _is_local_path
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
@@ -50,15 +51,16 @@ class HiveCatalog(Catalog):
 
     def __init__(self, catalog_options: Options,
                  catalog_context: Optional[CatalogContext] = None):
-        if not catalog_options.contains(CatalogOptions.WAREHOUSE):
+        self.warehouse = catalog_options.get(CatalogOptions.WAREHOUSE)
+        if not self.warehouse or not self.warehouse.strip():
             raise ValueError("Hive catalog requires 'warehouse'")
-        if not catalog_options.contains(CatalogOptions.URI):
+        uris = catalog_options.get(CatalogOptions.URI)
+        if not uris or not uris.strip():
             raise ValueError("Hive catalog requires a Thrift 'uri'")
         self.catalog_options = catalog_options
         self.catalog_context = catalog_context or CatalogContext.create_from_options(catalog_options)
-        self.warehouse = catalog_options.get(CatalogOptions.WAREHOUSE)
         self._endpoints = []
-        for uri in catalog_options.get(CatalogOptions.URI).split(","):
+        for uri in uris.split(","):
             parsed = urlparse(uri.strip())
             port = parsed.port
             if (parsed.scheme != "thrift" or not parsed.hostname or parsed.username
@@ -92,10 +94,10 @@ class HiveCatalog(Catalog):
     @staticmethod
     def _not_found():
         try:
-            from pymetastore.hive_metastore.ttypes import NoSuchObjectException
+            from pymetastore.hive_metastore.ttypes import NoSuchObjectException, UnknownDBException
         except ImportError as exc:
             raise ImportError(_HIVE_IMPORT_ERROR) from exc
-        return NoSuchObjectException
+        return NoSuchObjectException, UnknownDBException
 
     @staticmethod
     def _identifier(identifier: Union[str, Identifier]) -> Identifier:
@@ -243,10 +245,14 @@ class HiveReadOnlyFileIO(ResolvingFileIO):
     def __init__(self, path, options, cache):
         super().__init__(options)
         self._cache_manager = cache
-        self._table_path = None if options.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED) else path
+        self._table_path = path
+        self._resolving = options.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED)
+
+    def is_object_store(self) -> bool:
+        return not _is_local_path(self._table_path) and urlparse(self._table_path).scheme not in ('hdfs', 'viewfs')
 
     def _get_fileio(self, path):
-        return super()._get_fileio(self._table_path or path)
+        return super()._get_fileio(path if self._resolving else self._table_path)
 
     def _create_fileio(self, path):
         return CachingFileIO.wrap_with_caching_if_needed(
@@ -259,6 +265,7 @@ class HiveReadOnlyFileIO(ResolvingFileIO):
     delete_files_quietly = _unsupported
     delete_directory_quietly = _unsupported
     mkdirs = _unsupported
+    check_or_mkdirs = _unsupported
     rename = _unsupported
     write_file = _unsupported
     overwrite_file_utf8 = _unsupported
