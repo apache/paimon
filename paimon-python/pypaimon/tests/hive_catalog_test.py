@@ -183,6 +183,8 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         with pytest.raises(NotImplementedError, match='read-only'):
             table.consumer_manager().reset_consumer('probe', Consumer(2))
         with pytest.raises(NotImplementedError, match='read-only'):
+            table.consumer_manager().delete_consumer('probe')
+        with pytest.raises(NotImplementedError, match='read-only'):
             table.new_stream_read_builder().with_consumer_id('probe')
         assert source.consumer_manager().consumer('probe') is None
         with pytest.raises(NotImplementedError, match='read-only'):

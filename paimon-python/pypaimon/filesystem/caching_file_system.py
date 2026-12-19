@@ -22,10 +22,10 @@ import pyarrow.fs as pafs
 class CachedFileSystemHandler(pafs.FileSystemHandler):
     """Route one fragment's input through FileIO while preserving filesystem operations."""
 
-    def __init__(self, file_io, filesystem, path, file_size=None):
+    def __init__(self, file_io, path, file_size=None):
         self._file_io = file_io
         self._path = path
-        self._delegate = filesystem
+        self._delegate = file_io.filesystem
         self._filesystem_path = self._delegate.normalize_path(file_io.to_filesystem_path(path))
         self._file_size = file_size
 

@@ -52,7 +52,6 @@ from pypaimon.data.variant_shredding import (
     is_shredded_variant,
 )
 from pypaimon.execution.python.read.variant_shredding import assemble_shredded_column
-from pypaimon.filesystem.resolving_file_io import _filesystem_for_path
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.arrow_schema import parquet_storage_schema
 from pypaimon.schema.data_types import (
@@ -296,14 +295,14 @@ def _open_pyarrow_input_file(file_io: FileIO, file_path: str, file_size=None):
     if _uses_block_cache(file_io, file_path):
         return pa.PythonFile(
             file_io._new_input_stream_with_known_size(file_path, file_size), mode='r')
-    return _filesystem_for_path(file_io, file_path).open_input_file(file_io.to_filesystem_path(file_path))
+    return file_io.filesystem.open_input_file(file_io.to_filesystem_path(file_path))
 
 
 def _file_format_dataset(file_io: FileIO, file_format: str, file_path: str,
                          cache_max_size: int,
                          file_size: Optional[int] = None):
     file_path_for_pyarrow = file_io.to_filesystem_path(file_path)
-    filesystem = _filesystem_for_path(file_io, file_path)
+    filesystem = file_io.filesystem
     known_size = file_size if file_size is not None and file_size > 0 else None
 
     # PyArrow's Python FileSystemHandler API opens files by path, so its
@@ -315,11 +314,10 @@ def _file_format_dataset(file_io: FileIO, file_format: str, file_path: str,
     if known_size is not None and register_file_size is not None:
         register_file_size(file_path_for_pyarrow, known_size)
 
-    cached = _uses_block_cache(file_io, file_path)
-    if cached:
+    if _uses_block_cache(file_io, file_path):
         from pypaimon.filesystem.caching_file_system import CachedFileSystemHandler
         import pyarrow.fs as pafs
-        filesystem = pafs.PyFileSystem(CachedFileSystemHandler(file_io, filesystem, file_path, known_size))
+        filesystem = pafs.PyFileSystem(CachedFileSystemHandler(file_io, file_path, known_size))
 
     def load():
         if file_format == 'parquet':
@@ -345,8 +343,8 @@ def _file_format_dataset(file_io: FileIO, file_format: str, file_path: str,
             file_path_for_pyarrow, format=file_format, filesystem=filesystem)
 
     key = (
-        _FilesystemIdentity(file_io if cached else filesystem),
-        file_format, file_path if cached else file_path_for_pyarrow,
+        _FilesystemIdentity(file_io if _uses_block_cache(file_io, file_path) else filesystem),
+        file_format, file_path_for_pyarrow,
         known_size)
     if cache_max_size <= 0:
         _reset_file_format_dataset_cache()
@@ -406,13 +404,15 @@ class FormatPyArrowReader(RecordBatchReader):
                  row_ranges: Optional[List[Tuple[int, int]]] = None,
                  row_group_cache: Optional[_DecodedRowGroupCache] = None,
                  file_size: Optional[int] = None):
+        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        if isinstance(file_io, ResolvingFileIO):
+            file_io = file_io._get_fileio(file_path)
         self._predicate_field_names = predicate_field_names or set()
         file_path_for_pyarrow = file_io.to_filesystem_path(file_path)
         self._row_group_cache = row_group_cache
-        cached = _uses_block_cache(file_io, file_path)
         self._row_group_cache_filesystem = _FilesystemIdentity(
-            file_io if cached else _filesystem_for_path(file_io, file_path))
-        self._row_group_cache_path = file_path if cached else file_path_for_pyarrow
+            file_io if _uses_block_cache(file_io, file_path) else file_io.filesystem)
+        self._row_group_cache_path = file_path_for_pyarrow
         cache_max_size = _file_format_metadata_cache_max_size(file_io)
         self.dataset = _file_format_dataset(
             file_io, file_format, file_path, cache_max_size, file_size)

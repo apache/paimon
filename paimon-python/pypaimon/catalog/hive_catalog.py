@@ -29,6 +29,7 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.time_utils import parse_duration
 from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.table.file_store_table import FileStoreTable
@@ -165,9 +166,10 @@ class HiveCatalog(Catalog):
             return table
         hms_table = self._hms_table(identifier)
         path = self._location(identifier, hms_table)
-        file_io = CachingFileIO.wrap_with_caching_if_needed(
-            FileIO.get(path, self.catalog_options), self.catalog_options, self._cache_manager)
-        file_io = HiveReadOnlyFileIO(file_io)
+        if self.catalog_options.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED):
+            file_io = _HiveResolvingFileIO(self.catalog_options, self._cache_manager)
+        else:
+            file_io = _hive_file_io(path, self.catalog_options, self._cache_manager)
         schema = SchemaManager(file_io, path, branch=identifier.get_branch_name_or_default()).latest()
         if schema is None:
             raise TableNotExistException(identifier)
@@ -239,7 +241,44 @@ class _HiveStreamReadBuilder(StreamReadBuilder):
         raise NotImplementedError("PyPaimon Hive catalog is read-only")
 
 
-class HiveReadOnlyFileIO(FileIO):
+class _ReadOnlyOperations:
+    @staticmethod
+    def _unsupported(*args, **kwargs):
+        raise NotImplementedError("PyPaimon Hive catalog is read-only")
+
+    new_output_stream = _unsupported
+    try_to_write_atomic = _unsupported
+    delete = _unsupported
+    delete_quietly = _unsupported
+    delete_files_quietly = _unsupported
+    delete_directory_quietly = _unsupported
+    mkdirs = _unsupported
+    rename = _unsupported
+    write_file = _unsupported
+    overwrite_file_utf8 = _unsupported
+    copy_file = _unsupported
+    copy_files = _unsupported
+    write_parquet = _unsupported
+    write_orc = _unsupported
+    write_avro = _unsupported
+    write_mosaic = _unsupported
+
+
+def _hive_file_io(path, options, cache):
+    return HiveReadOnlyFileIO(CachingFileIO.wrap_with_caching_if_needed(
+        FileIO.get(path, options), options, cache))
+
+
+class _HiveResolvingFileIO(_ReadOnlyOperations, ResolvingFileIO):
+    def __init__(self, options, cache):
+        super().__init__(options)
+        self._cache_manager = cache
+
+    def _create_fileio(self, path: str) -> FileIO:
+        return _hive_file_io(path, self._options, self._cache_manager)
+
+
+class HiveReadOnlyFileIO(_ReadOnlyOperations, FileIO):
     """Prevent managers reached through a Hive table from modifying its files."""
 
     def __init__(self, delegate: FileIO):
@@ -280,27 +319,6 @@ class HiveReadOnlyFileIO(FileIO):
 
     def close(self):
         return self._delegate.close()
-
-    @staticmethod
-    def _unsupported(*args, **kwargs):
-        raise NotImplementedError("PyPaimon Hive catalog is read-only")
-
-    new_output_stream = _unsupported
-    try_to_write_atomic = _unsupported
-    delete = _unsupported
-    delete_quietly = _unsupported
-    delete_files_quietly = _unsupported
-    delete_directory_quietly = _unsupported
-    mkdirs = _unsupported
-    rename = _unsupported
-    write_file = _unsupported
-    overwrite_file_utf8 = _unsupported
-    copy_file = _unsupported
-    copy_files = _unsupported
-    write_parquet = _unsupported
-    write_orc = _unsupported
-    write_avro = _unsupported
-    write_mosaic = _unsupported
 
 
 class HiveCatalogEnvironment(CatalogEnvironment):
