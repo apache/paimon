@@ -193,7 +193,9 @@ jobs:
     name: ${{ matrix.execution == 'native' && 'Native' || 'Python Execution' }} / Python ${{ matrix.python-version }} / shard ${{ matrix.shard }}
     needs: pytest-matrix
     runs-on: ubuntu-latest
-    container: "python:${{ matrix.python-version }}-slim"
+    container:
+      image: "python:${{ matrix.python-version }}-slim"
+      options: --shm-size=1536m
     timeout-minutes: 40
     strategy:
       fail-fast: false
