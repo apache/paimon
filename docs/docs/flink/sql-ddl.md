@@ -325,6 +325,56 @@ CREATE TABLE events_like LIKE partitioned_events (EXCLUDING OPTIONS);
 `LIKE` copies the definition without copying data. Use CTAS when the new table should also
 contain the result of a query.
 
+## Create or Alter Materialized Table
+
+Since Flink 2.3 a `CREATE OR ALTER MATERIALIZED TABLE` statement can run again on a table that
+exists, for example when a deployment applies its statements every time. For a continuous table
+Flink then stops the refresh job and starts a new one
+[from the beginning](https://nightlies.apache.org/flink/flink-docs-release-2.3/docs/sql/materialized-table/statements/#or-alter),
+even if the statement did not change.
+
+- The new job writes the result of the query again, so a table without a primary key can have
+  the rows twice afterwards. With a primary key the rows go through the merge engine again:
+  `deduplicate` keeps one row per key, `aggregation` with `sum` adds the values a second time.
+- The statement can change the query, but not the options or the columns of the table. An option
+  that is removed from the statement stays in the table. A statement with a changed or added
+  option, or with other columns, fails after Flink stopped the refresh job, and the table stays
+  suspended until `ALTER MATERIALIZED TABLE ... RESUME`. Flink 2.3 has no other statement that
+  changes the options of a materialized table. Spark SQL has one, see
+  [Alter Tables](../spark/sql-alter). If the statement declares that option, change it there as
+  well, or take it out after an `UNSET`, or its next run fails.
+- If the statement has a column list with types, Flink compares it with the stored columns,
+  including whether a column can be null, and it does so after it stopped the refresh job.
+  Paimon stores the columns of the `primary-key` option as `NOT NULL`. So declare them `NOT NULL`
+  in the list, which needs a query column that cannot be null, or set
+  `'primary-key.nullable' = 'true'`, or leave the column list out. Without the list the key
+  column is still `NOT NULL`, and a row with a null key fails the refresh job.
+
+```sql
+-- No column list.
+CREATE OR ALTER MATERIALIZED TABLE user_amounts
+WITH ('primary-key' = 'user_id')
+FRESHNESS = INTERVAL '30' SECOND
+AS SELECT user_id, SUM(amount) AS amount FROM orders GROUP BY user_id;
+
+-- A column list with a key column that cannot be null.
+CREATE OR ALTER MATERIALIZED TABLE user_amounts (
+    user_id BIGINT NOT NULL,
+    amount BIGINT
+) WITH ('primary-key' = 'user_id')
+FRESHNESS = INTERVAL '30' SECOND
+AS SELECT COALESCE(user_id, 0) AS user_id, SUM(amount) AS amount
+FROM orders GROUP BY COALESCE(user_id, 0);
+
+-- A column list with a key column that can be null.
+CREATE OR ALTER MATERIALIZED TABLE user_amounts (
+    user_id BIGINT,
+    amount BIGINT
+) WITH ('primary-key' = 'user_id', 'primary-key.nullable' = 'true')
+FRESHNESS = INTERVAL '30' SECOND
+AS SELECT user_id, SUM(amount) AS amount FROM orders GROUP BY user_id;
+```
+
 ## Work with Flink Temporary Tables
 
 A temporary table's definition belongs to the current SQL session. Dropping it or closing the
