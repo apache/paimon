@@ -111,13 +111,13 @@ class NativePlanTest(unittest.TestCase):
 
     def test_native_final_statistics_preserve_work_and_saturate_unknown_sizes(self):
         from pypaimon.read.scan_stats import ScanStats
-        counters = ScanStats.empty_native()
+        counters = ScanStats.empty_native(limit=1)
         counters.planning_counters.update(
             manifest_entries_read=10, split_candidates_built=5, splits_before_limit=5)
         maximum = 2 ** 63 - 1
         splits = [SimpleNamespace(files=[SimpleNamespace(file_size=size) for size in sizes])
                   for sizes in [[maximum, -1], [maximum, 2]]]
-        plan = Plan(splits, 7, _native_stats=object(), _stats_limit=1)
+        plan = Plan(splits, 7, _native_stats=object())
         with patch.object(ScanStats, 'from_native', return_value=counters) as convert:
             stats = plan.stats()
             self.assertIs(plan.stats(), stats)
@@ -131,8 +131,8 @@ class NativePlanTest(unittest.TestCase):
         self.assertEqual(actual['final_files'], 4)
         self.assertEqual(actual['planned_data_file_bytes'], 2 ** 64 - 1)
         self.assertEqual(actual['limit'], 1)
-        zero = Plan([], 7, _native_stats=object(), _stats_limit=0)
-        with patch.object(ScanStats, 'from_native', return_value=ScanStats.empty_native()):
+        zero = Plan([], 7, _native_stats=object())
+        with patch.object(ScanStats, 'from_native', return_value=ScanStats.empty_native(limit=0)):
             self.assertEqual(zero.stats().planning_counters['limit'], 0)
 
     def test_variant_read_type_matches_java_interop_fixture(self):

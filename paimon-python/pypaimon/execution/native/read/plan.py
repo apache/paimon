@@ -18,7 +18,6 @@
 """Native batch and streaming planning behind the public scan facade."""
 
 import logging
-from dataclasses import replace
 from typing import List, Optional, Tuple
 
 from pypaimon.common.identifier import UNKNOWN_DATABASE
@@ -332,30 +331,18 @@ class NativeTableScan:
                 # row predicate separate so core can apply Java's override and
                 # masked-partition validation semantics.
                 extra_options['partition_predicate'] = request.partition_key_predicate
-            # Append positions still precede LIMIT. Rust owns PK shards and
-            # source-backed sorted-index refinement before applying LIMIT.
-            defer_limit = (request.read_limit is not None and has_distribution
-                           and not request.is_primary_key_table)
             if all_files:
                 extra_options['all_files'] = True
-            plan = native_plan(
+            return native_plan(
                 scan.table,
                 predicate=request.read_predicate,
-                limit=None if defer_limit else request.read_limit,
+                limit=request.read_limit,
                 projection=(
                     [field.name for field in request.read_type]
                     if request.read_type is not None and chunk_shuffle is None else None),
                 row_ranges=row_ranges,
                 **extra_options,
             )
-            if not defer_limit:
-                return plan
-            # A file-wide DV cardinality cannot reveal how many deleted rows
-            # lie inside a slice. Keep those splits for the reader's LIMIT.
-            splits = plan.splits()
-            if not request.deletion_vectors_enabled:
-                splits = request.apply_push_down_limit(splits)
-            return replace(plan, _splits=splits, _stats_limit=request.read_limit)
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
             logger.warning(
