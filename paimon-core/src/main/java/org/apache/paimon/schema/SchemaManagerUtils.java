@@ -702,6 +702,20 @@ final class SchemaManagerUtils {
                         fieldName ->
                                 FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + DISTINCT,
+                        fieldName ->
+                                FIELDS_PREFIX + "." + fieldName + "." + CoreOptions.COUNT_LIMIT,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_SEQUENCE_FIELD,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_KEY_NULL_STRATEGY,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + LIST_AGG_DELIMITER,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD,
                         fieldName ->
