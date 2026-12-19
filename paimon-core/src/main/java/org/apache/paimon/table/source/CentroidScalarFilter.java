@@ -60,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -96,7 +97,7 @@ final class CentroidScalarFilter {
 
         IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
         Map<Long, Batch> batches = new HashMap<>();
-        Set<Integer> fullTextFields = Collections.emptySet();
+        Set<Integer> fullTextFields = new HashSet<>();
         int nlist = -1;
         for (IndexFileMeta file : files) {
             checkState(
@@ -106,13 +107,18 @@ final class CentroidScalarFilter {
             if (entry.routingModel()) {
                 checkState(nlist == -1, "Multiple centroid routing models.");
                 nlist = entry.nlist();
-                fullTextFields = CentroidIndexMeta.fullTextFields(file.globalIndexMeta());
+                continue;
+            }
+            if (CentroidIndexMeta.isEmptyFullTextIndex(file)) {
                 continue;
             }
             long size = entry.rowRangeSize();
             Batch batch = batches.computeIfAbsent(entry.rowIdOffset(), offset -> new Batch(size));
             checkState(batch.size == size, "Mixed centroid batch sizes.");
             if (entry.scalarIndex()) {
+                if (TextMatch.INDEX_TYPE.equals(entry.scalarIndexType())) {
+                    fullTextFields.add(entry.fieldId());
+                }
                 checkState(
                         batch.indexes.put(entry.fieldId(), entry) == null,
                         "Duplicate centroid scalar index for field %s.",

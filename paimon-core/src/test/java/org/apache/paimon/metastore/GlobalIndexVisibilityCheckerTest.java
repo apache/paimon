@@ -97,6 +97,24 @@ class GlobalIndexVisibilityCheckerTest {
     }
 
     @Test
+    void centroidFullTextFilesIdentifyTheirFieldTypeForCoverage() {
+        Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
+        FileStoreTable table = mockTable(entries);
+        Snapshot before = snapshot(entries, index(0, 9, true, 2), emptyFullTextIndex(0, 9, 2));
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(
+                        table, before, Collections.singletonList(appendedRows()));
+        assertThat(checker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isFalse();
+        assertThat(
+                        checker.visibleIn(
+                                snapshot(
+                                        entries,
+                                        index(0, 20, true, 2),
+                                        emptyFullTextIndex(0, 20, 2))))
+                .isTrue();
+    }
+
+    @Test
     void rechecksSnapshotNumberReusedAfterRollback() {
         Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
         Snapshot beforeCoverage = snapshot(entries, index(0, 9, false, 2));
@@ -364,6 +382,23 @@ class GlobalIndexVisibilityCheckerTest {
                         0,
                         0,
                         new GlobalIndexMeta(start, end, 1, extraFields, meta),
+                        null));
+    }
+
+    private static IndexManifestEntry emptyFullTextIndex(long start, long end, int field) {
+        ResultEntry file =
+                CentroidIndexMeta.fullTextIndex(
+                        new ResultEntry("text", 0, null), field, 0, end - start + 1);
+        return new IndexManifestEntry(
+                FileKind.ADD,
+                BinaryRow.EMPTY_ROW,
+                0,
+                new IndexFileMeta(
+                        "ivf-flat",
+                        "text",
+                        0,
+                        0,
+                        new GlobalIndexMeta(start, end, 1, new int[] {field}, file.meta()),
                         null));
     }
 

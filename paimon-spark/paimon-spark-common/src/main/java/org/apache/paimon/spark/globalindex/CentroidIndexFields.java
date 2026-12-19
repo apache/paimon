@@ -22,6 +22,8 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
@@ -43,16 +45,19 @@ import org.apache.paimon.utils.Triple;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -82,13 +87,36 @@ public final class CentroidIndexFields {
                 .collect(Collectors.toSet());
     }
 
-    static Set<Integer> fullTextFields(List<IndexManifestEntry> group) {
-        return group.stream()
-                .map(IndexManifestEntry::indexFile)
-                .filter(CentroidIndexMeta::isRoutingModel)
-                .findFirst()
-                .map(file -> CentroidIndexMeta.fullTextFields(file.globalIndexMeta()))
-                .orElseThrow(() -> new IllegalStateException("Missing centroid routing model."));
+    static Set<Integer> fullTextFields(Stream<IndexFileMeta> files) {
+        Set<Integer> fields = new HashSet<>();
+        files.forEach(file -> CentroidIndexMeta.fullTextFieldId(file).ifPresent(fields::add));
+        return fields;
+    }
+
+    static List<IndexFileMeta> writeEmptyFullTextIndexes(
+            FileStoreTable table,
+            Range range,
+            List<DataField> fields,
+            String indexType,
+            Set<Integer> fullTextFields,
+            @Nullable byte[] sourceMeta)
+            throws IOException {
+        if (fullTextFields.isEmpty()) {
+            return Collections.emptyList();
+        }
+        GlobalIndexFileReadWrite files =
+                new GlobalIndexFileReadWrite(
+                        table.fileIO(), table.store().pathFactory().globalIndexFileFactory());
+        List<ResultEntry> entries = new ArrayList<>(fullTextFields.size());
+        for (int fieldId : fullTextFields) {
+            String path = files.newFilePath(TextMatch.INDEX_TYPE);
+            files.newOutputStream(path).close();
+            entries.add(
+                    CentroidIndexMeta.fullTextIndex(
+                            new ResultEntry(path, 0, null), fieldId, 0, range.count()));
+        }
+        return GlobalIndexBuilderUtils.toIndexFileMetas(
+                table.fileIO(), table.coreOptions(), range, fields, indexType, entries, sourceMeta);
     }
 
     static void checkExistingTypes(
@@ -146,7 +174,8 @@ public final class CentroidIndexFields {
             IndexManifestEntry first = group.get(0);
             GlobalIndexMeta meta = first.indexFile().globalIndexMeta();
             int[] oldIds = meta.extraFieldIds();
-            Set<Integer> fullTextFields = fullTextFields(group);
+            Set<Integer> fullTextFields =
+                    fullTextFields(group.stream().map(IndexManifestEntry::indexFile));
             checkExistingTypes(oldIds, fullTextFields, requestedFields);
             int[] remainingIds =
                     Arrays.stream(oldIds).filter(id -> !requestedIds.contains(id)).toArray();
@@ -168,10 +197,6 @@ public final class CentroidIndexFields {
 
             List<IndexFileMeta> removed = new ArrayList<>(group.size());
             List<IndexFileMeta> retained = new ArrayList<>(group.size());
-            Set<Integer> remainingFullTextFields =
-                    fullTextFields.stream()
-                            .filter(id -> !requestedIds.contains(id))
-                            .collect(Collectors.toSet());
             for (IndexManifestEntry entry : group) {
                 IndexFileMeta file = entry.indexFile();
                 checkState(
@@ -188,9 +213,7 @@ public final class CentroidIndexFields {
                 long schemaId = DataEvolutionIndexSourceMeta.fromIndexFile(file).sourceSchemaId();
                 byte[] sourceMeta =
                         new DataEvolutionIndexSourceMeta(snapshotId, schemaId).serialize();
-                retained.add(
-                        withExtraFields(
-                                file, remainingIds, sourceMeta, remainingFullTextFields, paths));
+                retained.add(withExtraFields(file, remainingIds, sourceMeta));
             }
             messages.add(
                     commitMessage(
@@ -238,25 +261,8 @@ public final class CentroidIndexFields {
         return groups.values();
     }
 
-    static IndexFileMeta withExtraFields(
-            IndexFileMeta file,
-            int[] fieldIds,
-            byte[] sourceMeta,
-            Set<Integer> fullTextFields,
-            IndexPathFactory paths) {
+    static IndexFileMeta withExtraFields(IndexFileMeta file, int[] fieldIds, byte[] sourceMeta) {
         GlobalIndexMeta current = file.globalIndexMeta();
-        byte[] indexMeta = current.indexMeta();
-        if (CentroidIndexMeta.isRoutingModel(file)
-                && !CentroidIndexMeta.fullTextFields(current).equals(fullTextFields)) {
-            CentroidIndexFile router = (CentroidIndexFile) CentroidIndexMeta.file(file, paths);
-            indexMeta =
-                    CentroidIndexMeta.router(
-                                    new ResultEntry(
-                                            file.fileName(), file.rowCount(), router.metadata()),
-                                    router.nlist(),
-                                    fullTextFields)
-                            .meta();
-        }
         return new IndexFileMeta(
                 file.indexType(),
                 file.fileName(),
@@ -267,7 +273,7 @@ public final class CentroidIndexFields {
                         current.rowRangeEnd(),
                         current.indexFieldId(),
                         fieldIds,
-                        indexMeta,
+                        current.indexMeta(),
                         sourceMeta),
                 file.externalPath());
     }
