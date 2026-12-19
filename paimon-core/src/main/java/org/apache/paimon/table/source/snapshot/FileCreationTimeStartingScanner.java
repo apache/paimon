@@ -47,16 +47,19 @@ public class FileCreationTimeStartingScanner extends ReadPlanStartingScanner {
     }
 
     @Override
+    public SnapshotReader configureReaderFilters(SnapshotReader snapshotReader) {
+        return snapshotReader.withManifestEntryFilter(
+                entry -> entry.file().creationTimeEpochMillis() >= startupMillis);
+    }
+
+    @Override
     public SnapshotReader configure(SnapshotReader snapshotReader) {
         Long startingSnapshotId = snapshotManager.latestSnapshotId();
         if (startingSnapshotId == null) {
             LOG.debug("There is currently no snapshot. Waiting for snapshot generation.");
             return null;
         }
-        return snapshotReader
-                .withMode(ScanMode.ALL)
-                .withSnapshot(startingSnapshotId)
-                .withManifestEntryFilter(
-                        entry -> entry.file().creationTimeEpochMillis() >= startupMillis);
+        return configureReaderFilters(
+                snapshotReader.withMode(ScanMode.ALL).withSnapshot(startingSnapshotId));
     }
 }

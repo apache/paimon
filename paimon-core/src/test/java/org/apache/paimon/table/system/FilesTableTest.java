@@ -58,6 +58,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -685,5 +686,159 @@ public class FilesTableTest extends TableTestBase {
                             null));
         }
         return expectedRow;
+    }
+
+    @Test
+    public void testSingleScanReadsConsistentSnapshotAcrossSplitsAndSerialization()
+            throws Exception {
+        TableScan.Plan plan = filesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        List<InternalRow> firstSplitRows = readSplit(filesTable, splits.get(0));
+        assertThat(firstSplitRows).hasSize(2);
+
+        // Concurrent commit appends one file to each partition without compacting.
+        write(table, GenericRow.of(3, 1, 10, 10), GenericRow.of(3, 2, 20, 20));
+
+        // Repeated Plan#splits() calls do not re-discover partitions, and serialized splits keep
+        // reading snapshot 2.
+        assertThat(plan.splits()).hasSize(2);
+        Split deserializedSecond =
+                InstantiationUtil.deserializeObject(
+                        InstantiationUtil.serializeObject(splits.get(1)),
+                        FilesTableTest.class.getClassLoader());
+        List<InternalRow> secondSplitRows = readSplit(filesTable, deserializedSecond);
+        assertThat(secondSplitRows).hasSize(2);
+
+        // Fresh scan sees all six files from snapshot 3.
+        assertThat(read(filesTable)).hasSize(6);
+    }
+
+    @Test
+    public void testExpiredSnapshotFileStillReadsManifestsAndFailsIfManifestsRemoved()
+            throws Exception {
+        TableScan.Plan plan = filesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        // Advance to snapshot 3, then remove the snapshot-2 file while manifests remain intact.
+        write(table, GenericRow.of(3, 1, 10, 10), GenericRow.of(3, 2, 20, 20));
+        table.fileIO().deleteQuietly(snapshotManager.snapshotPath(2));
+
+        List<InternalRow> rows = new ArrayList<>();
+        for (Split split : splits) {
+            rows.addAll(readSplit(filesTable, split));
+        }
+        assertThat(rows).hasSize(4);
+
+        // Removing the manifest files of snapshot 2 must fail on a fresh table (without in-memory
+        // manifest cache) instead of silently switching to snapshot 3.
+        Path manifestDir = new Path(table.location() + "/manifest");
+        for (org.apache.paimon.fs.FileStatus status : table.fileIO().listStatus(manifestDir)) {
+            table.fileIO().deleteQuietly(status.getPath());
+        }
+        FilesTable freshFilesTable =
+                new FilesTable(
+                        FileStoreTableFactory.create(
+                                table.fileIO(), table.location(), table.schema()));
+        assertThatThrownBy(() -> readSplit(freshFilesTable, splits.get(0)))
+                .isInstanceOf(RuntimeException.class);
+    }
+
+    @Test
+    public void testSingleScanWithWatermarkResolvesSnapshotOnce() throws Exception {
+        // Write snapshot 3 with watermark 100 and snapshot 4 with watermark 200.
+        commitWithWatermark(table, 100L, GenericRow.of(3, 1, 10, 10));
+        commitWithWatermark(table, 200L, GenericRow.of(4, 2, 20, 20));
+
+        FilesTable watermarkFilesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_WATERMARK.key(), "100"));
+        TableScan.Plan plan = watermarkFilesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        // Concurrent commit with watermark 120 must not affect the already-planned splits.
+        commitWithWatermark(table, 120L, GenericRow.of(5, 2, 20, 30));
+
+        List<InternalRow> rows = new ArrayList<>();
+        for (Split split : splits) {
+            rows.addAll(readSplit(watermarkFilesTable, split));
+        }
+        // Snapshot 3 has 2 files in {1, 10} + 1 new file in {1, 10} + 2 files in {2, 20} = 5 files.
+        assertThat(rows.size()).isEqualTo(5);
+    }
+
+    @Test
+    public void testFutureFileCreationTimeReturnsEmptyAndPinsSnapshot() throws Exception {
+        long futureMillis = System.currentTimeMillis() + 600_000L;
+        FilesTable futureFilesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+                                        String.valueOf(futureMillis)));
+        TableScan.Plan plan = futureFilesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        // Concurrent commit after planning must not change the pinned snapshot or leak files.
+        write(table, GenericRow.of(3, 1, 10, 10));
+
+        List<InternalRow> rows = new ArrayList<>();
+        for (Split split : splits) {
+            rows.addAll(readSplit(futureFilesTable, split));
+        }
+        assertThat(rows).isEmpty();
+    }
+
+    @Test
+    public void testFreshReaderWithExplicitSnapshotIdAndExpiredSnapshotFile() throws Exception {
+        FilesTable snapshot2FilesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2"));
+        TableScan.Plan plan = snapshot2FilesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        // Advance to snapshot 3 and remove snapshot-2 while keeping its manifests intact.
+        write(table, GenericRow.of(3, 1, 10, 10), GenericRow.of(3, 2, 20, 20));
+        table.fileIO().deleteQuietly(snapshotManager.snapshotPath(2));
+
+        // A fresh reader without cached snapshot-2 must still read via the pinned Snapshot object.
+        FilesTable freshFilesTable =
+                new FilesTable(
+                        FileStoreTableFactory.create(
+                                        table.fileIO(), table.location(), table.schema())
+                                .copy(
+                                        Collections.singletonMap(
+                                                CoreOptions.SCAN_SNAPSHOT_ID.key(), "2")));
+        List<InternalRow> rows = new ArrayList<>();
+        for (Split split : splits) {
+            rows.addAll(readSplit(freshFilesTable, split));
+        }
+        assertThat(rows).hasSize(4);
+    }
+
+    private List<InternalRow> readSplit(FilesTable targetTable, Split split) throws IOException {
+        List<InternalRow> rows = new ArrayList<>();
+        targetTable.newReadBuilder().newRead().createReader(split).forEachRemaining(rows::add);
+        return rows;
+    }
+
+    private void commitWithWatermark(FileStoreTable targetTable, long watermark, GenericRow... rows)
+            throws Exception {
+        try (StreamTableWrite writer = targetTable.newWrite(commitUser);
+                TableCommitImpl commit = (TableCommitImpl) targetTable.newCommit(commitUser)) {
+            for (GenericRow row : rows) {
+                writer.write(row);
+            }
+            ManifestCommittable batch = new ManifestCommittable(Long.MAX_VALUE, watermark);
+            writer.prepareCommit(true, Long.MAX_VALUE).forEach(batch::addFileCommittable);
+            commit.commit(batch);
+        }
     }
 }
