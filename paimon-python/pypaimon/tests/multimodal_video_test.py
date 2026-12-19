@@ -163,6 +163,23 @@ class _FailingCloseDecoder(_Decoder):
 
 class RawVideoRemuxTest(unittest.TestCase):
 
+    def test_snapshot_remote_or_forward_only_input(self):
+        from pypaimon.multimodal.video import _raw_video_input
+
+        class ForwardOnly(io.BytesIO):
+            def seek(self, *args):
+                raise io.UnsupportedOperation("not seekable")
+
+        for local, source in [(True, ForwardOnly(b"raw")), (False, io.BytesIO(b"raw"))]:
+            with self.subTest(local=local), source:
+                with _raw_video_input(source, local) as raw:
+                    self.assertIsNot(raw, source)
+                    self.assertEqual(b"raw", raw.read())
+                    raw.seek(0)
+                    self.assertEqual(b"raw", raw.read())
+                self.assertTrue(raw.closed)
+                self.assertFalse(source.closed)
+
     def test_read_only_packet_duration(self):
         from fractions import Fraction
         from unittest.mock import MagicMock, patch

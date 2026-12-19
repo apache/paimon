@@ -142,17 +142,35 @@ def _raw_video_time_base(fps):
     return 1 / rate
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Preserve HEVC packets and assign constant-rate presentation timestamps."""
-    from array import array
+@contextmanager
+def _raw_video_input(source, local):
+    # Local files are checked for changes by add_video. Probe the actual seek
+    # because a descriptor can wrap a forward-only stream.
+    if local:
+        try:
+            source.seek(0)
+        except (AttributeError, OSError):
+            pass
+        else:
+            yield source
+            return
+
+    # Read remote inputs only once and keep both passes on the same bytes.
     import shutil
     import tempfile
 
-    av = _require_video_av()
-    # Snapshot to disk for both passes.
     with tempfile.TemporaryFile() as raw:
         shutil.copyfileobj(source, raw, length=1024 * 1024)
         raw.seek(0)
+        yield raw
+
+
+def _remux_raw_hevc(source, output_path, time_base, *, local=False):
+    """Preserve HEVC packets and assign constant-rate presentation timestamps."""
+    from array import array
+
+    av = _require_video_av()
+    with _raw_video_input(source, local) as raw:
         ordinals = array("q")
         frame_count = 0
         delay = 0

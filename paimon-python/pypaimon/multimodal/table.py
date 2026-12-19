@@ -206,7 +206,7 @@ class MultimodalTable:
                     if time_base is not None:
                         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
                         path = os.path.join(directory, "video.mp4")
-                        count = _remux_raw_hevc(stream, path, time_base)
+                        count = _remux_raw_hevc(stream, path, time_base, local=local_path is not None)
                         video = BlobDescriptor(path, 0, os.path.getsize(path))
                         timestamps = _inspect_video_frames(path)
                         if len(timestamps) != count:

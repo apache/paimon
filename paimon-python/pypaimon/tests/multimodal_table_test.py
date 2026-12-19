@@ -396,6 +396,17 @@ class MultimodalTableTest(unittest.TestCase):
                 finally:
                     decoder.close()
 
+    def test_auto_video_raw_hevc_reuses_local_descriptor(self):
+        from pathlib import Path
+        path = Path(self._raw_hevc_file())
+        original = path.read_bytes()
+        path.write_bytes(b"prefix" + original + b"suffix")
+        table = self._auto_video_table()
+        descriptor = pmm.BlobDescriptor(path.as_uri(), 6, len(original))
+        with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
+            table.add_video(descriptor, source_fps=24)
+        self.assertEqual(24, len(table.scan().to_list()))
+
     def test_auto_video_raw_hevc_remote_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -452,8 +463,8 @@ class MultimodalTableTest(unittest.TestCase):
         path = self._raw_hevc_file()
         table = self._auto_video_table()
 
-        def remux(*args):
-            count = _remux_raw_hevc(*args)
+        def remux(*args, **kwargs):
+            count = _remux_raw_hevc(*args, **kwargs)
             Path(path).write_bytes(b"replaced")
             return count
 
