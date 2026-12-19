@@ -38,7 +38,9 @@ class FormatAvroReader(RecordBatchReader):
                  push_down_predicate: Any, batch_size: int = 1024,
                  nested_name_paths: Optional[List[List[str]]] = None):
         from pypaimon.filesystem.caching_file_io import CachingFileIO
-        if isinstance(file_io, CachingFileIO) and file_io._is_cacheable(file_path):
+        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        if (isinstance(file_io, ResolvingFileIO)
+                or (isinstance(file_io, CachingFileIO) and file_io._is_cacheable(file_path))):
             self._file = file_io.new_input_stream(file_path)
         else:
             file_path_for_io = file_io.to_filesystem_path(file_path)

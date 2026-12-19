@@ -15,6 +15,7 @@
 # limitations under the License.
 
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import fastavro
@@ -182,6 +183,23 @@ def test_avro_reader_uses_block_cache(tmp_path, disk):
     with patch.object(delegate, 'new_input_stream', side_effect=AssertionError('source read')):
         with patch.object(delegate, 'get_file_size', side_effect=AssertionError('source stat')):
             assert read() == [1, 2, 3]
+
+
+def test_avro_reader_accepts_structural_file_io(tmp_path):
+    path = tmp_path / 'data.avro'
+    schema = {'type': 'record', 'name': 'row',
+              'fields': [{'name': 'v', 'type': 'int'}]}
+    with path.open('wb') as output:
+        fastavro.writer(output, schema, [{'v': 1}])
+    delegate = LocalFileIO()
+    file_io = SimpleNamespace(
+        filesystem=delegate.filesystem, to_filesystem_path=delegate.to_filesystem_path)
+    reader = FormatAvroReader(file_io, path.as_uri(), ['v'],
+                              [DataField(0, 'v', AtomicType('INT'))], None)
+    try:
+        assert reader.read_arrow_batch().column(0).to_pylist() == [1]
+    finally:
+        reader.close()
 
 
 @pytest.mark.parametrize('file_format', ['row', 'mosaic'])
