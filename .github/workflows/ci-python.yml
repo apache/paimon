@@ -45,6 +45,20 @@ jobs:
           repository: apache/paimon-rust
           ref: 7c0277845d364afde60f0de18f54ecfbee65763a
           persist-credentials: false
+      - name: Apply pending Object Table and file index changes
+        shell: bash
+        run: |
+          fixes=(
+            e80f9a43292ed1847a6bd4129d770b4433533140  # apache/paimon-rust#1749
+            19a2c120362626fc6401fc841271354e1de519b4  # apache/paimon-rust#1750
+            6d52364b9452b08429bfbb01ac6ee124b3084f78  # apache/paimon-rust#1751
+            caf3040f5a18ca59ae1f94489175026803b32abd  # apache/paimon-rust#1752
+          )
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --no-tags --depth=1 origin "${fixes[@]}"
+          for fix in "${fixes[@]}"; do
+            git diff HEAD "$fix" | git apply --index
+          done
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
