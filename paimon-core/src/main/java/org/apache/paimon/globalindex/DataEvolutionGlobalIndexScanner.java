@@ -265,10 +265,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             FileStoreTable table,
             @Nullable Snapshot pinnedSnapshot,
             @Nullable PartitionPredicate partitionFilter,
-            List<IndexFileMeta> globalIndexFiles,
+            Collection<IndexFileMeta> indexFiles,
             GlobalIndexSearchMode searchMode,
             DataEvolutionIndexSchema schema) {
-        if (globalIndexFiles.isEmpty()) {
+        if (indexFiles.isEmpty()) {
             return Optional.empty();
         }
         return Optional.of(
@@ -277,8 +277,8 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         pinnedSnapshot != null ? pinnedSnapshot : tryTravelOrLatest(table),
                         partitionFilter,
                         searchMode,
-                        globalIndexFiles,
-                        globalIndexFiles,
+                        indexFiles,
+                        indexFiles,
                         schema));
     }
 
