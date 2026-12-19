@@ -94,6 +94,19 @@ class PVFSTest(unittest.TestCase):
             engine='pyarrow', index=False
         )
 
+    def test_mkdir_without_creating_parents(self):
+        from pyarrow.fs import FSSpecHandler, PyFileSystem
+
+        table_path = f'pvfs://{self.catalog}/{self.database}/{self.table}'
+        self.pvfs.mkdir(table_path)
+        arrow_fs = PyFileSystem(FSSpecHandler(self.pvfs))
+        arrow_fs.create_dir(f'{table_path}/images', recursive=False)
+        self.assertTrue(self.pvfs.isdir(f'{table_path}/images'))
+
+        with self.assertRaises(FileNotFoundError):
+            arrow_fs.create_dir(f'{table_path}/missing/child', recursive=False)
+        self.assertFalse(self.pvfs.exists(f'{table_path}/missing'))
+
     def test_arrow(self):
         import pyarrow.parquet as pq
         fs = self.pvfs

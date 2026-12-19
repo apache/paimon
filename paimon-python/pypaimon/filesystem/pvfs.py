@@ -476,6 +476,8 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
                             pass
                         finally:
                             table_path = self._get_table_store(rest_api, pvfs_identifier).path
+                else:
+                    table_path = self._get_table_store(rest_api, pvfs_identifier).path
                 storage_type = self._get_storage_type(table_path)
                 storage_location = table_path
                 actual_path = pvfs_identifier.get_actual_path(storage_location)
