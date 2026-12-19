@@ -34,10 +34,25 @@ public interface FieldAggregatorFactory extends Factory {
 
     FieldAggregator create(DataType fieldType, CoreOptions options, String field);
 
+    /** Creates an aggregator for the input layout after nested field pruning. */
+    default FieldAggregator createForRead(
+            DataType fieldType, DataType readType, CoreOptions options, String field) {
+        return create(readType, options, field);
+    }
+
     String identifier();
 
     static FieldAggregator create(
             DataType fieldType, String fieldName, String aggFuncName, CoreOptions options) {
+        return create(fieldType, fieldType, fieldName, aggFuncName, options);
+    }
+
+    static FieldAggregator create(
+            DataType fieldType,
+            DataType readType,
+            String fieldName,
+            String aggFuncName,
+            CoreOptions options) {
         FieldAggregatorFactory fieldAggregatorFactory =
                 FactoryUtil.discoverFactory(
                         FieldAggregator.class.getClassLoader(),
@@ -60,7 +75,7 @@ public interface FieldAggregatorFactory extends Factory {
                         FIELDS_PREFIX + "." + fieldName + "." + IGNORE_RETRACT));
 
         FieldAggregator fieldAggregator =
-                fieldAggregatorFactory.create(fieldType, options, fieldName);
+                fieldAggregatorFactory.createForRead(fieldType, readType, options, fieldName);
         return fieldIgnoreRetract ? new FieldIgnoreRetractAgg(fieldAggregator) : fieldAggregator;
     }
 }
