@@ -105,7 +105,7 @@ and `options` with the same syntax as `create_global_index`.
 At least one selected partition must already have the centroid index.
 
 The procedure uses the existing routing model and builds vector shards and any configured scalar
-Bitmaps for the uncovered rows. An adjacent batch extends the existing index's manifest range in
+index files for the uncovered rows. An adjacent batch extends the existing index's manifest range in
 one commit. A disconnected batch gets its own range and router entry. The procedure returns `true`
 when all rows in the selected indexed partitions are already covered.
 
@@ -120,18 +120,18 @@ CALL sys.add_global_index_shards(
 
 ## add_global_index_fields
 
-Append scalar Bitmap fields to existing [Centroid Vector indexes](../../multimodal-table/global-index/centroid-vector)
-on a Data Evolution table. Each eligible row-ID range already has Bitmap fields configured.
-The procedure writes one Bitmap file per new field in each shard batch with vectors and reuses its
-existing Bitmap, router, and vector shard files.
-It returns `true` on success, including when all requested fields already have compatible Bitmaps.
-Rebuild the centroid index if a Bitmap being reused was built with a different field type.
+Append scalar fields to existing [Centroid Vector indexes](../../multimodal-table/global-index/centroid-vector)
+on a Data Evolution table. Each populated row-ID range needs an existing Bitmap to recover its
+vector positions. The procedure writes one index file per new field in each batch with vectors and
+reuses its existing scalar index, router, and vector shard files.
+It returns `true` on success, including when all requested fields already have compatible indexes.
+Rebuild the centroid index if an index being reused was built with a different field type.
 
 Pass the table identifier in `table`, the vector column in `index_column`, and the
 existing vector index type in `index_type`. Set `extra_fields` to a JSON object
-mapping existing scalar column names to `bitmap`. Use the optional `partitions`
+mapping existing scalar column names to `bitmap` or `full-text`. Use the optional `partitions`
 argument to select partitions with the same syntax as `create_global_index`.
-At least one selected range must have a centroid index with Bitmap fields.
+At least one selected range must have a centroid index with scalar fields.
 
 ```sql
 CALL sys.add_global_index_fields(
@@ -145,16 +145,16 @@ CALL sys.add_global_index_fields(
 
 ## drop_global_index_fields
 
-Remove scalar Bitmap fields from existing [Centroid Vector indexes](../../multimodal-table/global-index/centroid-vector)
-on a Data Evolution table. Each affected row-ID range must retain at least one Bitmap field.
-Rebuild the centroid index if the current table schema no longer contains a retained Bitmap field.
-The procedure commits the changes together and reuses the router, vector shard, and retained Bitmap files.
+Remove scalar fields from existing [Centroid Vector indexes](../../multimodal-table/global-index/centroid-vector)
+on a Data Evolution table. Each affected row-ID range must retain at least one scalar index field.
+Rebuild the centroid index if the current table schema no longer contains a retained field.
+The procedure commits the changes together and reuses the router, vector shard, and retained scalar index files.
 
 Use the same arguments as `add_global_index_fields`. At least one selected range must have a
-centroid index with Bitmap fields. The procedure returns `true` on success, including when the
+centroid index with scalar fields. The procedure returns `true` on success, including when the
 requested fields are already absent from all selected ranges.
 
-Queries that relied on a removed Bitmap may fall back to filtering ANN candidates. This can reduce
+Queries that relied on a removed scalar index may fall back to filtering ANN candidates. This can reduce
 recall and return fewer than `top_k` rows even when enough rows in the table match the filter.
 
 ```sql

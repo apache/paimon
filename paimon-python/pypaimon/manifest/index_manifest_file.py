@@ -381,7 +381,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if meta.has_centroid_bitmap_fields() else tuple(meta.extra_field_ids or ())
+        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
         groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)

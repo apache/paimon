@@ -278,7 +278,7 @@ public class IndexManifestFileHandler {
         }
 
         private List<Integer> overlapFieldIds(GlobalIndexMeta meta) {
-            return CentroidIndexMeta.hasBitmapFields(meta)
+            return CentroidIndexMeta.hasScalarFields(meta)
                     ? Collections.singletonList(meta.indexFieldId())
                     : meta.getIndexedFieldIds();
         }

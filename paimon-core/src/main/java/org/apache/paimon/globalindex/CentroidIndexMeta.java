@@ -19,15 +19,20 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -36,9 +41,11 @@ import static org.apache.paimon.utils.Preconditions.checkNotNull;
 public final class CentroidIndexMeta {
     private static final byte[] MAGIC = {'P', 'A', 'I', 'M', 'C', 'E', 'N', 'T'};
     private static final byte VERSION = 1;
+    private static final byte FULL_TEXT_VERSION = 2;
     private static final byte ROUTER = 'R';
     private static final byte SHARD = 'S';
     private static final byte BITMAP = 'B';
+    private static final byte FULL_TEXT = 'T';
     private static final int FILE_RANGE_POSITION = MAGIC.length + 2 + Integer.BYTES;
     private static final int HEADER_SIZE = FILE_RANGE_POSITION + 2 * Long.BYTES;
 
@@ -73,37 +80,69 @@ public final class CentroidIndexMeta {
                 && ByteBuffer.wrap(descriptor).getInt(MAGIC.length + 2) == 0;
     }
 
-    /** Whether the index definition includes Bitmap fields, even in an all-null range. */
-    public static boolean hasBitmapFields(GlobalIndexMeta meta) {
+    /** Whether the index definition includes scalar fields, even in an all-null range. */
+    public static boolean hasScalarFields(GlobalIndexMeta meta) {
         int[] fields = meta.extraFieldIds();
         return fields != null && fields.length > 0 && isWrapped(meta.indexMeta());
     }
 
     public static boolean isScalarIndex(IndexFileMeta file) {
         byte[] meta = checkNotNull(file.globalIndexMeta()).indexMeta();
-        return isWrapped(meta) && role(meta) == BITMAP;
+        if (!isWrapped(meta)) {
+            return false;
+        }
+        byte role = role(meta);
+        return role == BITMAP || role == FULL_TEXT;
     }
 
-    /** Scalar Bitmap files belong to the primary vector index for create and drop operations. */
+    /** Scalar files belong to the primary vector index for create and drop operations. */
     public static boolean matchesIndexFields(GlobalIndexMeta meta, List<Integer> fieldIds) {
         return meta.getIndexedFieldIds().equals(fieldIds)
                 || (fieldIds.size() == 1
                         && meta.indexFieldId() == fieldIds.get(0)
-                        && hasBitmapFields(meta));
+                        && hasScalarFields(meta));
     }
 
     private static byte role(byte[] meta) {
         checkArgument(meta.length >= HEADER_SIZE, "Truncated centroid metadata.");
         byte version = meta[MAGIC.length];
-        checkArgument(version == VERSION, "Unsupported centroid metadata version: %s.", version);
+        checkArgument(
+                version == VERSION || version == FULL_TEXT_VERSION,
+                "Unsupported centroid metadata version: %s.",
+                version);
         byte role = meta[MAGIC.length + 1];
         checkArgument(
-                role == ROUTER || role == SHARD || role == BITMAP, "Invalid centroid file role.");
+                version == VERSION
+                        ? role == ROUTER || role == SHARD || role == BITMAP
+                        : role == ROUTER || role == FULL_TEXT,
+                "Invalid centroid file role.");
         return role;
     }
 
     public static ResultEntry router(ResultEntry file, int nlist) {
         return wrap(file, ROUTER, nlist, 0, 0);
+    }
+
+    public static ResultEntry router(ResultEntry file, int nlist, Set<Integer> fullTextFields) {
+        if (fullTextFields.isEmpty()) {
+            return router(file, nlist);
+        }
+        ByteBuffer fields =
+                ByteBuffer.allocate(
+                        Math.multiplyExact(Integer.BYTES, Math.addExact(1, fullTextFields.size())));
+        fields.putInt(fullTextFields.size());
+        fullTextFields.stream().sorted().forEach(fields::putInt);
+        return wrap(file, FULL_TEXT_VERSION, ROUTER, nlist, 0, 0, fields.array());
+    }
+
+    /** Full-text fields are persisted on the router so an all-null range can be extended. */
+    public static Set<Integer> fullTextFields(GlobalIndexMeta router) {
+        byte[] meta = checkNotNull(router.indexMeta());
+        checkArgument(role(meta) == ROUTER, "Expected a centroid routing model.");
+        if (meta[MAGIC.length] == VERSION) {
+            return Collections.emptySet();
+        }
+        return readFullTextFields(ByteBuffer.wrap(meta, HEADER_SIZE, meta.length - HEADER_SIZE));
     }
 
     public static ResultEntry shard(
@@ -116,24 +155,60 @@ public final class CentroidIndexMeta {
         return wrap(file, BITMAP, fieldId, rowIdOffset, rowRangeSize);
     }
 
+    public static ResultEntry fullTextIndex(
+            ResultEntry file, int fieldId, long rowIdOffset, long rowRangeSize) {
+        return wrap(file, FULL_TEXT_VERSION, FULL_TEXT, fieldId, rowIdOffset, rowRangeSize, null);
+    }
+
     private static ResultEntry wrap(
             ResultEntry file, byte role, int countOrId, long rowIdOffset, long rowRangeSize) {
+        return wrap(file, VERSION, role, countOrId, rowIdOffset, rowRangeSize, null);
+    }
+
+    private static ResultEntry wrap(
+            ResultEntry file,
+            byte version,
+            byte role,
+            int countOrId,
+            long rowIdOffset,
+            long rowRangeSize,
+            @Nullable byte[] fields) {
         checkArgument(countOrId >= 0, "Invalid centroid descriptor.");
         checkFileRange(role, rowIdOffset, rowRangeSize);
         byte[] payload = file.meta();
+        int headerSize = fields == null ? HEADER_SIZE : Math.addExact(HEADER_SIZE, fields.length);
         ByteBuffer out =
                 ByteBuffer.allocate(
-                        Math.addExact(HEADER_SIZE, payload == null ? 0 : payload.length));
+                        Math.addExact(headerSize, payload == null ? 0 : payload.length));
         out.put(MAGIC)
-                .put(VERSION)
+                .put(version)
                 .put(role)
                 .putInt(countOrId)
                 .putLong(rowIdOffset)
                 .putLong(rowRangeSize);
+        if (fields != null) {
+            out.put(fields);
+        }
         if (payload != null) {
             out.put(payload);
         }
         return new ResultEntry(file.filePath(), file.rowCount(), out.array());
+    }
+
+    private static Set<Integer> readFullTextFields(ByteBuffer in) {
+        checkArgument(in.remaining() >= Integer.BYTES, "Truncated centroid full-text fields.");
+        int count = in.getInt();
+        checkArgument(
+                count > 0 && count <= in.remaining() / Integer.BYTES,
+                "Invalid centroid full-text field count: %s.",
+                count);
+        Set<Integer> fields = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            int id = in.getInt();
+            checkArgument(
+                    id >= 0 && fields.add(id), "Invalid centroid full-text field ID: %s.", id);
+        }
+        return fields;
     }
 
     private static void checkFileRange(byte role, long rowIdOffset, long rowRangeSize) {
@@ -212,18 +287,25 @@ public final class CentroidIndexMeta {
         long rowIdOffset = in.getLong();
         long rowRangeSize = in.getLong();
         checkFileRange(role, rowIdOffset, rowRangeSize);
+        if (role == ROUTER && meta[MAGIC.length] == FULL_TEXT_VERSION) {
+            readFullTextFields(in);
+        }
         byte[] payload = null;
         if (in.hasRemaining()) {
             payload = new byte[in.remaining()];
             in.get(payload);
         }
+        String scalarType =
+                role == BITMAP
+                        ? BitmapGlobalIndexerFactory.IDENTIFIER
+                        : role == FULL_TEXT ? TextMatch.INDEX_TYPE : null;
         return new CentroidIndexFile(
                 path,
                 size,
                 rows,
                 payload,
                 role == ROUTER,
-                role == BITMAP,
+                scalarType,
                 countOrId,
                 rowIdOffset,
                 rowRangeSize);
