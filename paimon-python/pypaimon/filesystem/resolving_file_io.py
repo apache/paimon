@@ -25,6 +25,12 @@ from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.uri_reader import UriReaderFactory
 
 
+def _filesystem_for_path(file_io: FileIO, path: str):
+    """Resolve only the Arrow filesystem, keeping the original FileIO for stream reads."""
+    resolve = getattr(file_io, '_get_fileio', None)
+    return resolve(path).filesystem if callable(resolve) else file_io.filesystem
+
+
 class ResolvingFileIO(FileIO):
     """A FileIO that dynamically selects the appropriate FileIO based on the
     URI scheme of the given path. Caches FileIO instances by (scheme, authority)
@@ -51,9 +57,6 @@ class ResolvingFileIO(FileIO):
             fileio = FileIO.get(path, self._options)
             self._fileio_cache[cache_key] = fileio
         return fileio
-
-    def _resolve_for_path(self, path: str) -> FileIO:
-        return self._get_fileio(path)
 
     @property
     def properties(self):

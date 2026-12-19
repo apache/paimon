@@ -33,6 +33,7 @@ from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableN
 from pypaimon.catalog.hive_catalog import HiveCatalog, HiveReadOnlyTable
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.filesystem.caching_file_io import CachingInputStream
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -132,15 +133,6 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         assert table.table_path == source.table_path
         assert catalog.get_table_path('db.t') == source.table_path
         assert catalog.get_table_schema('db.t').fields[0].name == 'id'
-        if resolving_enabled:
-            data_path = source.table_path + '/data/check.' + file_format
-            resolved = table.file_io._resolve_for_path(data_path)
-            assert resolved is table.file_io._resolve_for_path(data_path)
-            with pytest.raises(NotImplementedError, match='read-only'):
-                resolved.new_output_stream(data_path)
-        if cache_enabled:
-            from pypaimon.execution.python.read.reader.format_pyarrow_reader import _uses_block_cache
-            assert _uses_block_cache(table.file_io, 'data-0.parquet')
         for native in (False, True):
             reader_table = table.copy({
                 'read.native.enabled': str(native).lower(),
@@ -151,8 +143,14 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
                 assert plan.stats().native_planned
             assert builder.new_read().to_arrow(plan.splits()).to_pydict() == {
                 'id': [1, 2]}
-        if cache_enabled:
-            assert catalog._cache_manager._cache
+            if cache_enabled and not native:
+                cache = catalog._cache_manager
+                with patch.object(cache, 'get_block', wraps=cache.get_block) as lookup, \
+                        patch.object(CachingInputStream, '_read_remote', side_effect=AssertionError('cache miss')):
+                    assert builder.new_read().to_arrow(plan.splits()).to_pydict() == {'id': [1, 2]}
+                assert any(args[0].endswith('.' + file_format) for args, _ in lookup.call_args_list)
+        with pytest.raises(NotImplementedError, match='read-only'):
+            table.file_io.new_output_stream(source.table_path + '/data/check.' + file_format)
         with pytest.raises(TableNotExistException):
             catalog.get_table('db.other')
         with pytest.raises(TableNotExistException):
