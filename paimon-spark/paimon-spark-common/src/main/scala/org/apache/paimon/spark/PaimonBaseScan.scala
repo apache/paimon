@@ -27,8 +27,8 @@ import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, BinPackingSplits, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl, VectorSearchResultUtils}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
-import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchRanker, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.table.{DataTable, FallbackReadFileStoreTable, FileStoreTable, InnerTable}
+import org.apache.paimon.table.source.{AbstractBatchTableScan, DataTableScan, FullTextSearchBuilder, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchRanker, Split, VectorRangeRead, VectorSearchBuilder}
 import org.apache.paimon.utils.InstantiationUtil
 
 import org.apache.spark.sql.SparkSession
@@ -53,6 +53,9 @@ abstract class PaimonBaseScan(table: InnerTable)
   private[spark] lazy val paimonMetricsRegistry: SparkMetricRegistry = SparkMetricRegistry()
 
   @transient private lazy val postponeMergeOnRead = new PostponeMergeOnRead(this)
+
+  @transient private lazy val queryAuthMaskedColumns =
+    readBuilder.newScan().asInstanceOf[DataTableScan].queryAuthMaskedColumns()
 
   protected def getInputSplits: Array[Split] = {
     val baseScan = readBuilder.newScan().asInstanceOf[InnerTableScan]
@@ -114,7 +117,24 @@ abstract class PaimonBaseScan(table: InnerTable)
   }
 
   override def filterAttributes(): Array[NamedReference] = {
-    if (postponeMergeOnRead.enabled) Array.empty else super.filterAttributes()
+    if (postponeMergeOnRead.enabled) {
+      return Array.empty
+    }
+
+    val candidates = super.filterAttributes()
+    table match {
+      case fileTable: FileStoreTable
+          if candidates.nonEmpty && queryAuthEnabledOnAnyBranch(fileTable) =>
+        // Spark can ask during logical optimization, before a SQL execution starts.
+        val masks = queryAuthMaskedColumns
+        if (masks.isPresent) {
+          val maskedColumns = masks.get()
+          candidates.filterNot(field => maskedColumns.contains(field.fieldNames().head))
+        } else {
+          Array.empty
+        }
+      case _ => candidates
+    }
   }
 
   private def evalHybridSearch(): SearchResult = {
@@ -285,6 +305,13 @@ abstract class PaimonBaseScan(table: InnerTable)
 object PaimonBaseScan {
 
   private case class SearchResult(result: GlobalIndexResult, snapshot: Snapshot)
+
+  private def queryAuthEnabledOnAnyBranch(table: FileStoreTable): Boolean = table match {
+    case fallback: FallbackReadFileStoreTable =>
+      queryAuthEnabledOnAnyBranch(fallback.wrapped()) || queryAuthEnabledOnAnyBranch(
+        fallback.other())
+    case _ => table.coreOptions().queryAuthEnabled()
+  }
 
   private[spark] def withSearchResult(
       scan: InnerTableScan,
