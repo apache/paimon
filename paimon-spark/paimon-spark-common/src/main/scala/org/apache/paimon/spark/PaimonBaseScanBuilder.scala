@@ -26,6 +26,7 @@ import org.apache.paimon.predicate.FullTextSearch
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.BUCKET_COLUMN
 import org.apache.paimon.table.{FullTextSearchTable, HybridSearchTable, SpecialFields, Table, VectorSearchTable}
 import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.PartitionPredicateHelper
 
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.{SupportsPushDownLimit, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
@@ -105,6 +106,11 @@ abstract class PaimonBaseScanBuilder
             postScan.append(predicate)
           case None =>
             converter.convert(predicate) match {
+              case Some(paimonPredicate)
+                  if PartitionPredicateHelper.hasSystemTablePartitionRange(
+                    table,
+                    paimonPredicate) =>
+                postScan.append(predicate)
               case Some(paimonPredicate)
                   if coreOptions.queryAuthEnabled() && predicate.name() == "IS_NOT_NULL" &&
                     paimonPredicate.visit(partitionPredicateVisitor) =>

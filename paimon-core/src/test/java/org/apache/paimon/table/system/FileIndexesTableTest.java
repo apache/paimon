@@ -27,8 +27,10 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.UpperTransform;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -44,6 +46,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -160,6 +164,18 @@ public class FileIndexesTableTest extends TableTestBase {
         List<InternalRow> partitionRows =
                 readWithFilter(fileIndexesTable, builder.equal(0, BinaryString.fromString("{1}")));
         assertThat(partitionRows).hasSize(2);
+        assertThat(
+                        readWithFilter(
+                                fileIndexesTable,
+                                builder.equal(0, BinaryString.fromString("{01}"))))
+                .hasSize(2);
+
+        Predicate conflicting =
+                PredicateBuilder.and(
+                        builder.equal(0, BinaryString.fromString("{2}")),
+                        builder.equal(0, BinaryString.fromString("{1}")));
+        ReadBuilder readBuilder = fileIndexesTable.newReadBuilder().withFilter(conflicting);
+        assertThat(readBuilder.newScan().plan().splits()).isEmpty();
 
         assertThat(
                         readWithFilter(
@@ -187,6 +203,66 @@ public class FileIndexesTableTest extends TableTestBase {
         List<InternalRow> mixedOrRows = readWithFilter(fileIndexesTable, mixedOr);
         assertThat(mixedOrRows).hasSize(1);
         assertThat(mixedOrRows.get(0).getString(7).toString()).isEqualTo("bitmap");
+    }
+
+    @Test
+    public void testPartitionFilterBeforeIndexRead() throws Exception {
+        Identifier identifier = identifier("PartitionPrefixIndexes");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("p", DataTypes.INT())
+                        .column("q", DataTypes.INT())
+                        .partitionKeys("p", "q")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.BUCKET_KEY.key(), "id")
+                        .option("file-index.bitmap.columns", "id")
+                        .option(CoreOptions.FILE_INDEX_IN_MANIFEST_THRESHOLD.key(), "1 B")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        write(table, GenericRow.of(1, 1, 10), GenericRow.of(2, 2, 20));
+
+        FileIndexesTable fileIndexesTable = new FileIndexesTable(table);
+        PredicateBuilder builder = new PredicateBuilder(FileIndexesTable.TABLE_TYPE);
+
+        // Partition filters must skip the other partition before opening its index.
+        BinaryString other = BinaryString.fromString("{2, 20}");
+        Predicate otherFilter = builder.equal(0, other);
+        List<InternalRow> otherPartition = readWithFilter(fileIndexesTable, otherFilter);
+        assertThat(otherPartition).hasSize(1);
+        Path otherIndex = new Path(otherPartition.get(0).getString(9).toString());
+        assertThat(table.fileIO().delete(otherIndex, false)).isTrue();
+
+        BinaryString target = BinaryString.fromString("{1, 10}");
+        UpperTransform upper =
+                new UpperTransform(
+                        Collections.singletonList(
+                                new FieldRef(0, "partition", DataTypes.STRING())));
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.like(0, BinaryString.fromString("{1, %")),
+                        builder.like(0, BinaryString.fromString("%10}")),
+                        builder.like(0, BinaryString.fromString("%10%")),
+                        builder.like(0, BinaryString.fromString("{_, 10}")),
+                        builder.notLike(0, BinaryString.fromString("{_, 20}")),
+                        builder.startsWith(0, BinaryString.fromString("{2")).negate().get(),
+                        builder.endsWith(0, BinaryString.fromString("20}")).negate().get(),
+                        builder.contains(0, BinaryString.fromString("20")).negate().get(),
+                        builder.between(0, other, other).negate().get(),
+                        builder.notIn(0, Collections.nCopies(21, other)),
+                        builder.in(0, Arrays.asList(target, BinaryString.fromString("{3, 30}"))),
+                        builder.equal(upper, target))) {
+            assertThat(readWithFilter(fileIndexesTable, filter))
+                    .as("Filter %s", filter)
+                    .extracting(row -> row.getString(0))
+                    .containsExactly(target);
+        }
+        assertThat(readWithFilter(fileIndexesTable, builder.isNull(0))).isEmpty();
+        assertThatThrownBy(() -> readWithFilter(fileIndexesTable, otherFilter))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageContaining(otherIndex.toString());
     }
 
     @Test

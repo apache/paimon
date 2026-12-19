@@ -55,11 +55,15 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.PartitionPredicateHelper;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -135,10 +139,29 @@ public class FilesTableTest extends TableTestBase {
         PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
         assertThat(readPartBucketLevel(builder.equal(0, "{2, 20}")))
                 .containsExactlyInAnyOrder("{2, 20}-0-5");
+        assertThat(readPartBucketLevel(builder.equal(0, "{02, 20}")))
+                .containsExactly("{2, 20}-0-5");
         assertThat(readPartBucketLevel(builder.equal(1, 1)))
                 .containsExactlyInAnyOrder("{1, 10}-1-0");
         assertThat(readPartBucketLevel(builder.equal(5, 5)))
                 .containsExactlyInAnyOrder("{2, 20}-0-5");
+    }
+
+    @Test
+    public void testPartitionFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate first = builder.equal(0, BinaryString.fromString("{1, 10}"));
+        Predicate second = builder.equal(0, BinaryString.fromString("{2, 20}"));
+        assertThat(readPartBucketLevel(PredicateBuilder.and(first, second))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(second, first))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(first, first)))
+                .containsExactly("{1, 10}-0-0", "{1, 10}-0-0");
+
+        Predicate different = builder.notEqual(0, BinaryString.fromString("{1, 20}"));
+        assertThat(readPartBucketLevel(PredicateBuilder.and(different, first)))
+                .containsExactly("{1, 10}-0-0", "{1, 10}-0-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(first, different)))
+                .containsExactly("{1, 10}-0-0", "{1, 10}-0-0");
     }
 
     @Test
@@ -203,6 +226,160 @@ public class FilesTableTest extends TableTestBase {
     }
 
     @Test
+    public void testPartitionPatternPushdown() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.like(0, BinaryString.fromString("%10}")),
+                        builder.like(0, BinaryString.fromString("%10%")),
+                        builder.like(0, BinaryString.fromString("{_, 10}")),
+                        builder.notLike(0, BinaryString.fromString("{_, 20}")),
+                        builder.startsWith(0, BinaryString.fromString("{2")).negate().get(),
+                        builder.endsWith(0, BinaryString.fromString("20}")).negate().get(),
+                        builder.contains(0, BinaryString.fromString("20")).negate().get())) {
+            ReadBuilder readBuilder = filesTable.newReadBuilder().withFilter(predicate);
+            assertThat(readBuilder.newScan().plan().splits()).hasSize(1);
+            assertThat(readPartBucketLevel(predicate))
+                    .containsExactly("{1, 10}-0-0", "{1, 10}-0-0");
+        }
+
+        Predicate none = builder.notLike(0, BinaryString.fromString("{%"));
+        ReadBuilder readBuilder = filesTable.newReadBuilder().withFilter(none);
+        assertThat(readBuilder.newScan().plan().splits()).isEmpty();
+        assertThat(readPartBucketLevel(none)).isEmpty();
+    }
+
+    @Test
+    public void testPartitionManifestPruning() throws Exception {
+        Identifier id = identifier("PartitionPruning");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .build();
+        catalog.createTable(id, schema, false);
+        FileStoreTable partitioned = getTable(id);
+        write(partitioned, GenericRow.of(1, BinaryString.fromString("a")));
+        write(partitioned, GenericRow.of(2, BinaryString.fromString("b")));
+        write(
+                partitioned,
+                GenericRow.of(3, BinaryString.fromString("a0")),
+                GenericRow.of(4, BinaryString.fromString("a1")));
+        filesTable = new FilesTable(partitioned);
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate aboveA = builder.greaterThan(0, BinaryString.fromString("{a}"));
+        assertThat(filteredManifestCount(partitioned, aboveA)).isEqualTo(2);
+        assertThat(readPartBucketLevel(aboveA))
+                .containsExactlyInAnyOrder("{b}-0-0", "{a0}-0-0", "{a1}-0-0");
+        Predicate prefix = builder.startsWith(0, BinaryString.fromString("{b"));
+        assertThat(filteredManifestCount(partitioned, prefix)).isEqualTo(1);
+        assertThat(readPartBucketLevel(prefix)).containsExactly("{b}-0-0");
+
+        // Closing braces change the order of a string and its extensions.
+        write(
+                partitioned,
+                GenericRow.of(5, BinaryString.fromString("c")),
+                GenericRow.of(6, BinaryString.fromString("ca")),
+                GenericRow.of(7, BinaryString.fromString("d")),
+                GenericRow.of(8, BinaryString.fromString("da")));
+        Predicate range =
+                builder.between(
+                        0, BinaryString.fromString("{c0}"), BinaryString.fromString("{cz}"));
+        assertThat(readPartBucketLevel(range)).containsExactly("{ca}-0-0");
+        assertThat(readPartBucketLevel(builder.greaterThan(0, BinaryString.fromString("{dz}"))))
+                .isEmpty();
+        Predicate missing = builder.startsWith(0, BinaryString.fromString("{dz"));
+        assertThat(filteredManifestCount(partitioned, missing)).isZero();
+
+        // A suffix starting with '~' sorts after the closing brace.
+        write(
+                partitioned,
+                GenericRow.of(9, BinaryString.fromString("e")),
+                GenericRow.of(10, BinaryString.fromString("e~")));
+        assertThat(readPartBucketLevel(builder.greaterThan(0, BinaryString.fromString("{e}"))))
+                .containsExactly("{e~}-0-0");
+
+        // Both bounds are "a", but the same manifest also contains the null partition.
+        write(
+                partitioned,
+                GenericRow.of(11, BinaryString.fromString("a")),
+                GenericRow.of(12, null));
+        assertThat(readPartBucketLevel(builder.startsWith(0, BinaryString.fromString("{nu"))))
+                .containsExactly("{null}-0-0");
+
+        // The closing brace can belong to the displayed partition or to the key itself.
+        write(
+                partitioned,
+                GenericRow.of(13, BinaryString.fromString("d}x")),
+                GenericRow.of(14, BinaryString.fromString("d}y")));
+        Predicate withBrace = builder.startsWith(0, BinaryString.fromString("{d}"));
+        assertThat(readPartBucketLevel(withBrace))
+                .containsExactlyInAnyOrder("{d}-0-0", "{d}x}-0-0", "{d}y}-0-0");
+    }
+
+    @Test
+    public void testDatePartitionManifestPruning() throws Exception {
+        Identifier id = identifier("DatePartitionPruning");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.DATE())
+                        .partitionKeys("pt")
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .build();
+        catalog.createTable(id, schema, false);
+        FileStoreTable partitioned = getTable(id);
+        int leapDay = DateTimeUtils.parseDate("2024-02-29");
+        write(partitioned, GenericRow.of(1, leapDay - 2), GenericRow.of(2, leapDay - 1));
+        write(partitioned, GenericRow.of(3, leapDay), GenericRow.of(4, leapDay + 1));
+        filesTable = new FilesTable(partitioned);
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate march = builder.startsWith(0, BinaryString.fromString("{2024-03"));
+        // Both manifests contain multiple dates. Match the prefix on individual partitions.
+        assertThat(filteredManifestCount(partitioned, march)).isEqualTo(2);
+        assertThat(readPartBucketLevel(march)).containsExactly("{2024-03-01}-0-0");
+
+        Predicate range = builder.greaterThan(0, BinaryString.fromString("{2024-02-29}"));
+        assertThat(filteredManifestCount(partitioned, range)).isEqualTo(1);
+        assertThat(readPartBucketLevel(range)).containsExactly("{2024-03-01}-0-0");
+
+        Predicate missing = builder.greaterThan(0, BinaryString.fromString("{2024-03-01}"));
+        assertThat(filteredManifestCount(partitioned, missing)).isZero();
+        assertThat(readPartBucketLevel(missing)).isEmpty();
+
+        write(partitioned, GenericRow.of(5, leapDay - 3), GenericRow.of(6, null));
+        assertThat(filteredManifestCount(partitioned, missing)).isZero();
+        assertThat(readPartBucketLevel(missing)).isEmpty();
+    }
+
+    private int filteredManifestCount(FileStoreTable partitioned, Predicate predicate) {
+        SnapshotReader reader = partitioned.newSnapshotReader();
+        PartitionPredicateHelper.applyPartitionFilter(
+                reader,
+                PartitionPredicateHelper.extractPartitionPredicates(predicate),
+                partitioned);
+        return reader.manifestsReader().read(null, ScanMode.ALL).filteredManifests.size();
+    }
+
+    @Test
+    public void testReadWithMultiColumnPartitionBetween() throws Exception {
+        write(table, GenericRow.of(1, 1, 20, 1), GenericRow.of(1, 2, 10, 1));
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        BinaryString lower = BinaryString.fromString("{1, 20}");
+        BinaryString upper = BinaryString.fromString("{2, 10}");
+        // The second partition key cannot be both >= 20 and <= 10.
+        assertThat(readPartBucketLevel(builder.between(0, lower, upper))).isEmpty();
+        assertThat(readPartBucketLevel(builder.between(0, lower, lower).negate().get()))
+                .containsExactlyInAnyOrder(
+                        "{1, 10}-0-0", "{1, 10}-0-0", "{2, 10}-0-0", "{2, 20}-0-0", "{2, 20}-0-0");
+    }
+
+    @Test
     public void testReadWithPartitionIn() throws Exception {
         compact(table, row(2, 20), 0);
         write(table, GenericRow.of(3, 1, 10, 1));
@@ -220,6 +397,14 @@ public class FilesTableTest extends TableTestBase {
 
         assertThat(readPartBucketLevel(buildInPredicate(BinaryString.fromString("{3, 30}"))))
                 .isEmpty();
+
+        assertThat(
+                        readPartBucketLevel(
+                                buildInPredicate(
+                                        BinaryString.fromString("{01, 10}"),
+                                        BinaryString.fromString("{2, 20}"))))
+                .containsExactlyInAnyOrder(
+                        "{1, 10}-0-0", "{1, 10}-0-0", "{1, 10}-1-0", "{2, 20}-0-5");
     }
 
     private Predicate buildInPredicate(BinaryString... values) {
@@ -230,6 +415,29 @@ public class FilesTableTest extends TableTestBase {
                 0,
                 partitionField.name(),
                 Arrays.asList(values));
+    }
+
+    @Test
+    public void testReadWithMultiColumnPartitionNotIn() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        BinaryString unpartitioned = BinaryString.fromString("{}");
+        assertThat(readPartBucketLevel(builder.notEqual(0, unpartitioned)))
+                .containsExactlyInAnyOrder(
+                        "{1, 10}-0-0", "{1, 10}-0-0", "{2, 20}-0-0", "{2, 20}-0-0");
+
+        List<Object> excluded = new ArrayList<>();
+        excluded.add(BinaryString.fromString("{1, 20}"));
+        excluded.add(BinaryString.fromString("{02, 20}"));
+        excluded.add(unpartitioned);
+        assertThat(readPartBucketLevel(builder.notIn(0, excluded)))
+                .containsExactly("{1, 10}-0-0", "{1, 10}-0-0");
+
+        // Above the short IN threshold, NOT IN is a single leaf.
+        for (int i = 3; i <= 20; i++) {
+            excluded.add(BinaryString.fromString("{" + i + ", 10}"));
+        }
+        assertThat(readPartBucketLevel(builder.notIn(0, excluded)))
+                .containsExactly("{1, 10}-0-0", "{1, 10}-0-0");
     }
 
     @Test

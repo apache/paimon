@@ -27,6 +27,7 @@ import org.apache.paimon.spark.schema.PaimonMetadataColumn.BUCKET_COLUMN
 import org.apache.paimon.table.SpecialFields.rowTypeWithRowTracking
 import org.apache.paimon.table.Table
 import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.PartitionPredicateHelper
 
 import org.apache.spark.sql.connector.read.{SupportsPushDownFilters, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.sources.{Filter, IsNotNull}
@@ -101,7 +102,10 @@ abstract class PaimonBaseScanBuilder
           postScan.append(filter)
         } else {
           val predicate = converter.convertIgnoreFailure(filter)
-          if (predicate == null) {
+          if (
+            predicate == null ||
+            PartitionPredicateHelper.hasSystemTablePartitionRange(table, predicate)
+          ) {
             postScan.append(filter)
           } else if (
             coreOptions.queryAuthEnabled() && filter.isInstanceOf[IsNotNull] &&

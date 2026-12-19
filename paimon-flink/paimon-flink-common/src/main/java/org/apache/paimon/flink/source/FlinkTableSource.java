@@ -35,6 +35,7 @@ import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.utils.PartitionPredicateHelper;
 import org.apache.paimon.utils.RowDataToObjectArrayConverter;
 import org.apache.paimon.utils.SensitiveConfigUtils;
 
@@ -123,7 +124,9 @@ public abstract class FlinkTableSource
             Optional<Predicate> predicateOptional =
                     PredicateConverter.convert(table.rowType(), filter);
 
-            if (!predicateOptional.isPresent()) {
+            if (!predicateOptional.isPresent()
+                    || PartitionPredicateHelper.hasSystemTablePartitionRange(
+                            table, predicateOptional.get())) {
                 unConsumedFilters.add(filter);
             } else {
                 Predicate p = predicateOptional.get();

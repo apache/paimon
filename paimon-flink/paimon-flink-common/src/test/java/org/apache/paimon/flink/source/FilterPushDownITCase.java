@@ -54,6 +54,16 @@ public class FilterPushDownITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testSystemTablePartitionRange() {
+        batchSql("INSERT INTO T VALUES (20, 4, '4')");
+        assertThat(
+                        batchSql(
+                                "SELECT DISTINCT `partition` FROM `T$files` "
+                                        + "WHERE `partition` BETWEEN '{1}' AND '{2}'"))
+                .containsExactlyInAnyOrder(Row.of("{1}"), Row.of("{2}"), Row.of("{20}"));
+    }
+
+    @Test
     public void testPartitionConditionConsuming_OnePartitionCondition() {
         String sql = "SELECT * FROM T where a = 1 limit 1";
         assertPlanAndResult(
