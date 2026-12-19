@@ -30,11 +30,9 @@ import org.apache.paimon.index.fulltext.FullTextSearchResult;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
 import org.apache.paimon.utils.ExceptionUtils;
-import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import java.io.IOException;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
@@ -66,31 +64,6 @@ public class NativeFullTextGlobalIndexReader implements GlobalIndexReader {
         this.executor = executor;
         this.fileReader = fileReader;
         this.ioMeta = ioMetas.get(0);
-    }
-
-    @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
-            FieldRef fieldRef, String query, boolean all, String options) {
-        return CompletableFuture.supplyAsync(
-                () -> {
-                    try {
-                        ensureLoaded();
-                        if (!reader.hasCompatibleTokenizer(options)) {
-                            return Optional.empty();
-                        }
-                        HashMap<String, String> match = new HashMap<>();
-                        match.put("query", query);
-                        match.put("operator", all ? "And" : "Or");
-                        String dsl =
-                                JsonSerdeUtil.toFlatJson(Collections.singletonMap("match", match));
-                        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
-                        rows.deserialize(reader.filter(dsl));
-                        return Optional.of(GlobalIndexResult.create(rows));
-                    } catch (IOException e) {
-                        throw new RuntimeException("Failed to filter native full-text index", e);
-                    }
-                },
-                executor);
     }
 
     @Override

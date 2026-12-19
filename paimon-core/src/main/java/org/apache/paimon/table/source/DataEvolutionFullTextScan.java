@@ -30,7 +30,6 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
@@ -138,20 +137,15 @@ public class DataEvolutionFullTextScan implements FullTextScan {
                         .collect(Collectors.toList());
         List<IndexFileMeta> fullTextIndexFiles = new ArrayList<>();
         List<IndexFileMeta> scalarIndexFiles = new ArrayList<>();
-        boolean termFilter = TextMatch.isPresentIn(filter);
         for (IndexFileMeta indexFile : allIndexFiles) {
             boolean fullText = isFullTextIndexFile(indexFile, textColumnIds);
             if (fullText) {
                 fullTextIndexFiles.add(indexFile);
             }
-            // The same native shard can supply a term prefilter and rank the surviving rows.
-            // Multi-field indexes can also filter on their extra fields.
+            // A dedicated full-text index cannot evaluate scalar predicates; a multi-field index
+            // (text carried next to scalar extra fields) can serve both roles.
             GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
-            if (containsAnyField(meta, filterFieldIds)
-                    && (!fullText
-                            || hasExtraFields(meta)
-                            || (termFilter
-                                    && TextMatch.INDEX_TYPE.equals(indexFile.indexType())))) {
+            if (containsAnyField(meta, filterFieldIds) && (!fullText || hasExtraFields(meta))) {
                 scalarIndexFiles.add(indexFile);
             }
         }

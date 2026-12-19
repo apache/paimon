@@ -23,7 +23,7 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 
 import scala.collection.JavaConverters._
 
-/** Tests for full-text search with native primary-key and test-only brute-force indexes. */
+/** Tests for full-text search read/write operations using test-only brute-force full-text index. */
 class FullTextSearchTest extends PaimonSparkTestBase {
 
   private val indexType = "test-fulltext"
@@ -110,7 +110,7 @@ class FullTextSearchTest extends PaimonSparkTestBase {
                |FROM full_text_search(
                |  'T',
                |  'content',
-               |  '{"match":{"query":"paimon"}}',
+               |  '{"match":{"column":"content","terms":"paimon"}}',
                |  10)
                |ORDER BY id
                |""".stripMargin)

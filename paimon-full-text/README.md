@@ -9,22 +9,6 @@ Index framework and compaction-visible primary-key tables through file-aligned i
 contains only the Paimon integration layer. Native full-text access, JNI, FFI, index archive
 handling, and query parsing are provided by the separate `paimon-full-text-index` dependency.
 
-### Building with local term filter support
-
-`MATCH_ANY` and `MATCH_ALL` require a matching Java and JNI build of
-`paimon-full-text-index` with `filter`, `matches`, and `hasCompatibleTokenizer`.
-For local development, run these commands from the companion `paimon-full-text`
-checkout containing those APIs before building Paimon.
-
-```bash
-cargo build --locked --release -p paimon-ftindex-jni
-export PAIMON_FTINDEX_JNI_LIB_PATH="$PWD/target/release/libpaimon_ftindex_jni.so"
-mvn -f java/pom.xml clean install
-```
-
-On macOS use `libpaimon_ftindex_jni.dylib`. Keep the environment variable set
-for the Spark driver and executors when using a local JAR without bundled native libraries.
-
 ### Architecture
 
 ```

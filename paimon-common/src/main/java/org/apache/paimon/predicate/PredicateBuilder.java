@@ -185,7 +185,7 @@ public class PredicateBuilder {
         return textMatch(idx, query, true, "{}");
     }
 
-    /** Use {@link TextMatch#options} to bind the column's analysis settings before planning. */
+    /** Builds a term predicate with the analyzer options supplied as a flat JSON object. */
     public Predicate textMatch(int idx, String query, boolean all, String options) {
         Preconditions.checkArgument(
                 rowType.getTypeAt(idx).is(DataTypeFamily.CHARACTER_STRING),

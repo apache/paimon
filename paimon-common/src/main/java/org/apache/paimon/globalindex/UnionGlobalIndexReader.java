@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.IOUtils;
@@ -114,6 +115,12 @@ public class UnionGlobalIndexReader
                                         .visitContainsConjunction(fieldRef, literals, candidates)
                                 : visitContainsConjunctionFallback(
                                         reader, fieldRef, literals, candidates));
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitNonFieldLeaf(
+            LeafPredicate predicate) {
+        return unionAsync(reader -> reader.visitNonFieldLeaf(predicate));
     }
 
     @Override

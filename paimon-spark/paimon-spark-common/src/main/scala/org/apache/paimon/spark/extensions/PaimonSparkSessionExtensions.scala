@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.extensions
 
 import org.apache.paimon.spark.catalyst.analysis.{PaimonAnalysis, PaimonDeleteTable, PaimonFunctionResolver, PaimonIncompatibleResolutionRules, PaimonMergeInto, PaimonPostHocResolutionRules, PaimonProcedureResolver, PaimonUpdateTable, PaimonViewResolver, ReplacePaimonFunctions}
-import org.apache.paimon.spark.catalyst.optimizer.{BindTextMatch, MergePaimonScalarSubqueries, OptimizeMetadataOnlyDeleteFromPaimonTable, PruneVectorRangeSearchColumns, PushDownArrayPredicates, PushDownLateralVectorSearchFilter, PushDownTextMatch, RepartitionLargeBlobScan, RepartitionLateralVectorSearchInput}
+import org.apache.paimon.spark.catalyst.optimizer.{MergePaimonScalarSubqueries, OptimizeMetadataOnlyDeleteFromPaimonTable, PruneVectorRangeSearchColumns, PushDownArrayPredicates, PushDownLateralVectorSearchFilter, RepartitionLargeBlobScan, RepartitionLateralVectorSearchInput}
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions
 import org.apache.paimon.spark.commands.BucketExpression
 import org.apache.paimon.spark.execution.{OldCompatibleStrategy, PaimonStrategy}
@@ -60,7 +60,6 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
       extensions.injectPostHocResolutionRule(_ => PrunePaimonExistsProjection)
     }
     extensions.injectPostHocResolutionRule(spark => ReplacePaimonFunctions(spark))
-    extensions.injectPostHocResolutionRule(_ => BindTextMatch)
     extensions.injectPostHocResolutionRule(spark => PaimonPostHocResolutionRules(spark))
 
     extensions.injectPostHocResolutionRule(_ => PaimonUpdateTable)
@@ -109,7 +108,6 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     }
 
     // scalar function extensions
-    BindTextMatch.register(extensions)
     SparkShimLoader.shim.injectSpatialFunctions(extensions)
     BucketExpression.supportedFnNames.foreach {
       fnName => extensions.injectFunction(BucketExpression.getFunctionInjection(fnName))
@@ -121,10 +119,9 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectOptimizerRule(spark => OptimizeMetadataOnlyDeleteFromPaimonTable(spark))
     extensions.injectOptimizerRule(_ => MergePaimonScalarSubqueries)
     // Spark 3.2 uses the V1 filter translation path, which cannot translate the
-    // comparison wrappers used to push down array and text predicates.
+    // comparison-shaped array predicate bridge used by this rule.
     if (org.apache.spark.SPARK_VERSION >= "3.3") {
       extensions.injectOptimizerRule(_ => PushDownArrayPredicates)
-      extensions.injectOptimizerRule(_ => PushDownTextMatch)
     }
     extensions.injectOptimizerRule(_ => RepartitionLateralVectorSearchInput)
     extensions.injectOptimizerRule(_ => PushDownLateralVectorSearchFilter)

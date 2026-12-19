@@ -18,9 +18,15 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.ArraysOverlap;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.types.DataField;
 
 import java.util.List;
@@ -36,12 +42,41 @@ public class MultiValueGlobalIndexerFactory implements GlobalIndexerFactory {
     }
 
     @Override
+    public GlobalIndexer createForRead(List<DataField> indexFields, Options options) {
+        return new MultiValueGlobalIndexer(
+                singleField(indexFields),
+                GlobalIndexer.resolveOptions(identifier(), indexFields, options),
+                true);
+    }
+
+    @Override
     public GlobalIndexer create(List<DataField> indexFields, Options options) {
+        return new MultiValueGlobalIndexer(singleField(indexFields), options);
+    }
+
+    static boolean supportsArrayField(LeafPredicate leaf) {
+        return leaf.transform() instanceof ArrayFieldTransform
+                && (leaf.function() instanceof ArrayContains
+                        || leaf.function() instanceof ArraysOverlap
+                        || (leaf.function() instanceof ArrayContainsAll
+                                && !leaf.literals().isEmpty()));
+    }
+
+    /** A shard covers the predicate only if every file indexes the requested child. */
+    public static boolean canEvaluateArrayField(LeafPredicate leaf, List<GlobalIndexIOMeta> files) {
+        if (files.isEmpty() || !supportsArrayField(leaf)) {
+            return false;
+        }
+        int fieldId = ((ArrayFieldTransform) leaf.transform()).fieldId();
+        return files.stream()
+                .allMatch(file -> MultiValueIndexFileMeta.containsChild(file.metadata(), fieldId));
+    }
+
+    private DataField singleField(List<DataField> indexFields) {
         if (indexFields.size() != 1) {
             throw new UnsupportedOperationException(
                     "Index type '" + identifier() + "' requires exactly one index field.");
         }
-        DataField indexField = indexFields.get(0);
-        return new MultiValueGlobalIndexer(indexField, options);
+        return indexFields.get(0);
     }
 }
