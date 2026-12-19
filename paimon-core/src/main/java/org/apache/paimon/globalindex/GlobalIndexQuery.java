@@ -24,6 +24,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
@@ -82,6 +83,11 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBytes;
  * obtain row IDs.
  */
 class GlobalIndexQuery {
+
+    /** An empty conjunction cannot restrict the candidates of a deferred lookup. */
+    private static final GlobalIndexQuery UNRESTRICTED =
+            new GlobalIndexQuery(
+                    null, false, Collections.emptyList(), Collections.emptyList(), false);
 
     /** A leaf, paired range or composite lookup; null for an AND/OR node. */
     @Nullable private final Predicate predicate;
@@ -395,6 +401,9 @@ class GlobalIndexQuery {
                     && groups.stream().allMatch(group -> group.files.isEmpty())
                     && Range.and(coveredRanges(), ranges).equals(ranges);
         }
+        if (children.isEmpty()) {
+            return union;
+        }
         return union
                 ? children.stream().allMatch(child -> child.isEmpty(ranges))
                 : children.stream().anyMatch(child -> child.isEmpty(ranges));
@@ -416,15 +425,133 @@ class GlobalIndexQuery {
                 || children.stream().anyMatch(GlobalIndexQuery::hasScalarQuery);
     }
 
+    /** Routes the budgeted query to each data split, keeping the original row-ID offsets. */
+    interface SplitPlanner {
+        GlobalIndexQuery forRanges(List<Range> ranges);
+    }
+
+    /** Decide once per deferred lookup, after key pruning but before routing groups to splits. */
+    SplitPlanner planForSplits(@Nullable CoreOptions options) {
+        if (predicate == null) {
+            List<SplitPlanner> planned = new ArrayList<>(children.size());
+            for (GlobalIndexQuery child : children) {
+                planned.add(child.planForSplits(options));
+            }
+            return ranges -> {
+                List<GlobalIndexQuery> selected = new ArrayList<>(planned.size());
+                for (SplitPlanner child : planned) {
+                    selected.add(child.forRanges(ranges));
+                }
+                // Keep unindexed children so OR cannot discard their uncertain candidates.
+                return new GlobalIndexQuery(null, union, selected, groups, complete);
+            };
+        }
+        if (options == null || !exceedsBitmapScanBudget(options)) {
+            return this::selectGroups;
+        }
+
+        // Keep alternative indexes and metadata-proven misses. An unindexed leaf makes
+        // evaluateCandidates retain uncertain rows for the residual data filter.
+        List<IndexGroup> available = new ArrayList<>();
+        for (IndexGroup group : groups) {
+            if (!group.isBitmap() || group.files.isEmpty()) {
+                available.add(group);
+            }
+        }
+        GlobalIndexQuery lookup = withGroups(available);
+        return options.scalarScanSearchMode() == CoreOptions.GlobalIndexSearchMode.FAST
+                ? retainFastCoverage(lookup)
+                : lookup::selectGroups;
+    }
+
+    /** FAST scans still need the skipped ranges, unless another index already covers them. */
+    private SplitPlanner retainFastCoverage(GlobalIndexQuery lookup) {
+        Set<Range> retained =
+                lookup.groups.stream().map(group -> group.range).collect(Collectors.toSet());
+        List<IndexGroup> skipped = new ArrayList<>();
+        for (IndexGroup group : groups) {
+            if (!retained.contains(group.range)) {
+                skipped.add(
+                        new IndexGroup(
+                                group.type,
+                                group.field,
+                                group.extraFields,
+                                group.range,
+                                Collections.emptyList()));
+            }
+        }
+        if (skipped.isEmpty()) {
+            return lookup::selectGroups;
+        }
+        GlobalIndexQuery skippedRanges = withGroups(skipped);
+        return ranges -> {
+            GlobalIndexQuery local = lookup.selectGroups(ranges);
+            GlobalIndexQuery coverage = skippedRanges.selectGroups(ranges);
+            return coverage.groups.isEmpty() ? local : local.withFastCoverage(coverage);
+        };
+    }
+
+    private GlobalIndexQuery withFastCoverage(GlobalIndexQuery skipped) {
+        // Encode coverage with v1 nodes so a rollback reader sees the same candidates before
+        // skipping checkpointed records. OR with an unrestricted branch retains the skipped
+        // ranges in indexedRanges() without mistaking the missing files for proof of no matches.
+        GlobalIndexQuery coverage =
+                new GlobalIndexQuery(
+                        null,
+                        true,
+                        Arrays.asList(UNRESTRICTED, skipped),
+                        Collections.emptyList(),
+                        false);
+        return groups.isEmpty()
+                ? coverage
+                : new GlobalIndexQuery(
+                        null, false, Arrays.asList(this, coverage), Collections.emptyList(), false);
+    }
+
+    private GlobalIndexQuery withGroups(List<IndexGroup> selected) {
+        return new GlobalIndexQuery(predicate, false, Collections.emptyList(), selected, complete);
+    }
+
+    private boolean exceedsBitmapScanBudget(CoreOptions options) {
+        long remaining = -1;
+        for (IndexGroup group : groups) {
+            if (!group.isBitmap() || group.files.isEmpty()) {
+                continue;
+            }
+            if (remaining < 0) {
+                remaining =
+                        options.globalIndexOptions(group.type, group.field.name())
+                                .get(BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE)
+                                .getBytes();
+            }
+            // selectFiles has already intersected both bounds of a paired range. Neither
+            // one-sided candidate set should be charged separately.
+            for (GlobalIndexIOMeta file : group.files) {
+                if (file.fileSize() > remaining) {
+                    return SortedFileIndexPlanner.requiresFallbackScan(
+                            predicate, KeySerializer.create(group.field.type()));
+                }
+                remaining -= file.fileSize();
+            }
+        }
+        return false;
+    }
+
     /** Rows covered by any selected index path, independent of predicate support. */
     List<Range> indexedRanges() {
-        return predicate != null
-                ? coveredRanges()
-                : Range.sortAndMergeOverlap(
-                        children.stream()
-                                .flatMap(child -> child.indexedRanges().stream())
-                                .collect(Collectors.toList()),
-                        true);
+        // Merge only once, including any coverage retained for over-budget lookups.
+        List<Range> ranges = new ArrayList<>();
+        collectIndexedRanges(ranges);
+        return Range.sortAndMergeOverlap(ranges, true);
+    }
+
+    private void collectIndexedRanges(List<Range> ranges) {
+        for (IndexGroup group : groups) {
+            ranges.add(group.range);
+        }
+        for (GlobalIndexQuery child : children) {
+            child.collectIndexedRanges(ranges);
+        }
     }
 
     /** Coverage of the selected query paths, including files pruned safely by key metadata. */
@@ -456,10 +583,17 @@ class GlobalIndexQuery {
         return fields;
     }
 
-    /** Keep original row-ID offsets while removing groups unrelated to this data split. */
+    /** Route an existing query without applying a new scan budget. */
     GlobalIndexQuery forRanges(List<Range> ranges) {
+        return planForSplits(null).forRanges(ranges);
+    }
+
+    private GlobalIndexQuery selectGroups(List<Range> ranges) {
+        if (groups.isEmpty()) {
+            return this;
+        }
         List<IndexGroup> selected;
-        if (ranges.isEmpty() || groups.isEmpty()) {
+        if (ranges.isEmpty()) {
             selected = Collections.emptyList();
         } else if (groups.size() == 1) {
             Range group = groups.get(0).range;
@@ -482,12 +616,7 @@ class GlobalIndexQuery {
             }
             selected = lookup.select(groups, ranges);
         }
-        List<GlobalIndexQuery> selectedChildren = new ArrayList<>();
-        for (GlobalIndexQuery child : children) {
-            selectedChildren.add(child.forRanges(ranges));
-        }
-        // Keep children without local groups so readers can retain their uncertain candidates.
-        return new GlobalIndexQuery(predicate, union, selectedChildren, selected, complete);
+        return selected == groups ? this : withGroups(selected);
     }
 
     /** Range routing keeps the original group order, including overlapping index definitions. */

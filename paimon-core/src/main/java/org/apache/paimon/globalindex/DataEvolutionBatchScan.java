@@ -558,6 +558,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         if (indexQuery == null) {
             return dataPlan;
         }
+        GlobalIndexQuery.SplitPlanner splitPlanner = indexQuery.planForSplits(table.coreOptions());
         // Store the effective mode so restored splits keep the original scan semantics.
         Map<String, String> indexOptions = new HashMap<>(table.options());
         indexOptions.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), searchMode.toString());
@@ -566,7 +567,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
             DataSplit dataSplit = dataSplit(split);
             List<Range> ranges =
                     GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(dataSplit));
-            GlobalIndexQuery splitQuery = indexQuery.forRanges(ranges);
+            GlobalIndexQuery splitQuery = splitPlanner.forRanges(ranges);
             List<Range> queryRanges =
                     searchMode == GlobalIndexSearchMode.FAST
                             ? Range.and(ranges, splitQuery.indexedRanges())
