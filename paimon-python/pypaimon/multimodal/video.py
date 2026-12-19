@@ -258,7 +258,7 @@ def _remux_raw_hevc(source, output_path, time_base):
                     raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
-                if duration <= 0:
+                if duration is None or duration <= 0:
                     raise ValueError("Raw HEVC packet has no duration.")
                 if duration != last_duration:
                     exact = time_base / duration

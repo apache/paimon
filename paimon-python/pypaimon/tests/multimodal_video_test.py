@@ -198,7 +198,7 @@ class RawVideoRemuxTest(unittest.TestCase):
             def video(self):
                 return self
 
-        for duration in (48000, 0):
+        for duration in (48000, 0, None):
             with self.subTest(duration=duration), tempfile.TemporaryDirectory() as directory:
                 packets = [Packet(24000), Packet(duration)]
                 source, output = MagicMock(), MagicMock()
@@ -218,7 +218,7 @@ class RawVideoRemuxTest(unittest.TestCase):
                 av.library_versions = {"libavformat": (62, 0, 0)}
                 av.open.side_effect = [source, output]
                 with patch("pypaimon.multimodal.video._require_video_av", return_value=av):
-                    if duration == 0:
+                    if duration in (0, None):
                         with self.assertRaisesRegex(ValueError, "no duration"):
                             _remux_raw_hevc(io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30))
                     else:
