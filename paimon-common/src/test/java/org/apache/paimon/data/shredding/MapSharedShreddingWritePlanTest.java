@@ -29,6 +29,7 @@ import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -173,6 +174,40 @@ class MapSharedShreddingWritePlanTest {
         assertThat(physicalMap.getInt(2)).isEqualTo(120);
         assertThat(physicalMap.getInt(3)).isEqualTo(100);
         assertThat(physicalMap.getMap(4)).isEqualTo(intKeyMap(0, 90));
+    }
+
+    @Test
+    void testDedicatedSelectsByValueBytesPerFile() {
+        RowType type =
+                DataTypes.ROW(
+                        DataTypes.FIELD(
+                                0, "tags", DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING())));
+        MapSharedShreddingWritePlanFactory factory = createFactory(type, 2, "dedicated");
+        assertThat(factory.shouldInferWritePlan()).isTrue();
+        InternalRow first = GenericRow.of(stringKeyMap("a", BinaryString.fromString("x")));
+        ShreddingWritePlan previous = factory.createWritePlan(Collections.singletonList(first));
+        previous.toPhysicalRow(first).getRow(0, 3);
+        factory.onFileCompleted(previous);
+
+        InternalRow second =
+                GenericRow.of(
+                        stringKeyMap(
+                                "a",
+                                BinaryString.fromString("x"),
+                                "b",
+                                BinaryString.fromString("long"),
+                                "c",
+                                BinaryString.fromString("abc")));
+        ShreddingWritePlan plan = factory.createWritePlan(Arrays.asList(first, second));
+        InternalRow map = plan.toPhysicalRow(second).getRow(0, 4);
+        assertThat(map.getString(1).toString()).isEqualTo("long");
+        assertThat(map.getString(2).toString()).isEqualTo("abc");
+        assertThat(map.getMap(3).size()).isOne();
+        InternalRow later =
+                plan.toPhysicalRow(GenericRow.of(stringKeyMap("c", BinaryString.fromString("z"))))
+                        .getRow(0, 4);
+        assertThat(later.isNullAt(1)).isTrue();
+        assertThat(later.getString(2).toString()).isEqualTo("z");
     }
 
     private static MapSharedShreddingWritePlanFactory createFactory(

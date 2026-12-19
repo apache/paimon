@@ -38,6 +38,9 @@ public class MapSharedShreddingWritePlanFactory implements ShreddingWritePlanFac
     private final Map<String, Integer> fieldToMaxColumns;
     private final Map<String, MapSharedShreddingColumnPlacementPolicy> fieldToColumnPlacementPolicy;
     private final MapSharedShreddingContext context;
+    private final Map<String, List<String>> requiredKeys = new LinkedHashMap<>();
+    private final int inferRows;
+    private final long inferMemory;
 
     public MapSharedShreddingWritePlanFactory(RowType logicalRowType, Options options) {
         this.logicalRowType = logicalRowType;
@@ -47,10 +50,19 @@ public class MapSharedShreddingWritePlanFactory implements ShreddingWritePlanFac
         this.fieldToMaxColumns =
                 MapSharedShreddingUtils.buildColumnToNumColumns(shreddingFields, coreOptions);
         this.fieldToColumnPlacementPolicy = new LinkedHashMap<>();
+        boolean sample = false;
         for (String field : shreddingFields) {
-            fieldToColumnPlacementPolicy.put(
-                    field, coreOptions.mapSharedShreddingColumnPlacementPolicy(field));
+            MapSharedShreddingColumnPlacementPolicy policy =
+                    coreOptions.mapSharedShreddingColumnPlacementPolicy(field);
+            fieldToColumnPlacementPolicy.put(field, policy);
+            if (policy == MapSharedShreddingColumnPlacementPolicy.DEDICATED) {
+                List<String> keys = coreOptions.mapSharedShreddingRequiredKeys(field);
+                requiredKeys.put(field, keys);
+                sample |= keys.size() < fieldToMaxColumns.get(field);
+            }
         }
+        inferRows = sample ? options.get(CoreOptions.MAP_SHARED_SHREDDING_INFER_ROWS) : 0;
+        inferMemory = options.get(CoreOptions.MAP_SHARED_SHREDDING_INFER_MEMORY).getBytes();
         this.context = new MapSharedShreddingContext(fieldToMaxColumns);
     }
 
@@ -66,19 +78,40 @@ public class MapSharedShreddingWritePlanFactory implements ShreddingWritePlanFac
 
     @Override
     public boolean shouldInferWritePlan() {
-        return false;
+        return inferRows > 0;
     }
 
     @Override
     public int inferBufferRowCount() {
-        return 0;
+        return inferRows;
+    }
+
+    @Override
+    public long inferBufferBytes() {
+        return inferMemory;
     }
 
     @Override
     public ShreddingWritePlan createWritePlan(List<InternalRow> sampleRows) {
         checkArgument(shouldCreateWritePlan(), "MAP shared-shredding write plan is not active.");
+        Map<String, Integer> widths = context.computeNextK();
+        Map<String, List<String>> dedicatedKeys = new LinkedHashMap<>();
+        requiredKeys.forEach(
+                (field, required) -> {
+                    List<String> keys =
+                            DedicatedMapSharedShreddingColumnAllocator.selectKeys(
+                                    logicalRowType,
+                                    field,
+                                    required,
+                                    fieldToMaxColumns.get(field),
+                                    sampleRows);
+                    dedicatedKeys.put(field, keys);
+                    // Dedicated widths depend on the selected keys, not previous files' row widths.
+                    // Keep a valid physical column even if the sample contained only empty maps.
+                    widths.put(field, Math.max(1, keys.size()));
+                });
         return new MapSharedShreddingWritePlan(
-                logicalRowType, context.computeNextK(), fieldToColumnPlacementPolicy);
+                logicalRowType, widths, fieldToColumnPlacementPolicy, dedicatedKeys);
     }
 
     @Override

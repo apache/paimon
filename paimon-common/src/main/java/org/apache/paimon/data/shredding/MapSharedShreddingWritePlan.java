@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** A physical write plan for the shared-shredding MAP layout. */
@@ -39,10 +40,25 @@ public class MapSharedShreddingWritePlan implements ShreddingWritePlan {
             RowType logicalRowType,
             Map<String, Integer> fieldToNumColumns,
             Map<String, MapSharedShreddingColumnPlacementPolicy> fieldToColumnPlacementPolicy) {
+        this(
+                logicalRowType,
+                fieldToNumColumns,
+                fieldToColumnPlacementPolicy,
+                Collections.emptyMap());
+    }
+
+    MapSharedShreddingWritePlan(
+            RowType logicalRowType,
+            Map<String, Integer> fieldToNumColumns,
+            Map<String, MapSharedShreddingColumnPlacementPolicy> fieldToColumnPlacementPolicy,
+            Map<String, List<String>> dedicatedKeys) {
         this.logicalRowType = logicalRowType;
         this.converter =
                 new MapSharedShreddingRowConverter(
-                        logicalRowType, fieldToNumColumns, fieldToColumnPlacementPolicy);
+                        logicalRowType,
+                        fieldToNumColumns,
+                        fieldToColumnPlacementPolicy,
+                        dedicatedKeys);
     }
 
     @Override

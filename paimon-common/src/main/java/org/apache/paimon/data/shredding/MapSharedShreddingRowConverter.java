@@ -58,6 +58,14 @@ public class MapSharedShreddingRowConverter {
             RowType logicalType,
             Map<String, Integer> fieldToNumColumns,
             Map<String, MapSharedShreddingColumnPlacementPolicy> fieldToColumnPlacementPolicy) {
+        this(logicalType, fieldToNumColumns, fieldToColumnPlacementPolicy, Collections.emptyMap());
+    }
+
+    MapSharedShreddingRowConverter(
+            RowType logicalType,
+            Map<String, Integer> fieldToNumColumns,
+            Map<String, MapSharedShreddingColumnPlacementPolicy> fieldToColumnPlacementPolicy,
+            Map<String, List<String>> dedicatedKeys) {
         this.logicalType = logicalType;
         this.physicalType =
                 MapSharedShreddingUtils.logicalToPhysicalSchema(logicalType, fieldToNumColumns);
@@ -80,7 +88,12 @@ public class MapSharedShreddingRowConverter {
                     "Missing column placement policy for shared-shredding field '%s'.",
                     field.name());
             ColumnContext context =
-                    new ColumnContext(field.name(), numColumns, mapType, placementPolicy);
+                    new ColumnContext(
+                            field.name(),
+                            numColumns,
+                            mapType,
+                            placementPolicy,
+                            dedicatedKeys.getOrDefault(field.name(), Collections.emptyList()));
             contextByFieldName.put(field.name(), context);
             contextByFieldPos[i] = context;
             shreddingFieldNames.add(field.name());
@@ -305,19 +318,24 @@ public class MapSharedShreddingRowConverter {
                 String fieldName,
                 int numColumns,
                 MapType mapType,
-                MapSharedShreddingColumnPlacementPolicy placementPolicy) {
+                MapSharedShreddingColumnPlacementPolicy placementPolicy,
+                List<String> keys) {
             this.fieldName = fieldName;
             this.numColumns = numColumns;
             this.keyGetter = InternalArray.createElementGetter(mapType.getKeyType());
             DataType valueType = mapType.getValueType();
             this.valueGetter = InternalArray.createElementGetter(valueType);
             this.dict = new MapSharedShreddingFieldDict();
-            this.allocator = createAllocator(numColumns, placementPolicy);
+            this.allocator = createAllocator(numColumns, placementPolicy, keys);
         }
 
-        private static MapSharedShreddingColumnAllocator createAllocator(
-                int numColumns, MapSharedShreddingColumnPlacementPolicy placementPolicy) {
+        private MapSharedShreddingColumnAllocator createAllocator(
+                int numColumns,
+                MapSharedShreddingColumnPlacementPolicy placementPolicy,
+                List<String> keys) {
             switch (placementPolicy) {
+                case DEDICATED:
+                    return new DedicatedMapSharedShreddingColumnAllocator(numColumns, dict, keys);
                 case PLAIN:
                     return new PlainMapSharedShreddingColumnAllocator(numColumns);
                 case SEQUENTIAL:
