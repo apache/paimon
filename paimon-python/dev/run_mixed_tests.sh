@@ -100,6 +100,7 @@ run_batched_java_write_tests() {
     local core_tests="org.apache.paimon.JavaPyE2ETest#testJavaWriteReadPkTable"
     core_tests="${core_tests}+testJavaWriteReadAppendTable"
     core_tests="${core_tests}+testJavaWriteDynamicBucketHashIndex"
+    core_tests="${core_tests}+testJavaWriteReadFirstNonNullValueLateNull"
     core_tests="${core_tests}+testPKDeletionVectorWrite"
     core_tests="${core_tests}+testPKDeletionVectorWriteMultiBatch"
     core_tests="${core_tests}+testPKDeletionVectorWriteMultiBatchRawConvertable"
@@ -188,7 +189,7 @@ run_java_write_test() {
     echo "Running Maven test for JavaPyE2ETest.testJavaWriteReadPkTable (Parquet/Orc/Avro)..."
     echo "Note: Maven may download dependencies on first run, this may take a while..."
     local parquet_result=0
-    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testJavaWriteReadPkTable+testJavaWriteReadAppendTable+testJavaWriteDynamicBucketHashIndex -pl paimon-core -Drun.e2e.tests=true; then
+    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testJavaWriteReadPkTable+testJavaWriteReadAppendTable+testJavaWriteDynamicBucketHashIndex+testJavaWriteReadFirstNonNullValueLateNull -pl paimon-core -Drun.e2e.tests=true; then
         echo -e "${GREEN}✓ Java write Parquet/Orc/Avro test completed successfully${NC}"
     else
         echo -e "${RED}✗ Java write Parquet/Orc/Avro test failed${NC}"
@@ -223,7 +224,7 @@ run_python_read_test() {
 
     # Run the parameterized Python test method (runs for Parquet/Orc/Avro)
     echo "Running Python test for JavaPyReadWriteTest.test_read_pk_table..."
-    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_read_pk_table or test_read_append_table or test_read_java_dynamic_bucket_hash_index" -v; then
+    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_read_pk_table or test_read_append_table or test_read_java_dynamic_bucket_hash_index or test_read_first_non_null_value_late_null" -v; then
         echo -e "${GREEN}✓ Python test completed successfully${NC}"
 #        source deactivate
         return 0
