@@ -187,7 +187,8 @@ def _hevc_packets(container, time_base):
 def _remux_raw_hevc(source, output_path, time_base):
     """Preserve HEVC packets and assign constant-rate timestamps in one pass."""
     av = _require_video_av()
-    with av.open(_SequentialVideoInput(source)) as container:
+    # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
+    with av.open(_SequentialVideoInput(source), buffer_size=1024 * 1024) as container:
         if container.format.name != "hevc" or len(container.streams) != 1:
             raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
         # Represent the edit list duration exactly even at fractional frame rates.

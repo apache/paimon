@@ -429,12 +429,22 @@ class MultimodalTableTest(unittest.TestCase):
         from unittest.mock import Mock
 
         class ForwardOnly(io.BytesIO):
+            reads = 0
+
+            def read(self, size=-1):
+                data = super().read(size)
+                if data:
+                    self.reads += 1
+                return data
+
             def seek(self, *args):
                 raise AssertionError("unexpected seek")
 
         # A later sequence may need more reordering than the initial frames.
         original = Path(self._raw_hevc_file(0)).read_bytes() + Path(self._raw_hevc_file(3)).read_bytes()
-        stream = ForwardOnly(original)
+        # Exceed PyAV's default 32 KiB buffer while fitting in one remote read.
+        repeats = (32 * 1024) // len(original) + 1
+        stream = ForwardOnly(original * repeats)
         table = self._auto_video_table()
         factory = table.raw_table.file_io.uri_reader_factory
         create = factory.create
@@ -447,8 +457,9 @@ class MultimodalTableTest(unittest.TestCase):
             table.add_video(uri, source_fps=24)
         reader.new_input_stream.assert_called_once_with(uri)
         self.assertTrue(stream.closed)
+        self.assertEqual(1, stream.reads)
         rows = table.scan().to_list()
-        self.assertEqual(48, len(rows))
+        self.assertEqual(48 * repeats, len(rows))
         self.assertTrue(all(r["timestamp"] == r["frame_index"] / 24 for r in rows))
 
     def test_auto_video_raw_hevc_http(self):
