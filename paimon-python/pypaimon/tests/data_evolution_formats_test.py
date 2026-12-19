@@ -1357,6 +1357,121 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual2.column('doc').to_pylist(),
                          [b'aaa', b'bbb', b'ccc', b'ddd', b'eee'])
 
+    def test_incremental_vector_blob_backfill_with_row_id(self):
+        self._check_incremental_backfill('parquet')
+
+    @unittest.skipUnless(
+        __import__('importlib').util.find_spec('vortex') is not None,
+        "vortex not installed")
+    def test_incremental_vortex_blob_backfill(self):
+        self._check_incremental_backfill('vortex')
+
+    def test_incremental_partitioned_backfill(self):
+        self._check_incremental_backfill('parquet', partitioned=True)
+
+    def _check_incremental_backfill(self, vector_format, partitioned=False):
+        data = pa.table({
+            'id': [10, 11],
+            'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+            'v2': pa.array([[5., 6.], [7., 8.]], pa.list_(pa.float32(), 2)),
+            'image': pa.array([b'a', b'b'], pa.large_binary()),
+            'image2': pa.array([b'c', b'd'], pa.large_binary()),
+        })
+        if partitioned:
+            data = data.append_column('pt', ['x', 'x'])
+        schema = Schema.from_pyarrow_schema(data.schema, partition_keys=['pt'] if partitioned else [], options={
+            'row-tracking.enabled': 'true',
+            'data-evolution.enabled': 'true',
+            'vector.file.format': vector_format,
+            'read.batch-size': '1',
+        })
+        name = 'default.incremental_vector_blob_' + vector_format
+        if partitioned:
+            name += '_partitioned'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        builder = table.new_batch_write_builder()
+
+        def commit(batch, first_row_id=None):
+            writer = builder.new_write().with_write_type(batch.column_names)
+            committer = builder.new_commit()
+            try:
+                if partitioned:
+                    # Route the batch by pt without adding pt to the physical write columns.
+                    batch = batch.append_column('pt', ['x'] * batch.num_rows)
+                writer.write_arrow(batch)
+                messages = writer.prepare_commit()
+                if first_row_id is not None:
+                    for message in messages:
+                        for file in message.new_files:
+                            file.first_row_id = first_row_id
+                committer.commit(messages)
+            finally:
+                writer.close()
+                committer.close()
+
+        commit(pa.table({'id': [9]}))
+        commit(data.select(['id']))
+        commit(data.select(['embedding', 'image']), first_row_id=1)
+
+        def check(window, expected):
+            if partitioned:
+                expected['pt'] = ['x'] * len(expected['_ROW_ID'])
+            delta = table.copy({'incremental-between': window})
+            for columns in [list(expected), list(expected)[:2]] + [[col] for col in expected]:
+                with self.subTest(window=window, columns=columns):
+                    rb = delta.new_read_builder().with_projection(columns)
+                    actual = rb.new_read().to_arrow(rb.new_scan().plan().splits())
+                    self.assertEqual(actual.to_pydict(), {col: expected[col] for col in columns})
+
+        check('2,3', {'_ROW_ID': [1, 2], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b']})
+        commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
+        check('3,4', {'_ROW_ID': [0], 'embedding': [[1., 2.]], 'v2': [None]})
+        commit(data.select(['v2']).slice(1, 1), first_row_id=2)
+        check('3,5', {'_ROW_ID': [0, 2], 'embedding': [[1., 2.], None], 'v2': [None, [7., 8.]]})
+        for window, count in [({}, 3), ({'incremental-between': '3,5'}, 2)]:
+            with self.subTest(empty_projection=window):
+                rb = table.copy({'read.native.enabled': 'false', **window}).new_read_builder().with_projection([])
+                self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (count, 0))
+        rb = table.copy({'incremental-between': '3,5'}).new_read_builder().with_projection(['_ROW_ID', 'embedding'])
+        splits = rb.new_scan().with_row_ranges([Range(2, 2)]).plan().splits()
+        self.assertEqual(rb.new_read().to_arrow(splits).to_pydict(), {'_ROW_ID': [2], 'embedding': [None]})
+        check('2,4', {'_ROW_ID': [0, 1, 2], 'embedding': [[1., 2.], [1., 2.], [3., 4.]],
+                      'image': [None, b'a', b'b']})
+
+        commit(data.select(['image']), first_row_id=1)
+        check('5,6', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'embedding': [None, None]})
+        delta = table.copy({'incremental-between': '5,6'})
+        pb = delta.new_read_builder().with_projection(['_SEQUENCE_NUMBER']).new_predicate_builder()
+        for seq, images in [(6, [b'a', b'b']), (5, [])]:
+            with self.subTest(sequence_filter=seq):
+                rb = delta.new_read_builder().with_projection(['image']).with_filter(pb.equal('_SEQUENCE_NUMBER', seq))
+                self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pydict(), {'image': images})
+        check('4,6', {'_ROW_ID': [1, 2], 'v2': [None, [7., 8.]], 'image': [b'a', b'b']})
+        commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
+        check('5,7', {'_ROW_ID': [0, 1, 2], 'embedding': [[1., 2.], None, None],
+                      'image': [None, b'a', b'b']})
+        commit(data.select(['image', 'image2']), first_row_id=1)
+        check('7,8', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'image2': [b'c', b'd']})
+
+        if not partitioned:
+            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 5]})
+            check('3,5', {'_ROW_ID': [0, 2], '_SEQUENCE_NUMBER': [4, 5]})
+            check('5,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6]})
+            check('4,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6], 'v2': [None, [7., 8.]]})
+            check('6,8', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [7, 8, 8]})
+            commit(pa.table({'id': [12]}), first_row_id=0)
+            commit(data.select(['embedding', 'image']), first_row_id=1)
+            commit(data.select(['id']))
+            check('8,10', {'_ROW_ID': [0, 1, 2], 'id': [12, None, None],
+                           'embedding': [None, [1., 2.], [3., 4.]], 'image': [None, b'a', b'b']})
+            check('9,11', {'_ROW_ID': [1, 2, 3, 4], 'id': [None, None, 10, 11],
+                           'image': [b'a', b'b', None, None]})
+        else:
+            commit(data.select(['image']).slice(0, 1), first_row_id=1)
+            commit(data.select(['image']).slice(1, 1), first_row_id=1)
+            check('8,10', {'_ROW_ID': [1], 'image': [b'b']})
+
     def test_blob_vector_partial_write_vector_only(self):
         """Blob+vector table with with_write_type(['embed']) — vector-only partial write.
 

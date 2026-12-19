@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -828,6 +829,32 @@ public class SchemaManagerTest {
         assertThat(defaultLayout.get().options())
                 .containsEntry("fields.metrics.map.storage-layout", "default")
                 .containsEntry("fields.metrics.map.shared-shredding.max-columns", "2");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"sum, true", "sum, false", "product, true", "product, false"})
+    public void testRenameColumnWithAggregateOverflowCheck(String function, String failOnOverflow)
+            throws Exception {
+        String overflowSuffix = "." + function + ".fail-on-overflow";
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", function)
+                        .option("fields.amount" + overflowSuffix, failOnOverflow)
+                        .build();
+        retryArtificialException(() -> manager.createTable(schema));
+
+        TableSchema renamed =
+                retryArtificialException(
+                        () -> manager.commitChanges(SchemaChange.renameColumn("amount", "total")));
+        assertThat(renamed.options())
+                .containsEntry("fields.total.aggregate-function", function)
+                .containsEntry("fields.total" + overflowSuffix, failOnOverflow)
+                .doesNotContainKeys(
+                        "fields.amount.aggregate-function", "fields.amount" + overflowSuffix);
     }
 
     @Test
@@ -1883,6 +1910,39 @@ public class SchemaManagerTest {
                         SchemaChange.Move.after("f6", "nonexistent"));
         assertThatCode(() -> manager.commitChanges(invalidMoveColumn))
                 .hasMessageContaining("Column nonexistent does not exist");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "false"})
+    public void testRenameColumnKeepsMapKeyTimeOptions(String overwriteOnEqualTs) throws Exception {
+        RowType valueType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "events", DataTypes.INT()),
+                        DataTypes.FIELD(1, "value", DataTypes.INT()));
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("events", DataTypes.MAP(DataTypes.INT(), valueType))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.events.aggregate-function", "merge_map_with_keytime")
+                        .option("fields.events.ts-field", "events")
+                        .option("fields.events.overwrite-on-equal-ts", overwriteOnEqualTs)
+                        .build();
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        manager.createTable(schema);
+
+        TableSchema renamed = manager.commitChanges(SchemaChange.renameColumn("events", "history"));
+
+        assertThat(renamed.options())
+                .containsEntry("fields.history.aggregate-function", "merge_map_with_keytime")
+                .containsEntry("fields.history.ts-field", "events")
+                .containsEntry("fields.history.overwrite-on-equal-ts", overwriteOnEqualTs)
+                .doesNotContainKeys(
+                        "fields.events.aggregate-function",
+                        "fields.events.ts-field",
+                        "fields.events.overwrite-on-equal-ts");
     }
 
     @Test

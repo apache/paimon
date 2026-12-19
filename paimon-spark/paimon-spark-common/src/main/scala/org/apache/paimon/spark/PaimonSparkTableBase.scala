@@ -155,6 +155,14 @@ abstract class PaimonSparkTableBase(val table: Table)
     if (coreOptions.rowTrackingEnabled()) {
       _metadataColumns.append(PaimonMetadataColumn.ROW_ID)
       _metadataColumns.append(PaimonMetadataColumn.SEQUENCE_NUMBER)
+    } else {
+      table match {
+        case search: VectorSearchTable
+            if !search.primaryKeys().isEmpty && search.vectorSearch().distanceRange() != null =>
+          // Match the file-local position exposed by streaming and lateral searches.
+          _metadataColumns.append(PaimonMetadataColumn.ROW_ID)
+        case _ =>
+      }
     }
     if (
       table.isInstanceOf[VectorSearchTable] ||

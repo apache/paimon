@@ -40,7 +40,7 @@ from pypaimon.common.options.config import CatalogOptions, OssOptions, PVFSOptio
 from pypaimon.common.identifier import Identifier
 from pypaimon.filesystem.jindo_file_system_handler import (
     JINDO_AVAILABLE,
-    JINDO_OSSFS_AVAILABLE,
+    _load_jindo_ossfs,
     create_jindo_oss_filesystem,
 )
 from pypaimon.schema.schema import Schema
@@ -48,6 +48,7 @@ from pypaimon.schema.schema import Schema
 logger = logging.getLogger(__name__)
 
 PROTOCOL_NAME = "pvfs"
+JINDO_OSSFS_AVAILABLE = JINDO_AVAILABLE and _load_jindo_ossfs() is not None
 
 
 class StorageType(Enum):

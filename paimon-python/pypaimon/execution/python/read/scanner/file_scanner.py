@@ -101,15 +101,15 @@ def _row_ranges_from_predicate(predicate: Optional[Predicate]) -> Optional[List]
         if p.field != SpecialFields.ROW_ID.name:
             return None
         if p.method == 'equal':
-            if not p.literals:
+            if not p.literals or p.literals[0] is None:
                 return []
             return Range.to_ranges([int(p.literals[0])])
         if p.method == 'in':
             if not p.literals:
                 return []
-            return Range.to_ranges([int(x) for x in p.literals])
+            return Range.to_ranges([int(x) for x in p.literals if x is not None])
         if p.method == 'between':
-            if not p.literals or len(p.literals) < 2:
+            if not p.literals or len(p.literals) < 2 or None in p.literals[:2]:
                 return []
             lower, upper = int(p.literals[0]), int(p.literals[1])
             return [Range(lower, upper)] if lower <= upper else []
@@ -229,6 +229,7 @@ class FileScanner:
         partition_predicate: Optional[Predicate] = None,
         skip_level0: bool = False,
         is_streaming: bool = False,
+        file_creation_time_millis: Optional[int] = None,
     ):
         from pypaimon.table.file_store_table import FileStoreTable
 
@@ -238,6 +239,9 @@ class FileScanner:
         self._partition_predicate = partition_predicate
         self._explicit_partition_filter = partition_predicate is not None
         self.limit = limit
+        # ``from-file-creation-time`` (and the ``from-creation-timestamp``
+        # fallback) only return data files created at or after this millis.
+        self.file_creation_time_millis = file_creation_time_millis
 
         self.snapshot_manager = table.snapshot_manager()
         self.manifest_list_manager = ManifestListManager(table)
@@ -826,10 +830,19 @@ class FileScanner:
             raise ValueError("Incremental delta manifests must contain only ADD entries")
         stats = self.scan_stats
         if stats is not None:
+            # Count inspected entries before the creation-time filter so
+            # explain() does not attribute entry-level pruning to manifest
+            # pruning.
             stats.entries_total += 1
             partition_key = tuple(entry.partition.values)
             stats.partition_keys_before.add(partition_key)
             stats.buckets_seen.add((partition_key, entry.bucket))
+        if self.file_creation_time_millis is not None:
+            creation_time = entry.file.creation_time_epoch_millis()
+            # Files written before the field existed cannot be classified;
+            # keep them, matching the unpruned behaviour for legacy metadata.
+            if creation_time is not None and creation_time < self.file_creation_time_millis:
+                return False
         # Stage 1: partition predicate. The early manifest-reader filter
         # only sees ``(bucket, total_buckets)`` and never enforces
         # partition predicates, so this check is the sole partition gate

@@ -164,6 +164,15 @@ class WhereParserParseTest(unittest.TestCase):
         result = parse_where_clause('   ', self.fields)
         self.assertIsNone(result)
 
+    def test_boolean_constants(self):
+        self.assertIs(parse_where_clause('(TrUe OR FALSE) AND FALSE', []).constant_value(), False)
+        self.assertEqual(parse_where_clause('FALSE OR id = 2', self.fields), Predicate('equal', 0, 'id', [2]))
+        fields = self.fields + [DataField(6, 'TRUE', AtomicType('INT'))]
+        self.assertEqual(parse_where_clause('TRUE = 1', fields).field, 'TRUE')
+        for clause in ('FALSE AND missing = 1', 'TRUE OR age >', 'TRUE FALSE', 'FALSE OR', "TRUE '", 'FALSE !'):
+            with self.subTest(clause=clause), self.assertRaises(ValueError):
+                parse_where_clause(clause, self.fields)
+
     def test_equal_int(self):
         predicate = parse_where_clause("id = 1", self.fields)
         self.assertIsNotNone(predicate)
@@ -242,6 +251,22 @@ class WhereParserParseTest(unittest.TestCase):
         self.assertEqual(predicate.method, 'in')
         self.assertEqual(predicate.field, 'city')
         self.assertEqual(predicate.literals, ['Beijing', 'Shanghai'])
+
+    def test_in_string_list_with_doubled_quote(self):
+        predicate = parse_where_clause("city IN ('it''s', 'Shanghai')", self.fields)
+        self.assertEqual(predicate.method, 'in')
+        self.assertEqual(predicate.literals, ["it's", 'Shanghai'])
+
+    def test_null_literals(self):
+        for clause, expected in [
+            ("name IN ('NULL', NULL, \"null\")", ['NULL', None, 'null']),
+            ("id NOT IN (1, nUlL)", [1, None]),
+            ("active = NULL", [None]),
+            ("age BETWEEN NULL AND 5", [None, 5]),
+            ("name LIKE NULL", [None]),
+        ]:
+            with self.subTest(clause=clause):
+                self.assertEqual(parse_where_clause(clause, self.fields).literals, expected)
 
     def test_not_in(self):
         predicate = parse_where_clause("id NOT IN (4, 5)", self.fields)
@@ -612,6 +637,16 @@ class ReadBuilderStringFilterTest(unittest.TestCase):
         self.assertEqual(self._scan_ids("age BETWEEN 10 AND 40"), [1, 2])
         self.assertEqual(self._scan_ids("city LIKE 'Bei%'"), [1, 3])
         self.assertEqual(self._scan_ids("name IS NULL"), [3])
+
+    def test_in_with_null_literal(self):
+        self.assertEqual(self._scan_ids("name NOT IN ('Alice', NULL)"), [])
+        self.assertEqual(self._scan_ids("name NOT IN ('Alice', 'NULL')"), [2, 4])
+        self.assertEqual(self._scan_ids("age IN (15, nULl)", projection=['id']), [2])
+
+    def test_not_between_with_null_bound(self):
+        self.assertEqual(self._scan_ids("id NOT BETWEEN NULL AND 3"), [4])
+        self.assertEqual(self._scan_ids("id NOT BETWEEN 2 AND NULL"), [1])
+        self.assertEqual(self._scan_ids("id NOT BETWEEN NULL AND NULL"), [])
 
     def test_not_like_null_pattern(self):
         self.assertEqual(self._scan_ids("name NOT LIKE nUlL"), [])

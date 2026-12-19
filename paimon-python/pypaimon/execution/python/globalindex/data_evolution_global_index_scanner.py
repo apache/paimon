@@ -99,6 +99,7 @@ class DataEvolutionGlobalIndexScanner:
                 file_size=index_file.file_size,
                 metadata=global_index_meta.index_meta,
                 external_path=index_file.external_path,
+                row_count=index_file.row_count,
             )
             range_key = Range(
                 global_index_meta.row_range_start,
@@ -571,7 +572,8 @@ def _create_readers(
         offset_readers = []
         for range_key, io_metas in range_metas.items():
             inner_readers = _create_inner_readers(
-                index_type, file_io, index_path, field, io_metas, executor, options)
+                index_type, file_io, index_path, field, io_metas, executor, options,
+                total_row_count=range_key.count())
             for inner in inner_readers:
                 offset_readers.append(
                     OffsetGlobalIndexReader(
@@ -582,7 +584,8 @@ def _create_readers(
 
 
 def _create_inner_readers(
-        index_type, file_io, index_path, field, io_metas, executor=None, options=None):
+        index_type, file_io, index_path, field, io_metas, executor=None, options=None,
+        total_row_count=None):
     """Build per-file (or per-shard) readers for a single indexType/range."""
     core_options = options or CoreOptions(Options.from_none())
     core_options = CoreOptions(core_options.global_index_options(index_type, field.name))
@@ -597,6 +600,7 @@ def _create_inner_readers(
             io_metas=io_metas,
             executor=executor,
             fallback_scan_max_size=core_options.btree_index_fallback_scan_max_size(),
+            total_row_count=total_row_count,
         )]
 
     if index_type == 'bitmap':

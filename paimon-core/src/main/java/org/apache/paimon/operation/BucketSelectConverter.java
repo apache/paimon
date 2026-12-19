@@ -26,6 +26,8 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TriFilter;
 
+import javax.annotation.Nullable;
+
 import java.util.Collections;
 import java.util.Optional;
 import java.util.Set;
@@ -77,20 +79,30 @@ public class BucketSelectConverter {
     }
 
     public Optional<TriFilter<BinaryRow, Integer, Integer>> convert(Predicate predicate) {
+        return Optional.ofNullable(createSelector(predicate, null));
+    }
+
+    @Nullable
+    BucketSelector createSelector(Predicate predicate, @Nullable Predicate keyFilter) {
         if (bucketMode != BucketMode.HASH_FIXED && bucketMode != BucketMode.POSTPONE_MODE) {
-            return Optional.empty();
+            return null;
         }
 
         if (bucketKeyType.getFieldCount() == 0) {
-            return Optional.empty();
+            return null;
         }
 
         Set<String> predicateFields = collectFieldNames(predicate);
         if (!predicateFields.containsAll(bucketKeyType.getFieldNames())) {
-            return Optional.empty();
+            return null;
         }
 
-        return Optional.of(
-                new BucketSelector(predicate, coreOptions, rowType, partitionType, bucketKeyType));
+        return new BucketSelector(
+                predicate,
+                coreOptions,
+                rowType,
+                partitionType,
+                bucketKeyType,
+                bucketMode == BucketMode.HASH_FIXED ? keyFilter : null);
     }
 }

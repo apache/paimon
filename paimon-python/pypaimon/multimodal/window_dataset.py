@@ -857,11 +857,7 @@ def _pin_table(table, snapshot_id):
     if tag_name is not None:
         _require_tag_snapshot(table, tag_name, snapshot_id)
     scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
-    scan_keys.update(option.key() for option in (
-        CoreOptions.SCAN_MODE,
-        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
-        CoreOptions.SCAN_CREATION_TIME_MILLIS,
-    ))
+    scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:
         scan_keys.discard(CoreOptions.SCAN_TAG_NAME.key())
     options = {

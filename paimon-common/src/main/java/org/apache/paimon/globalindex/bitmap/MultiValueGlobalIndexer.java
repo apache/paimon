@@ -23,6 +23,7 @@ import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -65,13 +66,20 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     @Nullable private final BlockCompressionFactory compressionFactory;
 
     public MultiValueGlobalIndexer(DataField dataField, Options options) {
+        this(dataField, options, false);
+    }
+
+    MultiValueGlobalIndexer(DataField dataField, Options options, boolean forRead) {
         Preconditions.checkArgument(
                 dataField.type() instanceof ArrayType,
                 "Multivalue index requires an ARRAY column, but column '%s' has type %s.",
                 dataField.name(),
                 dataField.type());
         this.elementType = ((ArrayType) dataField.type()).getElementType();
-        if (elementType instanceof RowType) {
+        if (forRead && elementType instanceof RowType) {
+            this.indexedChildFieldIds = null;
+            this.keyExtractor = null;
+        } else if (elementType instanceof RowType) {
             RowType row = (RowType) elementType;
             List<DataField> fields = selectedFields(dataField.name(), row, options);
             Preconditions.checkArgument(
@@ -121,12 +129,25 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
-        if (indexedChildFieldIds != null) {
-            throw new UnsupportedOperationException(
-                    "Reading ARRAY<ROW> multivalue indexes is not supported yet.");
-        }
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         return new MultiValueBitmapIndexReader(
-                fileReader, files, keySerializer, totalRowCount, executor);
+                fileReader,
+                files,
+                keySerializer,
+                totalRowCount,
+                executor,
+                elementType,
+                sharedCache);
     }
 
     /** Resolves the column selector for schema validation and index builds. */
@@ -174,7 +195,7 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
         return fields;
     }
 
-    private static KeySerializer childSerializer(DataType type) {
+    static KeySerializer childSerializer(DataType type) {
         switch (type.getTypeRoot()) {
             case BINARY:
             case VARBINARY:
@@ -203,7 +224,10 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     }
 
     static byte[] fieldKey(int fieldId, KeySerializer serializer, Object value) {
-        byte[] bytes = serializer.serialize(value);
+        return fieldKey(fieldId, serializer.serialize(value));
+    }
+
+    static byte[] fieldKey(int fieldId, byte[] bytes) {
         return ByteBuffer.allocate(Integer.BYTES + bytes.length).putInt(fieldId).put(bytes).array();
     }
 

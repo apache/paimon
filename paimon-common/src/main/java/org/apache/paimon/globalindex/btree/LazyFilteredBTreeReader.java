@@ -18,13 +18,14 @@
 
 package org.apache.paimon.globalindex.btree;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -49,12 +50,12 @@ import java.util.function.Supplier;
  * each selected file in parallel via an executor. Each index file is synchronized independently to
  * allow maximum concurrency.
  */
-public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIndexReader> {
+public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIndexReader>
+        implements RangePlanningGlobalIndexReader {
 
     private final KeySerializer keySerializer;
     private final List<DataField> indexFields;
-    private final CacheManager cacheManager;
-    private final boolean sharedCache;
+    private final GlobalIndexCache cache;
     private final GlobalIndexFileReader fileReader;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final Comparator<Object> comparator;
@@ -68,42 +69,13 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
             List<DataField> indexFields,
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
-            CacheManager cacheManager,
-            long fallbackScanMaxSize,
-            long totalRowCount,
-            @Nullable List<Range> rowRanges,
-            ExecutorService executor) {
-        this(
-                files,
-                indexFields,
-                keySerializer,
-                fileReader,
-                cacheManager,
-                false,
-                fallbackScanMaxSize,
-                totalRowCount,
-                rowRanges,
-                executor);
-    }
-
-    /**
-     * @param sharedCache whether {@code cacheManager} is shared beyond this reader, in which case
-     *     cached blocks are kept when file readers are closed.
-     */
-    public LazyFilteredBTreeReader(
-            List<GlobalIndexIOMeta> files,
-            List<DataField> indexFields,
-            KeySerializer keySerializer,
-            GlobalIndexFileReader fileReader,
-            CacheManager cacheManager,
-            boolean sharedCache,
+            GlobalIndexCache cache,
             long fallbackScanMaxSize,
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
-        this.cacheManager = cacheManager;
-        this.sharedCache = sharedCache;
+        this.cache = cache;
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
         this.indexFields = indexFields;
@@ -299,13 +271,27 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     }
 
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+    public Optional<RangeScan> planRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        return visitRange(
-                fieldRef,
-                from,
-                to,
-                reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
+        Optional<RangeScan> scan =
+                planRangeFiles(
+                        from,
+                        to,
+                        fromInclusive,
+                        toInclusive,
+                        reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
+        if (scan.isPresent() || fullRangeBounds == null || from == null || to == null) {
+            return scan;
+        }
+
+        // Even when no scan fits, visitWithAllMatch can prove a bound from the file extrema.
+        int lower = comparator.compare(fullRangeBounds.getLeft(), from);
+        int upper = comparator.compare(fullRangeBounds.getRight(), to);
+        boolean allMatchLower = lower > 0 || (lower == 0 && fromInclusive);
+        boolean allMatchUpper = upper < 0 || (upper == 0 && toInclusive);
+        return allMatchLower || allMatchUpper
+                ? Optional.of(RangeScan.BOUNDS_ONLY)
+                : Optional.empty();
     }
 
     @Override
@@ -332,8 +318,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     @Override
     protected BTreeIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
-            return new BTreeIndexReader(
-                    keySerializer, fileReader, meta, cacheManager, sharedCache, rowIdFilter);
+            return new BTreeIndexReader(keySerializer, fileReader, meta, cache, rowIdFilter);
         } catch (IOException e) {
             throw new RuntimeException("Can't create BTree index reader for " + meta.filePath(), e);
         }

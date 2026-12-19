@@ -100,7 +100,8 @@ def cmd_table_read(args):
     # Build read pipeline
     read_builder = table.new_read_builder()
     
-    available_fields = set(field.name for field in table.table_schema.fields)
+    field_names = [field.name for field in table.table_schema.fields]
+    available_fields = set(field_names)
 
     # Parse select and where options
     select_columns = args.select
@@ -118,28 +119,25 @@ def cmd_table_read(args):
             print(f"Error: Column(s) {invalid_columns} do not exist in table '{table_identifier}'.", file=sys.stderr)
             sys.exit(1)
 
-    # When both select and where are specified, ensure where-referenced fields
-    # are included in the projection so the filter can work correctly.
-    if user_columns and where_clause:
-        from pypaimon.common.where_parser import extract_fields_from_where
-        where_fields = extract_fields_from_where(where_clause, available_fields)
-        user_column_set = set(user_columns)
-        extra_where_columns = [f for f in where_fields if f not in user_column_set]
-        projection_columns = user_columns + extra_where_columns
-        read_builder = read_builder.with_projection(projection_columns)
-    elif user_columns:
-        read_builder = read_builder.with_projection(user_columns)
-
     # Apply where filter if specified
+    predicate = None
     if where_clause:
         from pypaimon.common.where_parser import parse_where_clause
         try:
             predicate = parse_where_clause(where_clause, table.table_schema.fields)
-            if predicate:
+            if predicate is not None:
                 read_builder = read_builder.with_filter(predicate)
         except ValueError as e:
             print(f"Error: Invalid WHERE clause: {e}", file=sys.stderr)
             sys.exit(1)
+
+    # When both select and where are specified, ensure where-referenced fields
+    # are included in the projection so the filter can work correctly.
+    if user_columns:
+        if predicate is not None:
+            from pypaimon.read.push_down_utils import predicate_field_names
+            extra_where_columns = sorted(predicate_field_names(predicate).difference(user_columns))
+        read_builder = read_builder.with_projection(user_columns + extra_where_columns)
 
     # Apply limit: only push down when there is no where clause,
     # because limit push-down may stop reading before enough rows
@@ -157,31 +155,29 @@ def cmd_table_read(args):
         read = read_builder.new_read()
 
         # Read splits incrementally, stopping early when limit is reached
-        if limit:
-            import pandas as pd
-            collected_rows = 0
-            table_list = []
-            for split in splits:
-                if collected_rows >= limit:
-                    break
-                partial_df = read.to_pandas([split])
-                collected_rows += len(partial_df)
-                table_list.append(partial_df)
-            df = pd.concat(table_list, ignore_index=True) if table_list else read.to_pandas([])
-            if len(df) > limit:
-                df = df.head(limit)
-        else:
-            df = read.to_pandas(splits)
+        rows = []
+        for split in splits:
+            if limit and len(rows) >= limit:
+                break
+            partial = read.to_arrow([split])
+            if limit:
+                partial = partial.slice(0, limit - len(rows))
 
-        # Drop extra columns that were added only for where-clause filtering
-        if extra_where_columns:
-            df = df.drop(columns=extra_where_columns, errors='ignore')
+            # Drop extra columns that were added only for where-clause filtering
+            if extra_where_columns:
+                partial = partial.drop([col for col in extra_where_columns if col in partial.column_names])
+
+            # Table.to_pylist is unavailable in PyArrow 6.
+            columns = partial.to_pydict()
+            rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
 
         output_format = getattr(args, 'format', 'table')
         if output_format == 'json':
-            import json
-            print(json.dumps(df.to_dict(orient='records'), ensure_ascii=False))
+            print(json.dumps(_manifest_json_value(rows), ensure_ascii=False, allow_nan=False))
         else:
+            import pandas as pd
+            # Keep nullable integers exact when formatting the table.
+            df = pd.DataFrame(rows, columns=user_columns or field_names, dtype=object)
             print(df.to_string(index=False))
     except Exception as e:
         if snapshot_id is None:
@@ -815,6 +811,47 @@ def cmd_table_list_indexes(args):
             print(pd.DataFrame(values, columns=['snapshot_id'] + indexes.column_names).to_string(index=False))
     except Exception as e:
         print(f"Error: Failed to list indexes for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_table_list_file_indexes(args):
+    """
+    Execute the 'table list-file-indexes' command.
+
+    Lists the column indexes of live data files in a snapshot.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.system.file_indexes_table import FileIndexesTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Cannot list file indexes for this table type (expected a FileStoreTable).')
+        if table.options.query_auth_enabled:
+            raise NotImplementedError(
+                "System table 'file_indexes' is not supported on a query-auth table: it reports "
+                "raw file statistics, which column masking cannot be applied to.")
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        indexes = FileIndexesTable(view)._build_arrow_table()
+        if args.limit is not None and indexes.num_rows > args.limit:
+            indexes = indexes.slice(0, args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        columns = indexes.to_pydict()
+        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No indexes found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + indexes.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list file indexes for table '{args.table}': {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -1762,6 +1799,25 @@ def add_table_subcommands(table_parser):
         help='Output format: table (default) or json'
     )
     list_indexes_parser.set_defaults(func=cmd_table_list_indexes)
+
+    # table list-file-indexes command
+    list_file_indexes_parser = table_subparsers.add_parser(
+        'list-file-indexes', help='List column indexes of data files in a snapshot'
+    )
+    list_file_indexes_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_file_indexes_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_file_indexes_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of file index rows to display (default: all)'
+    )
+    list_file_indexes_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_file_indexes_parser.set_defaults(func=cmd_table_list_file_indexes)
 
     # table list-file-key-ranges command
     list_file_key_ranges_parser = table_subparsers.add_parser(

@@ -1811,6 +1811,30 @@ public class HiveCatalogTest extends CatalogTestBase {
                         false),
                 partitionFromServer);
 
+        Map<String, String> escaped = Collections.singletonMap("dt", "a/b=c");
+        catalog.createPartitions(alterIdentifier, Collections.singletonList(escaped));
+        PartitionStatistics missing =
+                new PartitionStatistics(
+                        Collections.singletonMap("dt", "missing"), 7, 8, 9, fileCreationTime, 1);
+        catalog.alterPartitions(
+                alterIdentifier,
+                Arrays.asList(
+                        new PartitionStatistics(escaped, 42, 43, 44, fileCreationTime, 2),
+                        missing,
+                        partition));
+        catalog.alterPartitions(alterIdentifier, Collections.singletonList(missing));
+        assertThat(catalog.listPartitions(alterIdentifier)).hasSize(2);
+        assertThat(
+                        ((HiveCatalog) catalog)
+                                .getHmsClient()
+                                .getPartition(
+                                        databaseName,
+                                        alterIdentifier.getTableName(),
+                                        Collections.singletonList("a/b=c"))
+                                .getParameters())
+                .containsEntry("numRows", "42")
+                .containsEntry("totalBuckets", "2");
+
         // Test when table does not exist
         assertThatExceptionOfType(Catalog.TableNotExistException.class)
                 .isThrownBy(

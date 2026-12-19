@@ -28,7 +28,7 @@ Supported operators:
   LIKE '...', NOT LIKE '...'
 
 Supported connectors: AND, OR (AND has higher precedence than OR).
-Parenthesized grouping is supported.
+Parenthesized grouping and the constant predicates TRUE and FALSE are supported.
 
 Examples:
   "age > 18"
@@ -37,6 +37,7 @@ Examples:
   "score BETWEEN 60 AND 100"
   "name LIKE 'A%'"
   "deleted_at IS NULL"
+  "FALSE"
   "age > 18 OR (name = 'Bob' AND status = 'active')"
 """
 
@@ -184,8 +185,11 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
-def _cast_literal(value_str: str, type_name: str) -> Any:
+def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     """Cast a literal string to the appropriate Python type based on the field type."""
+    if value_str is None:
+        return None
+
     integer_types = {'TINYINT', 'SMALLINT', 'INT', 'INTEGER', 'BIGINT'}
     float_types = {'FLOAT', 'DOUBLE'}
     decimal_types = {'DECIMAL', 'NUMERIC', 'DEC'}
@@ -213,7 +217,7 @@ def _cast_literal(value_str: str, type_name: str) -> Any:
 
 _TOKEN_PATTERN = re.compile(
     r"""
-      '(?:[^'\\]|\\.)*'       # single-quoted string
+      '(?:[^'\\]|\\.|'')*'    # single-quoted string ('' is an escaped quote)
     | "(?:[^"\\]|\\.)*"        # double-quoted string
     | <=                       # <=
     | >=                       # >=
@@ -222,6 +226,7 @@ _TOKEN_PATTERN = re.compile(
     | [=<>]                    # single-char operators
     | [(),]                    # punctuation
     | [^\s,()=<>!'"]+          # unquoted word / number
+    | (?P<invalid>\S)          # unmatched quote or operator
     """,
     re.VERBOSE,
 )
@@ -229,7 +234,12 @@ _TOKEN_PATTERN = re.compile(
 
 def _tokenize(expression: str) -> List[str]:
     """Tokenize a WHERE clause string."""
-    return _TOKEN_PATTERN.findall(expression)
+    tokens = []
+    for match in _TOKEN_PATTERN.finditer(expression):
+        if match.lastgroup == 'invalid':
+            raise ValueError(f"Unexpected character {match.group()!r} in WHERE clause")
+        tokens.append(match.group())
+    return tokens
 
 
 def _parse_or_expression(
@@ -290,9 +300,13 @@ def _parse_primary(
         tokens = tokens[1:]  # consume ')'
         return predicate, tokens
 
-    # Must be a condition starting with a field name
     field_name = tokens[0]
     tokens = tokens[1:]
+
+    # A comparison can still reference a column named TRUE or FALSE.
+    keyword = field_name.upper()
+    if keyword in ('TRUE', 'FALSE') and (not tokens or tokens[0].upper() in ('AND', 'OR', ')')):
+        return (builder.always_true() if keyword == 'TRUE' else builder.always_false()), tokens
 
     if not tokens:
         raise ValueError(f"Unexpected end after field name '{field_name}'")
@@ -350,10 +364,14 @@ def _parse_primary(
             tokens = tokens[1:]  # consume 'AND'
             upper_str, tokens = _consume_literal(tokens)
             upper_value = _cast_literal(upper_str, field_type)
+            # x NOT BETWEEN a AND b is x < a OR x > b. In a WHERE clause
+            # only the comparison with the non-null bound can match a row.
+            if lower_value is None:
+                return builder.greater_than(field_name, upper_value), tokens
+            if upper_value is None:
+                return builder.less_than(field_name, lower_value), tokens
             return builder.not_between(field_name, lower_value, upper_value), tokens
         elif next_keyword == 'LIKE':
-            if len(tokens) > 1 and tokens[1].upper() == 'NULL':
-                return builder.not_like(field_name, None), tokens[2:]
             pattern_str, tokens = _consume_literal(tokens[1:])
             return builder.not_like(field_name, pattern_str), tokens
         else:
@@ -441,10 +459,10 @@ def _parse_in_list(tokens: List[str], field_type: str) -> (List[Any], List[str])
     raise ValueError("Missing closing ')' in IN list")
 
 
-def _consume_literal(tokens: List[str]) -> (str, List[str]):
+def _consume_literal(tokens: List[str]) -> (Optional[str], List[str]):
     """Consume a single literal value from the token stream.
 
-    Handles quoted strings (strips quotes) and unquoted values.
+    Only an unquoted NULL denotes a null value. Quoted 'NULL' remains text.
     """
     if not tokens:
         raise ValueError("Expected a literal value but reached end of expression")
@@ -452,9 +470,13 @@ def _consume_literal(tokens: List[str]) -> (str, List[str]):
     token = tokens[0]
     tokens = tokens[1:]
 
+    if token.upper() == 'NULL':
+        return None, tokens
+
     # Strip surrounding quotes from string literals
-    if (token.startswith("'") and token.endswith("'")) or \
-       (token.startswith('"') and token.endswith('"')):
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1].replace("''", "'"), tokens
+    if (token.startswith('"') and token.endswith('"')):
         return token[1:-1], tokens
 
     return token, tokens

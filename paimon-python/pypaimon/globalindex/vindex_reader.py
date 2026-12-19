@@ -54,6 +54,8 @@ class VindexVectorGlobalIndexReader(GlobalIndexReader):
         self._execution.ensure_loaded()
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
+        if include_row_ids is not None and include_row_ids.is_empty():
+            return [None] * len(vectors)
         self._ensure_loaded()
         return self._execution._run_search(vectors, limit, include_row_ids, query_options)
 

@@ -35,6 +35,20 @@ def _validate_scan_mode(table):
     mode = core_options.startup_mode()
     options = core_options.options
 
+    if (mode in (StartupMode.FROM_FILE_CREATION_TIME,
+                 StartupMode.FROM_CREATION_TIMESTAMP,
+                 StartupMode.LATEST_DELTA)
+            and core_options.data_evolution_enabled()):
+        # A Data Evolution row may need column files from earlier snapshots
+        # to reconstruct all its values: creation-time modes can drop files
+        # written before the cutoff, and latest-delta reads only the latest
+        # commit's delta manifest, which has no anchor file for a
+        # partial-column update. Both would silently return NULL columns.
+        raise ValueError(
+            f"scan.mode '{mode.value}' is not supported for Data Evolution tables "
+            "in pypaimon."
+        )
+
     has_snapshot_id = options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
     has_tag_name = options.contains(CoreOptions.SCAN_TAG_NAME)
     has_version = options.contains(CoreOptions.SCAN_VERSION)
@@ -106,14 +120,26 @@ def _validate_scan_mode(table):
                 "must set only one key in [incremental-between,incremental-between-timestamp,incremental-to-auto-tag] "
                 "when you use incremental for scan.mode"
             )
-    elif mode in (StartupMode.LATEST_FULL, StartupMode.LATEST):
-        allowed = set()
-    elif mode in (StartupMode.COMPACTED_FULL,
-                  StartupMode.FROM_CREATION_TIMESTAMP,
-                  StartupMode.FROM_FILE_CREATION_TIME):
+    elif mode == StartupMode.FROM_FILE_CREATION_TIME:
+        allowed = {CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key()}
+        if not has_file_creation_time:
+            raise ValueError(
+                "scan.mode is 'from-file-creation-time' but "
+                "scan.file-creation-time-millis is not set."
+            )
+    elif mode == StartupMode.FROM_CREATION_TIMESTAMP:
+        allowed = {CoreOptions.SCAN_CREATION_TIME_MILLIS.key()}
+        if not has_creation_time:
+            raise ValueError(
+                "scan.mode is 'from-creation-timestamp' but "
+                "scan.creation-time-millis is not set."
+            )
+    elif mode == StartupMode.COMPACTED_FULL:
         raise ValueError(
             f"scan.mode '{mode.value}' is not yet supported in pypaimon."
         )
+    elif mode in (StartupMode.LATEST_FULL, StartupMode.LATEST, StartupMode.LATEST_DELTA):
+        allowed = set()
     else:
         allowed = set()
 

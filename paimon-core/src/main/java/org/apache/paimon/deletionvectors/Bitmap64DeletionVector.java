@@ -56,6 +56,9 @@ public class Bitmap64DeletionVector implements DeletionVector {
 
     public static Bitmap64DeletionVector fromBitmapDeletionVector(
             BitmapDeletionVector bitmapDeletionVector) {
+        if (bitmapDeletionVector.isEmpty()) {
+            return new Bitmap64DeletionVector();
+        }
         RoaringBitmap32 roaringBitmap32 = bitmapDeletionVector.get();
         return new Bitmap64DeletionVector(
                 OptimizedRoaringBitmap64.fromRoaringBitmap32(roaringBitmap32));
@@ -70,6 +73,12 @@ public class Bitmap64DeletionVector implements DeletionVector {
     public void merge(DeletionVector deletionVector) {
         if (deletionVector instanceof Bitmap64DeletionVector) {
             roaringBitmap.or(((Bitmap64DeletionVector) deletionVector).roaringBitmap);
+        } else if (deletionVector instanceof BitmapDeletionVector) {
+            if (!deletionVector.isEmpty()) {
+                roaringBitmap.or(
+                        OptimizedRoaringBitmap64.fromRoaringBitmap32(
+                                ((BitmapDeletionVector) deletionVector).get()));
+            }
         } else {
             throw new RuntimeException("Only instance with the same class type can be merged.");
         }
@@ -93,6 +102,11 @@ public class Bitmap64DeletionVector implements DeletionVector {
     @Override
     public long getCardinality() {
         return roaringBitmap.cardinality();
+    }
+
+    @Override
+    public long estimatedMemoryBytes() {
+        return roaringBitmap.estimatedMemoryBytes();
     }
 
     @Override

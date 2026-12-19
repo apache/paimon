@@ -107,9 +107,11 @@ class LuminaVectorGlobalIndexReader(GlobalIndexReader):
         """Run one native batch search; result ``i`` maps to ``vectors[i]`` (``None`` if
         no hits). Single search is the n == 1 case, shared by both visit paths.
         """
-        self._ensure_loaded()
-
         n = len(vectors)
+        if include_row_ids is not None and include_row_ids.is_empty():
+            return [None] * n
+
+        self._ensure_loaded()
         expected_dim = self._index_meta.dim
         query_flat = []
         for vector in vectors:
@@ -128,8 +130,6 @@ class LuminaVectorGlobalIndexReader(GlobalIndexReader):
 
         if include_row_ids is not None:
             filter_id_list = list(include_row_ids)
-            if len(filter_id_list) == 0:
-                return [None] * n
             effective_k = min(effective_k, len(filter_id_list))
             search_opts = _merge_options(self._options, {}, query_options)
             search_opts["search.thread_safe_filter"] = "true"
