@@ -167,9 +167,9 @@ Each centroid file has a descriptor with a 30-byte header in `GlobalIndexMeta.in
 | Byte offset | Size in bytes | Field |
 | --- | --- | --- |
 | 0 | 8 | ASCII marker `PAIMCENT` |
-| 8 | 1 | Numeric format version `1` |
-| 9 | 1 | ASCII role `R`, `S`, or `B` |
-| 10 | 4 | Outer `nlist` for `R`, zero-based centroid ID for `S`, or scalar field ID for `B`, stored as a big-endian `int32` |
+| 8 | 1 | Numeric format version `1`, or `2` for Full Text files and their router |
+| 9 | 1 | ASCII role `R`, `S`, `B`, or `T` |
+| 10 | 4 | Outer `nlist` for `R`, zero-based centroid ID for `S`, or scalar field ID for `B` and `T`, stored as a big-endian `int32` |
 | 14 | 8 | Row ID offset from `_ROW_RANGE_START` to the batch's first row ID as a big-endian `int64`. Routers use zero. |
 | 22 | 8 | Source row-ID count of the batch, including null vectors, as a big-endian `int64`. Routers use zero. |
 
@@ -177,12 +177,13 @@ The role determines the payload starting at byte 30.
 
 | Role | Payload |
 | --- | --- |
-| `R` (router) | Build-time distance metric in UTF-8 |
+| `R` (router) | Build-time distance metric in UTF-8. Version 2 prefixes the metric with a big-endian `int32` Full Text field count followed by that many big-endian `int32` field IDs. |
 | `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards end at the header. |
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
+| `T` (Full Text) | Full Text build options as a UTF-8 JSON object. |
 
-The router, vector shards, and Bitmaps all share the complete manifest range
-`[_ROW_RANGE_START, _ROW_RANGE_END]`. Each shard and Bitmap uses the row IDs in its own batch,
+The router, vector shards, and scalar index files all share the complete manifest range
+`[_ROW_RANGE_START, _ROW_RANGE_END]`. Each shard and scalar index file uses the row IDs in its own batch,
 starting at `_ROW_RANGE_START + rowIdOffset`. The initial batch starts at offset zero. Queries
 translate row-ID filters into each file's local IDs and restore global row IDs before returning
 results.
@@ -209,21 +210,22 @@ Paimon checks the router file size before allocating a read buffer. The vector
 library validates the native header and payload length, and Paimon checks that the
 loaded model's centroid count matches the manifest.
 
-### Bitmap Files
+### Scalar Index Files
 
-Each batch with indexed vectors has one standalone [Bitmap file](./bitmap#file-format)
-per field in `_EXTRA_FIELD_IDS`. Each Bitmap covers all indexed rows in that batch.
-Its field ID is in the `B` descriptor, and the build schema ID in `_SOURCE_META`
-identifies the key type. A range with no vectors has no Bitmap files.
+Each batch with indexed vectors has one [Bitmap](./bitmap#file-format) or [Full Text](./full-text)
+file per field in `_EXTRA_FIELD_IDS`. The build schema ID in `_SOURCE_META` identifies the
+field type. Full Text files index non-null strings of rows with indexed vectors. A range
+with no vectors has no scalar index files.
 
-For a vector assigned to centroid `c`, a Bitmap stores the position
+For a vector assigned to centroid `c`, the scalar index stores the position
 `c * batch_size + (row_id - batch_start)`. Paimon evaluates a scalar predicate per batch
 and uses the quotient to select the shard and the remainder as its local row ID.
 
-## Scalar Bitmap Filters in Centroid Shards
+## Scalar Filters in Centroid Shards
 
 In Spark, pass the vector column in `index_column` and a JSON object mapping scalar column names
-to index types in `extra_fields`. The supported scalar index type is `bitmap`. Set
+to index types in `extra_fields`. Use `bitmap` for scalar value comparisons and `full-text`
+for term matching on string columns. Set
 `global-index.column-update-action` to `THROW_ERROR` or `DROP_PARTITION_INDEX`.
 
 ```sql
@@ -232,24 +234,36 @@ CALL sys.create_global_index(
     index_column => 'embedding',
     index_type => 'ivf-pq',
     options => 'ivf-pq.sharding=centroid,ivf-pq.centroid.nlist=256',
-    extra_fields => '{"tenant_id":"bitmap","status":"bitmap"}'
+    extra_fields => '{"tenant_id":"bitmap","content":"full-text"}'
 );
 ```
 
-Spark and Java vector searches can use these Bitmaps for `=`, `<>`, `IN`, `NOT IN`,
-`IS NULL`, `IS NOT NULL`, and combinations of these predicates with `AND` or `OR`,
-including across columns. They apply the exact matches before ranking and skip opening
-the ANN file when no visible vector matches.
-If any branch cannot be evaluated exactly by the field Bitmaps, the filter uses the existing
-scalar-filter path.
+Bitmap fields support `=`, `<>`, `IN`, `NOT IN`, `IS NULL`, and `IS NOT NULL`. Full Text
+fields support the Java `PredicateBuilder.matchAny` and `matchAll` predicates. Combine these
+with Bitmap predicates using `AND` or `OR` and pass the result to
+`VectorSearchBuilder.withFilter`. The reader applies exact matches before ranking and skips
+opening the ANN file when no visible vector matches.
+
+```java
+PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+Predicate filter = PredicateBuilder.and(
+    predicates.equal(table.rowType().getFieldIndex("tenant_id"), 42),
+    predicates.matchAll(table.rowType().getFieldIndex("content"), "lake storage"));
+table.newVectorSearchBuilder().withFilter(filter);
+```
+
+Full Text fields require the `paimon-full-text` plugin. For custom analysis options, pass the
+same unprefixed options as a JSON object to `PredicateBuilder.textMatch`. If any branch
+cannot be evaluated exactly with the stored field indexes, the reader uses the existing row
+filter path.
 
 Use Spark's [`sys.add_global_index_fields`](../../spark/procedures/indexes#add_global_index_fields)
-to add scalar columns to existing centroid ranges with Bitmap fields. The procedure writes the
-new fields' Bitmap files and reuses the existing Bitmap, router, and vector shard files. Use
+to add scalar columns to existing centroid ranges with a Bitmap field. The procedure writes the
+new fields' index files and reuses the existing scalar index, router, and vector shard files. Use
 [`sys.drop_global_index_fields`](../../spark/procedures/indexes#drop_global_index_fields)
-to remove selected Bitmap fields while keeping at least one per affected range. Predicates that
+to remove selected scalar fields while keeping at least one per affected range. Predicates that
 depend on a removed field use the existing scalar-filter path. To set
-the full list of scalar columns, including the first Bitmap on a vector-only index, run the
+the full list of scalar columns, including the first field on a vector-only index, run the
 centroid build with `extra_fields`. For the selected partitions, the build replaces the indexes
 of the same type on the vector column. Pass the vector column as `index_column` to
 `sys.drop_global_index` to remove the group.
@@ -257,13 +271,14 @@ of the same type on the vector column. Pass the vector column as `index_column` 
 ## Rebuild and Compatibility
 
 If a concurrent write or compaction replaces data in the vector column or any
-configured Bitmap column within a source range, the index commit fails and the
+configured scalar index column within a source range, the index commit fails and the
 build must be retried. Updates to unindexed columns and appends outside the source
 ranges can proceed. When a row-ID reassignment moves a whole range by a constant
 offset, the router and shards can be reused with the updated manifest range.
 
 Spark builds and Java searches require the vector plugin and a matching native
-library with centroid model APIs. PyPaimon delegates builds and searches to
+library with centroid model APIs. Full Text centroid fields are supported by Spark builds
+and Java vector reads. PyPaimon delegates builds and searches to
 `pypaimon-rust`. See the [PyPaimon guide](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters).
 Centroid readers and writers use the 30-byte descriptor header described above.
 Tables that used an earlier centroid development format need a drop and rebuild.

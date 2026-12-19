@@ -244,6 +244,12 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
+        self._check_centroid_scalar_index_definition(1, b'B')
+
+    def test_centroid_full_text_shares_the_primary_vector_index_definition(self):
+        self._check_centroid_scalar_index_definition(2, b'T')
+
+    def _check_centroid_scalar_index_definition(self, scalar_version, scalar_role):
         schema = pa.schema([('embedding', pa.list_(pa.float32())), ('status', pa.string())])
         table = self._create_table(pa_schema=schema, options={
             **self.table_options,
@@ -266,14 +272,17 @@ class GlobalIndexBuildTest(
                 'ivf-flat', name, 100, rows,
                 global_index_meta=GlobalIndexMeta(0, 1, vector_id, fields, metadata, source)))
 
-        router = struct.pack('>8sBciqq', b'PAIMCENT', 1, b'R', 2, 0, 0) + b'l2'
+        text_fields = struct.pack('>ii', 1, status_id) if scalar_role == b'T' else b''
+        router = struct.pack('>8sBciqq', b'PAIMCENT', scalar_version, b'R', 2, 0, 0) + text_fields + b'l2'
         centroid_files = [entry('router', 0, router, [status_id])]
+        scalar_payload = (b'{}' if scalar_role == b'T'
+                          else SortedIndexFileMeta(b'ready', b'ready', False).serialize())
         for offset in range(2):
-            for role, number, payload in (
-                (b'S', 0, struct.pack('>i', 1)),
-                (b'B', status_id, SortedIndexFileMeta(b'ready', b'ready', False).serialize()),
+            for version, role, number, payload in (
+                (1, b'S', 0, struct.pack('>i', 1)),
+                (scalar_version, scalar_role, status_id, scalar_payload),
             ):
-                header = struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, 1)
+                header = struct.pack('>8sBciqq', b'PAIMCENT', version, role, number, offset, 1)
                 name = '{}-{}'.format(role.decode('ascii'), offset)
                 centroid_files.append(entry(name, 1, header + payload, [status_id]))
 

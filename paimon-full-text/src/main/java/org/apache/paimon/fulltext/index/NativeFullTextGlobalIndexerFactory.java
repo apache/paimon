@@ -18,6 +18,7 @@
 
 package org.apache.paimon.fulltext.index;
 
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.index.fulltext.FullTextIndexReader;
@@ -45,6 +46,11 @@ public class NativeFullTextGlobalIndexerFactory implements GlobalIndexerFactory 
     @Override
     public boolean matchesText(String text, String query, boolean all, String options) {
         return FullTextIndexReader.matches(text, query, all, options);
+    }
+
+    @Override
+    public boolean supportsTextMatch(GlobalIndexIOMeta file, String options) {
+        return NativeFullTextIndexOptions.matches(file.metadata(), options);
     }
 
     @Override

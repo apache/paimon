@@ -105,10 +105,10 @@ public class LazyFilteredBitmapIndexReaderTest {
         DataField state = new DataField(5, "state", DataTypes.INT());
         RowType fields = RowType.of(dataField, state);
         long rangeSize = 1L << 32;
-        long first = CentroidBitmapIndex.encodeRowId(0, rangeSize, 90);
-        long firstEnd = CentroidBitmapIndex.encodeRowId(0, rangeSize, rangeSize - 1);
-        long lastStart = CentroidBitmapIndex.encodeRowId(2, rangeSize, 0);
-        long last = CentroidBitmapIndex.encodeRowId(2, rangeSize, 90_000);
+        long first = CentroidScalarIndex.encodeRowId(0, rangeSize, 90);
+        long firstEnd = CentroidScalarIndex.encodeRowId(0, rangeSize, rangeSize - 1);
+        long lastStart = CentroidScalarIndex.encodeRowId(2, rangeSize, 0);
+        long last = CentroidScalarIndex.encodeRowId(2, rangeSize, 90_000);
         Map<Integer, GlobalIndexIOMeta> bitmaps = new HashMap<>();
         bitmaps.put(
                 dataField.id(),
@@ -144,8 +144,16 @@ public class LazyFilteredBitmapIndexReaderTest {
                 };
         GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
         IOFunction<Integer, RoaringNavigableMap64> filter =
-                CentroidBitmapIndex.filter(
-                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3,
+                        cache,
+                        null);
         assertThat(opens).hasValue(0);
         RoaringNavigableMap64 matched = filter.apply(2);
         assertThat(matched).containsExactly(0L, 90_000L);
@@ -156,8 +164,16 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(opens).hasValue(2);
 
         IOFunction<Integer, RoaringNavigableMap64> nextScan =
-                CentroidBitmapIndex.filter(
-                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3,
+                        cache,
+                        null);
         assertThat(nextScan.apply(2)).containsExactly(0L, 90_000L);
         assertThat(opens).hasValue(2);
     }

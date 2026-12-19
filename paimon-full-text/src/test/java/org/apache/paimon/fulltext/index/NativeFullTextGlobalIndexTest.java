@@ -29,7 +29,9 @@ import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -171,6 +173,46 @@ public class NativeFullTextGlobalIndexTest {
                 .containsEntry("tokenizer", "ngram")
                 .containsEntry("ngram.min-gram", "2")
                 .containsEntry("ngram.max-gram", "2");
+    }
+
+    @Test
+    void testTextMatchReturnsAllMatchingSparseRowIds() throws IOException {
+        Options options = new Options();
+        options.set("full-text.tokenizer", "whitespace");
+        options.set("full-text.lower-case", "false");
+        NativeFullTextGlobalIndexWriter writer =
+                new NativeFullTextGlobalIndexWriter(
+                        createFileWriter(indexPath), indexOptions(options));
+        long sparseId = 1L << 36;
+        writer.write("orchard apple", 3L);
+        writer.write("orchard lime", sparseId);
+        writer.write("Orchard apple", sparseId + 1);
+        writer.write(null, sparseId + 2);
+
+        List<GlobalIndexIOMeta> files = toIOMetas(writer.finish());
+        String analysis = "{\"lower-case\":\"false\",\"tokenizer\":\"whitespace\"}";
+        FieldRef content = new FieldRef(0, "content", DataTypes.STRING());
+        NativeFullTextGlobalIndexerFactory factory = new NativeFullTextGlobalIndexerFactory();
+        assertThat(factory.supportsTextMatch(files.get(0), analysis)).isTrue();
+        assertThat(factory.supportsTextMatch(files.get(0), "{}")).isFalse();
+        assertThat(factory.matchesText("orchard apple", "orchard apple", true, analysis)).isTrue();
+        assertThat(factory.matchesText("Orchard apple", "orchard apple", true, analysis)).isFalse();
+        try (NativeFullTextGlobalIndexReader reader = createReader(createFileReader(), files)) {
+            assertThat(
+                            reader.visitTextMatch(content, "orchard apple", true, analysis)
+                                    .join()
+                                    .get()
+                                    .results())
+                    .containsExactly(3L);
+            assertThat(
+                            reader.visitTextMatch(content, "orchard apple", false, analysis)
+                                    .join()
+                                    .get()
+                                    .results())
+                    .containsExactly(3L, sparseId, sparseId + 1);
+            assertThat(reader.visitTextMatch(content, "orchard apple", true, "{}").join())
+                    .isEmpty();
+        }
     }
 
     @Test

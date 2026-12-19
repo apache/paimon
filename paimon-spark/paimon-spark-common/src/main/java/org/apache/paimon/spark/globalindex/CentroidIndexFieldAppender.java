@@ -32,7 +32,8 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
-import org.apache.paimon.globalindex.bitmap.CentroidBitmapIndex;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -76,6 +77,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -88,17 +90,17 @@ import java.util.stream.IntStream;
 
 import scala.Tuple2;
 
-import static org.apache.paimon.spark.globalindex.CentroidBitmapFields.commitMessage;
-import static org.apache.paimon.spark.globalindex.CentroidBitmapFields.scanGroups;
-import static org.apache.paimon.spark.globalindex.CentroidBitmapFields.withExtraFields;
 import static org.apache.paimon.spark.globalindex.CentroidGlobalIndexTopoBuilder.closeOnTaskCompletion;
+import static org.apache.paimon.spark.globalindex.CentroidIndexFields.commitMessage;
+import static org.apache.paimon.spark.globalindex.CentroidIndexFields.scanGroups;
+import static org.apache.paimon.spark.globalindex.CentroidIndexFields.withExtraFields;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Adds Bitmap columns to centroid ranges using their persisted vector positions. */
-public final class CentroidBitmapFieldAppender {
+/** Adds scalar indexes using the vector positions persisted in an existing Bitmap. */
+public final class CentroidIndexFieldAppender {
 
-    private CentroidBitmapFieldAppender() {}
+    private CentroidIndexFieldAppender() {}
 
     public static List<CommitMessage> build(
             SparkSession spark,
@@ -108,11 +110,29 @@ public final class CentroidBitmapFieldAppender {
             List<DataField> requestedFields,
             @Nullable PartitionPredicate partitionFilter)
             throws IOException {
+        return build(
+                spark,
+                table,
+                indexType,
+                vectorField,
+                CentroidIndexFields.bitmapFields(requestedFields),
+                partitionFilter);
+    }
+
+    public static List<CommitMessage> build(
+            SparkSession spark,
+            FileStoreTable table,
+            String indexType,
+            DataField vectorField,
+            Map<DataField, String> requestedFields,
+            @Nullable PartitionPredicate partitionFilter)
+            throws IOException {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
-                "Centroid Bitmap fields require a Data Evolution table.");
+                "Centroid scalar fields require a Data Evolution table.");
         checkArgument(!requestedFields.isEmpty(), "Specify at least one extra field.");
-        requestedFields.forEach(field -> KeySerializer.create(field.type()));
+        CentroidGlobalIndexTopoBuilder.validateScalarFields(requestedFields);
+        Set<Integer> requestedFullTextFields = CentroidIndexFields.fullTextFields(requestedFields);
 
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         Collection<List<IndexManifestEntry>> groups =
@@ -120,13 +140,13 @@ public final class CentroidBitmapFieldAppender {
 
         List<CommitMessage> messages = new ArrayList<>();
         List<BitmapRange> ranges = new ArrayList<>();
-        int bitmapCount = 0;
+        int fieldFileCount = 0;
         Set<DataField> projectedFields = new LinkedHashSet<>();
         Map<Long, RowType> buildSchemas = new HashMap<>();
         RowType rowType = table.rowType();
         buildSchemas.put(table.schema().id(), rowType);
         Map<Integer, DataField> requestedById =
-                requestedFields.stream()
+                requestedFields.keySet().stream()
                         .collect(Collectors.toMap(DataField::id, Function.identity()));
         long snapshotId = snapshot.id();
         byte[] sourceMeta =
@@ -135,8 +155,10 @@ public final class CentroidBitmapFieldAppender {
         for (List<IndexManifestEntry> group : groups) {
             GlobalIndexMeta meta = group.get(0).indexFile().globalIndexMeta();
             int[] oldFieldIds = meta.extraFieldIds();
+            Set<Integer> oldFullTextFields = CentroidIndexFields.fullTextFields(group);
+            CentroidIndexFields.checkExistingTypes(oldFieldIds, oldFullTextFields, requestedFields);
             List<DataField> addedFields =
-                    requestedFields.stream()
+                    requestedFields.keySet().stream()
                             .filter(
                                     field ->
                                             Arrays.stream(oldFieldIds)
@@ -148,11 +170,11 @@ public final class CentroidBitmapFieldAppender {
                     if (!CentroidIndexMeta.isScalarIndex(file)) {
                         continue;
                     }
-                    CentroidIndexFile bitmap =
+                    CentroidIndexFile descriptor =
                             (CentroidIndexFile) CentroidIndexMeta.file(file, paths);
-                    DataField field = requestedById.get(bitmap.fieldId());
+                    DataField field = requestedById.get(descriptor.fieldId());
                     if (field != null) {
-                        checkBitmapFieldType(table, buildSchemas, file, field);
+                        checkFieldType(table, buildSchemas, file, field);
                     }
                 }
                 continue;
@@ -160,14 +182,16 @@ public final class CentroidBitmapFieldAppender {
             checkArgument(
                     table.coreOptions().globalIndexColumnUpdateAction()
                             != CoreOptions.GlobalIndexColumnUpdateAction.IGNORE,
-                    "Centroid Bitmap fields require THROW_ERROR or DROP_PARTITION_INDEX.");
+                    "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX.");
+            Set<Integer> fullTextFields = new HashSet<>(oldFullTextFields);
+            fullTextFields.addAll(requestedFullTextFields);
 
             List<DataField> fields = new ArrayList<>();
             fields.add(vectorField);
             for (int id : oldFieldIds) {
                 checkArgument(
                         rowType.containsField(id),
-                        "Existing Bitmap field ID %s is missing. Rebuild the centroid index.",
+                        "Existing scalar field ID %s is missing. Rebuild the centroid index.",
                         id);
                 fields.add(rowType.getField(id));
             }
@@ -175,14 +199,14 @@ public final class CentroidBitmapFieldAppender {
             int[] extraFieldIds = fields.stream().skip(1).mapToInt(DataField::id).toArray();
             List<IndexFileMeta> replaced = new ArrayList<>(group.size());
             List<IndexFileMeta> retained = new ArrayList<>(group.size());
-            Map<Long, BitmapBatch> batches = new HashMap<>();
+            Map<Long, ScalarBatch> batches = new HashMap<>();
             int nlist = -1;
             for (IndexManifestEntry entry : group) {
                 IndexFileMeta file = entry.indexFile();
                 GlobalIndexMeta current = file.globalIndexMeta();
                 checkState(
                         Arrays.equals(oldFieldIds, current.extraFieldIds()),
-                        "Mixed centroid Bitmap fields.");
+                        "Mixed centroid scalar fields.");
                 replaced.add(file);
                 CentroidIndexFile descriptor =
                         (CentroidIndexFile) CentroidIndexMeta.file(file, paths);
@@ -190,51 +214,66 @@ public final class CentroidBitmapFieldAppender {
                     checkState(nlist == -1, "Duplicate centroid router.");
                     nlist = descriptor.nlist();
                 } else {
-                    BitmapBatch batch =
+                    ScalarBatch batch =
                             batches.computeIfAbsent(
-                                    descriptor.rowIdOffset(), ignored -> new BitmapBatch());
+                                    descriptor.rowIdOffset(), ignored -> new ScalarBatch());
                     if (descriptor.scalarIndex()) {
                         int fieldId = descriptor.fieldId();
                         checkState(
                                 Arrays.stream(oldFieldIds).anyMatch(id -> id == fieldId)
-                                        && batch.bitmaps.put(fieldId, descriptor) == null,
-                                "Unexpected centroid Bitmap file for field %s.",
+                                        && batch.indexes.put(fieldId, descriptor) == null,
+                                "Unexpected centroid scalar index file for field %s.",
                                 fieldId);
                         long schemaId =
-                                checkBitmapFieldType(
+                                checkFieldType(
                                         table, buildSchemas, file, rowType.getField(fieldId));
                         checkState(
                                 batch.schemaId == -1 || batch.schemaId == schemaId,
-                                "Mixed centroid Bitmap schemas.");
+                                "Mixed centroid scalar index schemas.");
                         batch.schemaId = schemaId;
                     } else {
                         batch.vectorCount = Math.addExact(batch.vectorCount, file.rowCount());
                     }
                 }
-                retained.add(withExtraFields(file, extraFieldIds, sourceMeta));
+                retained.add(
+                        withExtraFields(file, extraFieldIds, sourceMeta, fullTextFields, paths));
             }
             IndexManifestEntry first = group.get(0);
             checkState(nlist >= 0, "Missing centroid routing model.");
-            for (BitmapBatch batch : batches.values()) {
+            for (ScalarBatch batch : batches.values()) {
                 checkState(
                         batch.vectorCount > 0
                                 && nlist > 0
-                                && batch.bitmaps.size() == oldFieldIds.length,
-                        "Centroid Bitmap files do not cover the range's fields.");
-                for (CentroidIndexFile bitmap : batch.bitmaps.values()) {
+                                && batch.indexes.size() == oldFieldIds.length,
+                        "Centroid scalar index files do not cover the range's fields.");
+                for (CentroidIndexFile index : batch.indexes.values()) {
                     checkState(
-                            bitmap.rowCount() == batch.vectorCount,
-                            "Centroid Bitmap row count differs from the batch vector count.");
+                            index.rowCount() == batch.vectorCount,
+                            "Centroid scalar index row count differs from the batch vector count.");
                 }
+                CentroidIndexFile bitmap =
+                        Arrays.stream(oldFieldIds)
+                                .mapToObj(batch.indexes::get)
+                                .filter(
+                                        index ->
+                                                BitmapGlobalIndexerFactory.IDENTIFIER.equals(
+                                                        index.scalarIndexType()))
+                                .findFirst()
+                                .orElseThrow(
+                                        () ->
+                                                new IllegalArgumentException(
+                                                        "Adding centroid fields requires an existing Bitmap in each populated range. Rebuild the centroid index to set the extra fields."));
                 ranges.add(
                         new BitmapRange(
                                 first,
-                                batch.bitmaps.get(oldFieldIds[0]),
+                                bitmap,
+                                rowType.getField(bitmap.fieldId()),
                                 fields,
+                                fullTextFields,
                                 oldFieldIds.length,
                                 nlist,
-                                bitmapCount));
-                bitmapCount += addedFields.size();
+                                fieldFileCount));
+                fieldFileCount += addedFields.size();
                 projectedFields.addAll(addedFields);
             }
             messages.add(
@@ -263,58 +302,58 @@ public final class CentroidBitmapFieldAppender {
                             DefaultGlobalIndexTopoBuilder.rowsPerShard(options),
                             indexedRanges);
             messages.addAll(
-                    writeBitmaps(
+                    writeFields(
                             spark,
                             table,
                             options,
                             snapshotId,
                             sourceMeta,
                             ranges,
-                            bitmapCount,
+                            fieldFileCount,
                             splits,
                             new RowType(new ArrayList<>(projectedFields))));
         }
         return messages;
     }
 
-    private static final class BitmapBatch {
-        final Map<Integer, CentroidIndexFile> bitmaps = new HashMap<>();
+    private static final class ScalarBatch {
+        final Map<Integer, CentroidIndexFile> indexes = new HashMap<>();
         long vectorCount;
         long schemaId = -1;
     }
 
-    private static long checkBitmapFieldType(
+    private static long checkFieldType(
             FileStoreTable table,
             Map<Long, RowType> buildSchemas,
             IndexFileMeta file,
             DataField field) {
         long schemaId = DataEvolutionIndexSourceMeta.fromIndexFile(file).sourceSchemaId();
-        checkState(schemaId >= 0, "Missing centroid Bitmap build schema.");
+        checkState(schemaId >= 0, "Missing centroid scalar index build schema.");
         RowType buildType =
                 buildSchemas.computeIfAbsent(
                         schemaId, id -> table.schemaManager().schema(id).logicalRowType());
         checkArgument(
                 buildType.containsField(field.id())
                         && field.type().equalsIgnoreNullable(buildType.getField(field.id()).type()),
-                "Bitmap field '%s' has changed type. Rebuild the centroid index.",
+                "Scalar field '%s' has changed type. Rebuild the centroid index.",
                 field.name());
         return schemaId;
     }
 
-    private static List<CommitMessage> writeBitmaps(
+    private static List<CommitMessage> writeFields(
             SparkSession spark,
             FileStoreTable table,
             Options options,
             long snapshotId,
             byte[] sourceMeta,
             List<BitmapRange> ranges,
-            int bitmapCount,
+            int fieldFileCount,
             List<IndexedSplit> splits,
             RowType keyType)
             throws IOException {
-        checkState(!splits.isEmpty(), "No source rows for centroid Bitmap fields.");
+        checkState(!splits.isEmpty(), "No source rows for centroid scalar fields.");
         JavaSparkContext sc = new JavaSparkContext(spark.sparkContext());
-        int writeTasks = DefaultGlobalIndexTopoBuilder.parallelism(bitmapCount, options);
+        int writeTasks = DefaultGlobalIndexTopoBuilder.parallelism(fieldFileCount, options);
         int readTasks = DefaultGlobalIndexTopoBuilder.parallelism(splits.size(), options);
         List<byte[]> splitBytes = new ArrayList<>(splits.size());
         for (IndexedSplit split : splits) {
@@ -322,9 +361,9 @@ public final class CentroidBitmapFieldAppender {
         }
         List<Integer> ordinals =
                 IntStream.range(0, ranges.size()).boxed().collect(Collectors.toList());
-        int[] outputRanges = new int[bitmapCount];
+        int[] outputRanges = new int[fieldFileCount];
         int[] rangeOutputOffsets = new int[ranges.size() + 1];
-        int[] outputFieldPositions = new int[bitmapCount];
+        int[] outputFieldPositions = new int[fieldFileCount];
         for (int i = 0; i < ranges.size(); i++) {
             BitmapRange range = ranges.get(i);
             int outputId = range.firstOutputId;
@@ -335,7 +374,7 @@ public final class CentroidBitmapFieldAppender {
                 outputId++;
             }
         }
-        rangeOutputOffsets[ranges.size()] = bitmapCount;
+        rangeOutputOffsets[ranges.size()] = fieldFileCount;
         Broadcast<Tuple2<byte[], int[]>> rangePlans = sc.broadcast(serializeRanges(ranges));
         try {
             JavaPairRDD<Long, Tuple2<Integer, Long>> membership =
@@ -355,18 +394,18 @@ public final class CentroidBitmapFieldAppender {
                     sc.parallelize(splitBytes, readTasks)
                             .mapPartitionsToPair(ids -> new ScalarRows(table, keyType, ids));
 
-            // Read each source split once and repartition its values by Bitmap output file.
-            JavaPairRDD<Integer, Tuple2<Long, byte[]>> rowsByBitmap =
+            // Read each source split once and repartition its values by output index file.
+            JavaPairRDD<Integer, Tuple2<Long, byte[]>> rowsByFieldFile =
                     values.join(membership, Math.max(writeTasks, readTasks))
                             .mapPartitionsToPair(
                                     rows ->
-                                            bitmapValues(
+                                            fieldValues(
                                                     keyType,
                                                     rangeOutputOffsets,
                                                     outputFieldPositions,
                                                     rows));
             List<byte[]> outputs =
-                    rowsByBitmap
+                    rowsByFieldFile
                             .repartitionAndSortWithinPartitions(new HashPartitioner(writeTasks))
                             .mapPartitions(
                                     rows -> {
@@ -390,14 +429,16 @@ public final class CentroidBitmapFieldAppender {
                                         return finished.iterator();
                                     })
                             .collect();
-            checkState(outputs.size() == bitmapCount, "Missing source rows for a centroid Bitmap.");
+            checkState(
+                    outputs.size() == fieldFileCount,
+                    "Missing source rows for a centroid scalar index.");
             return CommitMessageSerializer.deserializeAll(outputs);
         } finally {
             rangePlans.destroy();
         }
     }
 
-    private static Iterator<Tuple2<Integer, Tuple2<Long, byte[]>>> bitmapValues(
+    private static Iterator<Tuple2<Integer, Tuple2<Long, byte[]>>> fieldValues(
             RowType keyType,
             int[] rangeOutputOffsets,
             int[] outputFieldPositions,
@@ -461,17 +502,18 @@ public final class CentroidBitmapFieldAppender {
             return InstantiationUtil.deserializeObject(
                     new ByteArrayInputStream(
                             plans._1(), offsets[id], offsets[id + 1] - offsets[id]),
-                    CentroidBitmapFieldAppender.class.getClassLoader());
+                    CentroidIndexFieldAppender.class.getClassLoader());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("Cannot deserialize centroid Bitmap range plan.", e);
+            throw new IllegalStateException(
+                    "Cannot deserialize centroid scalar index range plan.", e);
         }
     }
 
     private static <T> T deserialize(byte[] bytes) throws IOException, ClassNotFoundException {
         return InstantiationUtil.deserializeObject(
-                bytes, CentroidBitmapFieldAppender.class.getClassLoader());
+                bytes, CentroidIndexFieldAppender.class.getClassLoader());
     }
 
     private static final class BitmapRange implements Serializable {
@@ -488,14 +530,18 @@ public final class CentroidBitmapFieldAppender {
         private final long fileSize;
         private final long rowCount;
         private final byte[] bitmapMetadata;
+        private final DataField bitmapField;
         private final List<DataField> fields;
+        private final Set<Integer> fullTextFields;
         private final int oldFieldCount;
         private final int firstOutputId;
 
         private BitmapRange(
                 IndexManifestEntry entry,
                 CentroidIndexFile descriptor,
+                DataField bitmapField,
                 List<DataField> fields,
+                Set<Integer> fullTextFields,
                 int oldFieldCount,
                 int nlist,
                 int firstOutputId) {
@@ -510,7 +556,9 @@ public final class CentroidBitmapFieldAppender {
             this.fileSize = descriptor.fileSize();
             this.rowCount = descriptor.rowCount();
             this.bitmapMetadata = descriptor.metadata();
+            this.bitmapField = bitmapField;
             this.fields = fields;
+            this.fullTextFields = fullTextFields;
             this.oldFieldCount = oldFieldCount;
             this.firstOutputId = firstOutputId;
         }
@@ -526,7 +574,7 @@ public final class CentroidBitmapFieldAppender {
             long rangeSize = range.count();
             try {
                 return Iterators.transform(
-                        CentroidBitmapIndex.rowIds(files, bitmap, fields.get(1)).iterator(),
+                        CentroidScalarIndex.rowIds(files, bitmap, bitmapField).iterator(),
                         encoded -> {
                             checkState(
                                     encoded >= 0 && encoded / rangeSize < nlist,
@@ -550,18 +598,19 @@ public final class CentroidBitmapFieldAppender {
                 throws Exception {
             DataField field = addedFields().get(id - firstOutputId);
             List<ResultEntry> entries =
-                    CentroidGlobalIndexTopoBuilder.writeBitmap(
-                            table.coreOptions(),
+                    CentroidGlobalIndexTopoBuilder.writeScalarIndex(
+                            new Options(table.options()),
                             files,
                             rows,
                             id,
                             field,
+                            fullTextFields.contains(field.id()),
                             range.from - indexRange.from,
                             range.count(),
                             Function.identity());
             checkState(
                     entries.size() == 1 && entries.get(0).rowCount() == rowCount,
-                    "Source rows do not cover the centroid Bitmap for field '%s'.",
+                    "Source rows do not cover the centroid scalar index for field '%s'.",
                     field.name());
             List<IndexFileMeta> added =
                     GlobalIndexBuilderUtils.toIndexFileMetas(
@@ -615,7 +664,7 @@ public final class CentroidBitmapFieldAppender {
                 }
                 return true;
             } catch (Exception e) {
-                throw new RuntimeException("Cannot read centroid Bitmap source rows.", e);
+                throw new RuntimeException("Cannot read centroid scalar source rows.", e);
             }
         }
 

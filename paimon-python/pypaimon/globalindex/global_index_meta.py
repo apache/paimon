@@ -35,14 +35,15 @@ class GlobalIndexMeta:
     index_meta: Optional[bytes] = None
     source_meta: Optional[bytes] = None
 
-    def has_centroid_bitmap_fields(self) -> bool:
+    def has_centroid_scalar_fields(self) -> bool:
         return bool(self.extra_field_ids) and self.is_centroid_index()
 
     def is_centroid_index(self) -> bool:
         return _is_centroid_index(self.index_meta)
 
     def is_centroid_router(self) -> bool:
-        return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
+        return self.index_meta is not None and self.index_meta.startswith(
+            (CENTROID_INDEX_MAGIC + b"\x01R", CENTROID_INDEX_MAGIC + b"\x02R"))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, GlobalIndexMeta):

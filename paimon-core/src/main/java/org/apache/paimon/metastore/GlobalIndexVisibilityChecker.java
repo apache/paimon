@@ -394,9 +394,9 @@ class GlobalIndexVisibilityChecker {
                     indexedRangesByPartition.computeIfAbsent(
                             entry.partition().copy(), k -> new HashMap<>());
             Range range = globalIndex.rowRange();
-            if (identifier.centroidBitmap) {
+            if (identifier.centroidScalar) {
                 for (GlobalIndexIdentifier required : identifiers) {
-                    if (identifier.coversCentroidBitmap(required)) {
+                    if (identifier.coversCentroidFields(required)) {
                         indexed.computeIfAbsent(required, k -> new ArrayList<>()).add(range);
                     }
                 }
@@ -565,18 +565,22 @@ class GlobalIndexVisibilityChecker {
                         entry -> {
                             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
                             return meta != null
-                                    && (!CentroidIndexMeta.hasBitmapFields(meta)
+                                    && (!CentroidIndexMeta.hasScalarFields(meta)
                                             || CentroidIndexMeta.isRoutingModel(entry.indexFile()));
                         });
     }
 
     private static GlobalIndexIdentifier identifierOf(IndexManifestEntry entry) {
         GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
+        boolean centroidScalar = CentroidIndexMeta.hasScalarFields(globalIndex);
         return new GlobalIndexIdentifier(
                 entry.indexFile().indexType(),
                 globalIndex.indexFieldId(),
                 globalIndex.extraFieldIds(),
-                CentroidIndexMeta.hasBitmapFields(globalIndex));
+                centroidScalar,
+                centroidScalar
+                        ? CentroidIndexMeta.fullTextFields(globalIndex)
+                        : Collections.emptySet());
     }
 
     private static class GlobalIndexIdentifier {
@@ -584,28 +588,37 @@ class GlobalIndexVisibilityChecker {
         private final String indexType;
         private final int indexFieldId;
         private final int[] extraFieldIds;
-        private final boolean centroidBitmap;
+        private final boolean centroidScalar;
+        private final Set<Integer> fullTextFields;
 
         private GlobalIndexIdentifier(
-                String indexType, int indexFieldId, int[] extraFieldIds, boolean centroidBitmap) {
+                String indexType,
+                int indexFieldId,
+                int[] extraFieldIds,
+                boolean centroidScalar,
+                Set<Integer> fullTextFields) {
             this.indexType = indexType;
             this.indexFieldId = indexFieldId;
             this.extraFieldIds =
                     extraFieldIds == null
                             ? null
                             : Arrays.copyOf(extraFieldIds, extraFieldIds.length);
-            this.centroidBitmap = centroidBitmap;
+            this.centroidScalar = centroidScalar;
+            this.fullTextFields = fullTextFields;
         }
 
-        private boolean coversCentroidBitmap(GlobalIndexIdentifier required) {
-            return required.centroidBitmap
+        private boolean coversCentroidFields(GlobalIndexIdentifier required) {
+            return required.centroidScalar
                     && indexFieldId == required.indexFieldId
                     && indexType.equals(required.indexType)
                     && Arrays.stream(required.extraFieldIds)
                             .allMatch(
                                     field ->
-                                            Arrays.stream(extraFieldIds)
-                                                    .anyMatch(id -> id == field));
+                                            fullTextFields.contains(field)
+                                                            == required.fullTextFields.contains(
+                                                                    field)
+                                                    && Arrays.stream(extraFieldIds)
+                                                            .anyMatch(id -> id == field));
         }
 
         @Override
@@ -619,14 +632,15 @@ class GlobalIndexVisibilityChecker {
 
             GlobalIndexIdentifier that = (GlobalIndexIdentifier) o;
             return indexFieldId == that.indexFieldId
-                    && centroidBitmap == that.centroidBitmap
+                    && centroidScalar == that.centroidScalar
                     && Objects.equals(indexType, that.indexType)
-                    && Arrays.equals(extraFieldIds, that.extraFieldIds);
+                    && Arrays.equals(extraFieldIds, that.extraFieldIds)
+                    && fullTextFields.equals(that.fullTextFields);
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(indexType, indexFieldId, centroidBitmap);
+            int result = Objects.hash(indexType, indexFieldId, centroidScalar, fullTextFields);
             result = 31 * result + Arrays.hashCode(extraFieldIds);
             return result;
         }
