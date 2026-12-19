@@ -120,14 +120,16 @@ public abstract class FlinkTableSource
                 new PartitionPredicateVisitor(partitionKeys);
 
         for (ResolvedExpression filter : filters) {
-            Optional<Predicate> predicateOptional =
-                    PredicateConverter.convert(table.rowType(), filter);
+            Optional<PredicateConverter.Converted> result =
+                    PredicateConverter.convertWithResidual(table.rowType(), filter);
 
-            if (!predicateOptional.isPresent()) {
+            if (!result.isPresent()) {
                 unConsumedFilters.add(filter);
             } else {
-                Predicate p = predicateOptional.get();
-                if (isUnbounded() || !p.visit(onlyPartFieldsVisitor)) {
+                Predicate p = result.get().predicate();
+                if (isUnbounded()
+                        || !p.visit(onlyPartFieldsVisitor)
+                        || result.get().requiresResidual()) {
                     unConsumedFilters.add(filter);
                 } else {
                     consumedFilters.add(filter);

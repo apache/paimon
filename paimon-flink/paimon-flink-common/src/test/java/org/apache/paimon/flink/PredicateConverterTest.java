@@ -606,11 +606,166 @@ public class PredicateConverterTest {
                 .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
         assertThat(PredicateConverter.convert(rowType, negatedNotEquals)).isEmpty();
         assertThat(PredicateConverter.convert(rowType, negatedEquals)).isEmpty();
+    }
 
-        // Non-negated equal stays on the pre-existing compareTo path.
-        Predicate equal = call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter);
-        assertThat(equal.test(GenericRow.of(0.0d))).isTrue();
-        assertThat(equal.test(GenericRow.of(-0.0d))).isFalse();
+    @MethodSource("provideFloatingPointZeros")
+    @ParameterizedTest
+    public void testFloatingPointZeroBoundsMatchFlink(
+            LogicalType fieldType,
+            DataType fieldDataType,
+            ResolvedExpression zero,
+            ResolvedExpression one,
+            Object negativeZero,
+            Object positiveZero,
+            Object oneValue) {
+        // Paimon compares with compareTo, where -0.0 < 0.0. Flink uses Java operators for a
+        // DOUBLE literal (-0.0 == 0.0) but compareTo-like order for a DECIMAL one. A lower bound
+        // takes -0.0 and an upper bound 0.0, so pruning never drops a row either would keep.
+        RowType rowType = RowType.of(fieldType);
+        PredicateBuilder builder = predicateBuilder(rowType);
+        PredicateConverter converter = new PredicateConverter(rowType);
+        ResolvedExpression field = field(0, fieldDataType);
+
+        Predicate zeroRange = builder.between(0, negativeZero, positiveZero);
+        assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter))
+                .isEqualTo(zeroRange);
+        assertThat(call(BuiltInFunctionDefinitions.EQUALS, zero, field).accept(converter))
+                .isEqualTo(zeroRange);
+        assertThat(
+                        call(BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL, field, zero)
+                                .accept(converter))
+                .isEqualTo(builder.greaterOrEqual(0, negativeZero));
+        assertThat(
+                        call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, zero, field)
+                                .accept(converter))
+                .isEqualTo(builder.greaterOrEqual(0, negativeZero));
+        assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter))
+                .isEqualTo(builder.greaterThan(0, negativeZero));
+        assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, zero, field).accept(converter))
+                .isEqualTo(builder.greaterThan(0, negativeZero));
+        assertThat(
+                        call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, field, zero)
+                                .accept(converter))
+                .isEqualTo(builder.lessOrEqual(0, positiveZero));
+        assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter))
+                .isEqualTo(builder.lessThan(0, positiveZero));
+        assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, zero, field).accept(converter))
+                .isEqualTo(builder.lessThan(0, positiveZero));
+        assertThat(call(BuiltInFunctionDefinitions.BETWEEN, field, zero, zero).accept(converter))
+                .isEqualTo(zeroRange);
+        assertThat(call(BuiltInFunctionDefinitions.IN, field, one, zero).accept(converter))
+                .isEqualTo(builder.in(0, Arrays.asList(oneValue, negativeZero, positiveZero)));
+
+        // Both zeros pass every non-strict bound. A strict bound keeps the zero that some
+        // Flink semantics may still match: d < 0 keeps -0.0 (DECIMAL literal), d > 0 keeps 0.0.
+        GenericRow negativeRow = GenericRow.of(negativeZero);
+        GenericRow positiveRow = GenericRow.of(positiveZero);
+        Predicate lessThanZero =
+                call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter);
+        Predicate greaterThanZero =
+                call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter);
+        assertThat(lessThanZero.test(negativeRow)).isTrue();
+        assertThat(lessThanZero.test(positiveRow)).isFalse();
+        assertThat(greaterThanZero.test(negativeRow)).isFalse();
+        assertThat(greaterThanZero.test(positiveRow)).isTrue();
+        for (Object value : new Object[] {negativeZero, positiveZero}) {
+            GenericRow row = GenericRow.of(value);
+            assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter))
+                    .returns(true, p -> p.test(row));
+            assertThat(
+                            call(BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL, field, zero)
+                                    .accept(converter))
+                    .returns(true, p -> p.test(row));
+            assertThat(
+                            call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, field, zero)
+                                    .accept(converter))
+                    .returns(true, p -> p.test(row));
+            assertThat(call(BuiltInFunctionDefinitions.IN, field, one, zero).accept(converter))
+                    .returns(true, p -> p.test(row));
+        }
+
+        // Non-zero literals are pushed as written.
+        assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, one).accept(converter))
+                .isEqualTo(builder.equal(0, oneValue));
+
+        // A zero bound is only safe for pruning, never for consuming the filter: Flink's IN
+        // does not match -0.0 against 0.0, yet the widened list does.
+        org.apache.paimon.types.RowType tableType = LogicalTypeConversion.toDataType(rowType);
+        assertThat(
+                        requiresResidual(
+                                tableType, call(BuiltInFunctionDefinitions.EQUALS, field, zero)))
+                .isTrue();
+        assertThat(
+                        requiresResidual(
+                                tableType, call(BuiltInFunctionDefinitions.IN, field, one, zero)))
+                .isTrue();
+        assertThat(
+                        requiresResidual(
+                                tableType, call(BuiltInFunctionDefinitions.LESS_THAN, field, zero)))
+                .isTrue();
+        // d <> 0 keeps the other zero under compareTo, which Flink may reject
+        assertThat(
+                        requiresResidual(
+                                tableType,
+                                call(BuiltInFunctionDefinitions.NOT_EQUALS, field, zero)))
+                .isTrue();
+        assertThat(
+                        PredicateConverter.convertWithResidual(
+                                        tableType,
+                                        call(BuiltInFunctionDefinitions.NOT_EQUALS, field, one))
+                                .orElseThrow(AssertionError::new))
+                .returns(builder.notEqual(0, oneValue), PredicateConverter.Converted::predicate)
+                .returns(false, PredicateConverter.Converted::requiresResidual);
+        assertThat(
+                        PredicateConverter.convertWithResidual(
+                                        tableType,
+                                        call(BuiltInFunctionDefinitions.EQUALS, field, one))
+                                .orElseThrow(AssertionError::new))
+                .returns(builder.equal(0, oneValue), PredicateConverter.Converted::predicate)
+                .returns(false, PredicateConverter.Converted::requiresResidual);
+    }
+
+    private static boolean requiresResidual(
+            org.apache.paimon.types.RowType tableType, ResolvedExpression filter) {
+        return PredicateConverter.convertWithResidual(tableType, filter)
+                .orElseThrow(AssertionError::new)
+                .requiresResidual();
+    }
+
+    public static Stream<Arguments> provideFloatingPointZeros() {
+        return Stream.of(
+                Arguments.of(
+                        new DoubleType(),
+                        DataTypes.DOUBLE(),
+                        literal(0.0d, DataTypes.DOUBLE()),
+                        literal(1.0d, DataTypes.DOUBLE()),
+                        -0.0d,
+                        0.0d,
+                        1.0d),
+                Arguments.of(
+                        new DoubleType(),
+                        DataTypes.DOUBLE(),
+                        literal(-0.0d, DataTypes.DOUBLE()),
+                        literal(1.0d, DataTypes.DOUBLE()),
+                        -0.0d,
+                        0.0d,
+                        1.0d),
+                Arguments.of(
+                        new FloatType(),
+                        DataTypes.FLOAT(),
+                        literal(0.0f, DataTypes.FLOAT()),
+                        literal(1.0f, DataTypes.FLOAT()),
+                        -0.0f,
+                        0.0f,
+                        1.0f),
+                Arguments.of(
+                        new FloatType(),
+                        DataTypes.FLOAT(),
+                        literal(-0.0f, DataTypes.FLOAT()),
+                        literal(1.0f, DataTypes.FLOAT()),
+                        -0.0f,
+                        0.0f,
+                        1.0f));
     }
 
     @Test

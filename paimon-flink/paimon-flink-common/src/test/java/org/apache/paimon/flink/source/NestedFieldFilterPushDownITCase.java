@@ -53,6 +53,7 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -76,6 +77,8 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
         return Arrays.asList(
                 "CREATE TABLE NT (pk INT, s ROW<a INT, b STRING>, d DOUBLE)",
                 "CREATE TABLE FT (pk INT, s ROW<d DOUBLE, f FLOAT>, d DOUBLE)",
+                "CREATE TABLE ZPT (pk INT, d DOUBLE) PARTITIONED BY (d)",
+                "CREATE TABLE ZT (pk INT, d DOUBLE)",
                 "CREATE TABLE PPT (dt STRING, pk INT, s ROW<a INT>,"
                         + " PRIMARY KEY (dt, pk) NOT ENFORCED) PARTITIONED BY (dt)"
                         + " WITH ('bucket' = '1')");
@@ -158,6 +161,114 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
         writeNegativeZero();
         assertThat(batchSql("SELECT pk FROM FT WHERE s.d = 0.0")).containsExactly(Row.of(1));
         assertThat(batchSql("SELECT pk FROM FT WHERE s.f = 0.0")).containsExactly(Row.of(1));
+    }
+
+    /**
+     * The same holds for a top-level column: a file whose statistics are {@code [-0.0, -0.0]} must
+     * not be pruned by a bound at zero (#11570), while the bound still prunes other files. The
+     * literals are DOUBLE ({@code 0.0E0}): Flink itself treats {@code -0.0} as unequal to a DECIMAL
+     * {@code 0.0} and to the members of an IN list, so those return nothing whether or not they are
+     * pushed down.
+     */
+    @Test
+    public void testTopLevelDoubleSignedZeroKeepsMatchingRows() throws Exception {
+        writeNegativeZero();
+        for (String where :
+                new String[] {
+                    "d = 0.0E0", "d >= 0.0E0", "0.0E0 <= d", "d BETWEEN 0.0E0 AND 1.0E0"
+                }) {
+            assertThat(batchSql("SELECT pk FROM FT WHERE " + where))
+                    .as(where)
+                    .containsExactly(Row.of(1));
+        }
+        assertThat(batchSql("SELECT pk FROM FT WHERE d > 0.0E0")).isEmpty();
+
+        // the zero bounds are still pushed down: a second file holding 5.0 is pruned
+        batchSql("INSERT INTO FT VALUES (2, ROW(5.0, CAST(5.0 AS FLOAT)), 5.0)");
+        assertThat(rowsScannedByPlan("SELECT pk FROM FT WHERE d = 0.0E0")).isEqualTo(1);
+        assertThat(rowsScannedByPlan("SELECT pk FROM FT WHERE d <= 0.0E0")).isEqualTo(1);
+        assertThat(batchSql("SELECT pk FROM FT WHERE d = 0.0E0")).containsExactly(Row.of(1));
+    }
+
+    /**
+     * A bounded scan consumes a filter on partition keys only, so Flink never re-checks it. A zero
+     * bound is widened to keep both zeros, which suits pruning but not consuming: Flink does not
+     * match {@code -0.0} against an IN list or a DECIMAL {@code 0.0}, so those filters must stay
+     * with Flink and still return nothing.
+     */
+    @Test
+    public void testSignedZeroPartitionFilterIsRechecked() throws Exception {
+        FileStoreTable table = paimonTable("ZPT");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, -0.0d));
+            commit.commit(write.prepareCommit());
+        }
+
+        assertThat(batchSql("SELECT d IN (0.0E0, 1.0E0), d >= 0.0 FROM ZPT"))
+                .containsExactly(Row.of(false, false));
+        assertThat(batchSql("SELECT pk FROM ZPT WHERE d IN (0.0E0, 1.0E0)")).isEmpty();
+        assertThat(batchSql("SELECT pk FROM ZPT WHERE d >= 0.0")).isEmpty();
+        assertThat(batchSql("SELECT pk FROM ZPT WHERE d = 0.0E0")).containsExactly(Row.of(1));
+    }
+
+    /**
+     * Whatever Flink decides for a zero comparison, the pushed-down filter must not change it.
+     * Flink's answer depends on the literal: a DOUBLE literal compares with Java operators ({@code
+     * -0.0 = 0.0}), a DECIMAL one like {@code compareTo} ({@code -0.0 < 0.0}). So every filter is
+     * checked against the same condition evaluated as a projection, which nothing pushes down, on a
+     * table with one file per value and on a table partitioned by the value.
+     */
+    @Test
+    public void testSignedZeroFilterMatchesProjection() throws Exception {
+        List<String> mismatches = new ArrayList<>();
+        for (String tableName : new String[] {"ZT", "ZPT"}) {
+            FileStoreTable table = paimonTable(tableName);
+            double[] values = {-0.0d, 0.0d, -5.0d, 5.0d};
+            for (int i = 0; i < values.length; i++) {
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite();
+                        BatchTableCommit commit = builder.newCommit()) {
+                    write.write(GenericRow.of(i + 1, values[i]));
+                    commit.commit(write.prepareCommit());
+                }
+            }
+
+            for (String zero : new String[] {"0.0", "0.0E0", "-0.0E0"}) {
+                List<String> conditions = new ArrayList<>();
+                for (String op : new String[] {"=", "<>", "<", "<=", ">", ">="}) {
+                    conditions.add("d " + op + " " + zero);
+                    conditions.add(zero + " " + op + " d");
+                }
+                conditions.add("d BETWEEN " + zero + " AND 1.0E0");
+                conditions.add("d BETWEEN -1.0E0 AND " + zero);
+                conditions.add("d IN (" + zero + ", 1.0E0)");
+
+                for (String condition : conditions) {
+                    List<Row> expected = new ArrayList<>();
+                    for (Row row : batchSql("SELECT pk, " + condition + " FROM " + tableName)) {
+                        if (Boolean.TRUE.equals(row.getField(1))) {
+                            expected.add(Row.of(row.getField(0)));
+                        }
+                    }
+                    List<Row> actual =
+                            batchSql("SELECT pk FROM " + tableName + " WHERE " + condition);
+                    if (!new HashSet<>(actual).equals(new HashSet<>(expected))
+                            || actual.size() != expected.size()) {
+                        mismatches.add(
+                                tableName
+                                        + ": "
+                                        + condition
+                                        + " returned "
+                                        + actual
+                                        + ", expected "
+                                        + expected);
+                    }
+                }
+            }
+        }
+        assertThat(mismatches).isEmpty();
     }
 
     /**
