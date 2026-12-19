@@ -199,6 +199,7 @@ class MultimodalTable:
                 return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
             with ExitStack() as stack:
+                timestamps = None
                 original = source_state()
                 # Reuse the writer's source credentials.
                 reader = self.raw_table.file_io.uri_reader_factory.create(video.uri)

@@ -405,12 +405,11 @@ class MultimodalTableTest(unittest.TestCase):
         path = Path(self._raw_hevc_file(3))
         path.write_bytes(path.read_bytes() * 3)
         table = self._auto_video_table()
-        fps = Fraction(400000001, 400000000)
-        if av.library_versions["libavformat"][0] < 62:
-            with self.assertRaisesRegex(ValueError, "composition offset"):
-                table.add_video(path, source_fps=fps)
-            self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
-            fps = Fraction(20000001, 20000000)
+        with self.assertRaisesRegex(ValueError, "composition offset"):
+            table.add_video(path, source_fps=Fraction(400000001, 400000000))
+        self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+
+        fps = Fraction(20000001, 20000000)
         table.add_video(path, source_fps=fps)
         _, bodies = table.scan().read_blobs("video")
         with av.open(io.BytesIO(bodies["video"][0])) as container:

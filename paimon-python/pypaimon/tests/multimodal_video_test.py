@@ -215,7 +215,6 @@ class RawVideoRemuxTest(unittest.TestCase):
 
                 source.demux.side_effect = demux
                 av = MagicMock()
-                av.library_versions = {"libavformat": (62, 0, 0)}
                 mp4 = MagicMock()
                 mp4.__enter__.return_value.streams.video[0].frames = len(packets)
                 av.open.side_effect = [source, output, mp4]
