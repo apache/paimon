@@ -516,11 +516,12 @@ class FileIO(ABC):
 
         for source_file_io, indexed_ranges in file_groups.values():
             ranges = [value for _, value in indexed_ranges]
+            read_ranges = source_file_io.read_ranges_coalesced
             if (_session is not None and source_file_io is self
-                    and type(self).read_ranges_coalesced is FileIO.read_ranges_coalesced):
-                values = source_file_io.read_ranges_coalesced(ranges, parallelism, _session=_session)
+                    and getattr(read_ranges, '__func__', None) is FileIO.read_ranges_coalesced):
+                values = read_ranges(ranges, parallelism, _session=_session)
             else:
-                values = source_file_io.read_ranges_coalesced(ranges, parallelism)
+                values = read_ranges(ranges, parallelism)
             for (index, _), value in zip(indexed_ranges, values):
                 results[index] = value
 

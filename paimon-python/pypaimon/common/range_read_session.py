@@ -20,6 +20,14 @@ import os
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _idle_budget(pid):
+    # A forked worker needs its own permits and lock, even if the parent
+    # already has streams checked out or idle in another Dataset.
+    return threading.BoundedSemaphore(64)
 
 
 class RangeReadSession:
@@ -29,6 +37,7 @@ class RangeReadSession:
         self.pid = os.getpid()
         self.executor = ThreadPoolExecutor(max_workers=capacity)
         self._lock = threading.Lock()
+        self._budget = _idle_budget(self.pid)
         self._idle = OrderedDict()
         self._capacity = capacity
         self._closed = False
@@ -38,16 +47,22 @@ class RangeReadSession:
         with self._lock:
             for key in reversed(self._idle):
                 if key[0] == path:
+                    self._budget.release()
                     return self._idle.pop(key)
         return file_io.new_input_stream(path)
 
     def release(self, path, stream):
         with self._lock:
             if not self._closed:
-                self._idle[(path, id(stream))] = stream
-                if len(self._idle) <= self._capacity:
+                # Never wait for an idle slot. If the shared budget is full,
+                # recycle our oldest slot or close the returning stream.
+                if len(self._idle) < self._capacity and self._budget.acquire(blocking=False):
+                    self._idle[(path, id(stream))] = stream
                     return
-                _, stream = self._idle.popitem(last=False)
+                if self._idle:
+                    _, old = self._idle.popitem(last=False)
+                    self._idle[(path, id(stream))] = stream
+                    stream = old
         stream.close()
 
     def close(self):
@@ -59,6 +74,7 @@ class RangeReadSession:
             idle, self._idle = self._idle, OrderedDict()
         error = None
         for stream in idle.values():
+            self._budget.release()
             try:
                 stream.close()
             except Exception as exc:

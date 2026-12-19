@@ -809,6 +809,24 @@ class RangeReadSessionTest(unittest.TestCase):
         session.close()
         self.assertTrue(all(stream.closed for stream in streams.values()))
 
+    def test_idle_stream_budget_is_shared_across_datasets(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        sessions = [RangeReadSession(64) for _ in range(4)]
+        for session in sessions:
+            self.addCleanup(session.close)
+        streams = []
+        for i in range(70):
+            for session in sessions:
+                stream = BytesIO(b'abc')
+                streams.append(stream)
+                session.release(str(i), stream)
+        self.assertLessEqual(sum(not stream.closed for stream in streams), 64)
+        for session in sessions:
+            session.close()
+        self.assertTrue(all(stream.closed for stream in streams))
+
     def test_incomplete_span_is_not_reused(self):
         from io import BytesIO
         from pypaimon.common.range_read_session import RangeReadSession

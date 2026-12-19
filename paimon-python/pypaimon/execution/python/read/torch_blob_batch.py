@@ -71,11 +71,11 @@ def _payloads(read, files, name, parallelism, session):
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
-        io = table.file_io
-        if type(io).read_blobs_concurrent is FileIO.read_blobs_concurrent:
-            values = io.read_blobs_concurrent(blobs, limit, _session=session)
+        fetch_blobs = table.file_io.read_blobs_concurrent
+        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+            values = fetch_blobs(blobs, limit, _session=session)
         else:
-            values = io.read_blobs_concurrent(blobs, limit)
+            values = fetch_blobs(blobs, limit)
         return dict(zip(ids, values))
 
     def one_file(pair):

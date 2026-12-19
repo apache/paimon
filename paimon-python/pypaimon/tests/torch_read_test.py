@@ -785,6 +785,25 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', scalar), patch.object(io, 'read_blobs_concurrent', images):
             self.assertEqual(expected[1], ds[1])
 
+        # Older pickles have no session field and do not run __init__.
+        legacy_state = ds.__getstate__()
+        del legacy_state["_io_session"]
+        restored = type(ds).__new__(type(ds))
+        restored.__dict__.update(pickle.loads(pickle.dumps(legacy_state)))
+        self.addCleanup(restored.close)
+        self.assertEqual(expected[1], restored[1])
+
+        # Instance-level wrappers can still use the original two arguments.
+        for method in ("read_blobs_concurrent", "read_ranges_coalesced"):
+            original = getattr(io, method)
+
+            def wrapped(values, parallelism):
+                return original(values, parallelism)
+
+            with self.subTest(method=method), patch.object(io, method, wraps=wrapped) as wrapper:
+                self.assertEqual(expected[1], ds[1])
+                wrapper.assert_called_once()
+
         self.assertIsNotNone(ds._io_session)
         self.assertIsNone(pickle.loads(pickle.dumps(ds))._io_session)
         ds.close()

@@ -285,9 +285,11 @@ class TorchDataset(Dataset):
     def _range_session(self):
         from pypaimon.common.range_read_session import RangeReadSession
         # A fork can inherit the parent object, but not its worker threads.
-        if self._io_session is None or self._io_session.pid != os.getpid():
-            self._io_session = RangeReadSession(TableRead._MAX_TOTAL_BLOB_WORKERS)
-        return self._io_session
+        # Pickles from before session reuse have no _io_session field.
+        session = getattr(self, '_io_session', None)
+        if session is None or session.pid != os.getpid():
+            session = self._io_session = RangeReadSession(TableRead._MAX_TOTAL_BLOB_WORKERS)
+        return session
 
     def __getstate__(self):
         # Locks, streams and executors belong to the process reading the batch.
