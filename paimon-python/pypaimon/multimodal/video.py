@@ -24,7 +24,7 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fractions import Fraction
 from itertools import chain
 from threading import RLock
@@ -240,17 +240,20 @@ def _remux_raw_hevc(source, output_path, time_base):
         # Represent the edit list duration exactly even at fractional frame rates.
         scale = str(time_base.denominator)
         options = {"movie_timescale": scale, "video_track_timescale": scale}
-        with av.open(output_path, "w", format="mp4", options=options) as output:
+        packets = _timed_hevc_packets(container, time_base, replay)
+        with av.open(output_path, "w", format="mp4", options=options) as output, closing(packets):
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
             output.start_encoding()
-            if (time_base / stream.time_base).denominator != 1:
+            ticks = time_base / stream.time_base
+            if ticks.denominator != 1:
                 raise ValueError("MP4 cannot represent source_fps exactly.")
+            offset_limit = _LEGACY_CTTS_LIMIT if av.library_versions["libavformat"][0] < 62 else 2147483647
             last_duration = None
             count = 0
-            for packet, pts, dts in _timed_hevc_packets(container, time_base, replay):
+            for packet, pts, dts in packets:
                 if dts > pts:
                     raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
@@ -266,9 +269,8 @@ def _remux_raw_hevc(source, output_path, time_base):
                 if (bounded <= 0 or bounded.numerator > 2147483647
                         or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
                     raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
-                if ((pts - dts) * time_base.numerator > _LEGACY_CTTS_LIMIT
-                        and av.library_versions["libavformat"][0] < 62):
-                    raise ValueError("HEVC composition offset exceeds the FFmpeg reader limit.")
+                if (pts - dts) * ticks.numerator > offset_limit:
+                    raise ValueError("HEVC composition offset exceeds the FFmpeg limit.")
                 packet.pts = pts * duration
                 packet.dts = dts * duration
                 packet.time_base = bounded

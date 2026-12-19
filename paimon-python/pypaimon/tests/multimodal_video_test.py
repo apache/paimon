@@ -215,6 +215,7 @@ class RawVideoRemuxTest(unittest.TestCase):
 
                 source.demux.side_effect = demux
                 av = MagicMock()
+                av.library_versions = {"libavformat": (62, 0, 0)}
                 av.open.side_effect = [source, output]
                 with patch("pypaimon.multimodal.video._require_video_av", return_value=av):
                     if duration == 0:

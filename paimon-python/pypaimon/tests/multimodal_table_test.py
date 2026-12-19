@@ -417,6 +417,33 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual([i / fps for i in range(72)],
                              [frame.pts * frame.time_base for frame in container.decode(video=0)])
 
+    def test_auto_video_raw_hevc_offset_overflow_closes_replay(self):
+        from fractions import Fraction
+        from pypaimon.multimodal import video
+
+        table = self._auto_video_table()
+        path = self._raw_hevc_file(3)
+        retained = []
+        closed = []
+        timed_packets = video._timed_hevc_packets
+
+        def track(container, time_base, replay):
+            def packets():
+                try:
+                    yield from timed_packets(container, time_base, replay)
+                finally:
+                    closed.append(replay.closed)
+
+            # Keep a reference so cleanup cannot rely on garbage collection.
+            retained.append(packets())
+            return retained[-1]
+
+        with patch.object(video, "_timed_hevc_packets", side_effect=track):
+            with self.assertRaisesRegex(ValueError, "composition offset"):
+                table.add_video(path, source_fps=Fraction(1000000001, 1000000000))
+        self.assertEqual([False], closed)
+        self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+
     def test_auto_video_raw_hevc_late_b_frames(self):
         from fractions import Fraction
         from pathlib import Path
