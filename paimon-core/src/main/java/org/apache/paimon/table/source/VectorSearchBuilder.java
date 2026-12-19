@@ -69,13 +69,15 @@ public interface VectorSearchBuilder extends Serializable {
     VectorRead newVectorRead();
 
     /**
-     * Creates a Data Evolution read for rows within the inclusive distance range. Distances are
-     * squared L2, one minus cosine similarity, or negative inner product, depending on the index
-     * metric. Quantized indexes use estimated distances. Search options can restrict probing.
+     * Creates a range read for a Data Evolution or primary-key table. Bounds are inclusive.
+     * Distances are squared L2, one minus cosine similarity, or negative inner product, depending
+     * on the index metric. Quantized indexes use estimated distances. Search options can restrict
+     * probing.
      *
-     * <p>Pass query vectors at execution time. Use {@link VectorRangeRead#searchBatch} for uncapped
-     * streaming reads or set a positive {@link #withLimit(int)} and use {@link
-     * VectorRangeRead#searchTopK} to select the best matches per query across all tasks.
+     * <p>Pass query vectors at execution time. Use {@code searchBatch} with a {@link
+     * VectorRangeRead.ResultConsumer} to stream matches on either table type, or set a positive
+     * {@link #withLimit(int)} and use {@link VectorRangeRead#searchTopK} to select the best matches
+     * per query across all tasks.
      */
     default VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
         throw new UnsupportedOperationException("This table does not support vector range search.");

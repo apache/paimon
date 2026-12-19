@@ -24,6 +24,7 @@ import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 
@@ -144,6 +145,33 @@ public class IndexerFactoryUtilsClassLoaderTest {
         }
     }
 
+    @Test
+    public void testTextMatchReusesOnlyTheCurrentJobProvider(@TempDir Path tempDir)
+            throws Exception {
+        writeService(GlobalIndexerFactory.class, ChildTextFactory.class, tempDir);
+        Thread thread = Thread.currentThread();
+        ClassLoader original = thread.getContextClassLoader();
+        ClassLoader parent = GlobalIndexerFactory.class.getClassLoader();
+        URL[] urls = {tempDir.toUri().toURL()};
+        try (URLClassLoader child = new URLClassLoader(urls, parent);
+                URLClassLoader sibling = new URLClassLoader(urls, parent)) {
+            thread.setContextClassLoader(child);
+            for (int i = 0; i < 100; i++) {
+                assertThat(TextMatch.matches("term", "term", false, "{}")).isTrue();
+            }
+            assertThat(ChildTextFactory.instances).hasSize(1);
+            thread.setContextClassLoader(sibling);
+            assertThat(TextMatch.matches("term", "term", true, "{}")).isTrue();
+            assertThat(ChildTextFactory.instances).hasSize(2);
+            thread.setContextClassLoader(parent);
+            assertThatThrownBy(() -> TextMatch.matches("term", "term", true, "{}"))
+                    .hasMessageContaining("Can't find global index for type: full-text");
+        } finally {
+            thread.setContextClassLoader(original);
+            ChildTextFactory.instances.clear();
+        }
+    }
+
     // Initializes the utils class in a fresh classloader, as a Flink JobMaster RPC thread would.
     private static Object loadWithBlindContextClassLoader(String utilsClass, String type)
             throws Exception {
@@ -260,6 +288,27 @@ public class IndexerFactoryUtilsClassLoaderTest {
         public List<GlobalIndexIOMeta> selectFiles(
                 List<DataField> indexFields, Predicate predicate, List<GlobalIndexIOMeta> files) {
             return Collections.emptyList();
+        }
+    }
+
+    /** Test full-text provider declared only by a job's service descriptor. */
+    public static class ChildTextFactory extends ChildGlobalIndexerFactory {
+
+        // Keep the weakly cached providers live until the assertions complete.
+        private static final List<ChildTextFactory> instances = new ArrayList<>();
+
+        public ChildTextFactory() {
+            instances.add(this);
+        }
+
+        @Override
+        public String identifier() {
+            return TextMatch.INDEX_TYPE;
+        }
+
+        @Override
+        public boolean matchesText(String text, String query, boolean all, String options) {
+            return text.equals(query);
         }
     }
 

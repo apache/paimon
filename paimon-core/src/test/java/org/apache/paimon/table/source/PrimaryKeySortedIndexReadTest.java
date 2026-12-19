@@ -27,11 +27,11 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.MemorySize;
@@ -49,6 +49,8 @@ import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DVMetaCache;
+import org.apache.paimon.utils.SegmentsCache;
 
 import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors;
 
@@ -328,6 +330,12 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
         }
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
 
+        table.setManifestCache(
+                new SegmentsCache<>(4096, MemorySize.ofMebiBytes(8), Long.MAX_VALUE));
+        table.setDVMetaCache(new DVMetaCache(100));
+        assertThat(readIds(table, builder.equal(0, 5))).containsExactly(5);
+        assertThat(readIds(table, builder.equal(0, 199))).containsExactly(199);
+
         // more than 20 literals stay a single IN predicate; 200..240 do not exist
         List<Object> keys = new ArrayList<>();
         List<Integer> expected = new ArrayList<>();
@@ -482,7 +490,7 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
         write(table, ioManager, GenericRow.of(1, 10, tag), GenericRow.of(2, 20, tag));
         write(table, ioManager, GenericRow.of(3, 10, tag));
         compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
-        CacheManager cache = new CacheManager(MemorySize.ofMebiBytes(8), 0.1);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
         table.setGlobalIndexCache(cache);
 
         Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, 10);
@@ -490,7 +498,8 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
                 .isNotEmpty()
                 .allMatch(IndexedSplit.class::isInstance);
         // the readers are closed after planning; their blocks stay for the next scan
-        assertThat(cache.indexCache().asMap()).isNotEmpty();
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
     }
 
     @ParameterizedTest(name = "compaction committed before checkpoint: {0}")

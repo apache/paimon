@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex.btree;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -71,6 +72,7 @@ public class BTreeIndexReaderTest extends AbstractIndexReaderTest {
 
     @TestTemplate
     public void testLegacyNullBounds() throws Exception {
+        GlobalIndexCache cache = new GlobalIndexCache();
         boolean stringType = dataType.is(DataTypeFamily.CHARACTER_STRING);
         for (boolean onlyNulls : new boolean[] {true, false}) {
             if (!stringType && !onlyNulls) {
@@ -101,7 +103,7 @@ public class BTreeIndexReaderTest extends AbstractIndexReaderTest {
                             legacyMeta.toSlice().copyBytes());
             List<Long> expected = onlyNulls ? Collections.emptyList() : Arrays.asList(0L, 2L);
             try (BTreeIndexReader reader =
-                    new BTreeIndexReader(keySerializer, fileReader, legacy, CACHE_MANAGER, null)) {
+                    new BTreeIndexReader(keySerializer, fileReader, legacy, cache, null)) {
                 assertResult(reader.visitEqual(key).get(), expected);
                 assertResult(reader.visitGreaterOrEqual(key).get(), expected);
                 assertResult(reader.visitLessOrEqual(key).get(), expected);

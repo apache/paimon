@@ -77,6 +77,15 @@ positions raise `IndexError`. These indices are Dataset positions, not Paimon
 **`prefetch_concurrency`** (default: 1): In streaming row mode, controls
 reader threads per DataLoader worker. It has no effect in non-streaming mode.
 
+For map-style image batches, use
+`table_read.to_torch(splits, streaming=False, blob_parallelism=8)`
+to allow up to eight concurrent BLOB range reads per split, subject to the
+reader's total concurrency budget. This controls payload I/O within a batch.
+It does not change the sampler, DataLoader workers, or streaming prefetch.
+The default (`None`) keeps the underlying Arrow reader's policy. Use `1`
+for serial reads within each split, for example with a throttled HTTP origin.
+When the dataset materializes at construction, the setting applies then.
+
 ### Named nested projections
 
 Map-style datasets support named ROW fields and literal MAP-key projections,

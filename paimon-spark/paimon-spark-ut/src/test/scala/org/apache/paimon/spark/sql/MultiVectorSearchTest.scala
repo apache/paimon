@@ -69,6 +69,75 @@ class MultiVectorSearchTest extends PaimonSparkTestBase {
     }
   }
 
+  test("constant query vector expressions return the same rows and scores as literals") {
+    withTable("T") {
+      spark.sql(
+        """CREATE TABLE T (id INT, v ARRAY<FLOAT>, chunks ARRAY<ARRAY<FLOAT>>)
+          |TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+          |'data-evolution.enabled'='true', 'vector-index.search-mode'='detail')""".stripMargin)
+      spark.sql("""INSERT INTO T VALUES
+                  |(1, array(0f, 1f), array(array(0f, 1f))),
+                  |(2, array(1f, 0f), array(array(1f, 0f)))""".stripMargin)
+
+      def search(column: String, query: String) =
+        spark
+          .sql(s"""SELECT id, __paimon_search_score FROM vector_search('T', '$column', $query, 2)
+                  |ORDER BY __paimon_search_score DESC, id""".stripMargin)
+          .collect()
+          .toSeq
+
+      val expected = search("v", "array(1f, 0f)")
+      assert(expected.map(_.getInt(0)) == Seq(2, 1))
+      assert(search("v", "CAST(array(1D, 0D) AS ARRAY<FLOAT>)") == expected)
+      assert(search("v", "array(CAST(1 AS FLOAT), CAST(0 AS FLOAT))") == expected)
+
+      val fractional = search("v", "array(0.5f, 0f)")
+      assert(search("v", "transform(array(1, 0), x -> CAST(x AS DOUBLE) / 2D)") == fractional)
+
+      val query = "array(try_divide(1D, 2D), 0D)"
+      if (gteqSpark4_0) {
+        assert(search("v", query) == fractional)
+      } else {
+        val error = intercept[IllegalArgumentException](search("v", query))
+        assert(error.getMessage.contains("evaluate during analysis"))
+      }
+
+      assert(
+        search("chunks", "CAST(array(1D, 0D) AS ARRAY<FLOAT>)") ==
+          search("chunks", "array(1f, 0f)"))
+    }
+  }
+
+  test("reject invalid constant query vectors during analysis") {
+    withTable("T") {
+      spark.sql("""CREATE TABLE T (v ARRAY<FLOAT>)
+                  |TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+                  |'data-evolution.enabled'='true')""".stripMargin)
+
+      def analyze(query: String) =
+        spark.sql(s"SELECT * FROM vector_search('T', 'v', $query, 1)").queryExecution.analyzed
+
+      Seq(
+        "array(1, 0)" -> "FLOAT or DOUBLE",
+        "CAST(NULL AS ARRAY<FLOAT>)" -> "Query vector cannot be null",
+        "CAST(array() AS ARRAY<FLOAT>)" -> "Query vector cannot be empty",
+        "array(1f, CAST(NULL AS FLOAT))" -> "Query coordinates cannot be null",
+        "array(CAST('NaN' AS DOUBLE), 0D)" -> "coordinates must be finite",
+        "array(1e100D, 0D)" -> "coordinates must be finite",
+        "array(rand(), 0D)" -> "deterministic",
+        "(SELECT array(1f, 0f))" -> "evaluate during analysis"
+      ).foreach {
+        case (query, message) =>
+          val error = intercept[IllegalArgumentException](analyze(query))
+          assert(error.getMessage.contains(message))
+      }
+
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        intercept[ArithmeticException](analyze("array(1D / 0D, 0D)"))
+      }
+    }
+  }
+
   test("reject matrix queries with unsupported SQL shapes during analysis") {
     withTable("T") {
       spark.sql("""CREATE TABLE T (id INT, chunks ARRAY<ARRAY<FLOAT>>)

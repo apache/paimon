@@ -27,7 +27,7 @@ import org.apache.paimon.spark.util.SplitUtils
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.{ReadBuilder, Split}
 import org.apache.paimon.types.RowType
-import org.apache.paimon.utils.{BlobDescriptorResolvingRow, ProjectedRow, UriReaderFactory}
+import org.apache.paimon.utils.{BlobDescriptorResolvingRow, IOUtils, ProjectedRow, UriReaderFactory}
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
@@ -36,6 +36,7 @@ import org.apache.spark.sql.connector.read.PartitionReader
 import javax.annotation.Nullable
 
 import java.util.{ArrayList => JList}
+import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.collection.JavaConverters._
 
@@ -54,7 +55,12 @@ case class PaimonPartitionReader(
   private var advanced = false
   private var currentRow: PaimonInternalRow = _
   private val ioManager: IOManager = createIOManager()
-  @Nullable private var currentRecordReader = readSplit()
+  private val prefetch = partition match {
+    case p: PrefetchPartition => new PrefetchingSplitReader(p, readBuilder)
+    case _ => null
+  }
+  // Wait until Spark owns the partition reader before scheduling work that needs cleanup.
+  @Nullable private var currentRecordReader = if (prefetch == null) readSplit() else null
   private val sparkRow: SparkInternalRow = {
     val outputType =
       if (dataProjection == null) readBuilder.readType()
@@ -79,6 +85,9 @@ case class PaimonPartitionReader(
     new BlobDescriptorResolvingRow(uriReaderFactory, blobDescriptorFieldIndices)
 
   override def next(): Boolean = {
+    if (currentRecordReader == null && prefetch != null) {
+      currentRecordReader = readSplit()
+    }
     if (currentRecordReader == null) {
       false
     } else {
@@ -130,7 +139,19 @@ case class PaimonPartitionReader(
   }
 
   private def readSplit(): PaimonRecordReaderIterator = {
-    if (splits.hasNext) {
+    if (prefetch != null) {
+      if (!prefetch.hasNext) return null
+      val start = System.nanoTime()
+      val opened = prefetch.nextReader()
+      totalReadBatchTimeMs += NANOSECONDS.toMillis(System.nanoTime() - start)
+      try {
+        PaimonRecordReaderIterator(opened, metadataColumns, opened.split, readBuilder.readType())
+      } catch {
+        case t: Throwable =>
+          IOUtils.closeQuietly(opened)
+          throw t
+      }
+    } else if (splits.hasNext) {
       val split = splits.next()
       PaimonRecordReaderIterator(
         read.createReader(split),
@@ -173,7 +194,11 @@ case class PaimonPartitionReader(
     try {
       closeCurrentReader()
     } finally {
-      ioManager.close()
+      try {
+        if (prefetch != null) prefetch.close()
+      } finally {
+        ioManager.close()
+      }
     }
   }
 }

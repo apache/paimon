@@ -107,10 +107,7 @@ public class ReportPartStatsListener implements CommitListener {
         partition.forEach(p -> pendingPartitions.put(p, current));
 
         try {
-            Map<String, Long> partitions = reportPartition(endInput);
-            for (Map.Entry<String, Long> entry : partitions.entrySet()) {
-                partitionStatisticsReporter.report(entry.getKey(), entry.getValue());
-            }
+            partitionStatisticsReporter.report(reportPartition(endInput));
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

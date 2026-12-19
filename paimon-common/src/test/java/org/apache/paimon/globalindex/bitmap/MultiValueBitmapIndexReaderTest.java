@@ -19,12 +19,15 @@
 package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.ConstantGlobalIndexReader;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -33,35 +36,51 @@ import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
+import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
+import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 /** Tests for the bitmap-backed multivalue global index. */
 class MultiValueBitmapIndexReaderTest {
@@ -236,29 +255,16 @@ class MultiValueBitmapIndexReaderTest {
         Path path = new Path(entry.filePath());
         GlobalIndexIOMeta file =
                 new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta());
-        assertThatThrownBy(
-                        () ->
-                                indexer.createReader(
-                                        fileReader,
-                                        Collections.singletonList(file),
-                                        2,
-                                        null,
-                                        newDirectExecutorService()))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("ARRAY<ROW>");
         try (GlobalIndexReader reader =
-                new LazyFilteredBitmapReader(
+                indexer.createReader(
                         fileReader,
-                        Collections.singletonList(
-                                new GlobalIndexIOMeta(
-                                        path, fileIO.getFileSize(path), meta.bounds())),
-                        serializer,
-                        0,
+                        Collections.singletonList(file),
                         2,
+                        null,
                         newDirectExecutorService())) {
-            FieldRef normalized = new FieldRef(0, "key", DataTypes.BYTES());
-            assertRows(reader.visitEqual(normalized, keys.get(0)).join(), 0L);
-            assertRows(reader.visitEqual(normalized, keys.get(1)).join(), 0L);
+            PredicateBuilder builder = new PredicateBuilder(RowType.of(field));
+            assertRows(builder.arrayContains("tags.id", 1).visit(reader).join(), 0L);
+            assertThat(builder.arrayContains("tags.other", 99).visit(reader).join()).isEmpty();
         }
         ResultEntry empty = indexer.createWriter(fileWriter).finish(2).get(0);
         assertThat(empty.rowCount()).isEqualTo(2);
@@ -312,14 +318,47 @@ class MultiValueBitmapIndexReaderTest {
                 .hasMessageContaining("Truncated multivalue metadata");
         byte[] bounds = new SortedIndexFileMeta(null, null, false).serialize();
         byte[] data = new MultiValueIndexFileMeta(new int[] {10, 12}, bounds).serialize();
+        assertThat(MultiValueIndexFileMeta.containsChild(data, 12)).isTrue();
+        assertThat(MultiValueIndexFileMeta.containsChild(data, 11)).isFalse();
         for (int length = 0; length <= data.length - bounds.length; length++) {
             byte[] truncated = Arrays.copyOf(data, length);
+            assertThatThrownBy(() -> MultiValueIndexFileMeta.containsChild(truncated, 10))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(truncated))
                     .isInstanceOf(IllegalArgumentException.class);
         }
         data[0]++;
         assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(data))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testCatalogCacheReusesDictionaryAndBitmap() throws Exception {
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter) globalIndexer.createWriter(fileWriter);
+        writer.write(str("A"), 0);
+        writer.write(str("B"), 1);
+        ResultEntry result = writer.finish(2).get(0);
+        Path path = new Path(result.filePath());
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), result.meta());
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createReader(
+                            fileReader,
+                            Collections.singletonList(meta),
+                            2,
+                            null,
+                            newDirectExecutorService(),
+                            cache)) {
+                assertRows(reader.visitArrayContains(fieldRef, str("A")).join(), 0L);
+            }
+            fileReader =
+                    ignored -> {
+                        throw new AssertionError("Reopened cached index");
+                    };
+        }
     }
 
     @Test
@@ -494,5 +533,168 @@ class MultiValueBitmapIndexReaderTest {
             actual.add(iterator.next());
         }
         assertThat(actual).containsExactlyInAnyOrder(expected);
+    }
+
+    private static DataField arrayField(DataType type) {
+        return new DataField(
+                1, "tags", DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))));
+    }
+
+    private static ArrayFieldTransform arrayChild(DataType type) {
+        return new ArrayFieldTransform(new FieldRef(0, "tags", arrayField(type).type()), 10);
+    }
+
+    private GlobalIndexReader arrayReader(
+            DataType type, List<Object> values, int fileCount, AtomicInteger tasks)
+            throws Exception {
+        Options options = new Options();
+        options.setString("fields.tags.index-options", "{\"fields\":\"value\"}");
+        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(arrayField(type), options);
+        KeySerializer serializer = MultiValueGlobalIndexer.childSerializer(type);
+        List<Object> keys = new ArrayList<>();
+        for (Object value : values) {
+            keys.add(MultiValueGlobalIndexer.fieldKey(10, serializer, value));
+        }
+        keys.sort(new MultiValueGlobalIndexer.BinarySerializer().createComparator());
+        List<GlobalIndexIOMeta> files = new ArrayList<>();
+        for (int row = 0; row < fileCount; row++) {
+            GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
+            for (Object key : keys) {
+                writer.write(key, row);
+            }
+            ResultEntry entry = writer.finish(fileCount).get(0);
+            Path path = new Path(entry.filePath());
+            files.add(new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta()));
+        }
+        return indexer.createReader(fileReader, files, fileCount, null, countingExecutor(tasks));
+    }
+
+    @Test
+    void testArrayFieldOverlapBatchesFilesAndDeduplicatesKeys() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.INT(), DataTypes.BYTES()}) {
+            List<Object> values = new ArrayList<>();
+            for (int i = 0; i < 32; i++) {
+                values.add(type.equals(DataTypes.INT()) ? i : new byte[] {(byte) i});
+            }
+            AtomicInteger tasks = new AtomicInteger();
+            ArrayFieldTransform child = arrayChild(type);
+            try (GlobalIndexReader reader = arrayReader(type, values, 3, tasks)) {
+                for (int repeats : new int[] {1, 64}) {
+                    List<Object> literals = new ArrayList<>();
+                    for (int repeat = 0; repeat < repeats; repeat++) {
+                        for (Object value : values) {
+                            literals.add(
+                                    value instanceof byte[] ? ((byte[]) value).clone() : value);
+                        }
+                    }
+                    for (LeafFunction function :
+                            new LeafFunction[] {
+                                ArraysOverlap.INSTANCE, ArrayContainsAll.INSTANCE
+                            }) {
+                        assertRows(
+                                new LeafPredicate(child, function, literals).visit(reader).join(),
+                                0L,
+                                1L,
+                                2L);
+                        assertThat(tasks.getAndSet(0)).isEqualTo(3);
+                    }
+                    literals.add(null);
+                    assertRows(
+                            new LeafPredicate(child, ArraysOverlap.INSTANCE, literals)
+                                    .visit(reader)
+                                    .join(),
+                            0L,
+                            1L,
+                            2L);
+                    assertThat(tasks.getAndSet(0)).isEqualTo(3);
+                    assertRows(
+                            new LeafPredicate(child, ArrayContainsAll.INSTANCE, literals)
+                                    .visit(reader)
+                                    .join());
+                    assertThat(tasks.get()).isZero();
+                }
+                List<Object> onlyNull = Collections.singletonList(null);
+                assertRows(
+                        new LeafPredicate(child, ArraysOverlap.INSTANCE, onlyNull)
+                                .visit(reader)
+                                .join());
+                RowType other = RowType.of(new DataField(99, "value", type));
+                FieldRef tags = new FieldRef(0, "tags", DataTypes.ARRAY(other));
+                LeafPredicate unknown =
+                        new LeafPredicate(
+                                new ArrayFieldTransform(tags, 99), ArraysOverlap.INSTANCE, values);
+                assertThat(unknown.visit(reader).join()).isEmpty();
+                assertThat(tasks.get()).isZero();
+            }
+        }
+    }
+
+    @Test
+    void testArrayFieldValidatesAllKeysBeforeReading() throws Exception {
+        DataType type = DataTypes.DECIMAL(8, 2);
+        Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.00"), 8, 2);
+        Decimal same = Decimal.fromBigDecimal(new BigDecimal("1.0"), 8, 1);
+        Decimal lossy = Decimal.fromBigDecimal(new BigDecimal("1.001"), 8, 3);
+        AtomicInteger tasks = new AtomicInteger();
+        // Preserve the third decimal place until the reader checks the indexed scale.
+        ArrayFieldTransform child = arrayChild(DataTypes.DECIMAL(8, 3));
+        try (GlobalIndexReader reader =
+                arrayReader(type, Collections.singletonList(value), 1, tasks)) {
+            for (LeafFunction function :
+                    new LeafFunction[] {ArraysOverlap.INSTANCE, ArrayContainsAll.INSTANCE}) {
+                assertRows(
+                        new LeafPredicate(child, function, Arrays.asList(value, same))
+                                .visit(reader)
+                                .join(),
+                        0L);
+                assertThat(tasks.getAndSet(0)).isEqualTo(1);
+                assertThat(
+                                new LeafPredicate(child, function, Arrays.asList(value, lossy))
+                                        .visit(reader)
+                                        .join())
+                        .isEmpty();
+                assertThat(tasks.get()).isZero();
+            }
+        }
+    }
+
+    private static ExecutorService countingExecutor(AtomicInteger tasks) {
+        ExecutorService executor = mock(ExecutorService.class);
+        doAnswer(
+                        invocation -> {
+                            tasks.incrementAndGet();
+                            ((Runnable) invocation.getArgument(0)).run();
+                            return null;
+                        })
+                .when(executor)
+                .execute(any(Runnable.class));
+        return executor;
+    }
+
+    @Test
+    void testArrayFieldFallbackAndConstantCoverage() throws Exception {
+        GlobalIndexReader unsupported =
+                mock(GlobalIndexReader.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        LeafPredicate predicate =
+                new LeafPredicate(
+                        arrayChild(DataTypes.INT()),
+                        ArrayContains.INSTANCE,
+                        Collections.singletonList(1));
+        assertThat(predicate.visit(unsupported).join()).isEmpty();
+        GlobalIndexResult result = GlobalIndexResult.fromRange(new Range(0, 0));
+        GlobalIndexReader constant = new ConstantGlobalIndexReader(result);
+        assertThat(predicate.visit(constant).join()).containsSame(result);
+        try (GlobalIndexReader union =
+                new UnionGlobalIndexReader(
+                        Arrays.asList(
+                                constant,
+                                new OffsetGlobalIndexReader(
+                                        new ConstantGlobalIndexReader(result), 2, 2)))) {
+            assertRows(predicate.visit(union).join(), 0L, 2L);
+        }
+        try (GlobalIndexReader reader =
+                arrayReader(DataTypes.INT(), Collections.emptyList(), 0, new AtomicInteger())) {
+            assertThat(predicate.visit(reader).join()).isEmpty();
+        }
     }
 }

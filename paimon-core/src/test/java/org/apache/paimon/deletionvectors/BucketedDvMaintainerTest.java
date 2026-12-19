@@ -283,6 +283,67 @@ public class BucketedDvMaintainerTest extends PrimaryKeyTableTestBase {
         assertThat(dvs.get("f3").getCardinality()).isEqualTo(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMergeNewDeletionAcrossBitmapChanges(boolean initialBitmap64) {
+        long highPos = (long) Integer.MAX_VALUE + 11L;
+
+        initIndexHandler(initialBitmap64);
+        BucketedDvMaintainer.Factory factory1 = BucketedDvMaintainer.factory(fileHandler);
+        BucketedDvMaintainer maintainer1 = factory1.create(partition, 0, emptyList());
+        DeletionVector initialDv = createDeletionVector(initialBitmap64);
+        initialDv.delete(1L);
+        if (initialBitmap64) {
+            initialDv.delete(highPos);
+        }
+        maintainer1.mergeNewDeletion("f1", initialDv);
+
+        IndexFileMeta file = maintainer1.writeDeletionVectorsIndex().get();
+        CommitMessage commitMessage1 =
+                new CommitMessageImpl(
+                        partition,
+                        0,
+                        1,
+                        DataIncrement.emptyIncrement(),
+                        new CompactIncrement(
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                Collections.singletonList(file),
+                                Collections.emptyList()));
+        table.newBatchWriteBuilder().newCommit().commit(Collections.singletonList(commitMessage1));
+
+        // Flip bitmap64 and merge a deletion vector of the opposite width into the existing one.
+        initIndexHandler(!initialBitmap64);
+        BucketedDvMaintainer.Factory factory2 = BucketedDvMaintainer.factory(fileHandler);
+        List<IndexFileMeta> indexFiles =
+                fileHandler.scan(
+                        table.latestSnapshot().get(), DELETION_VECTORS_INDEX, partition, 0);
+        BucketedDvMaintainer maintainer2 = factory2.create(partition, 0, indexFiles);
+        DeletionVector freshDv = createDeletionVector(!initialBitmap64);
+        freshDv.delete(7L);
+        if (!initialBitmap64) {
+            freshDv.delete(highPos);
+        }
+        maintainer2.mergeNewDeletion("f1", freshDv);
+
+        DeletionVector mergedInMemory = maintainer2.deletionVectorOf("f1").get();
+        assertThat(mergedInMemory).isInstanceOf(Bitmap64DeletionVector.class);
+        assertThat(mergedInMemory.isDeleted(1L)).isTrue();
+        assertThat(mergedInMemory.isDeleted(7L)).isTrue();
+        assertThat(mergedInMemory.isDeleted(highPos)).isTrue();
+
+        IndexFileMeta updatedFile = maintainer2.writeDeletionVectorsIndex().get();
+        Map<String, DeletionVector> readDvs =
+                fileHandler.readAllDeletionVectors(
+                        partition, 0, Collections.singletonList(updatedFile));
+        DeletionVector persisted = readDvs.get("f1");
+        assertThat(persisted).isInstanceOf(Bitmap64DeletionVector.class);
+        assertThat(persisted.isDeleted(1L)).isTrue();
+        assertThat(persisted.isDeleted(7L)).isTrue();
+        assertThat(persisted.isDeleted(highPos)).isTrue();
+    }
+
     private DeletionVector createDeletionVector(boolean bitmap64) {
         return bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector();
     }

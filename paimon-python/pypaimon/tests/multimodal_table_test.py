@@ -2194,6 +2194,34 @@ class MultimodalTableTest(unittest.TestCase):
 
         self.assertEqual([], docs.take_row_ids([]).select(["id"]).to_list())
 
+    @pytest.mark.execution_defaults
+    def test_repeated_row_ids_keep_blobs_aligned(self):
+        rows = [{"id": 10, "image": b"A"}, {"id": 20, "image": b"B"}]
+        images = self.conn.create_table(
+            "images", data=rows,
+            schema=_schema({"id": pa.int32(), "image": pa.large_binary()}),
+            options=_PARQUET_OPTIONS,
+        )
+        python_images = images.copy({
+            "scan.native-plan.enabled": "false",
+            "read.native.enabled": "false",
+            "blob-as-descriptor": "false",
+        })
+        requested = [0, 1, 0]
+
+        def materialize(batch):
+            result = batch.to_pylist()
+            for row in result:
+                row["image"] = pmm.Blob.from_bytes(row["image"], images.raw_table.file_io).to_data()
+            return result
+
+        for backend, table in (("default", images), ("python", python_images)):
+            with self.subTest(backend=backend):
+                batch = table.take_batch(requested)
+                self.assertEqual([rows[i] for i in requested], materialize(batch))
+                filtered = table.take_row_ids(requested).to_arrow()
+                self.assertCountEqual(rows, materialize(filtered))
+
     def test_row_id_filter_and_ordered_batch_have_distinct_contracts(self):
         docs = self.conn.create_table(
             "docs",
@@ -2223,6 +2251,93 @@ class MultimodalTableTest(unittest.TestCase):
             [{"id": i} for i in requested],
             docs.take_batch(pa.chunked_array([[2], [0, 2]]), columns="id").to_pylist(),
         )
+
+    def test_take_batch_preserves_repeated_columns(self):
+        docs = self.conn.create_table(
+            "docs", data=[{"id": 7}, {"id": 8}],
+            schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS,
+        )
+        row_ids = [1, 0, 1]
+        values = [8, 7, 8]
+        for columns, expected in (
+            (["id", "id"], [values, values]),
+            (["_ROW_ID", "id", "_ROW_ID"], [row_ids, values, row_ids]),
+        ):
+            with self.subTest(columns=columns):
+                batch = docs.take_batch(row_ids, columns=columns)
+                self.assertEqual(columns, batch.column_names)
+                self.assertEqual(expected, [column.to_pylist() for column in batch.columns])
+
+    def test_take_batch_preserves_repeated_dotted_top_level_column(self):
+        docs = self.conn.create_table(
+            "docs", data=[{"meta.x": 23, "meta": {"x": 7}}],
+            schema=_schema({"meta.x": pa.int32(), "meta": pa.struct([("x", pa.int32())])}),
+            options=_PARQUET_OPTIONS,
+        )
+        columns = ["meta.x", "meta.x"]
+        batch = docs.take_batch([0], columns=columns)
+        self.assertEqual(columns, batch.column_names)
+        self.assertEqual([[23], [23]], [column.to_pylist() for column in batch.columns])
+
+    def test_take_batch_preserves_mixed_projection_on_empty_input(self):
+        docs = self.conn.create_table(
+            "docs",
+            schema=_schema({"meta.x": pa.int32(), "meta": pa.struct([("x__0", pa.int32())])}),
+            options=_PARQUET_OPTIONS,
+        )
+        # The nested selector matches the scan alias of the second literal "meta.x".
+        columns = ["meta.x", "meta.x", "meta.x__0"]
+        empty = docs.take_batch([], columns=columns)
+        self.assertEqual(0, empty.num_rows)
+        self.assertEqual(columns, empty.column_names)
+
+    def test_take_batch_preserves_nested_row_values_with_colliding_names(self):
+        # Reading ROW children on data evolution tables requires the native reader.
+        pytest.importorskip("pypaimon_rust")
+        docs = self.conn.create_table(
+            "docs",
+            schema=_schema({
+                "meta.x": pa.int32(),
+                "meta": pa.struct([("x__0", pa.int32())]),
+                "_ROW": pa.struct([("ID", pa.int32())]),
+            }),
+            data=[
+                {"meta.x": 17, "meta": {"x__0": 37}, "_ROW": {"ID": 47}},
+                {"meta.x": 18, "meta": {"x__0": 38}, "_ROW": {"ID": 48}},
+            ],
+            options=_PARQUET_OPTIONS,
+        ).copy({"read.native.enabled": "true"})
+        row_ids = [1, 0, 1]
+        for columns, expected in (
+            (["meta.x", "meta.x", "meta.x__0"], [[18, 17, 18], [18, 17, 18], [38, 37, 38]]),
+            (["meta.x__0", "meta.x__0"], [[38, 37, 38], [38, 37, 38]]),
+            (["_ROW.ID", "_ROW_ID"], [[48, 47, 48], row_ids]),
+        ):
+            with self.subTest(columns=columns):
+                batch = docs.take_batch(row_ids, columns=columns)
+                self.assertEqual(columns, batch.column_names)
+                self.assertEqual(expected, [column.to_pylist() for column in batch.columns])
+
+    def test_take_batch_preserves_map_keys_and_repeated_row_ids(self):
+        docs = self.conn.create_table(
+            "docs",
+            schema=_schema({"tags": pa.map_(pa.string(), pa.int32())}),
+            data=[{"tags": [("k", 7)]}, {"tags": [("other", 8)]}],
+            options=_PARQUET_OPTIONS,
+        )
+        columns = ["tags['k']", "_ROW_ID", "tags['k']", "_ROW_ID"]
+        row_ids = [1, 0, 1]
+        batch = docs.take_batch(row_ids, columns=columns)
+        self.assertEqual(columns, batch.column_names)
+        values = [None, 7, None]
+        self.assertEqual([values, row_ids, values, row_ids], [column.to_pylist() for column in batch.columns])
+        empty = docs.take_batch([], columns=columns)
+        self.assertEqual(0, empty.num_rows)
+        self.assertEqual(batch.schema, empty.schema)
+
+        # An unknown selector must not pick up the flattened MAP key's alias.
+        with self.assertRaisesRegex(KeyError, "tags_k"):
+            docs.take_batch([0], columns=["tags['k']", "tags_k"])
 
     def test_take_batch_empty_and_missing_rows(self):
         docs = self.conn.create_table(
@@ -2535,6 +2650,45 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual([], blobs["image"])
         self.assertEqual([], list(empty.stream_blobs()))
 
+    def test_scan_blob_reads_preserve_nested_scalar_columns(self):
+        table = self.conn.create_table(
+            "nested_scalar_columns",
+            schema=_schema({
+                "meta": pa.struct([("x", pa.int32())]),
+                "tags": pa.map_(pa.string(), pa.int32()),
+                "image": pa.large_binary(),
+                "meta_x": pa.large_binary(),
+            }),
+            options=dict(_PARQUET_OPTIONS, **{"read.batch-size": "1"}),
+        )
+        table.add([
+            {"meta": {"x": 7}, "tags": [("k", 11)], "image": b"a", "meta_x": b"first"},
+            {"meta": {"x": 9}, "tags": [("k", 13)], "image": b"b", "meta_x": b"second"},
+        ])
+
+        # The flattened name of meta.x can also be the name of a real BLOB.
+        for columns, scalar_indices, blob, payloads in (
+                (["meta.x", "tags['k']", "image"], [0, 1], "image", [b"a", b"b"]),
+                (["meta.x", "meta.x", "tags['k']", "tags['k']", "image"],
+                 [0, 1, 2, 3], "image", [b"a", b"b"]),
+                (["meta.x"], [0], "meta_x", [b"first", b"second"]),
+                (["meta.x", "meta_x"], [0], "meta_x", [b"first", b"second"]),
+                (["meta.x", "meta_x", "meta.x", "meta_x"], [0, 2], "meta_x", [b"first", b"second"]),
+                (["meta_x", "meta.x"], [1], "meta_x", [b"first", b"second"]),
+                (["meta_x", "meta.x", "image"], [1], "image", [b"a", b"b"])):
+            query = table.scan().select(columns)
+            expected = query.to_arrow().select(scalar_indices)
+            for method in ("read_blobs", "stream_blobs"):
+                with self.subTest(columns=columns, method=method):
+                    batches = (query.read_blobs(blob),) if method == "read_blobs" else query.stream_blobs(blob)
+                    rows = []
+                    for scalars, blobs in batches:
+                        self.assertEqual({blob}, set(blobs))
+                        self.assertEqual(expected.column_names, scalars.schema.names)
+                        self.assertEqual(scalars.num_rows, len(blobs[blob]))
+                        rows.extend(zip(scalars.to_pylist(), blobs[blob]))
+                    self.assertEqual(list(zip(expected.to_pylist(), payloads)), rows)
+
     def test_scan_blob_reads_preserve_payload_with_nested_projection(self):
         table = self.conn.create_table(
             "nested_projection_blob",
@@ -2680,6 +2834,13 @@ class MultimodalTableTest(unittest.TestCase):
 
         _, selected = obs.scan().select(["id", "assets"]).read_blobs()
         self.assertEqual({"assets"}, set(selected))
+
+        for column in ("preview", "assets"):
+            query = obs.scan().select(["id", "assets['thumb']", column])
+            expected = dict(zip(ids, blobs[column]))
+            for scalars, bodies in [query.read_blobs(), *query.stream_blobs()]:
+                self.assertEqual(["id"], scalars.schema.names)
+                self.assertEqual({column: [expected[i] for i in scalars.column("id").to_pylist()]}, bodies)
 
     def test_scan_read_and_stream_array_blobs(self):
         schema = _schema({
@@ -2900,11 +3061,11 @@ class MultimodalTableTest(unittest.TestCase):
             stream.close()
             self.assertEqual([True], closed)
 
-            for method in ("_fetch_bodies", "_scalar_columns"):
+            for method in ("ScanQuery._fetch_bodies", "_select_arrow_columns"):
                 with self.subTest(method=method):
                     closed.clear()
                     query = table.scan()
-                    with patch.object(query, method, side_effect=ValueError("batch failed")):
+                    with patch(f"pypaimon.multimodal.query.{method}", side_effect=ValueError("batch failed")):
                         stream = query.stream_blobs("image")
                         try:
                             next(stream)
@@ -3558,6 +3719,25 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(snapshot, users.raw_table.snapshot_manager().get_latest_snapshot().id)
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]
                                     for row in users.scan().select(["label"]).with_row_id().to_list()})
+
+    def test_null_literals_in_where_filters(self):
+        rows = [
+            {"id": 1, "name": "Alice"},
+            {"id": 2, "name": "Bob"},
+            {"id": 3, "name": "NULL"},
+            {"id": 4, "name": None},
+        ]
+        users = self.conn.create_table(
+            "users", data=rows, schema=_schema({"id": pa.int32(), "name": pa.string()}),
+            options=_PARQUET_OPTIONS)
+
+        self.assertEqual([rows[2]], users.scan().where("name = 'NULL'").to_list())
+        self.assertEqual([], users.scan().where("name = NULL").to_list())
+        self.assertEqual([rows[3]], users.scan().where("name = NULL OR name IS NULL").to_list())
+        self.assertEqual([rows[0]], users.scan().where("name IN ('Alice', NULL)").to_list())
+        users.update(where="name NOT IN ('Alice', NULL)", values={"name": "unexpected"})
+        users.delete(where="name IN ('Alice', NULL)")
+        self.assertEqual(rows[1:], sorted(users.scan().to_list(), key=lambda row: row["id"]))
 
     def test_delete_by_filter(self):
         users = self.conn.create_table(

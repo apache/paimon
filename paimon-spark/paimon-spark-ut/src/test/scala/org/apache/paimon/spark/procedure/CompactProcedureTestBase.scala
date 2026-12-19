@@ -48,6 +48,7 @@ import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
 import org.apache.spark.sql.{Dataset, Row}
+import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.paimon.shims.memstream.MemoryStream
 import org.apache.spark.sql.streaming.StreamTest
@@ -1893,6 +1894,58 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         spark.sql("CALL sys.compact(table => 'T', partitions => 'pt=2024-01-01')")
       }
       Assertions.assertThat(e.getMessage.contains("Partition keys [pt] are invalid"))
+    }
+  }
+
+  test("Paimon Procedure: sort compact fails on concurrent append instead of losing data") {
+    // Strict mode is forced for sort compact, so the table setting does not matter.
+    for (strictMode <- Seq("true", "false")) {
+      withTable("T") {
+        sql(s"""
+               |CREATE TABLE T (a INT, b INT, pt STRING)
+               |TBLPROPERTIES ('bucket' = '-1', 'commit.strict-mode.enabled' = '$strictMode')
+               |PARTITIONED BY (pt)
+               |""".stripMargin)
+        sql("INSERT INTO T VALUES (2, 2, 'p0'), (1, 1, 'p0'), (3, 3, 'p1')")
+        sql("INSERT INTO T VALUES (0, 0, 'p0')")
+
+        val table = loadTable("T")
+        val relation =
+          PaimonRelation.getPaimonRelation(spark.table("T").queryExecution.analyzed)
+        val plan = table.newSnapshotReader().read()
+        // Another writer appends to p0 after the sort compact scanned the table.
+        sql("INSERT INTO T VALUES (9, 9, 'p0')")
+        val snapshotBeforeCompact = lastSnapshotId(table)
+
+        val procedure = CompactProcedure
+          .builder()
+          .withTableCatalog(
+            spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog])
+          .build()
+          .asInstanceOf[CompactProcedure]
+        assertThatThrownBy(
+          () =>
+            procedure.sortAndOverwrite(
+              table,
+              CoreOptions.OrderType.ORDER,
+              util.Arrays.asList("a", "b"),
+              relation,
+              plan))
+          .hasMessageContaining("Giving up committing as commit.strict-mode.enabled is true.")
+
+        assert(lastSnapshotId(table) == snapshotBeforeCompact)
+        checkAnswer(
+          sql("SELECT a, b, pt FROM T"),
+          Seq(Row(0, 0, "p0"), Row(1, 1, "p0"), Row(2, 2, "p0"), Row(9, 9, "p0"), Row(3, 3, "p1")))
+
+        // Without concurrent writers, the sort compact still succeeds.
+        checkAnswer(
+          sql("CALL sys.compact(table => 'T', order_strategy => 'order', order_by => 'a,b')"),
+          Row(true) :: Nil)
+        checkAnswer(
+          sql("SELECT a, b, pt FROM T"),
+          Seq(Row(0, 0, "p0"), Row(1, 1, "p0"), Row(2, 2, "p0"), Row(9, 9, "p0"), Row(3, 3, "p1")))
+      }
     }
   }
 

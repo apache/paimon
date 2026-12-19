@@ -40,8 +40,14 @@ class GlobalIndexResult(ABC):
             return self
         bitmap = self.results()
         offset_bitmap = RoaringBitmap64()
-        for row_id in bitmap:
-            offset_bitmap.add(row_id + start_offset)
+        # An exact local domain [0, n) can be shifted in one range operation.
+        # Avoid iterating through every matching row in a fully covered shard.
+        count = bitmap.cardinality()
+        if count and bitmap.max() == count - 1 and 0 <= start_offset < (1 << 64) - count:
+            offset_bitmap.add_range(start_offset, start_offset + count - 1)
+        else:
+            for row_id in bitmap:
+                offset_bitmap.add(row_id + start_offset)
         return SimpleGlobalIndexResult(offset_bitmap, self.is_exact())
 
     def and_(self, other: 'GlobalIndexResult') -> 'GlobalIndexResult':

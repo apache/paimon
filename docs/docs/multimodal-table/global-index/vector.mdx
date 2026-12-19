@@ -353,10 +353,9 @@ The coordinator merges the filtered results from the shards.
 The candidate count is `max(original Top-K * factor, required reranking limit)`,
 capped by the shard size and the backend integer limit. Top-K 10 normally requests
 100 candidates. Batch execution can split large inputs into memory-bounded chunks.
-On single-vector columns, each query runs ANN once per shard. Post-filtering
-can return fewer than `top_k` rows, even zero, when matches fall outside the
-candidates. Increasing the factor adds candidates and increases ANN and scalar
-filter work.
+Post-filtering can return fewer than `top_k` rows, even zero, when matches fall
+outside the candidates. Increasing the factor adds candidates and increases
+ANN and scalar filter work.
 
 Raw searches outside vector index coverage follow the configured index search
 modes. When a scalar index can evaluate the predicate and covers only some
@@ -466,13 +465,73 @@ try (RecordReader<InternalRow> rows = topKRead.createTopKReader(result, 0, proje
     rows.forEachRemaining(row -> System.out.println(row.getInt(0)));
 }
 ```
-
 Without a table or query search-mode setting, `detail` also searches uncovered rows using their
 original vectors. Set `vector-index.search-mode` to `fast` to restrict the search to index coverage.
 Range search probes all centroid shards and IVF lists and uses exhaustive DiskANN search by default.
 You can set `centroid.nprobe`, `ivf.nprobe`, or `diskann.l_search` to reduce search work. Narrower
 probing can miss matching rows. Quantized indexes use estimated distances, so some rows can
 cross a boundary in either direction even with full probing.
+
+### Spark SQL Range Search
+
+On a Data Evolution table with a single-vector column, pass `min_distance`,
+`max_distance`, or both in the fifth argument of
+`vector_search(table, column, query_vector, k[, options])`. The bounds are finite
+and inclusive, in the distance units listed above. Use a constant map or a
+semicolon-separated `key=value` string for both bounds and execution options.
+[Primary-key tables](../../primary-key-table/global-index#distance-range-search) support the
+same syntax on columns with a configured vector index.
+
+- Set `k = 0` to stream all matches without ranking them. This requires at least one distance bound.
+- Set `k > 0` to select up to `k` matches per query. Distance bounds and pushed
+  `WHERE` predicates apply before the top-k selection.
+
+With the sample cosine index above, the first query returns rows 101 and
+102. The second query uses the same range and returns only row 102, the
+closer match.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'my_table', 'embedding', array(2.0f, 1.0f, 0.0f), 0,
+    map('max_distance', '0.2')
+);
+
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'my_table', 'embedding', array(2.0f, 1.0f, 0.0f), 1,
+    map('max_distance', '0.2')
+)
+ORDER BY __paimon_search_score DESC, id;
+```
+
+Use a lateral query to search once per input vector. The following query
+streams the matches for each input row alongside its query ID.
+
+```sql
+SELECT q.query_id, r.id, r.__paimon_search_score
+FROM VALUES
+    (1, array(2.0f, 1.0f, 0.0f)),
+    (2, array(1.0f, 2.0f, 0.0f))
+AS q(query_id, query_vector),
+LATERAL (
+    SELECT id, __paimon_search_score
+    FROM vector_search(
+        'my_table', 'embedding', q.query_vector, 0,
+        'min_distance=0.05;max_distance=0.2;ivf.nprobe=1'
+    )
+) r;
+```
+
+For standalone top-k searches with `vector-search.distribute.enabled=true`,
+Spark distributes multi-task plans to executors and merges the per-task results
+on the driver. Single-task plans run on the driver. `LATERAL` queries search each
+input partition in parallel.
+
+On partitioned tables, distance-bounded searches require
+`spark.paimon.read.allow.fullScan=true`, even with a partition filter.
+Queries with `k = 0` do not support automatic read protection tags
+(`scan.plan-auto-tag-for-read.time-retained`).
 
 ## Choose an Index Type
 

@@ -64,6 +64,18 @@ def _resolve_incremental_snapshot_range(table):
     return start_id, end_id
 
 
+def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
+    """Resolve the first retained snapshot committed at or after the timestamp.
+
+    Mirrors Java ``AbstractDataTableScan.createCreationTimestampStartingScanner``
+    for batch reads. ``None`` means every retained snapshot is older, so the
+    caller falls back to the latest snapshot with a file creation-time filter.
+    """
+    from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+    return resolve_creation_timestamp_snapshot(
+        table.snapshot_manager(), creation_time_millis)
+
+
 def _resolve_incremental_ids(table):
     start, end = table.options.incremental_between()
     tag_manager = table.tag_manager()
@@ -125,8 +137,34 @@ class PythonTableScan:
         manifest_list_manager = ManifestListManager(scan.table)
 
         from pypaimon.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
+        startup_mode = scan.table.options.startup_mode()
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
-        has_incremental = scan.table.options.startup_mode() == StartupMode.INCREMENTAL
+        has_incremental = startup_mode == StartupMode.INCREMENTAL
+
+        if startup_mode == StartupMode.LATEST_DELTA:
+            # Java's IncrementalDeltaStartingScanner does not search backwards
+            # for an APPEND snapshot: a latest COMPACT or OVERWRITE commit is
+            # an empty delta.
+            latest_snapshot = snapshot_manager.get_latest_snapshot()
+            if latest_snapshot is None or latest_snapshot.commit_kind != "APPEND":
+                return FileScanner(
+                    scan.table,
+                    lambda: ([], latest_snapshot),
+                    partition_predicate=scan.partition_predicate,
+                )
+
+            def latest_delta_manifests():
+                return manifest_list_manager.read_delta(latest_snapshot), latest_snapshot
+
+            return FileScanner(
+                scan.table,
+                latest_delta_manifests,
+                scan.predicate,
+                scan.limit,
+                partition_predicate=scan.partition_predicate,
+                skip_level0=False,
+                is_streaming=True,
+            )
 
         if has_incremental:
             snapshot_range = _resolve_incremental_snapshot_range(scan.table)
@@ -170,6 +208,43 @@ class PythonTableScan:
                 partition_predicate=scan.partition_predicate,
                 skip_level0=False,
                 is_streaming=True,
+            )
+
+        if startup_mode in (StartupMode.FROM_FILE_CREATION_TIME,
+                            StartupMode.FROM_CREATION_TIMESTAMP):
+            starting_snapshot = None
+            if startup_mode == StartupMode.FROM_FILE_CREATION_TIME:
+                creation_time_millis = scan.table.options.scan_file_creation_time_millis()
+            else:
+                creation_time_millis = scan.table.options.scan_creation_time_millis()
+                starting_snapshot = _resolve_creation_timestamp_snapshot(
+                    scan.table, creation_time_millis)
+
+            if starting_snapshot is not None:
+                def starting_snapshot_manifests():
+                    return manifest_list_manager.read_all(starting_snapshot), starting_snapshot
+
+                return FileScanner(
+                    scan.table,
+                    starting_snapshot_manifests,
+                    scan.predicate,
+                    scan.limit,
+                    partition_predicate=scan.partition_predicate,
+                    skip_level0=scan.table.options.batch_scan_skip_level0(),
+                )
+
+            def latest_manifests_with_creation_filter():
+                snapshot = snapshot_manager.get_latest_snapshot()
+                return manifest_list_manager.read_all(snapshot), snapshot
+
+            return FileScanner(
+                scan.table,
+                latest_manifests_with_creation_filter,
+                scan.predicate,
+                scan.limit,
+                partition_predicate=scan.partition_predicate,
+                skip_level0=scan.table.options.batch_scan_skip_level0(),
+                file_creation_time_millis=creation_time_millis,
             )
 
         if has_time_travel:

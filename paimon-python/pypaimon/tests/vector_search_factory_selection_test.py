@@ -26,6 +26,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     BatchVectorSearchReadImpl, DataEvolutionVectorRead,
 )
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
+from pypaimon.multimodal.query import BatchVectorQuery, VectorQuery
 
 
 ARROW_SCHEMA = pa.schema([
@@ -59,6 +60,17 @@ def _builders(table, column="embedding"):
     batch = (table.new_batch_vector_search_builder().with_vector_column(column)
              .with_query_vectors([[1., 0.], [0., 1.]]).with_limit(2))
     return single, batch
+
+
+@pytest.mark.parametrize("query_type", [VectorQuery, BatchVectorQuery])
+def test_latest_delta_data_evolution_vector_search_is_rejected(table, query_type):
+    if table.is_primary_key_table:
+        pytest.skip("The guard matches Java's Data Evolution vector search check")
+    latest_delta = table.copy({"scan.mode": "latest-delta"})
+    query = (query_type(latest_delta, [1., 0.], None) if query_type is VectorQuery
+             else query_type(latest_delta, [[1., 0.]], None))
+    with pytest.raises(ValueError, match="latest-delta"):
+        query.to_arrow()
 
 
 @pytest.mark.parametrize("column", ["embedding", "other"])

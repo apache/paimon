@@ -3301,6 +3301,8 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
     public void testManifestCompactionRetryAfterFalseSuccess(boolean customMerger)
             throws Exception {
         TestFileStore store = createStore(false);
+        // A small randomized target can leave both manifests unchanged and skip the retry.
+        store.options().toConfiguration().remove(CoreOptions.MANIFEST_TARGET_FILE_SIZE);
         for (long key = 1; key <= 2; key++) {
             store.commitData(
                     Collections.singletonList(gen.nextInsert("20211110", 8, key, null, "value")),

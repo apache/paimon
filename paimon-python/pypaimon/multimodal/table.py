@@ -679,7 +679,8 @@ class MultimodalTable:
         ``columns`` defaults to all table columns; include ``_ROW_ID``
         explicitly to return it. Missing, deleted, or filtered-out IDs raise
         KeyError instead of shortening the batch. An empty input returns an
-        empty table with the projected schema.
+        empty table with the projected schema. Repeated columns and nested
+        selectors retain their requested names and order.
 
         Requires row tracking. IDs are table row handles, not Dataset position
         indices. Pass the source snapshot or tag when sampling a saved manifest.
@@ -695,14 +696,33 @@ class MultimodalTable:
         else:
             columns = list(columns)
 
-        batch = query.select(columns).with_row_id().to_arrow()
+        row_id_name = SpecialFields.ROW_ID.name
+        read_columns = list(dict.fromkeys(columns + [row_id_name]))
+        batch = query.select(read_columns).to_arrow()
+
+        # Scans flatten nested paths and may omit unknown selectors. Restore
+        # names by position before looking up _ROW_ID or repeating columns.
+        if batch.num_columns != len(read_columns):
+            raise KeyError("Could not resolve all requested columns: %s" % columns)
+        if batch.column_names != read_columns:
+            batch = batch.rename_columns(read_columns)
+
         requested = pa.array(row_ids, type=pa.int64())
-        positions = pc.index_in(
-            requested, value_set=batch.column(SpecialFields.ROW_ID.name))
+        positions = pc.index_in(requested, value_set=batch.column(row_id_name))
         if positions.null_count:
             missing = requested.filter(pc.is_null(positions)).to_pylist()
             raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
         return batch.take(positions).select(columns)
+
+    def video_clip(self, frames):
+        """Bind ordered video-frame descriptors to this table for clip URLs."""
+        from pypaimon.multimodal.video_clip import VideoClip
+        return VideoClip.from_frames(self, frames)
+
+    def videos(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
+        """Look up MP4 BLOBs by key and select a presentation frame range."""
+        from pypaimon.multimodal.video_clip import VideoStore
+        return VideoStore(self, column=column, key_column=key_column)
 
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore

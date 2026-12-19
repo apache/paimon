@@ -334,8 +334,10 @@ class TableRead:
         raise ValueError("Predicate field %r with path %r is not in the reader projection"
                          % (predicate.field, path))
 
-    def _output_arrow_schema(self, splits=None):
-        schema = read_arrow_schema(self.read_type)
+    def _output_arrow_schema(self, splits=None, *, schema=None):
+        """Apply authorization and projection to the supplied or default read schema."""
+        if schema is None:
+            schema = read_arrow_schema(self.read_type)
         masks = set()
         if splits:
             for split in splits:
@@ -522,6 +524,7 @@ class TableRead:
         streaming: bool = False,
         prefetch_concurrency: int = 1,
         *,
+        blob_parallelism: Optional[int] = None,
         batch_format: str = "row",
         batch_size: Optional[int] = None,
         to_tensor_fn: Optional[Callable] = None,
@@ -543,6 +546,8 @@ class TableRead:
             prefetch_concurrency: Reader threads per DataLoader worker in row
                 format. Binding limits read serially to preserve the selected
                 prefix.
+            blob_parallelism: Maximum concurrent BLOB range reads per split
+                for map-style datasets. None preserves the Arrow reader default.
             batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
                 formats require streaming. Map-style row format supports named
                 columns, nested paths and float32 VARIANT extractions. Named
@@ -557,6 +562,8 @@ class TableRead:
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
+        if streaming and blob_parallelism is not None:
+            raise ValueError("blob_parallelism requires streaming=False")
         valid_batch_formats = {"row", "pyarrow", "torch"}
         self._check_split_schema(splits)
         if batch_format not in valid_batch_formats:
@@ -652,7 +659,7 @@ class TableRead:
             return dataset
         else:
             from pypaimon.read.datasource.torch_dataset import TorchDataset
-            dataset = TorchDataset(self, splits)
+            dataset = TorchDataset(self, splits, blob_parallelism=blob_parallelism)
             return dataset
 
     def _project_batch_to_output(self, batch: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
