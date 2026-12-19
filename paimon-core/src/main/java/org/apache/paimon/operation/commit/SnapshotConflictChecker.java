@@ -33,6 +33,7 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -96,6 +97,25 @@ public class SnapshotConflictChecker {
         return baseSnapshots;
     }
 
+    /**
+     * Whether a message must pass the bucket compaction check but has no restored snapshot, such as
+     * a message serialized by an older version.
+     */
+    public boolean hasCompactionWithoutBaseline(List<CommitMessage> messages) {
+        if (!bucketCompactionCheckEnabled) {
+            return false;
+        }
+        for (CommitMessage message : messages) {
+            Long snapshotId = message.checkFromSnapshot();
+            if ((snapshotId == null || snapshotId < 0)
+                    && changesDataOrDeletionVectors(
+                            ((CommitMessageImpl) message).compactIncrement())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Checks snapshot history and returns the changed partitions if collected for strict mode. */
     @Nullable
     public List<BinaryRow> check(
@@ -128,12 +148,25 @@ public class SnapshotConflictChecker {
             List<BinaryRow> newChangedPartitions,
             Set<Long> rebasedReassignments) {
         Set<BinaryRow> newPartitions = new HashSet<>(newChangedPartitions);
+        boolean checkedEarliest = false;
         for (long id = lastSafeSnapshot + 1; id < newSnapshotId; id++) {
             if ((newCommitKind == CommitKind.COMPACT || newCommitKind == CommitKind.APPEND)
                     && rebasedReassignments.contains(id)) {
                 continue;
             }
-            Snapshot snapshot = snapshotManager.snapshot(id);
+            if (!checkedEarliest) {
+                checkedEarliest = true;
+                checkStrictModeSnapshotNotExpired(newSnapshotId, id, null);
+            }
+            Snapshot snapshot;
+            try {
+                snapshot = snapshotManager.snapshot(id);
+            } catch (RuntimeException e) {
+                if (e.getCause() instanceof FileNotFoundException) {
+                    checkStrictModeSnapshotNotExpired(newSnapshotId, id, e);
+                }
+                throw e;
+            }
             if (snapshot.commitUser().equals(commitUser)) {
                 continue;
             }
@@ -195,6 +228,18 @@ public class SnapshotConflictChecker {
         }
         long firstSnapshot =
                 ranges.values().stream().mapToLong(range -> range.to).min().getAsLong() + 1;
+        if (firstSnapshot < newSnapshotId) {
+            Long earliest = snapshotManager.earliestSnapshotId();
+            if (earliest != null && firstSnapshot < earliest) {
+                // Snapshot expiration removed the history this compaction must be checked against.
+                throw new BucketCompactionConflictException(
+                        String.format(
+                                "Cannot check compaction when committing snapshot %d: snapshot %d "
+                                        + "after the restored state has expired (earliest snapshot is %d). "
+                                        + "Reload the bucket and recompute compaction.",
+                                newSnapshotId, firstSnapshot, earliest));
+            }
+        }
         for (long id = firstSnapshot; id < newSnapshotId; id++) {
             Snapshot snapshot = snapshotManager.snapshot(id);
             if (snapshot.commitUser().equals(commitUser)
@@ -210,7 +255,7 @@ public class SnapshotConflictChecker {
             }
             if (scanner.hasDataChangesInBuckets(snapshot, buckets)
                     || scanner.hasIndexChangesInBuckets(snapshot, buckets)) {
-                throw new RuntimeException(
+                throw new BucketCompactionConflictException(
                         String.format(
                                 "Concurrent compaction conflict when committing snapshot %d: "
                                         + "%s snapshot %d by user %s modified the same partition and bucket "
@@ -244,6 +289,58 @@ public class SnapshotConflictChecker {
                 || after.size() != 1
                 || !before.get(0).fileName().equals(after.get(0).fileName())
                 || !withoutFileIndex(before.get(0)).equals(withoutFileIndex(after.get(0)));
+    }
+
+    private void checkStrictModeSnapshotNotExpired(
+            long newSnapshotId, long snapshotId, @Nullable RuntimeException cause) {
+        Long earliest = snapshotManager.earliestSnapshotId();
+        if (earliest != null && snapshotId < earliest) {
+            // Snapshot expiration removed the history strict mode must check.
+            String message =
+                    String.format(
+                            "Cannot check strict mode when committing snapshot %d: snapshot %d "
+                                    + "after last safe snapshot %d has expired (earliest snapshot is %d). "
+                                    + "Giving up committing as %s is true.",
+                            newSnapshotId,
+                            snapshotId,
+                            lastSafeSnapshot,
+                            earliest,
+                            CoreOptions.COMMIT_STRICT_MODE_ENABLED.key());
+            throw cause == null
+                    ? new StrictModeHistoryExpiredException(message)
+                    : new StrictModeHistoryExpiredException(message, cause);
+        }
+    }
+
+    /**
+     * Another user's COMPACT or OVERWRITE changed a bucket after the compaction writer restored its
+     * state, or the snapshots needed to check this have expired, so the compaction may have been
+     * computed on stale files.
+     */
+    public static class BucketCompactionConflictException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        public BucketCompactionConflictException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Snapshots after {@link CoreOptions#COMMIT_LAST_SAFE_SNAPSHOT} have expired, so strict mode
+     * can no longer check concurrent commits against the missing history.
+     */
+    public static class StrictModeHistoryExpiredException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        public StrictModeHistoryExpiredException(String message) {
+            super(message);
+        }
+
+        public StrictModeHistoryExpiredException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     private static DataFileMeta withoutFileIndex(DataFileMeta file) {

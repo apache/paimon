@@ -228,7 +228,7 @@ public class TableCommitImpl implements InnerTableCommit {
         checkCommitted();
         commit.setMaterializedTableRefresh(true);
         try {
-            commitMultiple(
+            commitMultipleAndCount(
                     singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
                     false,
                     refreshState);
@@ -335,17 +335,23 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
-        commitMultiple(committables, checkAppendFiles, null);
+        commitMultipleAndCount(committables, checkAppendFiles, null);
     }
 
-    private void commitMultiple(
+    /** Commits the committables and returns how many of them published at least one snapshot. */
+    private int commitMultipleAndCount(
             List<ManifestCommittable> committables,
             boolean checkAppendFiles,
             @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
+            int publishedCommittables = 0;
             for (ManifestCommittable committable : committables) {
-                newSnapshots += commit.commit(committable, checkAppendFiles, refreshState);
+                int snapshots = commit.commit(committable, checkAppendFiles, refreshState);
+                newSnapshots += snapshots;
+                if (snapshots > 0) {
+                    publishedCommittables++;
+                }
             }
             if (!committables.isEmpty()) {
                 maintain(
@@ -353,6 +359,7 @@ public class TableCommitImpl implements InnerTableCommit {
                         maintainExecutor,
                         newSnapshots > 0 || expireForEmptyCommit);
             }
+            return publishedCommittables;
         } else {
             ManifestCommittable committable;
             if (committables.size() > 1) {
@@ -377,6 +384,7 @@ public class TableCommitImpl implements InnerTableCommit {
                     committable.identifier(),
                     maintainExecutor,
                     newSnapshots > 0 || expireForEmptyCommit);
+            return newSnapshots > 0 ? 1 : 0;
         }
     }
 
@@ -393,11 +401,13 @@ public class TableCommitImpl implements InnerTableCommit {
                         .collect(Collectors.toList());
         List<ManifestCommittable> retryCommittables = commit.filterCommitted(sortedCommittables);
 
-        if (!retryCommittables.isEmpty()) {
-            checkFilesExistence(retryCommittables);
-            commitMultiple(retryCommittables, checkAppendFiles);
+        if (retryCommittables.isEmpty()) {
+            return 0;
         }
-        return retryCommittables.size();
+        checkFilesExistence(retryCommittables);
+        // Only count identifiers that published a snapshot. A dropped compaction recovery
+        // publishes nothing, so callers that restart after recovery must not restart again.
+        return commitMultipleAndCount(retryCommittables, checkAppendFiles, null);
     }
 
     private void checkFilesExistence(List<ManifestCommittable> committables) {
