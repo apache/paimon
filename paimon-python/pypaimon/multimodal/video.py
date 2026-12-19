@@ -24,7 +24,7 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fractions import Fraction
 from itertools import chain
 from threading import RLock
@@ -142,76 +142,148 @@ def _raw_video_time_base(fps):
     return 1 / rate
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Preserve HEVC packets and assign constant-rate presentation timestamps."""
-    from array import array
-    import shutil
-    import tempfile
+class _SequentialVideoInput:
+    """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
+    def __init__(self, source, replay):
+        self.source = source
+        self.replay = replay
+
+    def read(self, size):
+        data = self.source.read(size)
+        if self.replay is not None:
+            self.replay.write(data)
+        return data
+
+
+# Older MOV demuxers discard the composition time table for larger offsets.
+_LEGACY_CTTS_LIMIT = 1 << 28
+# Allow headroom for decoder buffering beyond frame reordering, but bound
+# the queue if a missing frame prevents packets from being emitted.
+_MAX_PENDING_HEVC_PACKETS = 64
+# HEVC Annex A.4.2 allows up to 16 decoded pictures, including the current one.
+_MAX_HEVC_DELAY = 15
+
+
+def _hevc_packets(container, time_base):
+    """Yield packets in decode order once their presentation order is known."""
+    pending = {}
+    ordinals = {}
+    received = presented = emitted = 0
+    for packet in container.demux(video=0):
+        if packet.size:
+            # Carry decode order through the decoder, including B-frame reordering.
+            packet.pts = received
+            packet.dts = None
+            packet.time_base = time_base
+            pending[received] = packet
+            received += 1
+        # The final empty packet flushes delayed frames.
+        for frame in packet.decode():
+            identity = frame.pts
+            if frame.is_corrupt or identity not in pending or identity in ordinals:
+                raise ValueError("Cannot determine raw HEVC frame order.")
+            ordinals[identity] = presented
+            presented += 1
+        while emitted in ordinals:
+            yield pending.pop(emitted), ordinals.pop(emitted)
+            emitted += 1
+        # A missing frame must not cause us to retain the rest of the video.
+        if len(pending) > _MAX_PENDING_HEVC_PACKETS:
+            raise ValueError("Too many pending raw HEVC packets.")
+    if not emitted or pending:
+        raise ValueError("Raw HEVC must contain one decodable frame per packet.")
+
+
+def _timed_hevc_packets(container, time_base, replay):
+    packets = _hevc_packets(container, time_base)
+    if replay is None:
+        for index, (packet, pts) in enumerate(packets):
+            yield packet, pts, index - _MAX_HEVC_DELAY
+        return
+
+    # B-frames can first appear arbitrarily late. Determine the minimum DTS
+    # lead across the entire input before writing any packets in this case.
+    from array import array
+    ordinals = array("q")
+    delay = 0
+    for _, pts in packets:
+        delay = max(delay, len(ordinals) - pts)
+        ordinals.append(pts)
+    replay.seek(0)
+    with _require_video_av().open(replay, "r", format="hevc") as saved:
+        index = 0
+        for packet in saved.demux(video=0):
+            if packet.size:
+                if index >= len(ordinals):
+                    raise ValueError("Raw HEVC packet count changed during remux.")
+                yield packet, ordinals[index], index - delay
+                index += 1
+        if index != len(ordinals):
+            raise ValueError("Raw HEVC packet count changed during remux.")
+
+
+def _remux_raw_hevc(source, output_path, time_base):
+    """Read the source once and preserve HEVC packets at a constant frame rate."""
     av = _require_video_av()
-    # Snapshot to disk for both passes.
-    with tempfile.TemporaryFile() as raw:
-        shutil.copyfileobj(source, raw, length=1024 * 1024)
-        raw.seek(0)
-        ordinals = array("q")
-        frame_count = 0
-        delay = 0
-        with av.open(raw) as container:
-            if container.format.name != "hevc" or len(container.streams) != 1:
-                raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
-            for packet in container.demux(video=0):
-                if packet.size:
-                    # Track packet IDs through B-frame reordering.
-                    packet.pts = len(ordinals)
-                    packet.dts = None
-                    packet.time_base = time_base
-                    ordinals.append(-1)
-                for frame in packet.decode():
-                    identity = frame.pts
-                    if frame.is_corrupt or identity is None or not 0 <= identity < len(ordinals) \
-                            or ordinals[identity] != -1:
-                        raise ValueError("Cannot determine raw HEVC frame order.")
-                    ordinals[identity] = frame_count
-                    delay = max(delay, identity - frame_count)
-                    frame_count += 1
-        if not frame_count or frame_count != len(ordinals):
-            raise ValueError("Raw HEVC must contain one decodable frame per packet.")
-        raw.seek(0)
-        with av.open(raw) as container, av.open(output_path, "w", format="mp4") as output:
+    with ExitStack() as stack:
+        # Large tick counts can overflow the composition offset with a fixed
+        # lead. Cache only these inputs for local replay without a second decode.
+        replay = None
+        # PTS may advance by the pending window in addition to the DTS lead.
+        max_offset = (_MAX_PENDING_HEVC_PACKETS + _MAX_HEVC_DELAY) * time_base.numerator
+        if max_offset > _LEGACY_CTTS_LIMIT:
+            import tempfile
+            replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
+        # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
+        raw = _SequentialVideoInput(source, replay)
+        container = stack.enter_context(av.open(raw, buffer_size=1024 * 1024))
+        if container.format.name != "hevc" or len(container.streams) != 1:
+            raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
+        # Represent the edit list duration exactly even at fractional frame rates.
+        scale = str(time_base.denominator)
+        options = {"movie_timescale": scale, "video_track_timescale": scale}
+        packets = _timed_hevc_packets(container, time_base, replay)
+        with av.open(output_path, "w", format="mp4", options=options) as output, closing(packets):
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
-            stream.time_base = time_base
             output.start_encoding()
-            if (time_base / stream.time_base).denominator != 1:
+            ticks = time_base / stream.time_base
+            if ticks.denominator != 1:
                 raise ValueError("MP4 cannot represent source_fps exactly.")
-            packet_time_bases = {}
+            last_duration = None
             count = 0
-            for packet in container.demux(video=0):
-                if not packet.size:
-                    continue
+            for packet, pts, dts in packets:
+                if dts > pts:
+                    raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
-                if duration <= 0:
+                if duration is None or duration <= 0:
                     raise ValueError("Raw HEVC packet has no duration.")
-                if duration not in packet_time_bases:
+                if duration != last_duration:
                     exact = time_base / duration
                     bounded = exact.limit_denominator(2147483647)
-                    error = abs(bounded - exact) * duration * (frame_count + delay + 1)
-                    # Every PTS/DTS and duration must round to the same MP4 tick.
-                    if bounded <= 0 or bounded.numerator > 2147483647 or error >= stream.time_base / 2:
-                        raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
-                    packet_time_bases[duration] = bounded
-                packet.pts = ordinals[count] * duration
-                packet.dts = (count - delay) * duration
-                packet.time_base = packet_time_bases[duration]
+                    error = abs(bounded - exact) * duration
+                    last_duration = duration
+                # Every PTS/DTS and duration must round to the same MP4 tick.
+                if (bounded <= 0 or bounded.numerator > 2147483647
+                        or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
+                    raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
+                if (pts - dts) * ticks.numerator > _LEGACY_CTTS_LIMIT:
+                    raise ValueError("HEVC composition offset exceeds the limit supported by older FFmpeg readers.")
+                packet.pts = pts * duration
+                packet.dts = dts * duration
+                packet.time_base = bounded
                 packet.stream = stream
                 output.mux(packet)
                 count += 1
-            if count != frame_count:
-                raise ValueError("Raw HEVC packet count changed during remux.")
-        return frame_count
+    # Read the finalized MP4 sample count without decoding the video again.
+    with av.open(output_path) as mp4:
+        if mp4.streams.video[0].frames != count:
+            raise ValueError("HEVC frame count changed during remux.")
+    return count
 
 
 def _inspect_video_frames(source):

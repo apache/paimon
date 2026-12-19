@@ -199,6 +199,7 @@ class MultimodalTable:
                 return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
             with ExitStack() as stack:
+                timestamps = None
                 original = source_state()
                 # Reuse the writer's source credentials.
                 reader = self.raw_table.file_io.uri_reader_factory.create(video.uri)
@@ -208,11 +209,9 @@ class MultimodalTable:
                         path = os.path.join(directory, "video.mp4")
                         count = _remux_raw_hevc(stream, path, time_base)
                         video = BlobDescriptor(path, 0, os.path.getsize(path))
-                        timestamps = _inspect_video_frames(path)
-                        if len(timestamps) != count:
-                            raise ValueError("HEVC frame count changed during remux.")
                     else:
                         timestamps = _inspect_video_frames(stream)
+                        count = len(timestamps)
 
                 def check_source():
                     if source_state() != original:
@@ -221,11 +220,13 @@ class MultimodalTable:
                 check_source()
 
                 def batches():
-                    for start in range(0, len(timestamps), 1024):
-                        end = min(start + 1024, len(timestamps))
+                    for start in range(0, count, 1024):
+                        end = min(start + 1024, count)
+                        times = (timestamps[start:end] if time_base is None else
+                                 [float(i * time_base) for i in range(start, end)])
                         values = {
                             "frame_index": pa.array(range(start, end), type=pa.int64()),
-                            "timestamp": pa.array(timestamps[start:end], type=pa.float64()),
+                            "timestamp": pa.array(times, type=pa.float64()),
                         }
                         if constants is not None:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))

@@ -355,7 +355,8 @@ class MultimodalTableTest(unittest.TestCase):
         from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
         from pypaimon.multimodal.mp4 import ContainerFrameIndex
 
-        cases = [(0, 24), (3, Fraction(30000, 1001)), (3, 59.94), (3, Fraction(60000, 1001))]
+        cases = [(0, 24), (3, Fraction(30000, 1001)), (3, 59.94), (3, Fraction(60000, 1001)),
+                 (0, 1.000000001), (3, Fraction(20000001, 20000000))]
         for number, (b_frames, fps) in enumerate(cases):
             with self.subTest(b_frames=b_frames, fps=fps):
                 path = self._raw_hevc_file(b_frames)
@@ -396,6 +397,79 @@ class MultimodalTableTest(unittest.TestCase):
                 finally:
                     decoder.close()
 
+    def test_auto_video_raw_hevc_large_ticks_across_buffer_boundary(self):
+        from fractions import Fraction
+        from pathlib import Path
+
+        av = pytest.importorskip("av")
+        path = Path(self._raw_hevc_file(3))
+        path.write_bytes(path.read_bytes() * 3)
+        table = self._auto_video_table()
+        with self.assertRaisesRegex(ValueError, "composition offset"):
+            table.add_video(path, source_fps=Fraction(400000001, 400000000))
+        self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+
+        fps = Fraction(20000001, 20000000)
+        table.add_video(path, source_fps=fps)
+        _, bodies = table.scan().read_blobs("video")
+        with av.open(io.BytesIO(bodies["video"][0])) as container:
+            self.assertEqual([i / fps for i in range(72)],
+                             [frame.pts * frame.time_base for frame in container.decode(video=0)])
+
+    def test_auto_video_raw_hevc_offset_overflow_closes_replay(self):
+        from fractions import Fraction
+        from pypaimon.multimodal import video
+
+        table = self._auto_video_table()
+        path = self._raw_hevc_file(3)
+        retained = []
+        closed = []
+        timed_packets = video._timed_hevc_packets
+
+        def track(container, time_base, replay):
+            def packets():
+                try:
+                    yield from timed_packets(container, time_base, replay)
+                finally:
+                    closed.append(replay.closed)
+
+            # Keep a reference so cleanup cannot rely on garbage collection.
+            retained.append(packets())
+            return retained[-1]
+
+        with patch.object(video, "_timed_hevc_packets", side_effect=track):
+            with self.assertRaisesRegex(ValueError, "composition offset"):
+                table.add_video(path, source_fps=Fraction(1000000001, 1000000000))
+        self.assertEqual([False], closed)
+        self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+
+    def test_auto_video_raw_hevc_late_b_frames(self):
+        from fractions import Fraction
+        from pathlib import Path
+
+        av = pytest.importorskip("av")
+        prefix = Path(self._raw_hevc_file(0)).read_bytes() * 3
+        path = Path(self._raw_hevc_file(3))
+        path.write_bytes(prefix + path.read_bytes())
+        table = self._auto_video_table()
+        table.add_video(path, source_fps=29.9700001)
+        rows, bodies = table.scan().read_blobs("video")
+        expected = [i / Fraction("29.9700001") for i in range(96)]
+        self.assertEqual([float(t) for t in expected], sorted(rows["timestamp"].to_pylist()))
+        with av.open(io.BytesIO(bodies["video"][0])) as container:
+            self.assertEqual(expected, [frame.pts * frame.time_base for frame in container.decode(video=0)])
+
+    def test_auto_video_raw_hevc_reuses_local_descriptor(self):
+        from pathlib import Path
+        path = Path(self._raw_hevc_file())
+        original = path.read_bytes()
+        path.write_bytes(b"prefix" + original + b"suffix")
+        table = self._auto_video_table()
+        descriptor = pmm.BlobDescriptor(path.as_uri(), 6, len(original))
+        with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
+            table.add_video(descriptor, source_fps=24)
+        self.assertEqual(24, len(table.scan().to_list()))
+
     def test_auto_video_raw_hevc_remote_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -412,6 +486,44 @@ class MultimodalTableTest(unittest.TestCase):
         reader.new_input_stream.assert_called_once_with(uri)
         self.assertTrue(stream.closed)
         self.assertEqual(24, len(table.scan().to_list()))
+
+    def test_auto_video_raw_hevc_forward_only(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        class ForwardOnly(io.BytesIO):
+            reads = 0
+
+            def read(self, size=-1):
+                data = super().read(size)
+                if data:
+                    self.reads += 1
+                return data
+
+            def seek(self, *args):
+                raise AssertionError("unexpected seek")
+
+        # A later sequence may need more reordering than the initial frames.
+        original = Path(self._raw_hevc_file(0)).read_bytes() + Path(self._raw_hevc_file(3)).read_bytes()
+        # Exceed PyAV's default 32 KiB buffer while fitting in one remote read.
+        repeats = (32 * 1024) // len(original) + 1
+        stream = ForwardOnly(original * repeats)
+        table = self._auto_video_table()
+        factory = table.raw_table.file_io.uri_reader_factory
+        create = factory.create
+        uri = "oss://source-bucket/video.h265"
+        reader = Mock()
+        reader.new_input_stream.return_value = stream
+        with patch.object(factory, "create", side_effect=lambda path: reader if path == uri else create(path)), \
+                patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")), \
+                patch("pypaimon.multimodal.video._inspect_video_frames", side_effect=AssertionError("second decode")):
+            table.add_video(uri, source_fps=24)
+        reader.new_input_stream.assert_called_once_with(uri)
+        self.assertTrue(stream.closed)
+        self.assertEqual(1, stream.reads)
+        rows = table.scan().to_list()
+        self.assertEqual(48 * repeats, len(rows))
+        self.assertTrue(all(r["timestamp"] == r["frame_index"] / 24 for r in rows))
 
     def test_auto_video_raw_hevc_http(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -463,9 +575,20 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
     def test_auto_video_raw_hevc_frame_count_mismatch(self):
+        from unittest.mock import MagicMock
+        av = pytest.importorskip("av")
         table = self._auto_video_table()
         path = self._raw_hevc_file()
-        with patch("pypaimon.multimodal.video._inspect_video_frames", return_value=[0.0]):
+        open_video = av.open
+        mp4 = MagicMock()
+        mp4.__enter__.return_value.streams.video[0].frames = 1
+
+        def wrong_count(source, mode="r", **kwargs):
+            if mode == "r" and isinstance(source, str) and source.endswith(".mp4"):
+                return mp4
+            return open_video(source, mode, **kwargs)
+
+        with patch.object(av, "open", side_effect=wrong_count):
             with self.assertRaisesRegex(ValueError, "frame count changed"):
                 table.add_video(path, source_fps=30)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
