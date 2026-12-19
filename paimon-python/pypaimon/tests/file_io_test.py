@@ -772,5 +772,94 @@ class GCSFileIOPathTest(unittest.TestCase):
             )
 
 
+class RangeReadSessionTest(unittest.TestCase):
+    def test_exclusive_checkout_eviction_and_close(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        io = MagicMock()
+        io.new_input_stream.side_effect = lambda path: BytesIO(b'abc')
+        session = RangeReadSession(1)
+        a = session.acquire(io, 'a')
+        b = session.acquire(io, 'a')
+        self.assertIsNot(a, b)
+        session.release('a', a)
+        self.assertIs(session.acquire(io, 'a'), a)
+        session.release('a', a)
+        session.release('b', b)
+        self.assertTrue(a.closed)
+        self.assertFalse(b.closed)
+        session.close()
+        session.close()
+        self.assertTrue(b.closed)
+
+    def test_parallel_batches_reuse_streams_and_preserve_order(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        io = LocalFileIO('file:///tmp', Options({}))
+        session = RangeReadSession(2)
+        self.addCleanup(session.close)
+        streams = {'a': BytesIO(b'abc'), 'b': BytesIO(b'xyz')}
+        with patch.object(io, 'new_input_stream', side_effect=streams.__getitem__) as opened:
+            for _ in range(3):
+                ranges = [('b', 2, 1), ('a', 0, 1), ('b', 2, 1)]
+                self.assertEqual([b'z', b'a', b'z'], io.read_ranges_coalesced(ranges, 2, _session=session))
+            self.assertEqual(2, opened.call_count)
+        session.close()
+        self.assertTrue(all(stream.closed for stream in streams.values()))
+
+    def test_idle_stream_budget_is_shared_across_datasets(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        sessions = [RangeReadSession(64) for _ in range(4)]
+        for session in sessions:
+            self.addCleanup(session.close)
+        streams = []
+        for i in range(70):
+            for session in sessions:
+                stream = BytesIO(b'abc')
+                streams.append(stream)
+                session.release(str(i), stream)
+        self.assertLessEqual(sum(not stream.closed for stream in streams), 64)
+        for session in sessions:
+            session.close()
+        self.assertTrue(all(stream.closed for stream in streams))
+
+    def test_incomplete_span_is_not_reused(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        io = LocalFileIO('file:///tmp', Options({}))
+        session = RangeReadSession(2)
+        incomplete = BytesIO(b'a')
+        with patch.object(io, 'new_input_stream', side_effect=[incomplete, BytesIO(b'abc')]):
+            with self.assertRaisesRegex(IOError, 'Unexpected EOF'):
+                io.read_ranges_coalesced([('a', 0, 3)], 2, _session=session)
+            self.assertTrue(incomplete.closed)
+            self.assertEqual([b'abc'], io.read_ranges_coalesced([('a', 0, 3)], 2, _session=session))
+        session.close()
+
+    def test_reuse_and_discard_failed_stream(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        io = LocalFileIO('file:///tmp', Options({}))
+        session = RangeReadSession(2)
+        bad = BytesIO(b'abc')
+        bad.close()
+        good = BytesIO(b'abc')
+        with patch.object(io, 'new_input_stream', side_effect=[bad, good]) as opened, \
+                patch.object(io, 'read_file_range', return_value=b'b') as fallback:
+            for _ in range(3):
+                result = io.read_ranges_coalesced([('a', 1, 1)], 1, _session=session)
+                self.assertEqual([b'b'], result)
+            fallback.assert_called_once()
+            self.assertEqual(2, opened.call_count)
+        session.close()
+        self.assertTrue(good.closed)
+
+
 if __name__ == '__main__':
     unittest.main()
