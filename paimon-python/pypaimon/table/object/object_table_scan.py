@@ -31,4 +31,8 @@ class ObjectTableScan:
         self.table: ObjectTable = table
 
     def plan(self) -> Plan:
+        from pypaimon.execution.native.file_table import native_enabled
+        if native_enabled(self.table):
+            from pypaimon.execution.native.object_table import plan
+            return plan(self.table)
         return Plan(_splits=[ObjectSplit(self.table.file_io, self.table.location(), self.table)])

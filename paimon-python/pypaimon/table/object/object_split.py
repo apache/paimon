@@ -16,7 +16,7 @@
 # under the License.
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from pypaimon.common.file_io import FileIO
 
@@ -35,3 +35,4 @@ class ObjectSplit:
     file_io: FileIO
     location: str
     _table: Optional["ObjectTable"] = field(default=None, repr=False, compare=False)
+    _native_split: Optional[Any] = field(default=None, repr=False, compare=False)

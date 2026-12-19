@@ -41,6 +41,8 @@ def _objects(tmp_path):
 
 
 def test_filesystem_objects_are_lazy_and_keep_the_resolved_location(tmp_path):
+    from pypaimon_rust import ReadBuilder as NativeReadBuilder, Table as NativeTable
+
     catalog, root = _objects(tmp_path)
     table = catalog.get_table('default.t')
     assert isinstance(table, ObjectTable)
@@ -50,28 +52,32 @@ def test_filesystem_objects_are_lazy_and_keep_the_resolved_location(tmp_path):
                side_effect=AssertionError('Python listing')):
         splits = builder.new_scan().plan().splits()
         assert len(splits) == 1
+        assert splits[0]._native_split is not None
         restored = pickle.loads(pickle.dumps(splits))
         (root / 'nested').mkdir()
         (root / 'nested' / 'a').write_bytes(b'abc')
-        assert builder.new_read().to_arrow(splits).to_pydict() == {'length': [3], 'path': ['nested/a']}
-        catalog.drop_table('default.t', False)
-        with patch('pypaimon.execution.native.object_table._table_catalog',
-                   side_effect=AssertionError('filesystem object restore reopened the catalog')):
+        with patch.object(NativeReadBuilder, 'new_scan', side_effect=AssertionError('Object Table was replanned')), \
+                patch.object(NativeTable, 'from_resolved_schema',
+                             side_effect=AssertionError('Object Table lost its catalog')):
+            assert builder.new_read().to_arrow(splits).to_pydict() == {'length': [3], 'path': ['nested/a']}
+            catalog.drop_table('default.t', False)
             assert builder.new_read().to_arrow(restored).to_pydict() == {'length': [3], 'path': ['nested/a']}
 
 
 def test_filesystem_objects_rebuild_for_effective_storage_options(tmp_path):
     from pypaimon_rust import Table as NativeTable
 
-    catalog, _ = _objects(tmp_path)
+    catalog, root = _objects(tmp_path)
+    table = catalog.get_table('default.t')
+    original = native_object_table(table)
     with patch('pypaimon.execution.native.object_table._catalog_options',
-               return_value={'metastore': 'filesystem', 'fs.oss.impl': 'jindo'}), \
-            patch.object(NativeTable, 'from_resolved_schema', wraps=NativeTable.from_resolved_schema) as restore:
-        table = catalog.get_table('default.t')
-        restore.assert_not_called()
-        native_object_table(table)
-        restore.assert_called_once()
-        assert restore.call_args.kwargs['options']['fs.oss.impl'] == 'jindo'
+               return_value={'metastore': 'filesystem', 'warehouse': catalog.warehouse, 'fs.oss.impl': 'jindo'}), \
+            patch.object(NativeTable, 'from_resolved_schema',
+                         side_effect=AssertionError('Object Table lost its catalog')):
+        restored = native_object_table(table)
+        assert restored is not original
+        assert restored.location() == str(root)
+        assert native_object_table(table) is restored
 
 
 def test_rest_objects_reuse_metadata_and_limit_across_splits(rest_catalog):  # noqa: F811
@@ -124,6 +130,29 @@ def test_standalone_object_table_preserves_file_names_and_custom_io(tmp_path):
     with patch('pypaimon.execution.python.read.object_table_read.to_arrow',
                side_effect=AssertionError('Python listing')):
         assert reader.to_arrow(splits).to_pydict() == {'path': [name], 'name': [name]}
+        scan_disabled = table.copy({'scan.native-plan.enabled': 'false'}).new_read_builder()
+        split, = scan_disabled.new_scan().plan().splits()
+        assert split._native_split is None
+        assert scan_disabled.new_read().to_arrow([split]).column('path').to_pylist() == [name]
     with patch.object(table.file_io, 'list_status', return_value=[]) as listing:
         assert reader.to_arrow(splits).num_rows == 0
         listing.assert_called_once_with(table.location())
+
+
+def test_object_reader_limits_mixed_splits_in_order(tmp_path):
+    from pypaimon_rust import ReadBuilder as NativeReadBuilder
+
+    catalog, root = _objects(tmp_path)
+    table = catalog.get_table('default.t')
+    (root / 'a').write_bytes(b'data')
+    other = tmp_path / 'other'
+    other.mkdir()
+    (other / 'b').write_bytes(b'data')
+    builder = table.new_read_builder().with_projection(['name']).with_limit(3)
+    split, = builder.new_scan().plan().splits()
+    custom = ObjectSplit(LocalFileIO(), str(other))
+    with patch.object(NativeReadBuilder, 'new_scan', side_effect=AssertionError('Object Table was replanned')), \
+            patch.object(custom.file_io, 'list_status', wraps=custom.file_io.list_status) as listing:
+        rows = builder.new_read().to_arrow([split, custom, split, custom])
+    assert rows.column('name').to_pylist() == ['a', 'b', 'a']
+    listing.assert_called_once_with(str(other))

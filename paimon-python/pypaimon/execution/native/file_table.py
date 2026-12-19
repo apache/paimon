@@ -18,14 +18,13 @@
 from pypaimon.common.options.core_options import CoreOptions
 
 
-def native_enabled(table, *, write=False):
-    # A staged file must be published by the matching committer. Likewise a
-    # native reader needs the actual splits returned by the Rust planner.
+def native_enabled(table, *, write=False, require_plan=True):
+    # A staged file must be published by the matching committer.
     options = CoreOptions.from_dict(table.options())
     if write:
         if not (options.native_write_enabled() and options.native_commit_enabled()):
             return False
-    elif not (options.native_plan_enabled() and options.native_read_enabled()):
+    elif not options.native_read_enabled() or (require_plan and not options.native_plan_enabled()):
         return False
 
     from pypaimon.execution.native.runtime import native_runtime_available
