@@ -424,7 +424,7 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
     }
 
     @Test
-    public void testArrayFieldIndexAndIncrementalCoverage() throws Exception {
+    void testArrayFieldIndexAndIncrementalCoverage() throws Exception {
         FileStoreTable table = createArrayTable("key,value");
         write(
                 table,
@@ -463,7 +463,7 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
     }
 
     @Test
-    public void testIndexCandidatesAreRecheckedAfterSerializationAndProjection() throws Exception {
+    void testIndexCandidatesAreRecheckedAfterSerializationAndProjection() throws Exception {
         FileStoreTable table = createArrayTable("key,value");
         write(
                 table,

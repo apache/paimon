@@ -223,6 +223,10 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
         }
     }
 
+    static byte[] fieldKey(int fieldId, KeySerializer serializer, Object value) {
+        return fieldKey(fieldId, serializer.serialize(value));
+    }
+
     static byte[] fieldKey(int fieldId, byte[] bytes) {
         return ByteBuffer.allocate(Integer.BYTES + bytes.length).putInt(fieldId).put(bytes).array();
     }
@@ -278,8 +282,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                     int position = positions[j];
                     if (!row.isNullAt(position)) {
                         DataField field = fields.get(j);
-                        Object value = InternalRowUtils.get(row, position, field.type());
-                        consumer.accept(fieldKey(field.id(), serializers[j].serialize(value)));
+                        consumer.accept(
+                                fieldKey(
+                                        field.id(),
+                                        serializers[j],
+                                        InternalRowUtils.get(row, position, field.type())));
                     }
                 }
             }

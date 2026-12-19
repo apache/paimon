@@ -141,13 +141,14 @@ class MultiValueBitmapIndexReaderTest {
                             GenericRow.of(99, 7, str("kitchen")),
                             GenericRow.of(88, null, str("room"))
                         });
-        KeySerializer strings = KeySerializer.create(DataTypes.STRING());
         List<Object> expected =
                 Arrays.asList(
-                        MultiValueGlobalIndexer.fieldKey(42, strings.serialize(str("kitchen"))),
                         MultiValueGlobalIndexer.fieldKey(
-                                5, KeySerializer.create(DataTypes.INT()).serialize(7)),
-                        MultiValueGlobalIndexer.fieldKey(42, strings.serialize(str("room"))));
+                                42, KeySerializer.create(DataTypes.STRING()), str("kitchen")),
+                        MultiValueGlobalIndexer.fieldKey(
+                                5, KeySerializer.create(DataTypes.INT()), 7),
+                        MultiValueGlobalIndexer.fieldKey(
+                                42, KeySerializer.create(DataTypes.STRING()), str("room")));
         GlobalIndexKeyExtractor coldCopy = InstantiationUtil.clone(extractor);
         for (GlobalIndexKeyExtractor candidate : Arrays.asList(extractor, coldCopy)) {
             for (int i = 0; i < 2; i++) {
@@ -195,7 +196,7 @@ class MultiValueBitmapIndexReaderTest {
         assertThat((byte[]) keys.get(0))
                 .isEqualTo(
                         MultiValueGlobalIndexer.fieldKey(
-                                11, KeySerializer.create(DataTypes.INT()).serialize(9)));
+                                11, KeySerializer.create(DataTypes.INT()), 9));
         assertThat(options.get("multivalue-index.fields")).isEqualTo("id");
     }
 
@@ -552,7 +553,7 @@ class MultiValueBitmapIndexReaderTest {
         KeySerializer serializer = MultiValueGlobalIndexer.childSerializer(type);
         List<Object> keys = new ArrayList<>();
         for (Object value : values) {
-            keys.add(MultiValueGlobalIndexer.fieldKey(10, serializer.serialize(value)));
+            keys.add(MultiValueGlobalIndexer.fieldKey(10, serializer, value));
         }
         keys.sort(new MultiValueGlobalIndexer.BinarySerializer().createComparator());
         List<GlobalIndexIOMeta> files = new ArrayList<>();
