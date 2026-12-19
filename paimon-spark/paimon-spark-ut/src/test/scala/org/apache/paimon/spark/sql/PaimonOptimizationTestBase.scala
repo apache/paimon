@@ -50,8 +50,10 @@ abstract class PaimonOptimizationTestBase extends PaimonSparkTestBase with Expre
   test("Paimon Optimization: merge scalar subqueries") {
     // Spark 4.0's scalar subquery plan shape differs from 4.1+: our rule ends up producing a
     // plain `Project` on 4.0 instead of the `WithCTE` wrapper the assertion expects. The rule
-    // still functions (correct result values) — only the expected plan shape is 4.1+ specific.
-    assume(!gteqSpark4_0 || gteqSpark4_1)
+    // still functions (correct result values) — only the expected plan shape is 4.1–4.2 specific.
+    // On 4.3+ Paimon's rule is a no-op (Spark's MergeSubplans handles merging instead), so the
+    // plan shape assertion does not apply there either.
+    assume((!gteqSpark4_0 || gteqSpark4_1) && !gteqSpark4_3)
     withTable("T") {
 
       spark.sql(s"""
