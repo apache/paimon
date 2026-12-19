@@ -27,6 +27,7 @@ import yaml
 
 from pypaimon.api.api_response import SemanticViewDefinition
 from pypaimon.api.model import CreateModelRequest
+from pypaimon.api.prediction import PredictionSource, SubmitPredictionRequest
 from pypaimon.api.rest_api import RESTApi
 from pypaimon.catalog.model import ModelField, ProviderModelDefinition
 from pypaimon.common.identifier import Identifier
@@ -45,8 +46,13 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.table.instant import Instant
 
-# RESTApi methods with no entry in dlf_openapi_actions; they are signed without an action.
-WITHOUT_ACTION = frozenset()
+# REST-only APIs with no DLF POP action; they are signed without x-acs-action.
+WITHOUT_ACTION = frozenset({
+    "cancel_prediction",
+    "get_prediction",
+    "list_predictions",
+    "submit_prediction",
+})
 
 _SPEC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), *[os.pardir] * 4, "docs", "static")
 _SPEC_FILES = ("rest-catalog-open-api.yaml", "rest-management-open-api.yaml")
@@ -65,6 +71,12 @@ _ARGUMENTS = {
         ),
     ),
     SemanticViewDefinition: SemanticViewDefinition("ossie-yaml", "name: revenue"),
+    SubmitPredictionRequest: SubmitPredictionRequest(
+        source=PredictionSource("db", "t"),
+        model=Identifier.create("db", "qwen_vl"),
+        inputs={"video": "content"},
+        instructions="classify",
+    ),
     str: "SELECT",
     bool: False,
     Identifier: Identifier.create("db", "t"),
