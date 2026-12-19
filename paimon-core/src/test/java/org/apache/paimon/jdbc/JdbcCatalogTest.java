@@ -1608,4 +1608,68 @@ public class JdbcCatalogTest extends CatalogTestBase {
         assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
         assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(1L);
     }
+
+    @Test
+    public void testReplaceTableRejectsUnsupportedOrInvalidTargetsWithoutDropping()
+            throws Exception {
+        String databaseName = "replace_invalid_jdbc_db";
+        catalog.createDatabase(databaseName, false);
+        Identifier identifier = Identifier.create(databaseName, "t");
+        catalog.createTable(
+                identifier, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(7));
+            commit.commit(write.prepareCommit());
+        }
+        Long snapshotId =
+                ((FileStoreTable) catalog.getTable(identifier))
+                        .snapshotManager()
+                        .latestSnapshotId();
+
+        Schema formatTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "format-table")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, formatTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("does not support format table");
+        assertThat(
+                        ((FileStoreTable) catalog.getTable(identifier))
+                                .snapshotManager()
+                                .latestSnapshotId())
+                .isEqualTo(snapshotId);
+
+        Schema lanceTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "lance-table")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, lanceTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("lance-table");
+        assertThat(
+                        ((FileStoreTable) catalog.getTable(identifier))
+                                .snapshotManager()
+                                .latestSnapshotId())
+                .isEqualTo(snapshotId);
+
+        Schema invalidObjectTarget =
+                Schema.newBuilder()
+                        .option("type", "object-table")
+                        .option("scan.fallback-branch", "non_existent")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidObjectTarget, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non_existent");
+        assertThat(
+                        ((FileStoreTable) catalog.getTable(identifier))
+                                .snapshotManager()
+                                .latestSnapshotId())
+                .isEqualTo(snapshotId);
+    }
 }

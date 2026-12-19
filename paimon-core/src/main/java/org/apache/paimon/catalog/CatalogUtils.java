@@ -30,6 +30,7 @@ import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.rest.exceptions.NotImplementedException;
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaValidation;
@@ -193,6 +194,24 @@ public class CatalogUtils {
                     field.generationExpression() == null || tableType == TableType.TABLE,
                     "Generated columns are only supported for native Paimon tables.");
             validateDefaultValue(field.type(), field.defaultValue());
+        }
+    }
+
+    /**
+     * Validate a target {@link Schema} before creating a new table (including drop-and-create
+     * replacement) against the given {@link Catalog}.
+     */
+    public static void validateCreateTableTarget(
+            Catalog catalog, Identifier identifier, Schema schema) {
+        Catalog rootCatalog = DelegateCatalog.rootCatalog(catalog);
+        if (rootCatalog instanceof AbstractCatalog) {
+            ((AbstractCatalog) rootCatalog).validateCreateTableTarget(identifier, schema);
+            return;
+        }
+        TableType targetType = Options.fromMap(schema.options()).get(CoreOptions.TYPE);
+        if (targetType == TableType.TABLE || targetType == TableType.MATERIALIZED_TABLE) {
+            SchemaValidation.validateCreateTableSchema(
+                    TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(schema)));
         }
     }
 

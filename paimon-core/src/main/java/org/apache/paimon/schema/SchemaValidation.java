@@ -167,6 +167,51 @@ public class SchemaValidation {
     }
 
     /**
+     * Validate a standalone target {@link TableSchema} before creating or replacing a table. Shares
+     * the same target-schema checks as {@link FileSystemSchemaManager#validateSchema}.
+     */
+    public static void validateNewTableSchema(TableSchema schema) {
+        validateTableSchema(schema);
+        validateAggregationFunctionTypes(schema);
+    }
+
+    /**
+     * Validate a target {@link TableSchema} before creating a new table (including drop-and-create
+     * replacement). Rejects fallback/primary branch references because a freshly created table has
+     * no branches yet.
+     */
+    public static void validateCreateTableSchema(TableSchema schema) {
+        validateNewTableSchema(schema);
+        String fallbackBranch = schema.options().get(CoreOptions.SCAN_FALLBACK_BRANCH.key());
+        String primaryBranch = schema.options().get(CoreOptions.SCAN_PRIMARY_BRANCH.key());
+
+        if (!StringUtils.isNullOrWhitespaceOnly(fallbackBranch)
+                && !StringUtils.isNullOrWhitespaceOnly(primaryBranch)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot set both '%s' and '%s' at the same time.",
+                            CoreOptions.SCAN_FALLBACK_BRANCH.key(),
+                            CoreOptions.SCAN_PRIMARY_BRANCH.key()));
+        }
+
+        if (!StringUtils.isNullOrWhitespaceOnly(fallbackBranch)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot set '%s' = '%s' because the branch '%s' does not exist.",
+                            CoreOptions.SCAN_FALLBACK_BRANCH.key(),
+                            fallbackBranch,
+                            fallbackBranch));
+        }
+
+        if (!StringUtils.isNullOrWhitespaceOnly(primaryBranch)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot set '%s' = '%s' because the branch '%s' does not exist.",
+                            CoreOptions.SCAN_PRIMARY_BRANCH.key(), primaryBranch, primaryBranch));
+        }
+    }
+
+    /**
      * Validate the {@link TableSchema} and {@link CoreOptions}.
      *
      * @param schema the schema to be validated

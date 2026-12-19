@@ -42,6 +42,7 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -457,7 +458,18 @@ public class JdbcCatalog extends AbstractCatalog {
                             "Failed to create table " + identifier.getFullName(), e);
                 }
                 break;
+            default:
+                throw new UnsupportedOperationException(
+                        this.getClass().getName()
+                                + " currently does not support table type "
+                                + tableType);
         }
+    }
+
+    @Override
+    protected void validateCreateObjectTable(Identifier identifier, Schema schema) {
+        SchemaValidation.validateCreateTableSchema(
+                TableSchema.create(0, buildObjectTableSchema(schema)));
     }
 
     @Override

@@ -590,9 +590,26 @@ public class SparkCatalog extends SparkBaseCatalog
         }
     }
 
+    @Override
+    public void validateTargetSchemaForDropAndCreate(
+            Identifier ident,
+            StructType schema,
+            Transform[] partitions,
+            Map<String, String> properties) {
+        validateTargetSchemaForDropAndCreate(
+                toIdentifier(ident, catalogName), toInitialSchema(schema, partitions, properties));
+    }
+
+    private void validateTargetSchemaForDropAndCreate(
+            org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema) {
+        org.apache.paimon.catalog.CatalogUtils.validateCreateTableTarget(
+                catalog, tableIdent, targetSchema);
+    }
+
     private StagedTable stageReplaceByDropAndCreate(
             Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
             throws NoSuchTableException, NoSuchNamespaceException {
+        validateTargetSchemaForDropAndCreate(tableIdent, targetSchema);
         try {
             catalog.dropTable(tableIdent, false);
         } catch (Catalog.TableNotExistException e) {
