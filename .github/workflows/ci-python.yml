@@ -470,6 +470,10 @@ jobs:
           git fetch --depth=1 origin "$previous_revision"
           mkdir -p "$previous_package"
           git archive "$previous_revision" pypaimon | tar -x -C "$previous_package"
+          # Roll back the archived client with its original Arrow read contract.
+          # Only the previous writer subprocess imports from this directory.
+          PIP_CONSTRAINT= "$RUNNER_TEMP/lerobot-061/bin/python" -m pip install \
+            --no-deps --target "$previous_package" 'pypaimon-rust==0.5.0'
           PYTHONPATH="$PWD" python pypaimon/tests/lerobot_writer_upgrade_test.py --check-previous-writer \
             "$RUNNER_TEMP/lerobot-07-tables" "$previous_package" "$RUNNER_TEMP/lerobot-061/bin/python"
       - name: Test LeRobot import, export, training reads and writer
