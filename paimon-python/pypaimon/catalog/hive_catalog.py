@@ -60,10 +60,11 @@ class HiveCatalog(Catalog):
         self._endpoints = []
         for uri in catalog_options.get(CatalogOptions.URI).split(","):
             parsed = urlparse(uri.strip())
+            port = parsed.port
             if (parsed.scheme != "thrift" or not parsed.hostname or parsed.username
-                    or parsed.password or parsed.path or parsed.query or parsed.fragment):
+                    or parsed.password or parsed.path or parsed.query or parsed.fragment or port == 0):
                 raise ValueError("Hive catalog URI must be thrift://host:port")
-            self._endpoints.append((parsed.hostname, parsed.port or 9083))
+            self._endpoints.append((parsed.hostname, 9083 if port is None else port))
         timeout = str(catalog_options.to_map().get(_SOCKET_TIMEOUT, "60s")).strip()
         self._socket_timeout_ms = int(timeout) * 1000 if timeout.isdigit() else parse_duration(timeout)
         if self._socket_timeout_ms <= 0:

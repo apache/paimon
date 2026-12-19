@@ -140,6 +140,14 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
             with patch.object(LocalFileIO, 'get_file_size', side_effect=AssertionError('unexpected stat')):
                 assert ManifestListManager(table).read_delta(snapshot)
             assert any(path.endswith(snapshot.delta_manifest_list) for path, _ in catalog._cache_manager._cache)
+        snapshots = catalog.get_table('db.t$snapshots').new_read_builder()
+        rows = snapshots.new_read().to_arrow(snapshots.new_scan().plan().splits())
+        assert rows.column('snapshot_id').to_pylist() == [1]
+        with pytest.raises(TableNotExistException):
+            catalog.get_table('db.t$unknown')
+        page = catalog.list_partitions_paged('db.t', max_results=1)
+        assert [(p.spec, p.record_count) for p in page.elements] == [({}, 2)]
+        assert page.next_page_token is None
         for native in (False, True):
             reader_table = table.copy({
                 'read.native.enabled': str(native).lower(),
@@ -240,9 +248,11 @@ def test_hive_catalog_missing_thrift():
 
 
 def test_hive_catalog_validates_uri():
-    for uri in ('http://localhost:9083', 'thrift://', 'thrift://user:pass@host:9083'):
+    options = {'metastore': 'hive', 'warehouse': '/tmp/warehouse'}
+    assert CatalogFactory.create(dict(options, uri='thrift://host'))._endpoints == [('host', 9083)]
+    for uri in ('http://localhost:9083', 'thrift://', 'thrift://user:pass@host:9083', 'thrift://host:0'):
         with pytest.raises(ValueError, match='URI'):
-            CatalogFactory.create({'metastore': 'hive', 'warehouse': '/tmp/warehouse', 'uri': uri})
+            CatalogFactory.create(dict(options, uri=uri))
 
 
 def test_hive_catalog_from_context(tmp_path):
