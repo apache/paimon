@@ -149,14 +149,21 @@ class _SequentialVideoInput:
         self.read = source.read
 
 
+# Older MOV demuxers discard the composition time table for larger offsets.
+_LEGACY_CTTS_LIMIT = 1 << 28
+_MAX_PENDING_HEVC_PACKETS = 64
+
+
 def _hevc_packets(container, time_base):
     """Yield packets in decode order once their presentation order is known."""
     pending = {}
     ordinals = {}
     received = presented = emitted = 0
-    # HEVC allows up to 16 pictures in the decoded picture buffer. Reserve
-    # the full reorder lead up front because later sequences can use more B-frames.
-    delay = 15
+    # Reserve the HEVC reorder lead for later sequences where possible.
+    # The composition offset includes both this lead and frame reordering.
+    max_delay = 15
+    delay = max_delay if 2 * max_delay * time_base.numerator <= _LEGACY_CTTS_LIMIT else None
+    required_delay = 0
     for packet in container.demux(video=0):
         if packet.size:
             # Carry decode order through the decoder, including B-frame reordering.
@@ -170,15 +177,22 @@ def _hevc_packets(container, time_base):
             identity = frame.pts
             if frame.is_corrupt or identity not in pending or identity in ordinals:
                 raise ValueError("Cannot determine raw HEVC frame order.")
-            if identity - presented > delay:
-                raise ValueError("Raw HEVC reorder delay exceeds the decoded picture buffer.")
+            required_delay = max(required_delay, identity - presented)
+            if delay is not None and required_delay > delay:
+                raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
             ordinals[identity] = presented
             presented += 1
+        if delay is None:
+            # Look ahead only within the existing packet buffer. The final flush
+            # includes all remaining reordered frames for shorter streams.
+            if packet.size and len(pending) < _MAX_PENDING_HEVC_PACKETS:
+                continue
+            delay = required_delay
         while emitted in ordinals:
             yield pending.pop(emitted), ordinals.pop(emitted), emitted - delay
             emitted += 1
         # A missing frame must not cause us to retain the rest of the video.
-        if len(pending) > 64:
+        if len(pending) > _MAX_PENDING_HEVC_PACKETS:
             raise ValueError("Too many pending raw HEVC packets.")
     if not emitted or pending:
         raise ValueError("Raw HEVC must contain one decodable frame per packet.")
@@ -218,6 +232,9 @@ def _remux_raw_hevc(source, output_path, time_base):
                 if (bounded <= 0 or bounded.numerator > 2147483647
                         or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
                     raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
+                if ((pts - dts) * time_base.numerator > _LEGACY_CTTS_LIMIT
+                        and av.library_versions["libavformat"][0] < 62):
+                    raise ValueError("HEVC composition offset exceeds the FFmpeg reader limit.")
                 packet.pts = pts * duration
                 packet.dts = dts * duration
                 packet.time_base = bounded

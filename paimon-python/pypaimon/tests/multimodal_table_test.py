@@ -355,7 +355,8 @@ class MultimodalTableTest(unittest.TestCase):
         from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
         from pypaimon.multimodal.mp4 import ContainerFrameIndex
 
-        cases = [(0, 24), (3, Fraction(30000, 1001)), (3, 59.94), (3, Fraction(60000, 1001))]
+        cases = [(0, 24), (3, Fraction(30000, 1001)), (3, 59.94), (3, Fraction(60000, 1001)),
+                 (0, 1.000000001), (3, Fraction(20000001, 20000000))]
         for number, (b_frames, fps) in enumerate(cases):
             with self.subTest(b_frames=b_frames, fps=fps):
                 path = self._raw_hevc_file(b_frames)
@@ -395,6 +396,26 @@ class MultimodalTableTest(unittest.TestCase):
                         np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
                 finally:
                     decoder.close()
+
+    def test_auto_video_raw_hevc_large_ticks_across_buffer_boundary(self):
+        from fractions import Fraction
+        from pathlib import Path
+
+        av = pytest.importorskip("av")
+        path = Path(self._raw_hevc_file(3))
+        path.write_bytes(path.read_bytes() * 3)
+        table = self._auto_video_table()
+        fps = Fraction(400000001, 400000000)
+        if av.library_versions["libavformat"][0] < 62:
+            with self.assertRaisesRegex(ValueError, "composition offset"):
+                table.add_video(path, source_fps=fps)
+            self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+            fps = Fraction(20000001, 20000000)
+        table.add_video(path, source_fps=fps)
+        _, bodies = table.scan().read_blobs("video")
+        with av.open(io.BytesIO(bodies["video"][0])) as container:
+            self.assertEqual([i / fps for i in range(72)],
+                             [frame.pts * frame.time_base for frame in container.decode(video=0)])
 
     def test_auto_video_raw_hevc_reuses_local_descriptor(self):
         from pathlib import Path
