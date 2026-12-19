@@ -960,8 +960,6 @@ class RESTCatalog(Catalog):
         data_file_io = external_file_io if metadata.is_external else internal_file_io
         if table_type == ICEBERG_TABLE_TYPE:
             return self._create_iceberg_table(identifier, metadata, data_file_io)
-        if table_type == OBJECT_TABLE_TYPE:
-            return self._create_object_table(identifier, metadata, data_file_io)
         catalog_env = CatalogEnvironment(
             identifier=identifier,
             uuid=metadata.uuid,
@@ -970,6 +968,10 @@ class RESTCatalog(Catalog):
             rest_table_response=getattr(metadata, 'rest_table_response', None),
             catalog_context=self.context
         )
+        if table_type == OBJECT_TABLE_TYPE:
+            table = self._create_object_table(identifier, metadata, data_file_io)
+            table.catalog_environment = catalog_env
+            return table
         if table_type == FORMAT_TABLE_TYPE:
             table = self._create_format_table(identifier, metadata, internal_file_io, external_file_io)
             table.catalog_environment = catalog_env

@@ -235,7 +235,7 @@ def filesystem_call(method, *args, identifier=None, target=None):
         return method(*args)
     except CatalogError as err:
         if err.code == 400:
-            if method.__name__ == 'get_table':
+            if method.__name__ in ('get_table', 'load_table'):
                 raise RuntimeError(err.message) from err
             raise ValueError(err.message) from err
         if err.resource_type == 'TABLE':

@@ -26,7 +26,7 @@ class FormatTableCommit:
 
     def __init__(self, table: FormatTable, overwrite: bool = False,
                  static_partitions: Optional[Dict[str, str]] = None):
-        from pypaimon.table.format.execution import native_enabled
+        from pypaimon.execution.native.file_table import native_enabled
         if native_enabled(table, write=True):
             from pypaimon.execution.native.format_table import NativeFormatTableCommit
             self._execution = NativeFormatTableCommit(table, overwrite, static_partitions)

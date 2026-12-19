@@ -181,14 +181,13 @@ class FileSystemCatalog(Catalog):
             return self._load_system_table(identifier)
         return self._load_data_table(identifier)
 
-    def _load_data_table(self, identifier: Identifier) -> FileStoreTable:
+    def _load_data_table(self, identifier: Identifier) -> Table:
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
         native = self._native_catalog()
         if native is not None:
-            from pypaimon.execution.native.table import _retain_filesystem_table
-            native_table = filesystem_call(native.get_table, identifier=identifier)
+            native_table = filesystem_call(native.load_table, identifier=identifier)
             table_schema = TableSchema.from_json(native_table.schema_json())
             if relative_local_path(native_filesystem_path(self.warehouse)):
                 # Workers may restore this table in a different working directory.
@@ -203,8 +202,27 @@ class FileSystemCatalog(Catalog):
             supports_version_management=False
         )
 
-        table = FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        table_type = table_schema.options.get(CoreOptions.TYPE.key(), '').strip().lower()
+        if table_type == 'object-table':
+            from pypaimon.table.object.object_table import ObjectTable
+            location = (native_table.location() if native is not None
+                        else table_schema.options.get(CoreOptions.PATH.key()) or table_path)
+            table = ObjectTable(self.file_io, identifier, table_schema, location, comment=table_schema.comment)
+            table.catalog_environment = catalog_environment
+            if native is not None:
+                from pypaimon.execution.native.object_table import native_object_table
+                native_object_table(table, native, native_table)
+            return table
+        if table_type == 'format-table':
+            from pypaimon.table.format.format_table import Format, FormatTable
+            location = table_schema.options.get(CoreOptions.PATH.key()) or table_path
+            fmt = Format.parse(table_schema.options.get(CoreOptions.FILE_FORMAT.key()))
+            table = FormatTable(self.file_io, identifier, table_schema, location, fmt, comment=table_schema.comment)
+            table.catalog_environment = catalog_environment
+        else:
+            table = FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
         if native is not None:
+            from pypaimon.execution.native.table import _retain_filesystem_table
             _retain_filesystem_table(table, native, native_table)
         return table
 

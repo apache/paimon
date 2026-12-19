@@ -32,7 +32,7 @@ def native_enabled(table, *, write=False):
     if not native_runtime_available():
         return False
     from pypaimon.execution.native.table import (
-        _resolved_rest_table_response, _resolved_schema_file_io_options,
+        _catalog_metastore, _resolved_rest_table_response, _resolved_schema_file_io_options,
     )
     if table.catalog_environment.catalog_loader is None:
         return _resolved_schema_file_io_options(table) is not None
@@ -44,6 +44,8 @@ def native_enabled(table, *, write=False):
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     io = table.file_io
+    if _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem':
+        return native_file_io_supported(io)
     delegate = io._delegate if type(io) is CachingFileIO else io
     return (_resolved_rest_table_response(table) is not None
             and (native_file_io_supported(io) or type(delegate) in (RESTTokenFileIO, FuseLocalFileIO)))

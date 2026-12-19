@@ -34,7 +34,7 @@ OBJECT_TABLE_ARROW_SCHEMA = pyarrow.schema([
 
 
 class ObjectTableRead:
-    """Public object-table reader; enumeration executes lazily in Python."""
+    """Enumerate the captured location only when the split is read."""
 
     def __init__(
         self,
@@ -47,7 +47,18 @@ class ObjectTableRead:
         self.limit = limit
 
     def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
-        from pypaimon.execution.python.read.object_table_read import to_arrow
+        from pypaimon.execution.native.file_table import native_enabled
+
+        def supported(split):
+            # Callers can also construct a split from the public FileIO and location.
+            source = split._table or self.table
+            return (split.file_io is source.file_io and split.location == source.location()
+                    and (source is self.table or native_enabled(source)))
+
+        if native_enabled(self.table) and all(supported(split) for split in splits):
+            from pypaimon.execution.native.object_table import to_arrow
+        else:
+            from pypaimon.execution.python.read.object_table_read import to_arrow
         return to_arrow(self, splits)
 
     def to_pandas(self, splits: List[ObjectSplit]) -> pandas.DataFrame:

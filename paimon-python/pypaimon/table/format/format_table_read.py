@@ -41,7 +41,7 @@ class FormatTableRead:
         self.predicate = predicate
 
     def _use_native(self, splits):
-        from pypaimon.table.format.execution import native_enabled
+        from pypaimon.execution.native.file_table import native_enabled
         return native_enabled(self.table) and all(s._native_split is not None for s in splits)
 
     def to_arrow(self, splits: List[FormatDataSplit]) -> pyarrow.Table:

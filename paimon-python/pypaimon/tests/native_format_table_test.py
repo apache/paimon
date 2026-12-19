@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.table.format import Format
 from pypaimon.tests.format_write_execution_test import _table, _table_with_partition
 from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
@@ -124,3 +124,18 @@ def test_local_timestamp_and_time_follow_java(tmp_path, fmt):
     values = builder.new_read().to_arrow(builder.new_scan().plan().splits())
     assert values['ts'].cast(pa.int64()).to_pylist() == [int(datetime(2025, 1, 2, 3, 4, 5).timestamp()) * 1000 + 123]
     assert values['t'].to_pylist() == [time(12, 34, 56, 789000)]
+
+
+def test_filesystem_format_table_uses_native_splits(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int64())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    table = catalog.get_table('default.t')
+    batch = table.new_batch_write_builder()
+    batch.new_commit().commit(_prepare(batch, pa.table({'id': [4]}, schema=schema)))
+    builder = table.new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    assert split._native_split is not None
+    assert builder.new_read().to_arrow([split]).to_pydict() == {'id': [4]}

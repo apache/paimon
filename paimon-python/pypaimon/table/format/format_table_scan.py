@@ -35,7 +35,7 @@ class FormatTableScan:
         self.partition_filter = partition_filter  # optional equality filter
 
     def plan(self) -> Plan:
-        from pypaimon.table.format.execution import native_enabled
+        from pypaimon.execution.native.file_table import native_enabled
         if native_enabled(self.table):
             from pypaimon.execution.native.format_table import plan
         else:
