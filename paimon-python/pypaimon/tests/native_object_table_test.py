@@ -55,7 +55,24 @@ def test_filesystem_objects_are_lazy_and_keep_the_resolved_location(tmp_path):
         (root / 'nested' / 'a').write_bytes(b'abc')
         assert builder.new_read().to_arrow(splits).to_pydict() == {'length': [3], 'path': ['nested/a']}
         catalog.drop_table('default.t', False)
-        assert builder.new_read().to_arrow(restored).to_pydict() == {'length': [3], 'path': ['nested/a']}
+        with patch('pypaimon.execution.native.object_table._table_catalog',
+                   side_effect=AssertionError('filesystem object restore reopened the catalog')):
+            assert builder.new_read().to_arrow(restored).to_pydict() == {'length': [3], 'path': ['nested/a']}
+
+
+def test_filesystem_objects_rebuild_for_effective_storage_options(tmp_path):
+    from pypaimon_rust import ObjectTable as NativeObjectTable
+
+    catalog, _ = _objects(tmp_path)
+    with patch('pypaimon.execution.native.object_table._catalog_options',
+               return_value={'metastore': 'filesystem', 'fs.oss.impl': 'jindo'}), \
+            patch.object(NativeObjectTable, 'from_resolved_schema',
+                         wraps=NativeObjectTable.from_resolved_schema) as restore:
+        table = catalog.get_table('default.t')
+        restore.assert_not_called()
+        native_object_table(table)
+        restore.assert_called_once()
+        assert restore.call_args.kwargs['options']['fs.oss.impl'] == 'jindo'
 
 
 def test_rest_objects_reuse_metadata_and_limit_across_splits(rest_catalog):  # noqa: F811

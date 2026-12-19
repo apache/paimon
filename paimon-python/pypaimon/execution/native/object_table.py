@@ -17,6 +17,7 @@
 
 import pyarrow as pa
 
+from pypaimon.catalog.native_catalog import _options_to_native
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.table import (
     _NativeRestTableCache, _catalog_options, _resolved_rest_table_response,
@@ -26,37 +27,39 @@ from pypaimon.execution.native.table import (
 from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 
 
-def native_object_table(table, catalog=None, native=None):
-    """Keep the original catalog FileIO, rebuilding only the captured view on workers."""
+def native_object_table(table, *, native=None):
+    """Reuse the process-local table and restore its captured view on workers."""
     env = table.catalog_environment
     identifier = _validate_native_fuse_binding(table) or table.identifier
-    if env.catalog_loader is None:
+    if native is not None:
+        # Key the driver handle by the options used to open it.
+        properties = _options_to_native(env.catalog_context().options.to_map())
+        options = dict(properties, metastore='filesystem')
+    elif env.catalog_loader is None:
         options = _resolved_schema_file_io_options(table)
     else:
         options = _catalog_options(table)
-        if catalog is None:
-            catalog = _table_catalog(table, options)
-    pair = (identifier.get_database_name(), identifier.get_object_name())
+    database = identifier.get_database_name()
+    name = identifier.get_object_name()
     response = _resolved_rest_table_response(table, identifier)
+    cache = vars(env).setdefault('_native_object_table', _NativeRestTableCache())
+    if response is not None:
+        return cache.get(
+            response, database, name, options,
+            token_loader=lambda: _rest_data_token(table), catalog=_table_catalog(table, options),
+        )
 
     def create():
         if native is not None:
             return native
-        if response is not None:
-            token = _rest_data_token(table)
-            initial = None if token is None else (dict(token.token), token.expire_at_millis)
-            return catalog.object_table_from_rest_response(pair, response, initial_data_token=initial)
         # A standalone table may supply its location separately from its schema.
         properties = dict(table.table_schema.options)
         properties.update({'type': 'object-table', 'path': table.table_path})
         schema = JSON.to_json(table.table_schema.copy(new_options=properties))
-        if catalog is not None:
-            return catalog.object_table_from_resolved_schema(pair, table.table_path, schema)
         from pypaimon_rust import ObjectTable
         return ObjectTable.from_resolved_schema(schema, options=options)
 
-    cache = vars(env).setdefault('_native_object_table', _NativeRestTableCache())
-    key = (catalog, pair, table.table_path, table.file_io, response, tuple(sorted(options.items())))
+    key = ((database, name), table.table_path, table.file_io, tuple(sorted(options.items())))
     return cache.get_or_create(key, create)
 
 

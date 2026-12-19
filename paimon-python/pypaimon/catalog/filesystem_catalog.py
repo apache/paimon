@@ -211,7 +211,7 @@ class FileSystemCatalog(Catalog):
             table.catalog_environment = catalog_environment
             if native is not None:
                 from pypaimon.execution.native.object_table import native_object_table
-                native_object_table(table, native, native_table)
+                native_object_table(table, native=native_table)
             return table
         if table_type == 'format-table':
             from pypaimon.table.format.format_table import Format, FormatTable

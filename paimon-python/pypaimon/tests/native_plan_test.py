@@ -966,7 +966,7 @@ class NativePlanTest(unittest.TestCase):
         fake_df.Table = Mock()
         fake_df.PaimonCatalog = Mock()
         catalog = fake_df.PaimonCatalog.return_value
-        catalog.table_from_rest_response.return_value = native_table
+        catalog.load_table_from_rest_response.return_value = native_table
         fake_module = ModuleType('pypaimon_rust')
         fake_module.datafusion = fake_df
         with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
@@ -988,7 +988,7 @@ class NativePlanTest(unittest.TestCase):
         fake_df.PaimonCatalog.assert_called_once_with(
             dict(_catalog_options(table), metastore='rest'), config_required=False)
         self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
-        catalog.table_from_rest_response.assert_called_once_with(
+        catalog.load_table_from_rest_response.assert_called_once_with(
             ('db', 't$branch_dev'), response, initial_data_token=None)
         fake_df.Table.from_rest_response.assert_not_called()
         self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
