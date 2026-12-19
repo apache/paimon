@@ -62,17 +62,11 @@ original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
 Raw H.264/AVC and H.265/HEVC Annex-B streams are remuxed to MP4 without
-re-encoding so that a standard `moov` sample index is built. When `frames` is
-omitted, `source_fps` generates fixed-rate timestamps (not original capture
-times). When `frames` is supplied with a raw H.264/H.265 stream, set optional
-table option `write.video.timestamp-field` to populate MP4 timing from that
-column (with `write.video.timestamp-unit` in `ns` / `us` / `ms`, default `ns`;
-seconds `s` is not supported). Set `write.video.check-frame-drop=true` (default:
-`false`, requires `write.video.timestamp-field`) to validate frame timestamps
-against FPS-derived relative time points and raise an error if dropped frames
-are detected. MP4 inputs follow the original path unchanged.
-Temporary raw/MP4 files are cleaned up after import, including failures. Omit
-`source_fps` for containerized videos.
+re-encoding. `source_fps` generates fixed-rate timestamps when `frames` is
+omitted; when `frames` is supplied, configure `write.video.timestamp-field`
+to drive MP4 timing from a column in `frames`. Temporary raw/MP4 files are
+cleaned up after import, including failures. Omit `source_fps` for containerized
+videos.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.

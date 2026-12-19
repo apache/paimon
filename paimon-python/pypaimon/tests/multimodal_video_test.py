@@ -227,66 +227,61 @@ class RawVideoRemuxTest(unittest.TestCase):
         self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x01"))
         self.assertFalse(_is_raw_annexb_prefix(b"not-a-video"))
 
-    def test_validate_frame_drops(self):
-        from pypaimon.multimodal.video import _validate_frame_drops
+    def test_should_probe_raw_video(self):
+        from pypaimon.multimodal.video import _should_probe_raw_video
+
+        self.assertFalse(_should_probe_raw_video("/data/video.mp4"))
+        self.assertFalse(_should_probe_raw_video("oss://bucket/episode.MP4"))
+        self.assertFalse(_should_probe_raw_video("https://example.com/a.mp4?token=1"))
+        self.assertFalse(_should_probe_raw_video("/data/video.mov"))
+        self.assertTrue(_should_probe_raw_video("/data/video.h264"))
+        self.assertTrue(_should_probe_raw_video("oss://bucket/video.h265"))
+        self.assertTrue(_should_probe_raw_video("/data/raw_stream"))
+
+    def test_normalize_relative_timestamps_seconds(self):
+        import numpy as np
+        from pypaimon.multimodal.video import _normalize_relative_timestamps_seconds
 
         # Default unit is 'ns'; test with 19-digit Unix epoch nanosecond timestamps.
         base_ns = 1700000000_000_000_000
         step_ns = round(1_000_000_000 / 30.0)
-        jitter_ns = 5_000_000  # 5ms < 0.5 frame (~16.7ms)
-        good_ns = [
-            base_ns + i * step_ns + (jitter_ns if i % 2 else -jitter_ns)
-            for i in range(10)
-        ]
-        rel = _validate_frame_drops(good_ns, expected_fps=30)
-        self.assertAlmostEqual(0.0, rel[0], places=9)
-        self.assertEqual(len(good_ns), len(_validate_frame_drops(good_ns)))
+        good_ns = [base_ns + i * step_ns for i in range(10)]
+        rel = _normalize_relative_timestamps_seconds(good_ns)
+        self.assertAlmostEqual(0.0, float(rel[0]), places=9)
+        self.assertAlmostEqual(9 * step_ns / 1e9, float(rel[-1]), places=9)
 
         # 'us' and 'ms' units are supported.
         good_us = [round(i * 1_000_000 / 30.0) for i in range(10)]
-        self.assertEqual(10, len(_validate_frame_drops(good_us, unit="us", expected_fps=30)))
+        self.assertEqual(10, _normalize_relative_timestamps_seconds(good_us, unit="us").size)
         good_ms = [round(i * 1_000 / 25.0) for i in range(10)]
-        self.assertEqual(10, len(_validate_frame_drops(good_ms, unit="ms", expected_fps=25)))
+        self.assertEqual(10, _normalize_relative_timestamps_seconds(good_ms, unit="ms").size)
+
+        # int32 timestamps spanning negative to positive must not overflow subtraction.
+        int32_ts = np.array([-1_500_000_000, 1_500_000_000], dtype=np.int32)
+        rel_int32 = _normalize_relative_timestamps_seconds(int32_ts, unit="ns")
+        self.assertAlmostEqual(0.0, float(rel_int32[0]), places=9)
+        self.assertAlmostEqual(3.0, float(rel_int32[1]), places=9)
 
         # 's' and unknown units are rejected.
         for bad_unit in ("s", "sec", "seconds", ""):
             with self.subTest(bad_unit=bad_unit), self.assertRaisesRegex(ValueError, "not supported"):
-                _validate_frame_drops([0, 1000], unit=bad_unit)
+                _normalize_relative_timestamps_seconds([0, 1000], unit=bad_unit)
 
         # Single frame passes.
-        self.assertEqual([0.0], _validate_frame_drops([base_ns], expected_fps=30))
-
-        # Dropped frame 5 (skips one frame interval) fails with explicit fps and inferred fps.
-        dropped_ns = [base_ns + i * step_ns for i in range(5)] + [
-            base_ns + (i + 1) * step_ns for i in range(5, 10)
-        ]
-        with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 5"):
-            _validate_frame_drops(dropped_ns, expected_fps=30)
-        with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 5"):
-            _validate_frame_drops(dropped_ns)
-
-        # Cumulative drift exceeding 0.5 frame against expected fps fails.
-        drifted_ns = [round(i * step_ns * 1.15) for i in range(10)]
-        with self.assertRaisesRegex(ValueError, "Frame drop detected"):
-            _validate_frame_drops(drifted_ns, expected_fps=30)
+        self.assertEqual([0.0], _normalize_relative_timestamps_seconds([base_ns]).tolist())
 
         # Invalid timestamps (non-increasing, None, NaN, Inf).
         for bad in ([0, 0], [100, 50], [0, None], [0.0, float("nan")], [0.0, float("inf")]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                _validate_frame_drops(bad, expected_fps=30)
+                _normalize_relative_timestamps_seconds(bad)
 
-        # 100k-frame vectorized NumPy int64 nanosecond array validation.
-        import numpy as np
+        # 100k-frame vectorized NumPy int64 nanosecond array.
         n_frames = 100_000
         ts_100k = base_ns + np.arange(n_frames, dtype=np.int64) * 40_000_000  # 25fps
-        rel_100k = _validate_frame_drops(ts_100k, expected_fps=25)
+        rel_100k = _normalize_relative_timestamps_seconds(ts_100k)
         self.assertEqual(n_frames, rel_100k.size)
         self.assertAlmostEqual(0.0, float(rel_100k[0]), places=9)
         self.assertAlmostEqual((n_frames - 1) / 25.0, float(rel_100k[-1]), places=6)
-        ts_100k_drop = ts_100k.copy()
-        ts_100k_drop[80_000:] += 40_000_000
-        with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 80000"):
-            _validate_frame_drops(ts_100k_drop, expected_fps=25)
 
 
 class ImageVideoEncoderTest(unittest.TestCase):

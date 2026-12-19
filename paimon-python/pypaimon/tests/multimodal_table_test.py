@@ -511,117 +511,131 @@ class MultimodalTableTest(unittest.TestCase):
                 finally:
                     decoder.close()
 
-    def test_add_video_raw_frame_drop_check_option(self):
-        pytest.importorskip("av")
+    def test_add_video_raw_validation_subset_dedup_and_io(self):
+        av = pytest.importorskip("av")
+        import numpy as np
         from pathlib import Path
+        from unittest.mock import Mock
 
-        h264_path = self._raw_h264_file(b_frames=2, name="drop_check.h264")
+        h264_path = self._raw_h264_file(b_frames=2, name="validation.h264")
         hevc_path = self._raw_hevc_file(b_frames=2)
         mp4_path = self._auto_video_file(range(24))
         original_mp4 = Path(mp4_path).read_bytes()
 
         base_ns = 1700000000_000_000_000
-        step_ns = round(1_000_000_000 / 24.0)
-        # Timestamps (ns) with a dropped frame at index 5 (skips 1 frame at 24fps).
-        dropped_rows = [
-            {
-                "frame_index": i,
-                "capture_ts": base_ns + (i if i < 5 else i + 1) * step_ns,
-                "episode_id": 1,
-            }
-            for i in range(24)
-        ]
-        # Timestamps (ns) with slight jitter (5ms < 0.5 frame) should pass even when enabled.
-        jitter_rows = [
-            {
-                "frame_index": i,
-                "capture_ts": base_ns + i * step_ns + (5_000_000 if i % 2 else -5_000_000),
-                "episode_id": 2,
-            }
-            for i in range(24)
-        ]
+        step_ns = round(1_000_000_000 / 20.0)  # Custom 20fps timing (distinct from 24fps VUI)
         schema = pa.schema([
             pa.field("frame_index", pa.int64()),
             pa.field("capture_ts", pa.int64()),
             pa.field("episode_id", pa.int64()),
             pa.field("video", pa.large_binary()),
         ])
+        rows_24 = [
+            {"frame_index": i, "capture_ts": base_ns + i * step_ns, "episode_id": 1}
+            for i in range(24)
+        ]
 
-        # 1. Default option is disabled; default unit is 'ns'.
-        default_table = self.conn.create_table(
-            "drop_default",
+        # 1. Unit 's' and non-existent timestamp-field are rejected.
+        ts_table = self.conn.create_table(
+            "raw_ts_options",
             schema=schema,
             options={
                 "video-frame-field": "video",
                 "write.video.timestamp-field": "capture_ts",
             },
         )
-        self.assertFalse(default_table.raw_table.options.write_video_check_frame_drop())
-        self.assertEqual("ns", default_table.raw_table.options.write_video_timestamp_unit())
-        default_table.add_video(h264_path, dropped_rows)
-        self.assertEqual(24, len(default_table.scan().to_list()))
-
-        # 2. Unit 's' is rejected.
-        bad_unit_table = default_table.copy({"write.video.timestamp-unit": "s"})
+        self.assertEqual("ns", ts_table.raw_table.options.write_video_timestamp_unit())
         with self.assertRaisesRegex(ValueError, "not supported"):
-            bad_unit_table.add_video(h264_path, jitter_rows)
-
-        # 3. Enabling check-frame-drop without timestamp-field raises a clear error.
-        missing_field_table = self.conn.create_table(
-            "drop_missing_field",
-            schema=schema,
-            options={
-                "video-frame-field": "video",
-                "write.video.check-frame-drop": "true",
-            },
-        )
-        with self.assertRaisesRegex(ValueError, "write.video.timestamp-field"):
-            missing_field_table.add_video(h264_path, jitter_rows)
-
-        # 4. Non-existent timestamp-field raises a clear error.
-        unknown_field_table = default_table.copy({"write.video.timestamp-field": "nonexistent_ts"})
+            ts_table.copy({"write.video.timestamp-unit": "s"}).add_video(h264_path, rows_24)
         with self.assertRaisesRegex(ValueError, "does not exist in frames"):
-            unknown_field_table.add_video(h264_path, jitter_rows)
+            ts_table.copy({"write.video.timestamp-field": "missing_ts"}).add_video(h264_path, rows_24)
 
-        # 5. Enabled with explicit timestamp-field: detects dropped frame on H.264 and H.265.
-        strict_table = self.conn.create_table(
-            "drop_strict",
+        # 2. Out-of-bounds frame indices are rejected (with and without timestamps).
+        plain_table = self.conn.create_table(
+            "raw_bounds",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        rows_25 = rows_24 + [{"frame_index": 24, "capture_ts": base_ns + 24 * step_ns, "episode_id": 1}]
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            plain_table.add_video(h264_path, rows_25)
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            plain_table.add_video(h264_path, rows_24[:15], first_frame=10)
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            ts_table.add_video(h264_path, rows_25)
+
+        # 3. Subset of frames with first_frame=0 is supported (with and without timestamps).
+        ts_table.add_video(h264_path, rows_24[:10], first_frame=0)
+        self.assertEqual(10, len(ts_table.scan().to_list()))
+
+        # 4. replace_video respects write.video.timestamp-field and preserves custom 20fps timing.
+        ts_table.replace_video("episode_id = 1", h264_path, first_frame=0)
+        _, bodies = ts_table.scan().read_blobs("video")
+        with av.open(io.BytesIO(bodies["video"][0])) as container:
+            decoded = list(container.decode(video=0))
+            actual_pts = [float(f.pts * f.time_base) for f in decoded[:10]]
+            np.testing.assert_allclose(
+                [i / 20.0 for i in range(10)], actual_pts, rtol=0, atol=1e-5
+            )
+
+        # 5. Consecutive slices of the same raw video deduplicate into one physical payload.
+        dedup_table = self.conn.create_table(
+            "raw_dedup",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        dedup_table.add_videos([
+            (h264_path, rows_24[:12], 0),
+            (h264_path, rows_24[12:], 12),
+        ])
+        dedup_rows = sorted(dedup_table.scan().to_list(), key=lambda r: r["frame_index"])
+        first_desc = pmm.VideoFrameDescriptor.deserialize(dedup_rows[0]["video"])
+        second_desc = pmm.VideoFrameDescriptor.deserialize(dedup_rows[12]["video"])
+        self.assertEqual(first_desc.payload_descriptor, second_desc.payload_descriptor)
+        self.assertEqual(0, first_desc.frame_index)
+        self.assertEqual(12, second_desc.frame_index)
+
+        # 6. Temporary MP4 files are released once the writer moves to the next video.
+        with tempfile.TemporaryDirectory() as tmp_root:
+            with patch("tempfile.tempdir", tmp_root):
+                max_live = [0]
+                orig_remux = None
+                from pypaimon.multimodal import video as video_mod
+                orig_remux = video_mod._remux_raw_video
+
+                def tracking_remux(*args, **kwargs):
+                    result = orig_remux(*args, **kwargs)
+                    dirs = [d for d in os.listdir(tmp_root) if d.startswith("paimon_raw_video_")]
+                    max_live[0] = max(max_live[0], len(dirs))
+                    return result
+
+                with patch.object(video_mod, "_remux_raw_video", side_effect=tracking_remux):
+                    plain_table.add_videos([
+                        (h264_path, rows_24),
+                        (hevc_path, rows_24),
+                    ])
+                self.assertEqual(1, max_live[0])
+                self.assertEqual([], [d for d in os.listdir(tmp_root) if d.startswith("paimon_raw_video_")])
+
+        # 7. Existing MP4 writes incur zero extra I/O (new_input_stream called once).
+        mp4_table = self.conn.create_table(
+            "mp4_zero_extra_io",
             schema=schema,
             options={
                 "video-frame-field": "video",
                 "write.video.timestamp-field": "capture_ts",
-                "write.video.check-frame-drop": "true",
             },
         )
-        self.assertTrue(strict_table.raw_table.options.write_video_check_frame_drop())
-        for codec_path in (h264_path, hevc_path):
-            with self.subTest(path=codec_path):
-                with self.assertRaisesRegex(ValueError, "Frame drop detected at frame 5"):
-                    strict_table.add_video(codec_path, dropped_rows)
-                self.assertIsNone(strict_table.raw_table.snapshot_manager().get_latest_snapshot())
-
-        # Frame count mismatch also raises when frames has fewer rows than raw stream.
-        with self.assertRaisesRegex(ValueError, "Frame count mismatch"):
-            strict_table.add_video(h264_path, jitter_rows[:20])
-        self.assertIsNone(strict_table.raw_table.snapshot_manager().get_latest_snapshot())
-
-        # Slight jitter within 0.5 frame passes.
-        strict_table.add_video(h264_path, jitter_rows)
-        self.assertEqual(24, len(strict_table.scan().to_list()))
-
-        # 6. MP4 path remains completely unchanged even when check-frame-drop is enabled.
-        mp4_only = self.conn.create_table(
-            "mp4_strict_unchanged",
-            schema=schema,
-            options={
-                "video-frame-field": "video",
-                "write.video.timestamp-field": "capture_ts",
-                "write.video.check-frame-drop": "true",
-            },
-        )
-        mp4_only.add_video(mp4_path, dropped_rows)
-        _, bodies = mp4_only.scan().read_blobs("video")
-        self.assertEqual(original_mp4, bodies["video"][0])
+        uri = "oss://source-bucket/episode.mp4"
+        factory = mp4_table.raw_table.file_io.uri_reader_factory
+        orig_create = factory.create
+        reader = Mock()
+        reader.new_input_stream.side_effect = lambda p: io.BytesIO(original_mp4)
+        with patch.object(factory, "create", side_effect=lambda p: reader if p == uri else orig_create(p)):
+            mp4_table.add_video(pmm.BlobDescriptor(uri, 0, len(original_mp4)), rows_24)
+        reader.new_input_stream.assert_called_once_with(uri)
+        _, mp4_bodies = mp4_table.scan().read_blobs("video")
+        self.assertEqual(original_mp4, mp4_bodies["video"][0])
 
     def test_add_videos_mixed_mp4_and_raw_and_replace_video(self):
         pytest.importorskip("av")

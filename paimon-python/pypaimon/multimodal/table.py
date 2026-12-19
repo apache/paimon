@@ -142,10 +142,7 @@ class MultimodalTable:
         and one video stream. For raw H.264/AVC or H.265/HEVC, ``source_fps``
         sets fixed-rate timing and remuxes to MP4 without re-encoding. When
         ``frames`` is supplied with a raw H.264/H.265 stream, the stream is
-        remuxed to MP4 to build ``moov``. Set ``write.video.timestamp-field``
-        (with ``write.video.timestamp-unit`` in ``ns``/``us``/``ms``, default
-        ``ns``) to populate timing from a column in ``frames``, and optionally
-        enable ``write.video.check-frame-drop`` to detect dropped frames.
+        remuxed to MP4 to build ``moov``.
         """
         if frames is None:
             import os
@@ -301,7 +298,7 @@ class MultimodalTable:
         Keeping one writer open lets a single ``.video`` object pack multiple
         complete encoded videos up to the configured rolling target.
         """
-        from contextlib import ExitStack
+        from pypaimon.multimodal.video import _RawVideoRemuxSession
 
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
@@ -309,7 +306,7 @@ class MultimodalTable:
             field for field in target_schema if field.name != column
         ])
 
-        with ExitStack() as stack:
+        with _RawVideoRemuxSession(self.raw_table) as remux_session:
             def frame_batches():
                 for item in videos:
                     try:
@@ -332,8 +329,11 @@ class MultimodalTable:
                     payload, first_frame = _video_payload(video, first_frame)
                     frame_table = _to_arrow_table(frames, non_video_schema)
                     if frame_table.num_rows > 0:
-                        payload = self._prepare_raw_video_payload(
-                            payload, frame_table, first_frame, stack
+                        payload = remux_session.prepare(
+                            payload,
+                            frame_table,
+                            first_frame=first_frame,
+                            row_count=frame_table.num_rows,
                         )
                     yield _video_frame_table_from_prepared(
                         payload,
@@ -344,120 +344,6 @@ class MultimodalTable:
                     )
 
             return self.add_batches(frame_batches())
-
-    def _prepare_raw_video_payload(self, payload, frame_table, first_frame, stack):
-        """Remux raw H.264/H.265 into MP4 with moov; leave MP4 untouched."""
-        import os
-        import tempfile
-
-        from pypaimon.multimodal.video import (
-            _PrefixedStream,
-            _is_raw_annexb_prefix,
-            _remux_raw_video,
-        )
-        from pypaimon.table.row.blob import Blob, BlobDescriptor
-
-        reader = self.raw_table.file_io.uri_reader_factory.create(payload.uri)
-        with Blob.from_descriptor(reader, payload).new_input_stream() as stream:
-            head = stream.read(64)
-            if not _is_raw_annexb_prefix(head):
-                return payload
-            options = self.raw_table.options
-            timestamp_field = options.write_video_timestamp_field()
-            check_frame_drop = options.write_video_check_frame_drop()
-            configured_unit = options.write_video_timestamp_unit()
-            unit_explicit = (
-                CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key()
-                in options.options.to_map()
-            )
-            timestamps = None
-            effective_unit = configured_unit
-            if timestamp_field is not None:
-                if frame_table is not None:
-                    if timestamp_field not in frame_table.column_names:
-                        raise ValueError(
-                            "Configured %s %r does not exist in frames."
-                            % (
-                                CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
-                                timestamp_field,
-                            )
-                        )
-                    col = frame_table[timestamp_field]
-                    if col.null_count == frame_table.num_rows:
-                        raise ValueError(
-                            "Configured %s %r contains only NULL values."
-                            % (
-                                CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
-                                timestamp_field,
-                            )
-                        )
-                    if col.null_count > 0:
-                        first_null = int(
-                            pc.index(pc.is_null(col), True).as_py()
-                        )
-                        raise ValueError(
-                            "Invalid frame timestamp at index %d: None."
-                            % first_null
-                        )
-                    if pa.types.is_timestamp(col.type):
-                        arrow_unit = col.type.unit
-                        if arrow_unit not in ("ns", "us", "ms"):
-                            raise ValueError(
-                                "Arrow timestamp column %r uses unsupported unit %r; "
-                                "only 'ns', 'us', 'ms' are supported."
-                                % (timestamp_field, arrow_unit)
-                            )
-                        if unit_explicit and configured_unit != arrow_unit:
-                            raise ValueError(
-                                "Configured %s %r does not match Arrow column %r unit %r."
-                                % (
-                                    CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key(),
-                                    configured_unit,
-                                    timestamp_field,
-                                    arrow_unit,
-                                )
-                            )
-                        timestamps = (
-                            col.cast(pa.int64())
-                            .combine_chunks()
-                            .to_numpy(zero_copy_only=False)
-                        )
-                        effective_unit = arrow_unit
-                    elif pa.types.is_integer(col.type) or pa.types.is_floating(col.type):
-                        timestamps = (
-                            col.combine_chunks()
-                            .to_numpy(zero_copy_only=False)
-                        )
-                    else:
-                        raise ValueError(
-                            "Configured %s %r must have numeric or timestamp type, got %s."
-                            % (
-                                CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
-                                timestamp_field,
-                                col.type,
-                            )
-                        )
-            elif check_frame_drop:
-                raise ValueError(
-                    "%s requires '%s' to be configured."
-                    % (
-                        CoreOptions.WRITE_VIDEO_CHECK_FRAME_DROP.key(),
-                        CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(),
-                    )
-                )
-            directory = stack.enter_context(
-                tempfile.TemporaryDirectory(prefix="paimon_raw_video_")
-            )
-            path = os.path.join(directory, "video.mp4")
-            _remux_raw_video(
-                _PrefixedStream(head, stream),
-                path,
-                timestamps=timestamps,
-                timestamp_unit=effective_unit,
-                check_frame_drop=check_frame_drop,
-                first_frame=first_frame,
-            )
-            return BlobDescriptor(path, 0, os.path.getsize(path))
 
     def _resolve_video_frame_column(self, requested):
         configured = self.raw_table.options.video_frame_fields()
@@ -596,28 +482,53 @@ class MultimodalTable:
         column is updated; ordinary columns and the normal data files remain
         untouched.
         """
-        from contextlib import ExitStack
+        from pypaimon.multimodal.video import (
+            _RawVideoRemuxSession,
+            _should_probe_raw_video,
+        )
 
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
         payload, first_frame = _video_payload(
             video, first_frame)
 
-        row_ids = (
+        timestamp_field = self.raw_table.options.write_video_timestamp_field()
+        select_cols = (
+            [timestamp_field]
+            if (
+                timestamp_field is not None
+                and _should_probe_raw_video(payload.uri)
+                and timestamp_field in target_schema.names
+            )
+            else []
+        )
+        matched = (
             self.scan()
             .where(where)
-            .select([])
+            .select(select_cols)
             .with_row_id()
-            .to_arrow()[SpecialFields.ROW_ID.name]
-            .to_pylist()
+            .to_arrow()
         )
-        row_ids.sort()
-        if not row_ids:
+        if matched.num_rows == 0:
             return self
+        matched = matched.sort_by(SpecialFields.ROW_ID.name)
+        row_ids = matched[SpecialFields.ROW_ID.name].to_pylist()
+        frame_table = (
+            matched.select(select_cols)
+            if select_cols
+            else (
+                matched.select([])
+                if timestamp_field is not None
+                else None
+            )
+        )
 
-        with ExitStack() as stack:
-            payload = self._prepare_raw_video_payload(
-                payload, None, first_frame, stack
+        with _RawVideoRemuxSession(self.raw_table) as remux_session:
+            payload = remux_session.prepare(
+                payload,
+                frame_table,
+                first_frame=first_frame,
+                row_count=len(row_ids),
             )
             descriptors = _video_frame_descriptors(
                 payload, len(row_ids), first_frame)

@@ -1251,16 +1251,6 @@ class CoreOptions:
             "H.264/H.265 video streams. Supported values: ns (default), us, ms.")
     )
 
-    WRITE_VIDEO_CHECK_FRAME_DROP: ConfigOption[bool] = (
-        ConfigOptions.key("write.video.check-frame-drop")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Validate frame timestamps against expected FPS-derived relative "
-            "timestamps to detect dropped frames when writing raw H.264/H.265 "
-            "video streams. Requires write.video.timestamp-field.")
-    )
-
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
         ConfigOptions.key("read.video.max-open-decoders")
         .int_type()
@@ -2158,9 +2148,6 @@ class CoreOptions:
                 % (CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key(), value)
             )
         return unit
-
-    def write_video_check_frame_drop(self) -> bool:
-        return bool(self.options.get(CoreOptions.WRITE_VIDEO_CHECK_FRAME_DROP))
 
     def _non_negative_video_option(self, option) -> int:
         raw = self.options.to_map().get(option.key())

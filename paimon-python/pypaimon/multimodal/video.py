@@ -146,8 +146,10 @@ _MP4_TOP_LEVEL_BOXES = (
     b"ftyp", b"moov", b"mdat", b"free", b"skip",
     b"wide", b"styp", b"meta", b"pdin", b"uuid",
 )
+_CONTAINER_VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts", ".flv",
+})
 _RAW_VIDEO_FORMATS = ("h264", "hevc")
-_DEFAULT_FRAME_DROP_TOLERANCE = 0.5
 _VIDEO_TIMESTAMP_UNIT_SCALES = {
     "ns": 1000000000,
     "us": 1000000,
@@ -178,6 +180,17 @@ class _PrefixedStream:
         head = self._prefix[self._offset:]
         self._offset = len(self._prefix)
         return head + self._stream.read(size - available)
+
+
+def _should_probe_raw_video(uri):
+    """Avoid extra I/O for known containerized video extensions such as .mp4."""
+    from urllib.parse import urlparse
+
+    if not uri:
+        return False
+    path = urlparse(uri).path
+    ext = os.path.splitext(path)[1].lower()
+    return ext not in _CONTAINER_VIDEO_EXTENSIONS
 
 
 def _is_raw_annexb_prefix(head):
@@ -252,49 +265,15 @@ def _normalize_relative_timestamps_seconds(timestamps, *, unit="ns"):
 
     scale = float(_VIDEO_TIMESTAMP_UNIT_SCALES[normalized_unit])
     if np.issubdtype(arr.dtype, np.integer):
+        if arr.dtype.itemsize < 8:
+            arr64 = arr.astype(np.int64)
+            return (arr64 - arr64[0]).astype(np.float64) / scale
+        if arr.dtype == np.int64 and int(arr[0]) < 0 and int(arr[-1]) > 0:
+            # Guard against signed int64 overflow when spanning negative to positive.
+            if int(arr[-1]) - int(arr[0]) > np.iinfo(np.int64).max:
+                return (arr.astype(np.float64) - float(arr[0])) / scale
         return (arr - arr[0]).astype(np.float64) / scale
     return (arr.astype(np.float64) - float(arr[0])) / scale
-
-
-def _validate_frame_drops(
-        timestamps,
-        *,
-        unit="ns",
-        expected_fps=None,
-        tolerance=_DEFAULT_FRAME_DROP_TOLERANCE):
-    """Validate timestamps against FPS-derived relative time points."""
-    import numpy as np
-
-    rel_seconds = _normalize_relative_timestamps_seconds(timestamps, unit=unit)
-    n = rel_seconds.size
-    if n <= 1:
-        return rel_seconds
-
-    if expected_fps is not None:
-        fps = float(expected_fps)
-        if fps <= 0:
-            raise ValueError("Expected FPS must be positive, got %r." % (expected_fps,))
-        expected_dt = 1.0 / fps
-    else:
-        deltas = np.diff(rel_seconds)
-        med = float(np.median(deltas))
-        inliers = deltas[deltas < 1.5 * med]
-        expected_dt = float(inliers.mean()) if inliers.size else med
-        fps = 1.0 / expected_dt
-
-    expected_rel = np.arange(n, dtype=np.float64) * expected_dt
-    diffs = np.abs(rel_seconds - expected_rel)
-    max_error = tolerance * expected_dt
-    bad = np.flatnonzero(diffs > max_error)
-    if bad.size:
-        idx = int(bad[0])
-        raise ValueError(
-            "Frame drop detected at frame %d: relative timestamp %.6fs "
-            "deviates from expected %.6fs (fps=%.6g, diff=%.6fs > "
-            "tolerance %.6fs)."
-            % (idx, float(rel_seconds[idx]), float(expected_rel[idx]), fps, float(diffs[idx]), max_error)
-        )
-    return rel_seconds
 
 
 def _extract_stream_fps(stream, *, allow_fallback=False):
@@ -323,8 +302,8 @@ def _remux_raw_video(
         time_base=None,
         timestamps=None,
         timestamp_unit="ns",
-        check_frame_drop=False,
-        first_frame=0):
+        first_frame=0,
+        row_count=None):
     """Remux raw Annex-B H.264/H.265 into MP4 with moov without re-encoding."""
     from array import array
     import shutil
@@ -370,31 +349,20 @@ def _remux_raw_video(
                 "Raw %s must contain one decodable frame per packet." % fmt_name.upper()
             )
 
+        effective_rows = len(timestamps) if timestamps is not None else row_count
+        if effective_rows is not None and first_frame + effective_rows > frame_count:
+            raise ValueError(
+                "Frame range [%d, %d) is out of bounds for raw %s stream with %d frames."
+                % (first_frame, first_frame + effective_rows, fmt_name.upper(), frame_count)
+            )
+
         if timestamps is not None:
             import numpy as np
 
-            ts_count = len(timestamps)
-            if first_frame == 0 and ts_count != frame_count:
-                raise ValueError(
-                    "Frame count mismatch: raw %s stream has %d frames, "
-                    "but frames has %d rows."
-                    % (fmt_name.upper(), frame_count, ts_count)
-                )
-            if first_frame + ts_count > frame_count:
-                raise ValueError(
-                    "Frame count mismatch: first_frame (%d) + rows (%d) exceeds "
-                    "raw %s stream frame count (%d)."
-                    % (first_frame, ts_count, fmt_name.upper(), frame_count)
-                )
             expected_fps = (1 / time_base) if time_base is not None else stream_fps
-            if check_frame_drop:
-                clean_ts = _validate_frame_drops(
-                    timestamps, unit=timestamp_unit, expected_fps=expected_fps
-                )
-            else:
-                clean_ts = _normalize_relative_timestamps_seconds(
-                    timestamps, unit=timestamp_unit
-                )
+            clean_ts = _normalize_relative_timestamps_seconds(
+                timestamps, unit=timestamp_unit
+            )
 
             if clean_ts.size == frame_count and first_frame == 0:
                 full_ts = clean_ts
@@ -550,6 +518,168 @@ def _remux_raw_video(
 def _remux_raw_hevc(source, output_path, time_base):
     """Preserve HEVC/H.264 packets and assign constant-rate presentation timestamps."""
     return _remux_raw_video(source, output_path, time_base=time_base)
+
+
+def _extract_frame_timestamps(frame_table, options):
+    """Extract configured timestamp column and validated unit from an Arrow table."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    timestamp_field = options.write_video_timestamp_field()
+    configured_unit = options.write_video_timestamp_unit()
+    if timestamp_field is None or frame_table is None:
+        return None, configured_unit
+
+    if timestamp_field not in frame_table.column_names:
+        raise ValueError(
+            "Configured %s %r does not exist in frames."
+            % (CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(), timestamp_field)
+        )
+    col = frame_table[timestamp_field]
+    if col.null_count == frame_table.num_rows:
+        raise ValueError(
+            "Configured %s %r contains only NULL values."
+            % (CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(), timestamp_field)
+        )
+    if col.null_count > 0:
+        first_null = int(pc.index(pc.is_null(col), True).as_py())
+        raise ValueError(
+            "Invalid frame timestamp at index %d: None." % first_null
+        )
+
+    unit_explicit = (
+        CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key() in options.options.to_map()
+    )
+    if pa.types.is_timestamp(col.type):
+        arrow_unit = col.type.unit
+        if arrow_unit not in _VIDEO_TIMESTAMP_UNIT_SCALES:
+            raise ValueError(
+                "Arrow timestamp column %r uses unsupported unit %r; "
+                "only 'ns', 'us', 'ms' are supported."
+                % (timestamp_field, arrow_unit)
+            )
+        if unit_explicit and configured_unit != arrow_unit:
+            raise ValueError(
+                "Configured %s %r does not match Arrow column %r unit %r."
+                % (
+                    CoreOptions.WRITE_VIDEO_TIMESTAMP_UNIT.key(),
+                    configured_unit,
+                    timestamp_field,
+                    arrow_unit,
+                )
+            )
+        timestamps = (
+            col.cast(pa.int64()).combine_chunks().to_numpy(zero_copy_only=False)
+        )
+        return timestamps, arrow_unit
+    if pa.types.is_integer(col.type) or pa.types.is_floating(col.type):
+        return col.combine_chunks().to_numpy(zero_copy_only=False), configured_unit
+    raise ValueError(
+        "Configured %s %r must have numeric or timestamp type, got %s."
+        % (CoreOptions.WRITE_VIDEO_TIMESTAMP_FIELD.key(), timestamp_field, col.type)
+    )
+
+
+class _RawVideoRemuxSession:
+    """Manage temporary MP4 remux outputs for raw H.264/H.265 writes.
+
+    Reuses the active remuxed payload for consecutive slices of the same raw
+    source so VideoFormatWriter deduplicates physical payloads, and releases
+    the previous temporary MP4 as soon as the writer moves to a different
+    source.
+    """
+
+    def __init__(self, raw_table):
+        self._raw_table = raw_table
+        self._active_dir = None
+        self._active_source = None
+        self._active_remuxed = None
+        self._active_frame_count = 0
+        self._active_has_timestamps = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def close(self):
+        self._release_active()
+
+    def _release_active(self):
+        directory = self._active_dir
+        self._active_dir = None
+        self._active_source = None
+        self._active_remuxed = None
+        self._active_frame_count = 0
+        self._active_has_timestamps = False
+        if directory is not None:
+            directory.cleanup()
+
+    def prepare(self, payload, frame_table=None, *, first_frame=0, row_count=None):
+        """Remux raw H.264/H.265 into MP4 with moov; leave MP4 untouched."""
+        import tempfile
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        if not _should_probe_raw_video(payload.uri):
+            self._release_active()
+            return payload
+
+        effective_rows = (
+            frame_table.num_rows if frame_table is not None else row_count
+        )
+        options = self._raw_table.options
+        timestamp_field = options.write_video_timestamp_field()
+
+        # Reuse the active remuxed payload for consecutive slices of the same
+        # source when no per-slice timestamps alter its timeline.
+        if (
+            self._active_source == payload
+            and not self._active_has_timestamps
+            and timestamp_field is None
+        ):
+            if (
+                effective_rows is not None
+                and first_frame + effective_rows > self._active_frame_count
+            ):
+                raise ValueError(
+                    "Frame range [%d, %d) is out of bounds for raw video with %d frames."
+                    % (first_frame, first_frame + effective_rows, self._active_frame_count)
+                )
+            return self._active_remuxed
+
+        self._release_active()
+
+        reader = self._raw_table.file_io.uri_reader_factory.create(payload.uri)
+        with Blob.from_descriptor(reader, payload).new_input_stream() as stream:
+            head = stream.read(64)
+            if not _is_raw_annexb_prefix(head):
+                return payload
+            timestamps, effective_unit = _extract_frame_timestamps(
+                frame_table, options
+            )
+            directory = tempfile.TemporaryDirectory(prefix="paimon_raw_video_")
+            try:
+                path = os.path.join(directory.name, "video.mp4")
+                frame_count = _remux_raw_video(
+                    _PrefixedStream(head, stream),
+                    path,
+                    timestamps=timestamps,
+                    timestamp_unit=effective_unit,
+                    first_frame=first_frame,
+                    row_count=effective_rows,
+                )
+                remuxed = BlobDescriptor(path, 0, os.path.getsize(path))
+            except BaseException:
+                directory.cleanup()
+                raise
+            self._active_dir = directory
+            self._active_source = payload
+            self._active_remuxed = remuxed
+            self._active_frame_count = frame_count
+            self._active_has_timestamps = timestamps is not None
+            return remuxed
 
 
 def _inspect_video_frames(source):
