@@ -78,13 +78,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -342,32 +340,26 @@ public class FilesTable implements ReadonlyTable {
         }
     }
 
-    private static final Set<String> SCAN_PUSHDOWN_FIELDS = scanPushdownFields();
-
-    private static Set<String> scanPushdownFields() {
-        Set<String> fields = new HashSet<>();
-        fields.add("partition");
-        fields.add("bucket");
-        fields.add("level");
-        return Collections.unmodifiableSet(fields);
-    }
-
     /**
-     * Returns the conjuncts that the scan does not push down. The scan only pushes top-level leaves
-     * on a plain partition, bucket or level field, so transforms and OR predicates on these fields
-     * must still be evaluated on the rows.
+     * The scan pushes down only one leaf per field. Keep other bucket and level predicates for row
+     * filtering. Plain partition predicates use the partition types in the scan and must not be
+     * evaluated against the formatted partition string.
      */
     static List<Predicate> scanResidualPredicates(Predicate predicate) {
-        return PredicateBuilder.splitAnd(predicate).stream()
-                .filter(p -> !isScanPushdown(p))
-                .collect(Collectors.toList());
+        Map<String, LeafPredicate> leafPredicates =
+                predicate.visit(LeafPredicateExtractor.INSTANCE);
+        List<Predicate> remaining = PredicateBuilder.splitAnd(predicate);
+        remaining.remove(leafPredicates.get("bucket"));
+        remaining.remove(leafPredicates.get("level"));
+        remaining.removeIf(FilesTable::isPartitionPredicate);
+        return remaining;
     }
 
-    private static boolean isScanPushdown(Predicate predicate) {
+    private static boolean isPartitionPredicate(Predicate predicate) {
         return predicate instanceof LeafPredicate
                 && ((LeafPredicate) predicate)
                         .fieldRefOptional()
-                        .filter(ref -> SCAN_PUSHDOWN_FIELDS.contains(ref.name()))
+                        .filter(ref -> "partition".equals(ref.name()))
                         .isPresent();
     }
 

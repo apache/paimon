@@ -140,6 +140,28 @@ public class FilesTableTest extends TableTestBase {
                 .containsExactlyInAnyOrder("{2, 20}-0-5");
     }
 
+    @Test
+    public void testBucketFilterOrder() throws Exception {
+        write(table, GenericRow.of(3, 1, 10, 1));
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(1, 0);
+        Predicate upper = builder.lessThan(1, 2);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper)))
+                .containsExactly("{1, 10}-1-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower)))
+                .containsExactly("{1, 10}-1-0");
+    }
+
+    @Test
+    public void testLevelFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(5, 0);
+        Predicate upper = builder.lessThan(5, 3);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower))).isEmpty();
+    }
+
     private List<String> readPartBucketLevel(Predicate predicate) throws IOException {
         ReadBuilder readBuilder = filesTable.newReadBuilder().withFilter(predicate);
         List<String> rows = new ArrayList<>();
