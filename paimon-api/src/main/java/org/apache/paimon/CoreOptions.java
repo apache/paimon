@@ -1295,6 +1295,26 @@ public class CoreOptions implements Serializable {
                                     + "It can be changed from false to true on an existing table through ALTER TABLE, "
                                     + "but not back to false, and not through dynamic options.");
 
+    public static final ConfigOption<Boolean> PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE =
+            key("partial-update.full-compaction-on-delete")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether a compaction whose input contains -D records is upgraded to a full "
+                                    + "compaction in partial-update engine. When enabled, a record written after "
+                                    + "a -D record of the same key starts from an empty row instead of inheriting "
+                                    + "the deleted values, because a -D record is never merged without all older "
+                                    + "data. Only supported when "
+                                    + "'partial-update.remove-record-on-delete' is enabled, no sequence-group "
+                                    + "or sequence.field is defined, deletion "
+                                    + "vectors and lookup are disabled, changelog-producer is none, and "
+                                    + "bucket is not postpone bucket (-2). "
+                                    + "A -D record and a later record of the same key must not be written "
+                                    + "in the same commit. When disabled, a record written after a -D record "
+                                    + "inherits the deleted values, as in released versions. All writers "
+                                    + "of the table must be upgraded before enabling it, because older "
+                                    + "writers do not upgrade such compactions to full compactions.");
+
     @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
             key("partial-update.remove-record-on-sequence-group")
@@ -4765,6 +4785,10 @@ public class CoreOptions implements Serializable {
 
     public boolean forceLookup() {
         return options.get(FORCE_LOOKUP);
+    }
+
+    public boolean partialUpdateFullCompactionOnDelete() {
+        return options.get(PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE);
     }
 
     public boolean deletionVectorsMergeOnRead() {

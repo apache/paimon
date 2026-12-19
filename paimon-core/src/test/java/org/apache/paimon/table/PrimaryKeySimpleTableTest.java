@@ -2146,6 +2146,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                         options -> {
                             options.set("merge-engine", "partial-update");
                             options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("partial-update.full-compaction-on-delete", "true");
                         },
                         rowType);
         Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
@@ -2175,6 +2176,83 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
 
         write.close();
         commit.close();
+    }
+
+    @Test
+    public void testPartialUpdateFullCompactionOnDelete() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("partial-update.full-compaction-on-delete", "true");
+                            options.set("num-sorted-run.compaction-trigger", "2");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        // 1. A large max-level file, so that a normal compaction would only pick newer files
+        for (int i = 0; i < 3000; i++) {
+            write.write(GenericRow.of(1, i, 10, 10));
+        }
+        write.compact(binaryRow(1), 0, true);
+        commit.commit(0, write.prepareCommit(true, 0));
+
+        // 2. Delete and insert again in separate commits
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 0, 10, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+        write.write(GenericRow.of(1, 0, 20, null));
+        commit.commit(2, write.prepareCommit(false, 2));
+        assertThat(readKey0(table, rowToString)).containsExactly("+I[1, 0, 20, NULL]");
+
+        // 3. The normal compaction contains the -D record, so it is upgraded to a full compaction
+        write.compact(binaryRow(1), 0, false);
+        commit.commit(3, write.prepareCommit(true, 3));
+        assertThat(table.newSnapshotReader().read().dataSplits())
+                .flatExtracting(DataSplit::dataFiles)
+                .extracting(DataFileMeta::level)
+                .containsOnly(table.coreOptions().numLevels() - 1);
+        assertThat(readKey0(table, rowToString)).containsExactly("+I[1, 0, 20, NULL]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testPartialUpdateFullCompactionOnDeleteCannotBeChangedDynamically()
+            throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                        });
+        assertThatThrownBy(
+                        () ->
+                                table.copy(
+                                        Collections.singletonMap(
+                                                "partial-update.full-compaction-on-delete",
+                                                "true")))
+                .hasMessageContaining("cannot be changed by dynamic options");
+    }
+
+    private List<String> readKey0(FileStoreTable table, Function<InternalRow, String> rowToString)
+            throws Exception {
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        result.removeIf(row -> !row.startsWith("+I[1, 0,"));
+        return result;
     }
 
     @Test

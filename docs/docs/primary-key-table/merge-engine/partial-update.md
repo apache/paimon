@@ -292,3 +292,10 @@ An older update or a group with all-null ordering fields cannot restore the row.
 
 `partial-update.remove-record-on-delete` cannot be combined with sequence groups. Neither
 whole-row removal option can be combined with `ignore-delete`.
+
+By default, a record written after a removing delete of the same key still inherits the deleted
+values in its null fields. To start a new row instead, also enable
+`partial-update.full-compaction-on-delete`, which upgrades every compaction containing deletes to
+a full compaction. It does not support `sequence.field` or postpone bucket (`bucket = -2`), and
+all writers of the table must be upgraded before enabling it, because older writers do not
+upgrade such compactions and may still merge deleted values into later records.

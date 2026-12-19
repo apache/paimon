@@ -245,11 +245,13 @@ public class MergeTreeCompactManagerFactory implements KvCompactionManagerFactor
                         options.numSortedRunCompactionTrigger(),
                         EarlyFullCompaction.create(options, initialLastFullCompaction),
                         OffPeakHours.create(options));
-        if (options.compactionForceUpLevel0()) {
-            return new ForceUpLevel0Compaction(universal, null);
-        } else {
-            return universal;
-        }
+        CompactStrategy strategy =
+                options.compactionForceUpLevel0()
+                        ? new ForceUpLevel0Compaction(universal, null)
+                        : universal;
+        return options.partialUpdateFullCompactionOnDelete()
+                ? new DeleteTriggeredFullCompaction(strategy)
+                : strategy;
     }
 
     @Nullable
