@@ -145,13 +145,21 @@ def _raw_video_time_base(fps):
 class _SequentialVideoInput:
     """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
-    def __init__(self, source):
-        self.read = source.read
+    def __init__(self, source, replay):
+        self.source = source
+        self.replay = replay
+
+    def read(self, size):
+        data = self.source.read(size)
+        if self.replay is not None:
+            self.replay.write(data)
+        return data
 
 
 # Older MOV demuxers discard the composition time table for larger offsets.
 _LEGACY_CTTS_LIMIT = 1 << 28
 _MAX_PENDING_HEVC_PACKETS = 64
+_MAX_HEVC_DELAY = 15
 
 
 def _hevc_packets(container, time_base):
@@ -159,11 +167,6 @@ def _hevc_packets(container, time_base):
     pending = {}
     ordinals = {}
     received = presented = emitted = 0
-    # Reserve the HEVC reorder lead for later sequences where possible.
-    # The composition offset includes both this lead and frame reordering.
-    max_delay = 15
-    delay = max_delay if 2 * max_delay * time_base.numerator <= _LEGACY_CTTS_LIMIT else None
-    required_delay = 0
     for packet in container.demux(video=0):
         if packet.size:
             # Carry decode order through the decoder, including B-frame reordering.
@@ -177,19 +180,10 @@ def _hevc_packets(container, time_base):
             identity = frame.pts
             if frame.is_corrupt or identity not in pending or identity in ordinals:
                 raise ValueError("Cannot determine raw HEVC frame order.")
-            required_delay = max(required_delay, identity - presented)
-            if delay is not None and required_delay > delay:
-                raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
             ordinals[identity] = presented
             presented += 1
-        if delay is None:
-            # Look ahead only within the existing packet buffer. The final flush
-            # includes all remaining reordered frames for shorter streams.
-            if packet.size and len(pending) < _MAX_PENDING_HEVC_PACKETS:
-                continue
-            delay = required_delay
         while emitted in ordinals:
-            yield pending.pop(emitted), ordinals.pop(emitted), emitted - delay
+            yield pending.pop(emitted), ordinals.pop(emitted)
             emitted += 1
         # A missing frame must not cause us to retain the rest of the video.
         if len(pending) > _MAX_PENDING_HEVC_PACKETS:
@@ -198,11 +192,49 @@ def _hevc_packets(container, time_base):
         raise ValueError("Raw HEVC must contain one decodable frame per packet.")
 
 
+def _timed_hevc_packets(container, time_base, replay):
+    packets = _hevc_packets(container, time_base)
+    if replay is None:
+        for index, (packet, pts) in enumerate(packets):
+            yield packet, pts, index - _MAX_HEVC_DELAY
+        return
+
+    # B-frames can first appear arbitrarily late. Determine the minimum DTS
+    # lead across the entire input before writing any packets in this case.
+    from array import array
+    ordinals = array("q")
+    delay = 0
+    for _, pts in packets:
+        delay = max(delay, len(ordinals) - pts)
+        ordinals.append(pts)
+    replay.seek(0)
+    with _require_video_av().open(replay, "r", format="hevc") as saved:
+        index = 0
+        for packet in saved.demux(video=0):
+            if packet.size:
+                if index >= len(ordinals):
+                    raise ValueError("Raw HEVC packet count changed during remux.")
+                yield packet, ordinals[index], index - delay
+                index += 1
+        if index != len(ordinals):
+            raise ValueError("Raw HEVC packet count changed during remux.")
+
+
 def _remux_raw_hevc(source, output_path, time_base):
-    """Preserve HEVC packets and assign constant-rate timestamps in one pass."""
+    """Read the source once and preserve HEVC packets at a constant frame rate."""
     av = _require_video_av()
-    # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
-    with av.open(_SequentialVideoInput(source), buffer_size=1024 * 1024) as container:
+    with ExitStack() as stack:
+        # Large tick counts can overflow the composition offset with a fixed
+        # lead. Cache only these inputs for local replay without a second decode.
+        replay = None
+        # PTS may advance by the pending window in addition to the DTS lead.
+        max_offset = (_MAX_PENDING_HEVC_PACKETS + _MAX_HEVC_DELAY) * time_base.numerator
+        if max_offset > _LEGACY_CTTS_LIMIT:
+            import tempfile
+            replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
+        # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
+        raw = _SequentialVideoInput(source, replay)
+        container = stack.enter_context(av.open(raw, buffer_size=1024 * 1024))
         if container.format.name != "hevc" or len(container.streams) != 1:
             raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
         # Represent the edit list duration exactly even at fractional frame rates.
@@ -218,7 +250,9 @@ def _remux_raw_hevc(source, output_path, time_base):
                 raise ValueError("MP4 cannot represent source_fps exactly.")
             last_duration = None
             count = 0
-            for packet, pts, dts in _hevc_packets(container, time_base):
+            for packet, pts, dts in _timed_hevc_packets(container, time_base, replay):
+                if dts > pts:
+                    raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
                 if duration <= 0:

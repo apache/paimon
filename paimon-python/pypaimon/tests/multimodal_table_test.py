@@ -417,6 +417,22 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual([i / fps for i in range(72)],
                              [frame.pts * frame.time_base for frame in container.decode(video=0)])
 
+    def test_auto_video_raw_hevc_late_b_frames(self):
+        from fractions import Fraction
+        from pathlib import Path
+
+        av = pytest.importorskip("av")
+        prefix = Path(self._raw_hevc_file(0)).read_bytes() * 3
+        path = Path(self._raw_hevc_file(3))
+        path.write_bytes(prefix + path.read_bytes())
+        table = self._auto_video_table()
+        table.add_video(path, source_fps=29.9700001)
+        rows, bodies = table.scan().read_blobs("video")
+        expected = [i / Fraction("29.9700001") for i in range(96)]
+        self.assertEqual([float(t) for t in expected], sorted(rows["timestamp"].to_pylist()))
+        with av.open(io.BytesIO(bodies["video"][0])) as container:
+            self.assertEqual(expected, [frame.pts * frame.time_base for frame in container.decode(video=0)])
+
     def test_auto_video_raw_hevc_reuses_local_descriptor(self):
         from pathlib import Path
         path = Path(self._raw_hevc_file())

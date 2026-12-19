@@ -62,7 +62,9 @@ with strictly increasing PTS.
 
 Raw HEVC is read once and remuxed to a temporary MP4 without re-encoding.
 `source_fps` generates fixed-rate timestamps, not original capture times.
-The temporary MP4 is removed after import, including on failure.
+Frame rates that require large MP4 timestamp offsets may also need a local
+copy of the input to determine frame order. Temporary files are removed after
+import, including on failure.
 Omit `source_fps` for containerized videos.
 
 Configure remote credentials on the connection and keep the source unchanged
