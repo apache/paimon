@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -56,25 +57,34 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.PartitionPredicateHelper;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -202,6 +212,211 @@ public class FilesTableTest extends TableTestBase {
 
         assertThat(readPartBucketLevel(builder.lessOrEqual(0, BinaryString.fromString("{1, 10}"))))
                 .containsExactlyInAnyOrder("{1, 10}-0-0", "{1, 10}-0-0", "{1, 10}-1-0");
+    }
+
+    @Test
+    public void testPartitionPatternPushdown() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        for (String pattern : Arrays.asList("{1%", "%10}", "%10%", "{_, 10}")) {
+            Predicate like = builder.like(0, BinaryString.fromString(pattern));
+            assertThat(filesTable.newScan().withFilter(like).plan().splits()).hasSize(1);
+            assertThat(readPartitions(like)).as("LIKE %s", pattern).containsOnly("{1, 10}");
+            assertThat(readPartitions(like.negate().get()))
+                    .as("NOT LIKE %s", pattern)
+                    .containsOnly("{2, 20}");
+        }
+    }
+
+    @Test
+    public void testStringPartitionFilter() throws Exception {
+        FileStoreTable partitioned = createPartitionedTable("StringPartitions", DataTypes.STRING());
+        write(
+                partitioned,
+                GenericRow.of(1, BinaryString.fromString("a")),
+                GenericRow.of(2, BinaryString.fromString("a, b")));
+        write(partitioned, GenericRow.of(3, BinaryString.fromString("a}x")));
+        filesTable = new FilesTable(partitioned);
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartitions(builder.equal(0, "{a, b}"))).containsExactly("{a, b}");
+        // The closing brace can belong to the displayed partition or to the key itself.
+        assertThat(readPartitions(builder.startsWith(0, "{a}")))
+                .containsExactlyInAnyOrder("{a}", "{a}x}");
+
+        SnapshotReader reader = partitioned.newSnapshotReader();
+        Predicate missing = builder.startsWith(0, "{z");
+        PartitionPredicateHelper.applyPartitionFilter(
+                reader, PartitionPredicateHelper.extractPartitionPredicates(missing), partitioned);
+        assertThat(reader.manifestsReader().read(null, ScanMode.ALL).filteredManifests).isEmpty();
+
+        // Both bounds are "a", but the same manifest also contains the null partition.
+        write(partitioned, GenericRow.of(4, BinaryString.fromString("a")), GenericRow.of(5, null));
+        Predicate equal = builder.equal(0, "{null}");
+        assertThat(readPartitions(equal)).containsExactly("{null}");
+        assertThat(readPartitions(PredicateBuilder.and(equal, builder.isNotNull(0))))
+                .containsExactly("{null}");
+        write(partitioned, GenericRow.of(6, BinaryString.fromString("null")));
+        assertThat(readPartitions(equal)).containsExactly("{null}", "{null}");
+
+        // Both the null key and the literal string "null" are displayed as "{null}".
+        for (int size : new int[] {1, 20, 21}) {
+            List<Object> candidates = new ArrayList<>(Collections.nCopies(size - 1, "{missing}"));
+            candidates.add("{null}");
+            assertThat(readPartitions(builder.in(0, candidates)))
+                    .containsExactly("{null}", "{null}");
+        }
+
+        // A STRING key can also contain invalid UTF-8 that is replaced when displayed.
+        write(partitioned, GenericRow.of(7, BinaryString.fromBytes(new byte[] {'a', (byte) 0xFF})));
+        Predicate in = builder.in(0, Arrays.asList("{a, b}", "{a\uFFFD}"));
+        assertThat(readPartitions(in)).containsExactlyInAnyOrder("{a, b}", "{a\uFFFD}");
+
+        // Both manifest bounds start with 0xFF, displayed as U+FFFD.
+        write(
+                partitioned,
+                GenericRow.of(8, BinaryString.fromBytes(new byte[] {(byte) 0xFF, ',', ' ', 'a'})),
+                GenericRow.of(9, BinaryString.fromBytes(new byte[] {(byte) 0xFF, ',', ' ', 'b'})));
+        Predicate like = builder.like(0, BinaryString.fromString("{\uFFFD, a%"));
+        assertThat(readPartitions(like)).containsExactly("{\uFFFD, a}");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "0, {00:00:00}, {00:00:01}",
+        "1, {00:00:00.1}, {00:00:01.1}",
+        "2, {00:00:00.12}, {00:00:01.12}",
+        "3, {00:00:00.123}, {00:00:01.123}"
+    })
+    public void testPartitionInWithTimePrecision(int precision, String first, String second)
+            throws Exception {
+        FileStoreTable partitioned =
+                createPartitionedTable("TimePartitions", DataTypes.TIME(precision));
+        // TIME stores milliseconds even when the displayed precision is lower.
+        write(partitioned, GenericRow.of(1, 123), GenericRow.of(2, 1123), GenericRow.of(3, 2123));
+        filesTable = new FilesTable(partitioned);
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate in = builder.in(0, Arrays.asList(first, second));
+        assertThat(readPartitions(in)).containsExactlyInAnyOrder(first, second);
+        Predicate exclude = builder.notEqual(0, second);
+        assertThat(readPartitions(PredicateBuilder.and(in, exclude))).containsExactly(first);
+        assertThat(readPartitions(PredicateBuilder.and(exclude, in))).containsExactly(first);
+    }
+
+    @Test
+    @ResourceLock(Resources.TIME_ZONE)
+    public void testPartitionInWithOverlappingLocalTimes() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+        try {
+            FileStoreTable partitioned =
+                    createPartitionedTable(
+                            "TimestampPartitions", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3));
+            // Both instants display as 01:30 when daylight saving time ends.
+            Timestamp first = Timestamp.fromInstant(Instant.parse("2024-11-03T05:30:00Z"));
+            Timestamp second = Timestamp.fromInstant(Instant.parse("2024-11-03T06:30:00Z"));
+            write(
+                    partitioned,
+                    GenericRow.of(1, first),
+                    GenericRow.of(2, second),
+                    GenericRow.of(3, Timestamp.fromEpochMillis(0)));
+            filesTable = new FilesTable(partitioned);
+
+            PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+            String repeated = "{2024-11-03 01:30:00.000}";
+            assertThat(readPartitions(builder.equal(0, repeated)))
+                    .containsExactly(repeated, repeated);
+            Predicate in = builder.in(0, Arrays.asList(repeated, "{2024-11-03 10:30:00.000}"));
+            assertThat(readPartitions(in)).containsExactly(repeated, repeated);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testPartitionInWithInvalidUtf8() throws Exception {
+        FileStoreTable partitioned = createPartitionedTable("BinaryPartitions", DataTypes.BYTES());
+        write(
+                partitioned,
+                GenericRow.of(1, new byte[] {(byte) 0xFF}),
+                GenericRow.of(2, new byte[] {'a'}));
+        filesTable = new FilesTable(partitioned);
+
+        // The invalid byte is displayed as the Unicode replacement character.
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartitions(builder.equal(0, "{\uFFFD}"))).containsExactly("{\uFFFD}");
+        Predicate in = builder.in(0, Arrays.asList("{\uFFFD}", "{b}"));
+        assertThat(readPartitions(in)).containsExactly("{\uFFFD}");
+    }
+
+    private FileStoreTable createPartitionedTable(String name, DataType type) throws Exception {
+        Identifier id = identifier(name);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", type)
+                        .partitionKeys("pt")
+                        .build();
+        catalog.createTable(id, schema, false);
+        return getTable(id);
+    }
+
+    @Test
+    public void testReadWithMultiColumnPartitionBetween() throws Exception {
+        write(
+                table,
+                GenericRow.of(1, 1, 20, 1),
+                GenericRow.of(1, 1, 3, 1),
+                GenericRow.of(1, 2, 10, 1));
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        String lower = "{1, 20}";
+        String upper = "{2, 10}";
+        Predicate between = builder.between(0, lower, upper);
+        // In the displayed partition string, "{1, 3}" sorts after "{1, 20}".
+        assertThat(readPartitions(between))
+                .containsExactlyInAnyOrder("{1, 20}", "{1, 3}", "{2, 10}");
+        assertThat(readPartitions(between.negate().get())).containsOnly("{1, 10}", "{2, 20}");
+
+        Predicate from = builder.greaterOrEqual(0, lower);
+        Predicate to = builder.lessThan(0, upper);
+        assertThat(readPartitions(PredicateBuilder.and(from, to)))
+                .containsExactlyInAnyOrder("{1, 20}", "{1, 3}");
+        assertThat(readPartitions(PredicateBuilder.and(to, from)))
+                .containsExactlyInAnyOrder("{1, 20}", "{1, 3}");
+    }
+
+    @Test
+    public void testMultiColumnPartitionInAndNotIn() throws Exception {
+        write(table, GenericRow.of(1, 1, 20, 1));
+
+        // Exclude whole tuples, even when the retained partition shares one key.
+        Predicate in =
+                buildInPredicate(
+                        BinaryString.fromString("{1, 20}"), BinaryString.fromString("{02, 20}"));
+        assertThat(readPartitions(in)).containsExactly("{1, 20}");
+        assertThat(readPartitions(in.negate().get())).containsOnly("{1, 10}", "{2, 20}");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{unknown, 20}", "{2}"})
+    public void testPartitionInFallsBackToDisplayedValues(String invalid) throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        BinaryString padded = BinaryString.fromString("{02, 20}");
+        BinaryString malformed = BinaryString.fromString(invalid);
+        BinaryString valid = BinaryString.fromString("{1, 10}");
+
+        // The entire IN uses the displayed strings, so "{02, 20}" cannot match "{2, 20}".
+        Predicate shortIn = builder.in(0, Arrays.asList(malformed, padded, valid));
+        assertThat(readPartitions(shortIn)).containsOnly("{1, 10}");
+        assertThat(readPartitions(buildInPredicate(malformed, padded, valid)))
+                .containsOnly("{1, 10}");
+    }
+
+    private List<String> readPartitions(Predicate filter) throws IOException {
+        return readWithPredicate(filesTable, filter).stream()
+                .map(row -> row.getString(0).toString())
+                .collect(Collectors.toList());
     }
 
     @Test

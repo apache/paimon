@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -203,6 +204,27 @@ public class BucketsTableTest extends TableTestBase {
                         .greaterThan(0, BinaryString.fromString("{9}"));
         assertThat(readWithFilter(rangeBucketsTable, filter, new int[] {0}))
                 .containsExactly(GenericRow.of(BinaryString.fromString("{10}")));
+
+        write(table, GenericRow.of(1, 11));
+        Predicate upper = new PredicateBuilder(rangeBucketsTable.rowType()).lessThan(0, "{11}");
+        Predicate range = PredicateBuilder.and(filter, upper);
+        assertThat(readWithFilter(rangeBucketsTable, range, new int[] {0}))
+                .containsExactly(GenericRow.of(BinaryString.fromString("{10}")));
+    }
+
+    @Test
+    public void testUnpartitionedTableFilter() throws Exception {
+        Identifier id = identifier("Unpartitioned");
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
+        FileStoreTable table = getTable(id);
+        write(table, GenericRow.of(1));
+
+        Table buckets = new BucketsTable(table);
+        PredicateBuilder builder = new PredicateBuilder(BucketsTable.TABLE_TYPE);
+        int[] projection = {builder.indexOf("record_count")};
+        assertThat(readWithFilter(buckets, builder.greaterOrEqual(0, "{}"), projection))
+                .containsExactly(GenericRow.of(1L));
+        assertThat(readWithFilter(buckets, builder.greaterThan(0, "{}"), projection)).isEmpty();
     }
 
     @Test

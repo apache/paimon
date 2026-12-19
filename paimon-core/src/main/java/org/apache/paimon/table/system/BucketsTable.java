@@ -70,6 +70,7 @@ import java.util.OptionalLong;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.apache.paimon.utils.PartitionPredicateHelper.applyPartitionFilter;
+import static org.apache.paimon.utils.PartitionPredicateHelper.extractPartitionPredicates;
 
 /** A {@link Table} for showing buckets info. */
 public class BucketsTable implements ReadonlyTable {
@@ -136,7 +137,7 @@ public class BucketsTable implements ReadonlyTable {
 
     private static class BucketsScan extends ReadOnceTableScan {
 
-        @Nullable private LeafPredicate partitionPredicate;
+        private List<LeafPredicate> partitionPredicates = Collections.emptyList();
         @Nullable private LeafPredicate bucketPredicate;
 
         @Override
@@ -147,7 +148,7 @@ public class BucketsTable implements ReadonlyTable {
 
             Map<String, LeafPredicate> leafPredicates =
                     predicate.visit(LeafPredicateExtractor.INSTANCE);
-            this.partitionPredicate = leafPredicates.get("partition");
+            this.partitionPredicates = extractPartitionPredicates(predicate);
             this.bucketPredicate = leafPredicates.get("bucket");
             return this;
         }
@@ -156,7 +157,7 @@ public class BucketsTable implements ReadonlyTable {
         public Plan innerPlan() {
             return () ->
                     Collections.singletonList(
-                            new BucketsSplit(partitionPredicate, bucketPredicate));
+                            new BucketsSplit(partitionPredicates, bucketPredicate));
         }
     }
 
@@ -164,13 +165,12 @@ public class BucketsTable implements ReadonlyTable {
 
         private static final long serialVersionUID = 1L;
 
-        @Nullable private final LeafPredicate partitionPredicate;
+        private final List<LeafPredicate> partitionPredicates;
         @Nullable private final LeafPredicate bucketPredicate;
 
         private BucketsSplit(
-                @Nullable LeafPredicate partitionPredicate,
-                @Nullable LeafPredicate bucketPredicate) {
-            this.partitionPredicate = partitionPredicate;
+                List<LeafPredicate> partitionPredicates, @Nullable LeafPredicate bucketPredicate) {
+            this.partitionPredicates = partitionPredicates;
             this.bucketPredicate = bucketPredicate;
         }
 
@@ -183,13 +183,13 @@ public class BucketsTable implements ReadonlyTable {
                 return false;
             }
             BucketsSplit that = (BucketsSplit) o;
-            return Objects.equals(partitionPredicate, that.partitionPredicate)
+            return Objects.equals(partitionPredicates, that.partitionPredicates)
                     && Objects.equals(bucketPredicate, that.bucketPredicate);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(partitionPredicate, bucketPredicate);
+            return Objects.hash(partitionPredicates, bucketPredicate);
         }
 
         @Override
@@ -245,14 +245,9 @@ public class BucketsTable implements ReadonlyTable {
                     .ifPresent(snapshotReader::withSnapshot);
 
             // Apply partition filter to SnapshotReader
-            List<String> partitionKeys = fileStoreTable.partitionKeys();
-            RowType partitionType = fileStoreTable.schema().logicalPartitionType();
             boolean hasResults =
                     applyPartitionFilter(
-                            snapshotReader,
-                            bucketsSplit.partitionPredicate,
-                            partitionKeys,
-                            partitionType);
+                            snapshotReader, bucketsSplit.partitionPredicates, fileStoreTable);
             if (!hasResults) {
                 return new IteratorRecordReader<>(Collections.emptyIterator());
             }

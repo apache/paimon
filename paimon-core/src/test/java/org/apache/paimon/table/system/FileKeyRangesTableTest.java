@@ -41,6 +41,8 @@ import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -51,6 +53,7 @@ import java.util.List;
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.apache.paimon.io.DataFileTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link FileKeyRangesTable}. */
 public class FileKeyRangesTableTest extends TableTestBase {
@@ -196,6 +199,49 @@ public class FileKeyRangesTableTest extends TableTestBase {
     }
 
     @Test
+    public void testNullPartitionAndDefaultName() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .option("partition.default-name", "01")
+                        .build();
+        catalog.createTable(identifier("NullablePartition"), schema, false);
+        FileStoreTable nullable = getTable(identifier("NullablePartition"));
+        write(nullable, GenericRow.of(1, 1), GenericRow.of(2, null), GenericRow.of(3, 0));
+        fileKeyRangesTable = new FileKeyRangesTable(nullable);
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        assertThat(readPartBucketLevel(builder.equal(0, "{1, 10}"))).isEmpty();
+        assertThat(readPartBucketLevel(builder.equal(0, "{null}"))).containsExactly("{null}-0-0");
+        assertThat(readPartBucketLevel(builder.notEqual(0, "{null}")))
+                .containsExactlyInAnyOrder("{0}-0-0", "{1}-0-0");
+        assertThat(readPartBucketLevel(builder.between(0, "{1}", "{null}"))).isEmpty();
+        // The default partition name matches neither the displayed "{null}" nor "{1}".
+        assertThat(readPartBucketLevel(builder.equal(0, "{01}"))).isEmpty();
+        assertThat(readPartBucketLevel(builder.in(0, Arrays.asList("{01}", "{0}"))))
+                .containsExactly("{0}-0-0");
+
+        // Range bounds use the key type even when they match the default partition name.
+        assertThat(readPartBucketLevel(builder.lessThan(0, "{01}"))).containsExactly("{0}-0-0");
+        assertThat(readPartBucketLevel(builder.between(0, "{01}", "{1}")))
+                .containsExactly("{1}-0-0");
+
+        Predicate keep = builder.in(0, Arrays.asList("{null}", "{0}", "{1}"));
+        Predicate exclude = builder.notEqual(0, "{1}");
+        assertThat(readPartBucketLevel(exclude)).containsExactlyInAnyOrder("{0}-0-0", "{null}-0-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(exclude, keep)))
+                .containsExactlyInAnyOrder("{0}-0-0", "{null}-0-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(keep, exclude)))
+                .containsExactlyInAnyOrder("{0}-0-0", "{null}-0-0");
+
+        List<Object> values = new ArrayList<>(Collections.nCopies(20, "{1}"));
+        values.add("{null}");
+        assertThat(readPartBucketLevel(builder.notIn(0, values))).containsExactly("{0}-0-0");
+    }
+
+    @Test
     public void testBucketFilterOrder() throws Exception {
         write(table, GenericRow.of(3, 1, 50));
 
@@ -283,6 +329,37 @@ public class FileKeyRangesTableTest extends TableTestBase {
         assertThat(hasPt2).isTrue();
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {2, 20, 21})
+    public void testPartitionInAndNotInAtThreshold(int size) throws Exception {
+        write(table, GenericRow.of(1, 20, 50));
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        // Check both the OR of equalities and the native IN predicate.
+        List<Object> values =
+                new ArrayList<>(Collections.nCopies(size - 1, BinaryString.fromString("{1}")));
+        values.add(BinaryString.fromString("{02}"));
+        Predicate in = builder.in(0, values);
+        Predicate notIn = builder.notIn(0, values);
+        assertThat(readPartBucketLevel(in)).containsExactly("{1}-0-0", "{1}-0-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(in, builder.greaterThan(0, "{1}"))))
+                .isEmpty();
+        // NOT IN compares displayed strings, so "{02}" does not exclude "{2}".
+        assertThat(readPartBucketLevel(notIn))
+                .containsExactlyInAnyOrder("{2}-0-0", "{2}-0-0", "{20}-0-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(in, notIn))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(notIn, in))).isEmpty();
+    }
+
+    @Test
+    public void testPartitionInWithNullLiteral() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        List<Object> values = Arrays.asList(BinaryString.fromString("{2}"), null);
+        assertThat(readPartBucketLevel(builder.in(0, values)))
+                .containsExactly("{2}-0-0", "{2}-0-0");
+        assertThat(readPartBucketLevel(builder.notIn(0, values))).isEmpty();
+        assertThat(readPartBucketLevel(builder.in(0, Collections.emptyList()))).isEmpty();
+    }
+
     @Test
     public void testReadWithRecordCountPostFilter() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
@@ -333,6 +410,23 @@ public class FileKeyRangesTableTest extends TableTestBase {
         }
         assertThat(rows.stream().anyMatch(r -> r.startsWith("{1}-"))).isTrue();
         assertThat(rows.stream().anyMatch(r -> r.startsWith("{2}-"))).isTrue();
+    }
+
+    @Test
+    public void testIntegerPartitionFilter() throws Exception {
+        write(table, GenericRow.of(1, 20, 50));
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        // Ranges compare integers, while prefixes match the displayed partition.
+        Predicate range = builder.between(0, "{1}", "{2}");
+        assertThat(readPartBucketLevel(range)).containsOnly("{1}-0-0", "{2}-0-0");
+        assertThat(readPartBucketLevel(range.negate().get())).containsExactly("{20}-0-0");
+        assertThat(readPartBucketLevel(builder.startsWith(0, "{2")))
+                .containsOnly("{2}-0-0", "{20}-0-0");
+        String defaultPartition = "{" + table.coreOptions().partitionDefaultName() + "}";
+        assertThat(readPartBucketLevel(builder.lessThan(0, defaultPartition))).isEmpty();
+        assertThatThrownBy(() -> readPartBucketLevel(builder.between(0, "{1}", "{bad}")))
+                .isInstanceOf(NumberFormatException.class);
     }
 
     private List<String> readPartBucketLevel(Predicate predicate) throws IOException {
