@@ -286,9 +286,8 @@ def _file_format_metadata_cache_max_size(file_io: FileIO) -> int:
 
 
 def _uses_block_cache(file_io: FileIO, file_path: str) -> bool:
-    is_cacheable = getattr(file_io, '_is_cacheable', None)
-    open_cached = getattr(file_io, '_new_input_stream_with_known_size', None)
-    return callable(is_cacheable) and callable(open_cached) and is_cacheable(file_path)
+    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    return isinstance(file_io, CachingFileIO) and file_io._is_cacheable(file_path)
 
 
 def _open_pyarrow_input_file(file_io: FileIO, file_path: str, file_size=None):

@@ -23,7 +23,6 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
 from pypaimon.catalog.database import Database
-from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
@@ -39,6 +38,10 @@ _INPUT_FORMAT = "org.apache.paimon.hive.mapred.PaimonInputFormat"
 _OUTPUT_FORMAT = "org.apache.paimon.hive.mapred.PaimonOutputFormat"
 _LOCATION_PROPERTY = "paimon_location"
 _SOCKET_TIMEOUT = "hive.metastore.client.socket.timeout"
+
+
+def _unsupported(*args, **kwargs):
+    raise NotImplementedError("PyPaimon Hive catalog is read-only")
 
 
 class HiveCatalog(Catalog):
@@ -166,10 +169,7 @@ class HiveCatalog(Catalog):
             return table
         hms_table = self._hms_table(identifier)
         path = self._location(identifier, hms_table)
-        if self.catalog_options.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED):
-            file_io = _HiveResolvingFileIO(self.catalog_options, self._cache_manager)
-        else:
-            file_io = _hive_file_io(path, self.catalog_options, self._cache_manager)
+        file_io = HiveReadOnlyFileIO(path, self.catalog_options, self._cache_manager)
         schema = SchemaManager(file_io, path, branch=identifier.get_branch_name_or_default()).latest()
         if schema is None:
             raise TableNotExistException(identifier)
@@ -194,10 +194,6 @@ class HiveCatalog(Catalog):
         return list_partitions_from_file_system(
             self.get_table(identifier), max_results, page_token, partition_name_pattern)
 
-    @staticmethod
-    def _unsupported(*args, **kwargs):
-        raise NotImplementedError("PyPaimon Hive catalog is read-only")
-
     create_database = _unsupported
     drop_database = _unsupported
     create_table = _unsupported
@@ -213,10 +209,6 @@ class HiveReadOnlyTable(FileStoreTable):
     def _copy_with_schema(self, schema, identifier, catalog_environment):
         return HiveReadOnlyTable(
             self.file_io, identifier, self.table_path, schema, catalog_environment)
-
-    @staticmethod
-    def _unsupported(*args, **kwargs):
-        raise NotImplementedError("PyPaimon Hive catalog is read-only")
 
     new_batch_write_builder = _unsupported
     new_stream_write_builder = _unsupported
@@ -237,14 +229,23 @@ class HiveReadOnlyTable(FileStoreTable):
 
 
 class _HiveStreamReadBuilder(StreamReadBuilder):
-    def with_consumer_id(self, consumer_id):
-        raise NotImplementedError("PyPaimon Hive catalog is read-only")
+    with_consumer_id = _unsupported
 
 
-class _ReadOnlyOperations:
-    @staticmethod
-    def _unsupported(*args, **kwargs):
-        raise NotImplementedError("PyPaimon Hive catalog is read-only")
+class HiveReadOnlyFileIO(ResolvingFileIO):
+    """Route reads through the table's FileIO and reject writes from metadata managers."""
+
+    def __init__(self, path, options, cache):
+        super().__init__(options)
+        self._cache_manager = cache
+        self._table_path = None if options.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED) else path
+
+    def _get_fileio(self, path):
+        return super()._get_fileio(self._table_path or path)
+
+    def _create_fileio(self, path):
+        return CachingFileIO.wrap_with_caching_if_needed(
+            super()._create_fileio(path), self._options, self._cache_manager)
 
     new_output_stream = _unsupported
     try_to_write_atomic = _unsupported
@@ -262,63 +263,6 @@ class _ReadOnlyOperations:
     write_orc = _unsupported
     write_avro = _unsupported
     write_mosaic = _unsupported
-
-
-def _hive_file_io(path, options, cache):
-    return HiveReadOnlyFileIO(CachingFileIO.wrap_with_caching_if_needed(
-        FileIO.get(path, options), options, cache))
-
-
-class _HiveResolvingFileIO(_ReadOnlyOperations, ResolvingFileIO):
-    def __init__(self, options, cache):
-        super().__init__(options)
-        self._cache_manager = cache
-
-    def _create_fileio(self, path: str) -> FileIO:
-        return _hive_file_io(path, self._options, self._cache_manager)
-
-
-class HiveReadOnlyFileIO(_ReadOnlyOperations, FileIO):
-    """Prevent managers reached through a Hive table from modifying its files."""
-
-    def __init__(self, delegate: FileIO):
-        self._delegate = delegate
-
-    def __getstate__(self):
-        return self.__dict__.copy()
-
-    def __getattr__(self, name):
-        delegate = self.__dict__.get('_delegate')
-        if delegate is None:
-            raise AttributeError(name)
-        return getattr(delegate, name)
-
-    def new_input_stream(self, path):
-        return self._delegate.new_input_stream(path)
-
-    def get_file_status(self, path):
-        return self._delegate.get_file_status(path)
-
-    def list_status(self, path):
-        return self._delegate.list_status(path)
-
-    def exists(self, path):
-        return self._delegate.exists(path)
-
-    def get_file_size(self, path):
-        return self._delegate.get_file_size(path)
-
-    def to_filesystem_path(self, path):
-        return self._delegate.to_filesystem_path(path)
-
-    def create_blob_presigned_url(self, *args, **kwargs):
-        return self._delegate.create_blob_presigned_url(*args, **kwargs)
-
-    def _presign_video_clip(self, *args, **kwargs):
-        return self._delegate._presign_video_clip(*args, **kwargs)
-
-    def close(self):
-        return self._delegate.close()
 
 
 class HiveCatalogEnvironment(CatalogEnvironment):
