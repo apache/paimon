@@ -175,7 +175,7 @@ def _indexed_filesystem_table(tmp_path, format_):
     return table
 
 
-@pytest.mark.parametrize('format_', ['parquet', 'orc', 'avro', 'row', 'mosaic', 'vortex'])
+@pytest.mark.parametrize('format_', ['parquet', 'orc', 'avro', 'row', 'mosaic', 'vortex', 'Parquet'])
 def test_filesystem_append_search_uses_native_indexes(tmp_path, format_):
     _assert_native_search(_indexed_filesystem_table(tmp_path, format_))
 

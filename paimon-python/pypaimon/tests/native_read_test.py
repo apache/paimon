@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
@@ -802,11 +803,11 @@ def test_native_read_falls_back_for_unsupported_file_format():
     native.assert_not_called()
 
 
-@pytest.mark.parametrize('file_format', ['avro', 'vortex'])
+@pytest.mark.parametrize('file_format', ['avro', 'vortex', 'Parquet'])
 def test_native_format_read_uses_native_path(file_format):
     read = _table_read()
-    read.table.options.file_format.return_value = file_format
-    split = _Split('data.' + file_format)
+    read.table.options = CoreOptions.from_dict({'file.format': file_format, 'read.native.enabled': 'true'})
+    split = _Split('data.' + file_format.lower())
     split._native_split = object()
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
