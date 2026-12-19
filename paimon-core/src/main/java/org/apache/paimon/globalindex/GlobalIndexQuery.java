@@ -359,13 +359,17 @@ class GlobalIndexQuery {
         if (fieldGroups == null) {
             return null;
         }
+        boolean arrayFieldPredicate =
+                predicate instanceof LeafPredicate
+                        && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
-            // A shard built for another child is uncovered, not a negative match.
-            if (predicate instanceof LeafPredicate
-                    && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform
-                    && (!MultiValueGlobalIndexerFactory.IDENTIFIER.equals(group.type)
-                            || !MultiValueGlobalIndexerFactory.canEvaluateArrayField(
+            // Child postings only cover supported membership predicates on the indexed child.
+            boolean arrayFieldIndex =
+                    DataEvolutionIndexSchema.isArrayFieldIndex(group.type, group.field.type());
+            if (arrayFieldIndex != arrayFieldPredicate
+                    || (arrayFieldPredicate
+                            && !MultiValueGlobalIndexerFactory.canEvaluateArrayField(
                                     (LeafPredicate) predicate, group.files))) {
                 continue;
             }
@@ -396,7 +400,7 @@ class GlobalIndexQuery {
                 : children.stream().anyMatch(child -> child.isEmpty(ranges));
     }
 
-    private boolean hasArrayFieldQuery() {
+    boolean hasArrayFieldQuery() {
         return predicate == null
                 ? children.stream().anyMatch(GlobalIndexQuery::hasArrayFieldQuery)
                 : DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(predicate);

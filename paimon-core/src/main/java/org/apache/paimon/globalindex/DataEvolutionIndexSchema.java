@@ -50,16 +50,17 @@ public final class DataEvolutionIndexSchema {
     }
 
     boolean supportsColumnFilter(IndexFileMeta file) {
-        if (!isCompatible(file)) {
-            return false;
-        }
         // Column-level coverage and search pre-filters cannot distinguish array children.
-        if (MultiValueGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())) {
-            DataType type = readType.getField(file.globalIndexMeta().indexFieldId()).type();
-            return !(type instanceof ArrayType
-                    && ((ArrayType) type).getElementType() instanceof RowType);
-        }
-        return true;
+        return isCompatible(file)
+                && !isArrayFieldIndex(
+                        file.indexType(),
+                        readType.getField(file.globalIndexMeta().indexFieldId()).type());
+    }
+
+    static boolean isArrayFieldIndex(String indexType, DataType type) {
+        return MultiValueGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                && type instanceof ArrayType
+                && ((ArrayType) type).getElementType() instanceof RowType;
     }
 
     public boolean isCompatible(IndexFileMeta file) {

@@ -257,6 +257,32 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deferredFastFallsBackForArrayNullCheck(boolean withChildLookup) throws Exception {
+        FileStoreTable table = createPartiallyIndexedTable("fast", 1);
+        write(table, GenericRow.of(1, null));
+        table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast"));
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate isNull = builder.isNull(1);
+        Predicate filter =
+                withChildLookup
+                        ? PredicateBuilder.or(builder.arrayContains("tags.key", 1), isNull)
+                        : isNull;
+        List<Integer> expected =
+                withChildLookup ? Arrays.asList(0, 1) : Collections.singletonList(1);
+        assertThat(projectedIds(withDeferredLookup(table, false), filter))
+                .containsExactlyInAnyOrderElementsOf(expected);
+        ReadBuilder reader = idProjection(withDeferredLookup(table, true), filter);
+        assertThat(projectedIds(reader, serialized(reader.newScan().plan())))
+                .containsExactlyInAnyOrderElementsOf(expected);
+    }
+
     private void checkFastLookup(
             FileStoreTable table, Predicate filter, boolean deferred, Integer... expected)
             throws Exception {
