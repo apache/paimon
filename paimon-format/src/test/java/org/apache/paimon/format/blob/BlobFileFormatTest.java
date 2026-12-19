@@ -42,6 +42,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.FileRecordIterator;
@@ -67,6 +68,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -349,6 +351,45 @@ public class BlobFileFormatTest {
 
         assertThat(rows).hasSize(1);
         assertThat(rows.get(0).getArray(0)).isSameAs(BlobArrayPlaceholder.INSTANCE);
+    }
+
+    @Test
+    public void testCreateReaderClosesStreamOnError() throws IOException {
+        BlobFileFormat format =
+                new BlobFileFormat(false, BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE);
+        RowType rowType = RowType.of(DataTypes.BLOB());
+        try (PositionOutputStream out = fileIO.newOutputStream(file, false)) {
+            FormatWriter writer = format.createWriterFactory(rowType).create(out, null);
+            writer.addElement(GenericRow.of(new BlobData(new byte[] {1, 2, 3})));
+            writer.close();
+        }
+        long fileSize = fileIO.getFileSize(file);
+        AssertionError error = new AssertionError("index read error");
+        AtomicInteger closed = new AtomicInteger();
+        FileIO failingIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        return new SeekableInputStreamWrapper(super.newInputStream(path)) {
+                            @Override
+                            public int read(byte[] b, int off, int len) {
+                                throw error;
+                            }
+
+                            @Override
+                            public void close() throws IOException {
+                                closed.incrementAndGet();
+                                super.close();
+                            }
+                        };
+                    }
+                };
+        FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
+        FormatReaderContext context =
+                new FormatReaderContext(
+                        failingIO, file, fileSize, null, null, new FileReadCache(4096));
+        assertThatThrownBy(() -> readerFactory.createReader(context)).isSameAs(error);
+        assertThat(closed).hasValue(1);
     }
 
     @Test

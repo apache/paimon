@@ -26,11 +26,13 @@ import org.apache.paimon.utils.SupplierWithIOException;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.function.ToLongFunction;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -40,6 +42,13 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * key share a load. Only completed loads count towards the budget and I/O runs outside the lock.
  */
 public final class FileReadCache {
+
+    /**
+     * Internal sentinel used to ask waiters to compete for a fresh load when the owner was
+     * cancelled, without overloading {@link CompletableFuture#cancel(boolean)} which JDK's {@link
+     * CompletableFuture#get()} confuses with a loader-thrown {@link CancellationException}.
+     */
+    private static final Object RETRY_SIGNAL = new Object();
 
     private final long maxBytes;
     private final LinkedHashMap<Key<?>, Entry> entries = new LinkedHashMap<>(32, 0.75f, true);
@@ -58,6 +67,14 @@ public final class FileReadCache {
     @VisibleForTesting
     public synchronized long retainedBytes() {
         return retainedBytes;
+    }
+
+    @VisibleForTesting
+    public synchronized int waitingReaders(Path path) {
+        return loading.entrySet().stream()
+                .filter(entry -> entry.getKey().path.equals(path))
+                .mapToInt(entry -> entry.getValue().getNumberOfDependents())
+                .sum();
     }
 
     /** Check residency without updating the eviction order, for read-ahead planning. */
@@ -83,42 +100,79 @@ public final class FileReadCache {
         }
 
         CompletableFuture<Object> load;
-        boolean owner;
-        synchronized (this) {
-            T hit = get(key);
-            if (hit != null) {
-                return hit;
+        while (true) {
+            synchronized (this) {
+                T hit = get(key);
+                if (hit != null) {
+                    return hit;
+                }
+                load = loading.get(key);
+                if (load == null) {
+                    load = new CompletableFuture<>();
+                    loading.put(key, load);
+                    break;
+                }
             }
-            load = loading.get(key);
-            owner = load == null;
-            if (owner) {
-                load = new CompletableFuture<>();
-                loading.put(key, load);
-            }
-        }
 
-        if (!owner) {
             try {
-                return key.type.cast(load.join());
-            } catch (CompletionException e) {
-                ExceptionUtils.rethrowIOException(e.getCause());
+                Object result = load.get();
+                if (result == RETRY_SIGNAL) {
+                    // The loader was cancelled. Compete for a fresh load with our own reader.
+                    continue;
+                }
+                return key.type.cast(result);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                InterruptedIOException interrupted =
+                        new InterruptedIOException("Interrupted waiting for a file cache load.");
+                interrupted.initCause(e);
+                throw interrupted;
+            } catch (CancellationException e) {
                 throw e;
+            } catch (ExecutionException e) {
+                ExceptionUtils.rethrowIOException(e.getCause());
             }
         }
 
+        T value = null;
+        Throwable failure = null;
         try {
-            T value = loader.get();
+            value = loader.get();
             put(key, value, size.applyAsLong(value));
-            load.complete(value);
             return value;
         } catch (IOException | RuntimeException | Error e) {
-            load.completeExceptionally(e);
+            failure = e;
             throw e;
         } finally {
             synchronized (this) {
                 loading.remove(key);
             }
+            // Release the key before waking waiters so retries and new callers never see a stale
+            // future.
+            if (failure == null) {
+                load.complete(value);
+            } else {
+                boolean retry = false;
+                try {
+                    retry = !(failure instanceof Error) && isCancellation(failure);
+                } finally {
+                    if (retry) {
+                        load.complete(RETRY_SIGNAL);
+                    } else {
+                        load.completeExceptionally(failure);
+                    }
+                }
+            }
         }
+    }
+
+    private static boolean isCancellation(Throwable failure) {
+        if (ExceptionUtils.isTimeoutException(failure)
+                || ExceptionUtils.isFileNotFoundException(failure)) {
+            return false;
+        }
+        return Thread.currentThread().isInterrupted()
+                || ExceptionUtils.isCancellationException(failure);
     }
 
     public synchronized <T> void put(Key<T> key, T value, long size) {

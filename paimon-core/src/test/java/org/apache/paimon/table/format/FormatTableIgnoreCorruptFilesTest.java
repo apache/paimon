@@ -39,7 +39,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.InterruptedByTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -223,6 +227,44 @@ class FormatTableIgnoreCorruptFilesTest {
                             }
                         })
                 .isInstanceOf(FileNotFoundException.class);
+    }
+
+    @Test
+    void testTimeoutAndInterruptionAtOpenAreNotIgnored() throws Exception {
+        Files.write(tempDir.resolve("a.csv"), "1,one\n".getBytes(StandardCharsets.UTF_8));
+        Files.write(tempDir.resolve("b.csv"), "2,two\n".getBytes(StandardCharsets.UTF_8));
+
+        Throwable[] failures =
+                new Throwable[] {
+                    new SocketTimeoutException("timed out"),
+                    new InterruptedIOException("interrupted"),
+                    new InterruptedByTimeoutException(),
+                    new UncheckedIOException(new SocketTimeoutException("wrapped timeout"))
+                };
+        for (Throwable failure : failures) {
+            FileIO io =
+                    new LocalFileIO() {
+                        private static final long serialVersionUID = 1L;
+
+                        @Override
+                        public SeekableInputStream newInputStream(org.apache.paimon.fs.Path path)
+                                throws IOException {
+                            if ("b.csv".equals(path.getName())) {
+                                if (failure instanceof IOException) {
+                                    throw (IOException) failure;
+                                }
+                                throw (RuntimeException) failure;
+                            }
+                            return super.newInputStream(path);
+                        }
+                    };
+            FormatTable table =
+                    createTable("csv", io)
+                            .copy(
+                                    Collections.singletonMap(
+                                            CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), "true"));
+            assertThatThrownBy(() -> readIds(table)).isSameAs(failure);
+        }
     }
 
     private FormatTable createTable(String format) {

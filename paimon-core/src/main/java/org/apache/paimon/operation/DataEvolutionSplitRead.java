@@ -65,9 +65,11 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.FormatReaderMapping.Builder;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
@@ -562,61 +564,69 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         }
 
         // Build the per-bunch readers from the planned partial read row types.
-        for (int i = 0; i < numBunches; i++) {
-            List<DataField> readFields = plan.bunchReadFields.get(i);
-            if (readFields.isEmpty()) {
-                fileRecordReaders[i] = null;
-                continue;
+        try {
+            for (int i = 0; i < numBunches; i++) {
+                List<DataField> readFields = plan.bunchReadFields.get(i);
+                if (readFields.isEmpty()) {
+                    fileRecordReaders[i] = null;
+                    continue;
+                }
+                FieldBunch bunch = fieldsFiles.get(i);
+                DataFileMeta firstFile = bunch.files().get(0);
+                FileReadTarget readTarget =
+                        readTarget(
+                                firstFile,
+                                dataFilePathFactory,
+                                rowRanges,
+                                groupSelection,
+                                deletionVector);
+                String formatIdentifier = readTarget.formatIdentifier;
+                Builder targetFormatBuilder =
+                        readTarget.isPositionalRowFormat()
+                                ? positionalRowFormatBuilder(readRowType, null, nestedFieldEnabled)
+                                : formatBuilder;
+                long schemaId = firstFile.schemaId();
+                TableSchema dataSchema = bunchDataSchemas[i];
+                RowType partialReadRowType = new RowType(readFields);
+                List<String> cacheKey =
+                        readerCacheKey(readFields, dataSchema.fields(), nestedFieldEnabled);
+                FormatReaderMapping formatReaderMapping =
+                        formatReaderMappings.computeIfAbsent(
+                                new FormatKey(schemaId, formatIdentifier, cacheKey),
+                                key ->
+                                        targetFormatBuilder.build(
+                                                formatIdentifier,
+                                                schema,
+                                                dataSchema,
+                                                readFields,
+                                                false));
+                fileRecordReaders[i] =
+                        new ForceSingleBatchReader(
+                                createFieldBunchReader(
+                                        partition,
+                                        bunch,
+                                        dataFilePathFactory,
+                                        formatReaderMapping,
+                                        readTarget,
+                                        rowRanges,
+                                        partialReadRowType,
+                                        deletionVector,
+                                        groupSelection,
+                                        metadataCache));
             }
-            FieldBunch bunch = fieldsFiles.get(i);
-            DataFileMeta firstFile = bunch.files().get(0);
-            FileReadTarget readTarget =
-                    readTarget(
-                            firstFile,
-                            dataFilePathFactory,
-                            rowRanges,
-                            groupSelection,
-                            deletionVector);
-            String formatIdentifier = readTarget.formatIdentifier;
-            Builder targetFormatBuilder =
-                    readTarget.isPositionalRowFormat()
-                            ? positionalRowFormatBuilder(readRowType, null, nestedFieldEnabled)
-                            : formatBuilder;
-            long schemaId = firstFile.schemaId();
-            TableSchema dataSchema = bunchDataSchemas[i];
-            RowType partialReadRowType = new RowType(readFields);
-            List<String> cacheKey =
-                    readerCacheKey(readFields, dataSchema.fields(), nestedFieldEnabled);
-            FormatReaderMapping formatReaderMapping =
-                    formatReaderMappings.computeIfAbsent(
-                            new FormatKey(schemaId, formatIdentifier, cacheKey),
-                            key ->
-                                    targetFormatBuilder.build(
-                                            formatIdentifier,
-                                            schema,
-                                            dataSchema,
-                                            readFields,
-                                            false));
-            fileRecordReaders[i] =
-                    new ForceSingleBatchReader(
-                            createFieldBunchReader(
-                                    partition,
-                                    bunch,
-                                    dataFilePathFactory,
-                                    formatReaderMapping,
-                                    readTarget,
-                                    rowRanges,
-                                    partialReadRowType,
-                                    deletionVector,
-                                    groupSelection,
-                                    metadataCache));
-        }
 
-        return nestedFieldEnabled
-                ? new DataEvolutionFileReader(
-                        plan.rowOffsets, plan.fieldOffsets, fileRecordReaders, plan.nested)
-                : new DataEvolutionFileReader(
-                        plan.rowOffsets, plan.fieldOffsets, fileRecordReaders);
+            return nestedFieldEnabled
+                    ? new DataEvolutionFileReader(
+                            plan.rowOffsets, plan.fieldOffsets, fileRecordReaders, plan.nested)
+                    : new DataEvolutionFileReader(
+                            plan.rowOffsets, plan.fieldOffsets, fileRecordReaders);
+        } catch (Throwable t) {
+            for (RecordReader<InternalRow> reader : fileRecordReaders) {
+                IOUtils.closeQuietly(reader);
+            }
+            ExceptionUtils.rethrowIOException(t);
+            throw new AssertionError("Unreachable");
+        }
     }
 
     private RecordReader<InternalRow> createMissingFieldsReader(
@@ -1219,10 +1229,15 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable List<Predicate> filters,
             List<DataFileMeta> files,
             DataFilePathFactory dataFilePathFactory,
-            FileReadCache metadataCache) {
+            FileReadCache metadataCache)
+            throws IOException {
         try {
             return computeCandidateRanges(filters, files, dataFilePathFactory, metadataCache);
         } catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()
+                    || ExceptionUtils.isCancellationException(e)) {
+                ExceptionUtils.rethrowIOException(e);
+            }
             // Pruning is only an optimization, any failure reads the whole group. Opening the files
             // then reports a lost or corrupt one, respecting scan.ignore-lost-file and
             // scan.ignore-corrupt-file, which the exceptions of the format are not meant for.

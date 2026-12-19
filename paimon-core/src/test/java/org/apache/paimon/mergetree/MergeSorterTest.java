@@ -46,6 +46,9 @@ import org.junit.jupiter.api.io.TempDir;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -55,9 +58,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link MergeSorter}. */
 @ExtendWith(ParameterizedTestExtension.class)
@@ -112,6 +118,45 @@ public class MergeSorterTest {
     @TestTemplate
     public void testSortAndMerge() throws Exception {
         innerTest(null);
+    }
+
+    @TestTemplate
+    public void testMergeSortNoSpillClosesOpenedReadersOnRuntimeFailure() {
+        RuntimeException[] failures =
+                new RuntimeException[] {
+                    new UncheckedIOException(new SocketTimeoutException("timed out")),
+                    new CancellationException("cancelled")
+                };
+        for (RuntimeException failure : failures) {
+            AtomicInteger closed = new AtomicInteger();
+            RecordReader<KeyValue> opened =
+                    new RecordReader<KeyValue>() {
+                        @Nullable
+                        @Override
+                        public RecordIterator<KeyValue> readBatch() {
+                            return null;
+                        }
+
+                        @Override
+                        public void close() throws IOException {
+                            closed.incrementAndGet();
+                            throw new IOException("close failure must not mask primary failure");
+                        }
+                    };
+            assertThatThrownBy(
+                            () ->
+                                    sorter.mergeSortNoSpill(
+                                            Arrays.asList(
+                                                    () -> opened,
+                                                    () -> {
+                                                        throw failure;
+                                                    }),
+                                            Comparator.comparingInt(o -> o.getInt(0)),
+                                            null,
+                                            new TestMergeFunctionWrapper()))
+                    .isSameAs(failure);
+            assertThat(closed).hasValue(1);
+        }
     }
 
     @TestTemplate
