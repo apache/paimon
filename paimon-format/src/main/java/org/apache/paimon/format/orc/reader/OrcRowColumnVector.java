@@ -36,7 +36,8 @@ public class OrcRowColumnVector extends AbstractOrcColumnVector
             StructColumnVector hiveVector,
             VectorizedRowBatch orcBatch,
             RowType type,
-            boolean legacyTimestampLtzType) {
+            boolean legacyTimestampLtzType,
+            boolean shiftedNegativeTimestampWrite) {
         super(hiveVector, orcBatch);
         int len = hiveVector.fields.length;
         ColumnVector[] paimonVectors = new ColumnVector[len];
@@ -46,7 +47,8 @@ public class OrcRowColumnVector extends AbstractOrcColumnVector
                             hiveVector.fields[i],
                             orcBatch,
                             type.getTypeAt(i),
-                            legacyTimestampLtzType);
+                            legacyTimestampLtzType,
+                            shiftedNegativeTimestampWrite);
         }
         this.batch = new VectorizedColumnBatch(paimonVectors);
     }

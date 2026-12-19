@@ -19,6 +19,7 @@
 package org.apache.paimon.format.orc.reader;
 
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.DateTimeUtils;
@@ -34,6 +35,7 @@ import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
 public class OrcTimestampColumnVector extends AbstractOrcColumnVector
         implements org.apache.paimon.data.columnar.TimestampColumnVector {
     private final Boolean legacyTimestampLtzType;
+    private final boolean shiftedNegativeTimestampWrite;
     private final DataType dataType;
     private final TimestampColumnVector vector;
 
@@ -41,20 +43,27 @@ public class OrcTimestampColumnVector extends AbstractOrcColumnVector
             ColumnVector vector,
             VectorizedRowBatch orcBatch,
             DataType dataType,
-            boolean legacyTimestampLtzType) {
+            boolean legacyTimestampLtzType,
+            boolean shiftedNegativeTimestampWrite) {
         super(vector, orcBatch);
         this.vector = (TimestampColumnVector) vector;
         this.dataType = dataType;
         this.legacyTimestampLtzType = legacyTimestampLtzType;
+        this.shiftedNegativeTimestampWrite = shiftedNegativeTimestampWrite;
     }
 
     @Override
     public Timestamp getTimestamp(int i, int precision) {
         i = rowMapper(i);
-        if (dataType instanceof TimestampType || legacyTimestampLtzType) {
-            return DateTimeUtils.toInternal(vector.time[i], vector.nanos[i] % 1_000_000);
-        } else {
-            return Timestamp.fromEpochMillis(vector.time[i], vector.nanos[i] % 1_000_000);
+        int nanos = vector.nanos[i];
+        long time = vector.time[i];
+        // Legacy TIMESTAMP_LTZ is still the historical local-zone encoding.
+        if (!(dataType instanceof TimestampType) && legacyTimestampLtzType) {
+            return DateTimeUtils.toInternal(time, nanos % 1_000_000);
         }
+        if (dataType instanceof TimestampType) {
+            return OrcTimestampUtil.fromOrcVector(time, nanos, shiftedNegativeTimestampWrite);
+        }
+        return Timestamp.fromEpochMillis(time, nanos % 1_000_000);
     }
 }

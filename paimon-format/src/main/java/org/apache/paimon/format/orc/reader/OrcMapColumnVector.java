@@ -38,15 +38,24 @@ public class OrcMapColumnVector extends AbstractOrcColumnVector
             MapColumnVector hiveVector,
             VectorizedRowBatch orcBatch,
             MapType type,
-            boolean legacyTimestampLtzType) {
+            boolean legacyTimestampLtzType,
+            boolean shiftedNegativeTimestampWrite) {
         super(hiveVector, orcBatch);
         this.hiveVector = hiveVector;
         this.keyPaimonVector =
                 createPaimonVector(
-                        hiveVector.keys, orcBatch, type.getKeyType(), legacyTimestampLtzType);
+                        hiveVector.keys,
+                        orcBatch,
+                        type.getKeyType(),
+                        legacyTimestampLtzType,
+                        shiftedNegativeTimestampWrite);
         this.valuePaimonVector =
                 createPaimonVector(
-                        hiveVector.values, orcBatch, type.getValueType(), legacyTimestampLtzType);
+                        hiveVector.values,
+                        orcBatch,
+                        type.getValueType(),
+                        legacyTimestampLtzType,
+                        shiftedNegativeTimestampWrite);
     }
 
     @Override
