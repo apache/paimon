@@ -135,12 +135,15 @@ def _retain_path_table(table, options, native=None):
 
 
 def _filesystem_table_supported(table):
+    """Include REST external tables, which use their own FileIO for snapshots and indexes."""
     from pypaimon.table.file_store_table import FileStoreTable
 
-    return _path_table_supported(table) or (
-        type(table) is FileStoreTable
-        and _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem'
-        and _table_catalog(table, None) is not None)
+    if type(table) is not FileStoreTable:
+        return False
+    loader = table.catalog_environment.catalog_loader
+    if loader is None:
+        return _path_table_supported(table) or _rest_external_table_supported(table)
+    return _catalog_metastore(loader) == 'filesystem' and _table_catalog(table, None) is not None
 
 
 def _filesystem_vector_table_supported(table):

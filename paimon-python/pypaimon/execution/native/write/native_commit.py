@@ -69,9 +69,8 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
 
 
 def _native_catalog_supported(table):
-    from pypaimon.execution.native.table import _filesystem_table_supported, _rest_external_table_supported
-    return (_rest_catalog_supported(table) or _filesystem_table_supported(table)
-            or _rest_external_table_supported(table))
+    from pypaimon.execution.native.table import _filesystem_table_supported
+    return _rest_catalog_supported(table) or _filesystem_table_supported(table)
 
 
 def _rest_catalog_supported(table):
