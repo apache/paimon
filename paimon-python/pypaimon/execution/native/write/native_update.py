@@ -23,13 +23,16 @@ from datetime import date, datetime, time
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.execution.native.table import _native_query_auth_supported, _native_variant_write_supported
+from pypaimon.execution.native.table import (
+    _native_query_auth_supported, _native_variant_write_supported, _rest_blob_view_fields,
+)
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, VectorType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.native.write.native_blob_rows import inline_view_batch, validate_view_values
 from pypaimon.execution.native.write.native_commit import (
     create_native_write_table, from_native_commit_messages,
 )
@@ -52,7 +55,9 @@ def _native_update_table(table, *, allow_changelog=False):
             or not native_runtime_available()
             or not _native_query_auth_supported(table)):
         return None
-    native_table = create_native_write_table(table)
+    views = _rest_blob_view_fields(table)
+    native_table = (create_native_write_table(table, inline_views=views)
+                    if views else create_native_write_table(table))
     if native_table is not None:
         from pypaimon.execution.native.table import _with_native_read_snapshot
         native_table = _with_native_read_snapshot(table, native_table)
@@ -109,6 +114,9 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
 
 def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count, stream=False):
     """Core owns whole-file sharding, the captured reader and positional updates."""
+    if _rest_blob_view_fields(table):
+        # The shard reader cannot resolve V2 references inside Rust.
+        return None
     if not _native_update_columns_supported(table, columns):
         return None
     native_table = _native_row_id_table(table)
@@ -391,11 +399,20 @@ def create_native_upsert(table, commit_user, data, keys, columns):
               .with_update_type(columns))
     if blob_rows is not None:
         writer.with_blob_uri_reader_factory(blob_rows)
+    if _rest_blob_view_fields(table):
+        data = (inline_view_batch(table, data) if isinstance(data, pa.Table) else
+                [inline_view_batch(table, batch) for batch in data])
     return NativeTableUpsert(table, writer, keys, data, blob_rows)
 
 
-def create_native_predicate_update(table, commit_user, predicate, columns=None):
+def create_native_predicate_update(table, commit_user, predicate, columns=None, read_columns=()):
     """Prepare a public core operation before any assignment can run."""
+    views = _rest_blob_view_fields(table)
+    if views:
+        # A callback or predicate that reads a view needs resolved payloads.
+        from pypaimon.write.update_validation import predicate_fields
+        if views.intersection(read_columns) or (predicate is not None and views & predicate_fields(predicate)):
+            return None
     if not _native_update_columns_supported(table, columns):
         return None
     native_table = _native_row_id_table(table)
@@ -428,6 +445,8 @@ def create_native_predicate_delete(table, commit_user, predicate):
     # only the row-level branch requires row tracking and deletion vectors.
     from pypaimon.write.update_validation import predicate_fields
     fields = set() if predicate is None else predicate_fields(predicate)
+    if fields & _rest_blob_view_fields(table):
+        return None
     partition_delete = (table.is_primary_key_table and bool(fields)
                         and fields.issubset(table.partition_keys) and canonical_paths(predicate))
     # Partition deletion removes complete file/index metadata. It does not
@@ -496,13 +515,15 @@ class NativeBatchTableUpdate:
 
     def update_by_arrow_with_row_id(self, data: pa.Table):
         try:
-            messages = self.writer.update_by_arrow_with_row_id(data)
+            messages = self.writer.update_by_arrow_with_row_id(inline_view_batch(self.table, data))
         except ValueError as error:
             _raise_native_row_id_error(error)
         return from_native_commit_messages(self.table, messages)
 
     def update_by_arrow_batches_with_row_id(self, tables):
         try:
+            if _rest_blob_view_fields(self.table):
+                tables = (inline_view_batch(self.table, batch) for batch in tables)
             messages = self.writer.update_by_arrow_batches_with_row_id(tables)
         except ValueError as error:
             _raise_native_row_id_error(error)
@@ -532,7 +553,7 @@ class NativeTableUpdateByRowId(RowIdUpdateInputMixin):
 
     def update_columns(self, data, column_names):
         try:
-            messages = self.writer.update_columns(data, column_names)
+            messages = self.writer.update_columns(inline_view_batch(self.table, data), column_names)
         except ValueError as error:
             _raise_native_row_id_error(error)
         return from_native_commit_messages(self.table, messages)
@@ -591,10 +612,13 @@ class NativePredicateTableUpdate:
         self.predicate = predicate
 
     def update(self, assignments, read_columns):
+        assignments = dict(assignments)
+        for name in _rest_blob_view_fields(self.table).intersection(assignments):
+            assignments[name] = validate_view_values(assignments[name])
         return from_native_commit_messages(
             self.table,
             self.writer.update_by_predicate(
-                self.predicate, dict(assignments), list(read_columns or ())))
+                self.predicate, assignments, list(read_columns or ())))
 
     def delete(self):
         return from_native_commit_messages(

@@ -22,10 +22,29 @@ import pyarrow as pa
 from pypaimon import Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.instant import Instant
+from pypaimon.table.row.blob import BlobViewStruct
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
 class RESTCatalogTest(RESTBaseTest):
+
+    def test_blob_view_reference_cycle(self):
+        schema = pa.schema([("picture", pa.large_binary())])
+        options = {"data-evolution.enabled": "true", "row-tracking.enabled": "true",
+                   "bucket": "-1", "blob-view-field": "picture"}
+        self.rest_catalog.create_table("default.cycle", Schema.from_pyarrow_schema(schema, options=options), False)
+        table = self.rest_catalog.get_table("default.cycle")
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        try:
+            refs = [BlobViewStruct.of(table, "picture", row).serialize() for row in (1, 0)]
+            writer.write_arrow(pa.Table.from_pydict({"picture": refs}, schema=schema))
+            builder.new_commit().commit(writer.prepare_commit())
+        finally:
+            writer.close()
+        reader = table.new_read_builder()
+        with self.assertRaisesRegex(ValueError, "Cyclic blob view reference"):
+            reader.new_read().to_arrow(reader.new_scan().plan().splits())
 
     def test_catalog_rollback(self):
         """Test table rollback to snapshot and tag."""

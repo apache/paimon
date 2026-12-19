@@ -156,6 +156,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/deletionvectors/bitmap_deletion_vector.py",
             "pypaimon/execution/python/deletionvectors/apply_deletion_vector_reader.py",
             "pypaimon/write/backend_dispatch.py",
+            "pypaimon/read/blob_view_lookup.py",
             "pypaimon/read/read_dispatch.py",
             "pypaimon/read/read_support.py",
             "pypaimon/read/read_explain.py",
