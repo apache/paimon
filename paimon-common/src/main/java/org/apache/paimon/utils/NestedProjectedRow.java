@@ -20,6 +20,7 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.DataGetters;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
@@ -27,6 +28,7 @@ import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.PaimonShreddingUtils;
 import org.apache.paimon.data.variant.PaimonShreddingUtils.FieldToExtract;
@@ -45,7 +47,10 @@ import org.apache.paimon.types.RowType;
 
 import javax.annotation.Nullable;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiPredicate;
 
 /**
  * A projected view of {@link InternalRow} that supports nested ROW field pruning.
@@ -61,7 +66,7 @@ public class NestedProjectedRow implements InternalRow {
     @Nullable private final NestedProjectedRow[] nestedProjections;
     @Nullable private final int[] nestedArity;
     @Nullable private final ElementProjection[] elementProjections;
-    @Nullable private final VariantProjection[] variantProjections;
+    @Nullable private final RowProjection[] extractions;
     private InternalRow row;
 
     private NestedProjectedRow(
@@ -69,12 +74,23 @@ public class NestedProjectedRow implements InternalRow {
             @Nullable NestedProjectedRow[] nestedProjections,
             @Nullable int[] nestedArity,
             @Nullable ElementProjection[] elementProjections,
-            @Nullable VariantProjection[] variantProjections) {
+            @Nullable RowProjection[] extractions) {
         this.indexMapping = indexMapping;
         this.nestedProjections = nestedProjections;
         this.nestedArity = nestedArity;
         this.elementProjections = elementProjections;
-        this.variantProjections = variantProjections;
+        this.extractions = extractions;
+    }
+
+    // Collection consumers may retain multiple rows. Share the mapping, never the row binding.
+    private NestedProjectedRow bind(InternalRow inner) {
+        return new NestedProjectedRow(
+                        indexMapping,
+                        nestedProjections,
+                        nestedArity,
+                        elementProjections,
+                        extractions)
+                .replaceRow(inner);
     }
 
     public NestedProjectedRow replaceRow(InternalRow row) {
@@ -91,6 +107,15 @@ public class NestedProjectedRow implements InternalRow {
      */
     @Nullable
     public static NestedProjectedRow create(RowType dataSchema, RowType projectedSchema) {
+        return create(dataSchema, projectedSchema, (source, field) -> false);
+    }
+
+    /** Validate renamed or added fields against schema history. An added field has no source. */
+    @Nullable
+    public static NestedProjectedRow create(
+            RowType dataSchema,
+            RowType projectedSchema,
+            BiPredicate<DataField, DataField> knownField) {
         if (dataSchema.equals(projectedSchema)) {
             return null;
         }
@@ -103,26 +128,31 @@ public class NestedProjectedRow implements InternalRow {
         NestedProjectedRow[] nestedProjections = null;
         int[] nestedArity = null;
         ElementProjection[] elementProjections = null;
-        VariantProjection[] variantProjections = null;
+        RowProjection[] extractions = null;
 
         for (int i = 0; i < projectedSize; i++) {
             DataField projected = projectedFields.get(i);
+            if (!dataSchema.containsField(projected.id()) && knownField.test(null, projected)) {
+                indexMapping[i] = -1;
+                continue;
+            }
             int dataIdx = dataSchema.getFieldIndexByFieldId(projected.id());
             DataField dataField = dataFields.get(dataIdx);
             Preconditions.checkArgument(
-                    dataField.name().equals(projected.name()),
+                    dataField.name().equals(projected.name())
+                            || knownField.test(dataField, projected),
                     "Field name mismatch for field id %s: data schema has '%s' but projected schema has '%s'",
                     projected.id(),
                     dataField.name(),
                     projected.name());
             indexMapping[i] = dataIdx;
 
-            if (dataField.type().is(DataTypeRoot.VARIANT)
-                    && VariantMetadataUtils.isVariantRowType(projected.type())) {
-                if (variantProjections == null) {
-                    variantProjections = new VariantProjection[projectedSize];
+            RowProjection extraction = createExtraction(dataField.type(), projected);
+            if (extraction != null) {
+                if (extractions == null) {
+                    extractions = new RowProjection[projectedSize];
                 }
-                variantProjections[i] = new VariantProjection((RowType) projected.type());
+                extractions[i] = extraction;
                 continue;
             }
 
@@ -130,7 +160,7 @@ public class NestedProjectedRow implements InternalRow {
             if (typeRoot == DataTypeRoot.ROW) {
                 RowType dataNestedType = (RowType) dataField.type();
                 RowType projectedNestedType = (RowType) projected.type();
-                NestedProjectedRow sub = create(dataNestedType, projectedNestedType);
+                NestedProjectedRow sub = create(dataNestedType, projectedNestedType, knownField);
                 if (sub != null) {
                     if (nestedProjections == null) {
                         nestedProjections = new NestedProjectedRow[projectedSize];
@@ -140,7 +170,8 @@ public class NestedProjectedRow implements InternalRow {
                     nestedArity[i] = dataNestedType.getFieldCount();
                 }
             } else {
-                ElementProjection ep = createElementProjection(dataField.type(), projected.type());
+                ElementProjection ep =
+                        createElementProjection(dataField.type(), projected.type(), knownField);
                 if (ep != null) {
                     if (elementProjections == null) {
                         elementProjections = new ElementProjection[projectedSize];
@@ -151,16 +182,54 @@ public class NestedProjectedRow implements InternalRow {
         }
 
         return new NestedProjectedRow(
-                indexMapping,
-                nestedProjections,
-                nestedArity,
-                elementProjections,
-                variantProjections);
+                indexMapping, nestedProjections, nestedArity, elementProjections, extractions);
+    }
+
+    @Nullable
+    private static RowProjection createExtraction(DataType type, DataField projected) {
+        if (type.is(DataTypeRoot.VARIANT)
+                && VariantMetadataUtils.isVariantRowType(projected.type())) {
+            VariantProjection variant = new VariantProjection((RowType) projected.type());
+            return (data, pos) -> variant.project(data.getVariant(pos));
+        }
+        if (type instanceof MapType
+                && MapSelectedKeysMetadataUtils.isMapSelectedKeysField(projected)) {
+            // DIFF compares the original MAP. Only its output represents selected keys as a ROW.
+            List<String> keys = MapSelectedKeysMetadataUtils.selectedKeys(projected.description());
+            Preconditions.checkArgument(
+                    keys.size() == ((RowType) projected.type()).getFieldCount(),
+                    "Selected MAP keys must match the projected field count.");
+            Map<BinaryString, Integer> positions = new HashMap<>();
+            for (int i = 0; i < keys.size(); i++) {
+                positions.put(BinaryString.fromString(keys.get(i)), i);
+            }
+            InternalArray.ElementGetter getter =
+                    InternalArray.createElementGetter(((MapType) type).getValueType());
+            return (data, pos) -> {
+                InternalMap map = data.getMap(pos);
+                InternalArray names = map.keyArray();
+                InternalArray values = map.valueArray();
+                GenericRow result = new GenericRow(positions.size());
+                for (int i = 0; i < map.size(); i++) {
+                    if (names.isNullAt(i)) {
+                        continue;
+                    }
+                    Integer index = positions.get(names.getString(i));
+                    if (index != null) {
+                        result.setField(index, getter.getElementOrNull(values, i));
+                    }
+                }
+                return result;
+            };
+        }
+        return null;
     }
 
     @Nullable
     private static ElementProjection createElementProjection(
-            DataType dataType, DataType projectedType) {
+            DataType dataType,
+            DataType projectedType,
+            BiPredicate<DataField, DataField> knownField) {
         if (dataType.equals(projectedType)) {
             return null;
         }
@@ -169,18 +238,19 @@ public class NestedProjectedRow implements InternalRow {
             case ARRAY:
                 DataType dataElement = ((ArrayType) dataType).getElementType();
                 DataType projectedElement = ((ArrayType) projectedType).getElementType();
-                return createCollectionElementProjection(dataElement, projectedElement);
+                return createCollectionElementProjection(dataElement, projectedElement, knownField);
             case MAP:
                 return createMapProjection(
                         ((MapType) dataType).getKeyType(),
                         ((MapType) projectedType).getKeyType(),
                         ((MapType) dataType).getValueType(),
-                        ((MapType) projectedType).getValueType());
+                        ((MapType) projectedType).getValueType(),
+                        knownField);
             case MULTISET:
                 DataType dataMultisetElement = ((MultisetType) dataType).getElementType();
                 DataType projectedMultisetElement = ((MultisetType) projectedType).getElementType();
                 return createMapProjection(
-                        dataMultisetElement, projectedMultisetElement, null, null);
+                        dataMultisetElement, projectedMultisetElement, null, null, knownField);
             default:
                 return null;
         }
@@ -191,45 +261,52 @@ public class NestedProjectedRow implements InternalRow {
             DataType dataKey,
             DataType projectedKey,
             @Nullable DataType dataValue,
-            @Nullable DataType projectedValue) {
+            @Nullable DataType projectedValue,
+            BiPredicate<DataField, DataField> knownField) {
         ElementProjection keyProj = null;
         ElementProjection valueProj = null;
 
         if (dataKey != null && projectedKey != null && !dataKey.equals(projectedKey)) {
-            keyProj = createCollectionElementProjection(dataKey, projectedKey);
+            keyProj = createCollectionElementProjection(dataKey, projectedKey, knownField);
         }
 
         if (dataValue != null && projectedValue != null && !dataValue.equals(projectedValue)) {
-            valueProj = createCollectionElementProjection(dataValue, projectedValue);
+            valueProj = createCollectionElementProjection(dataValue, projectedValue, knownField);
         }
 
         if (keyProj == null && valueProj == null) {
             return null;
         }
-        return new ElementProjection(null, 0, keyProj, valueProj);
+        return new ElementProjection(null, keyProj, valueProj);
     }
 
     @Nullable
     private static ElementProjection createCollectionElementProjection(
-            DataType dataType, DataType projectedType) {
+            DataType dataType,
+            DataType projectedType,
+            BiPredicate<DataField, DataField> knownField) {
         if (dataType.equals(projectedType)) {
             return null;
         }
         if (projectedType.getTypeRoot() == DataTypeRoot.ROW) {
+            if (dataType.is(DataTypeRoot.VARIANT)
+                    && VariantMetadataUtils.isVariantRowType(projectedType)) {
+                VariantProjection variant = new VariantProjection((RowType) projectedType);
+                return new ElementProjection(
+                        (array, pos) -> variant.project(array.getVariant(pos)), null, null);
+            }
             RowType dataRow = (RowType) dataType;
             RowType projRow = (RowType) projectedType;
-            NestedProjectedRow sub = create(dataRow, projRow);
-            if (sub != null) {
-                return new ElementProjection(sub, dataRow.getFieldCount(), null, null);
+            NestedProjectedRow sub = create(dataRow, projRow, knownField);
+            if (sub == null) {
+                return null;
             }
-            return null;
+            int arity = dataRow.getFieldCount();
+            return new ElementProjection(
+                    (array, pos) -> sub.bind(array.getRow(pos, arity)), null, null);
         }
-        // Element is a collection type (ARRAY, MAP, MULTISET) — wrap one level deeper
-        ElementProjection inner = createElementProjection(dataType, projectedType);
-        if (inner != null) {
-            return new ElementProjection(null, 0, inner, null);
-        }
-        return null;
+        ElementProjection inner = createElementProjection(dataType, projectedType, knownField);
+        return inner == null ? null : new ElementProjection(null, inner, null);
     }
 
     @Override
@@ -249,7 +326,7 @@ public class NestedProjectedRow implements InternalRow {
 
     @Override
     public boolean isNullAt(int pos) {
-        return row.isNullAt(indexMapping[pos]);
+        return indexMapping[pos] < 0 || row.isNullAt(indexMapping[pos]);
     }
 
     @Override
@@ -342,14 +419,14 @@ public class NestedProjectedRow implements InternalRow {
 
     @Override
     public InternalRow getRow(int pos, int numFields) {
-        if (variantProjections != null && variantProjections[pos] != null) {
+        if (extractions != null && extractions[pos] != null) {
             return row.isNullAt(indexMapping[pos])
                     ? null
-                    : variantProjections[pos].project(row.getVariant(indexMapping[pos]));
+                    : extractions[pos].project(row, indexMapping[pos]);
         }
         if (nestedProjections != null && nestedProjections[pos] != null) {
             InternalRow inner = row.getRow(indexMapping[pos], nestedArity[pos]);
-            return nestedProjections[pos].replaceRow(inner);
+            return nestedProjections[pos].bind(inner);
         }
         return row.getRow(indexMapping[pos], numFields);
     }
@@ -379,25 +456,22 @@ public class NestedProjectedRow implements InternalRow {
         }
     }
 
-    // ======================== ElementProjection ========================
+    @FunctionalInterface
+    private interface RowProjection {
+        InternalRow project(DataGetters data, int pos);
+    }
 
-    /**
-     * Describes how to project elements within a collection type (ARRAY, MAP, MULTISET).
-     * Recursively handles nested collections.
-     */
-    static class ElementProjection {
-        @Nullable final NestedProjectedRow rowProjection;
-        final int rowArity;
+    /** Projects a row element directly or delegates to the children of a nested collection. */
+    private static class ElementProjection {
+        @Nullable final RowProjection rowProjection;
         @Nullable final ElementProjection keyOrElementProjection;
         @Nullable final ElementProjection valueProjection;
 
         ElementProjection(
-                @Nullable NestedProjectedRow rowProjection,
-                int rowArity,
+                @Nullable RowProjection rowProjection,
                 @Nullable ElementProjection keyOrElementProjection,
                 @Nullable ElementProjection valueProjection) {
             this.rowProjection = rowProjection;
-            this.rowArity = rowArity;
             this.keyOrElementProjection = keyOrElementProjection;
             this.valueProjection = valueProjection;
         }
@@ -447,8 +521,7 @@ public class NestedProjectedRow implements InternalRow {
         @Override
         public InternalRow getRow(int pos, int numFields) {
             if (projection.rowProjection != null) {
-                InternalRow inner = array.getRow(pos, projection.rowArity);
-                return projection.rowProjection.replaceRow(inner);
+                return array.isNullAt(pos) ? null : projection.rowProjection.project(array, pos);
             }
             return array.getRow(pos, numFields);
         }

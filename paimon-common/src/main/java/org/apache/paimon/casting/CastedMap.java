@@ -21,6 +21,8 @@ package org.apache.paimon.casting;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 
+import javax.annotation.Nullable;
+
 /**
  * An implementation of {@link InternalMap} which provides a casted view of the underlying {@link
  * InternalMap}.
@@ -30,10 +32,17 @@ import org.apache.paimon.data.InternalMap;
  */
 public class CastedMap implements InternalMap {
 
+    @Nullable private final CastedArray projectedKeys;
     private final CastedArray castedValueArray;
     private InternalMap map;
 
     protected CastedMap(CastElementGetter castValueGetter) {
+        this(null, castValueGetter);
+    }
+
+    private CastedMap(
+            @Nullable CastElementGetter keyProjection, CastElementGetter castValueGetter) {
+        this.projectedKeys = keyProjection == null ? null : CastedArray.from(keyProjection);
         this.castedValueArray = CastedArray.from(castValueGetter);
     }
 
@@ -47,7 +56,15 @@ public class CastedMap implements InternalMap {
         return new CastedMap(castValueGetter);
     }
 
+    public static CastedMap from(
+            @Nullable CastElementGetter keyProjection, CastElementGetter castValueGetter) {
+        return new CastedMap(keyProjection, castValueGetter);
+    }
+
     public CastedMap replaceMap(InternalMap map) {
+        if (projectedKeys != null) {
+            projectedKeys.replaceArray(map.keyArray());
+        }
         this.castedValueArray.replaceArray(map.valueArray());
         this.map = map;
         return this;
@@ -60,7 +77,7 @@ public class CastedMap implements InternalMap {
 
     @Override
     public InternalArray keyArray() {
-        return map.keyArray();
+        return projectedKeys == null ? map.keyArray() : projectedKeys;
     }
 
     @Override
