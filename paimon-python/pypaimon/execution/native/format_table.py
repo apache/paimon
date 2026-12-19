@@ -20,7 +20,6 @@ from urllib.parse import quote
 
 import pyarrow as pa
 
-from pypaimon.catalog.native_catalog import native_filesystem_path
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import _cast_literal
 from pypaimon.execution.native.read.builder import _configure_native_read_builder
@@ -80,18 +79,11 @@ def plan(scan):
 def _batches(reader, splits):
     if not splits or reader.limit == 0:
         return
-    table = _native_table(reader.table)
     builder = _configure_native_read_builder(
-        table.new_read_builder(), _filter(reader.table, reader.predicate), reader.limit, reader.projection or None)
+        _native_table(reader.table).new_read_builder(), _filter(reader.table, reader.predicate), reader.limit,
+        reader.projection or None)
     try:
-        native_splits = [
-            s._native_split if s._native_split is not None else table._format_split_for_file(
-                native_filesystem_path(str(s.file_path)), s.file_size,
-                {key: None if value is None else str(value) for key, value in (s.partition or {}).items()},
-            )
-            for s in splits
-        ]
-        stream = builder.new_read().read_arrow(native_splits, ordered=True)
+        stream = builder.new_read().read_arrow([s._native_split for s in splits], ordered=True)
         try:
             yield from stream
         finally:

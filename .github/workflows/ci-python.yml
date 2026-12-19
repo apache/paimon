@@ -45,13 +45,6 @@ jobs:
           repository: apache/paimon-rust
           ref: 1fd88ec79cf61f414d020e55dd42cb01121f4f74
           persist-credentials: false
-      - name: Apply the pending Format Table split binding
-        shell: bash
-        run: |
-          fix=a89e7761484952d9c3e8b60b1b8cf0638fd691d5  # apache/paimon-rust#1755
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git fetch --no-tags --depth=1 origin "$fix"
-          git diff HEAD "$fix" | git apply --index
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |

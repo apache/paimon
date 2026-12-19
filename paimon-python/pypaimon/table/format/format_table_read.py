@@ -42,13 +42,7 @@ class FormatTableRead:
 
     def _use_native(self, splits):
         from pypaimon.execution.native.file_table import native_enabled
-        if not native_enabled(self.table, require_plan=False):
-            return False
-        keys = set(self.table.partition_keys)
-        suffix = '.' + self.table.format().value
-        return all(s._native_split is not None or (
-            set(s.partition or {}) == keys and str(s.file_path).lower().endswith(suffix)
-        ) for s in splits)
+        return native_enabled(self.table) and all(s._native_split is not None for s in splits)
 
     def to_arrow(self, splits: List[FormatDataSplit]) -> pyarrow.Table:
         if self._use_native(splits):

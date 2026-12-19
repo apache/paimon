@@ -21,12 +21,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.format import Format
-from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.tests.format_write_execution_test import _table, _table_with_partition
 from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 
@@ -81,8 +79,6 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         assert splits[0].file_size == native.total_size() > 0
         assert native.partition() == splits[0].partition
         assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [3], 'dt': ['b']}
-        manual = [FormatDataSplit(s.file_path, s.file_size, s.partition) for s in splits]
-        assert builder.new_read().to_arrow(manual).to_pydict() == {'id': [3], 'dt': ['b']}
         assert requests.call_count == 1
         assert cat._rest_api is None
 
@@ -143,27 +139,3 @@ def test_filesystem_format_table_uses_native_splits(tmp_path):
     split, = builder.new_scan().plan().splits()
     assert split._native_split is not None
     assert builder.new_read().to_arrow([split]).to_pydict() == {'id': [4]}
-
-
-@pytest.mark.parametrize('from_scan', [False, True])
-def test_native_format_reader_uses_public_file_splits(tmp_path, from_scan):
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
-    table, directory = _table_with_partition(tmp_path, schema, Format.PARQUET)
-    path = directory / 'data %2F#1.parquet'
-    pq.write_table(pa.table({'id': pa.array([1, 2], type=pa.int32())}), path)
-    table.options()['scan.native-plan.enabled'] = 'false'
-    builder = table.new_read_builder().with_projection(['pt', 'id']).with_limit(1)
-    if from_scan:
-        split, = builder.new_scan().plan().splits()
-        expected_partition = 'a'
-    else:
-        split = FormatDataSplit(path.as_uri(), path.stat().st_size, {'pt': 'explicit/partition'})
-        expected_partition = 'explicit/partition'
-    assert split._native_split is None
-    reader = builder.new_read()
-    expected = {'pt': [expected_partition], 'id': [1]}
-    with patch('pypaimon.execution.python.read.format_table_read._read_file_to_arrow',
-               side_effect=AssertionError('Format Table used the Python reader')):
-        assert reader.to_arrow([split]).to_pydict() == expected
-        batch, = reader.to_iterator([split])
-        assert batch.to_pydict() == expected
