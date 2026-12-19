@@ -24,7 +24,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.schema.schema_manager import SchemaManager, renamed_partial_update_keys
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
@@ -608,11 +608,11 @@ class FileStoreTable(Table):
         except Exception:
             return None
 
-    @staticmethod
     def _exclude_current_schema_field_options(
-            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
+            self, historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
         # Keep scan and runtime options, but restore column declarations to match historical fields.
         historical_options = dict(options.to_map())
+        restore = renamed_partial_update_keys(historical_schema, self.table_schema) - dynamic_option_keys
         for keys in (
                 (CoreOptions.VECTOR_FIELD.key(),),
                 (CoreOptions.BLOB_FIELD.key(),),
@@ -622,11 +622,12 @@ class FileStoreTable(Table):
             if any(key in dynamic_option_keys for key in keys):
                 # Preserve explicit overrides and removals, including those from earlier copies.
                 continue
-            for key in keys:
-                if key in historical_schema.options:
-                    historical_options[key] = historical_schema.options[key]
-                else:
-                    historical_options.pop(key, None)
+            restore.update(keys)
+        for key in restore:
+            if key in historical_schema.options:
+                historical_options[key] = historical_schema.options[key]
+            else:
+                historical_options.pop(key, None)
         return historical_options
 
     def _create_external_paths(self) -> List[str]:
