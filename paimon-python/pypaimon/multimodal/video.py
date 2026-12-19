@@ -158,7 +158,10 @@ class _SequentialVideoInput:
 
 # Older MOV demuxers discard the composition time table for larger offsets.
 _LEGACY_CTTS_LIMIT = 1 << 28
+# Allow headroom for decoder buffering beyond frame reordering, but bound
+# the queue if a missing frame prevents packets from being emitted.
 _MAX_PENDING_HEVC_PACKETS = 64
+# HEVC Annex A.4.2 allows up to 16 decoded pictures, including the current one.
 _MAX_HEVC_DELAY = 15
 
 
@@ -277,7 +280,11 @@ def _remux_raw_hevc(source, output_path, time_base):
                 packet.stream = stream
                 output.mux(packet)
                 count += 1
-        return count
+    # Read the finalized MP4 sample count without decoding the video again.
+    with av.open(output_path) as mp4:
+        if mp4.streams.video[0].frames != count:
+            raise ValueError("HEVC frame count changed during remux.")
+    return count
 
 
 def _inspect_video_frames(source):

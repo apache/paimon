@@ -187,7 +187,7 @@ class MultimodalTable:
                 video = BlobDescriptor(video, 0, -1)
             if not isinstance(video, BlobDescriptor):
                 raise ValueError("Automatic video import requires a path, URI, or BlobDescriptor.")
-            av = _require_video_av()
+            _require_video_av()
             local_path = LocalFileIO._to_file(video.uri) if _is_local_path(video.uri) else None
 
             def source_state():
@@ -208,10 +208,6 @@ class MultimodalTable:
                         path = os.path.join(directory, "video.mp4")
                         count = _remux_raw_hevc(stream, path, time_base)
                         video = BlobDescriptor(path, 0, os.path.getsize(path))
-                        # Verify the MP4 sample count without decoding the video again.
-                        with av.open(path) as mp4:
-                            if mp4.streams.video[0].frames != count:
-                                raise ValueError("HEVC frame count changed during remux.")
                     else:
                         timestamps = _inspect_video_frames(stream)
                         count = len(timestamps)

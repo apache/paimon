@@ -576,14 +576,20 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
     def test_auto_video_raw_hevc_frame_count_mismatch(self):
+        from unittest.mock import MagicMock
+        av = pytest.importorskip("av")
         table = self._auto_video_table()
         path = self._raw_hevc_file()
-        from pypaimon.multimodal.video import _remux_raw_hevc
+        open_video = av.open
+        mp4 = MagicMock()
+        mp4.__enter__.return_value.streams.video[0].frames = 1
 
-        def wrong_count(*args):
-            return _remux_raw_hevc(*args) + 1
+        def wrong_count(source, mode="r", **kwargs):
+            if mode == "r" and isinstance(source, str) and source.endswith(".mp4"):
+                return mp4
+            return open_video(source, mode, **kwargs)
 
-        with patch("pypaimon.multimodal.video._remux_raw_hevc", side_effect=wrong_count):
+        with patch.object(av, "open", side_effect=wrong_count):
             with self.assertRaisesRegex(ValueError, "frame count changed"):
                 table.add_video(path, source_fps=30)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
