@@ -193,7 +193,10 @@ jobs:
     name: ${{ matrix.execution == 'native' && 'Native' || 'Python Execution' }} / Python ${{ matrix.python-version }} / shard ${{ matrix.shard }}
     needs: pytest-matrix
     runs-on: ubuntu-latest
-    container: "python:${{ matrix.python-version }}-slim"
+    container:
+      image: "python:${{ matrix.python-version }}-slim"
+      # Ray tests request up to 1 GiB for the object store. Keep it in /dev/shm.
+      options: --shm-size=2g
     timeout-minutes: 40
     strategy:
       fail-fast: false
