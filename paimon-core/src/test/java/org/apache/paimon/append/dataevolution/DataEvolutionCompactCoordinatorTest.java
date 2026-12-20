@@ -69,6 +69,7 @@ import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator.largeFileThreshold;
+import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -462,6 +463,30 @@ public class DataEvolutionCompactCoordinatorTest {
                         entries.get(2).file(),
                         entries.get(4).file(),
                         entries.get(5).file());
+    }
+
+    @Test
+    public void testCompactPlannerSkipsOnlyCompletedAudioGroups() {
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntry("data.parquet", 0L, 50L, 100));
+        for (int i = 0; i < 5; i++) {
+            entries.add(makeBlobEntry(i + ".audio", i * 10L, 10L, 100, "audio"));
+        }
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                blobPlanner(300, 1, 2, rowType(new DataField(1, "audio", DataTypes.BLOB())));
+        assertThat(planner.compactPlan(entries)).hasSize(2);
+
+        Set<String> completed = new HashSet<>(Arrays.asList("0.audio", "1.audio", "2.audio"));
+        planner.withCompletedAudioFiles(completed);
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactly(entries.get(4).file(), entries.get(5).file());
+
+        completed.add("3.audio");
+        assertThat(planner.compactPlan(entries)).hasSize(1);
+        completed.add("4.audio");
+        assertThat(planner.compactPlan(entries)).isEmpty();
     }
 
     @Test
@@ -1148,8 +1173,7 @@ public class DataEvolutionCompactCoordinatorTest {
             long fileSize,
             long schemaId,
             String writeCol) {
-        // Blob files have .blob extension
-        String blobFileName = fileName.endsWith(".blob") ? fileName : fileName + ".blob";
+        String blobFileName = isBlobFile(fileName) ? fileName : fileName + ".blob";
         return ManifestEntry.create(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,

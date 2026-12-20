@@ -207,6 +207,12 @@ public class DataEvolutionCompactCoordinator {
         return this;
     }
 
+    /** Audio indexes can force a roll before the target size, even during compaction. */
+    public DataEvolutionCompactCoordinator withCompletedAudioFiles(Set<String> fileNames) {
+        planner.withCompletedAudioFiles(fileNames);
+        return this;
+    }
+
     public List<DataEvolutionCompactTask> plan() {
         // scan files in snapshot
         List<ManifestEntry> entries = scanner.scan();
@@ -302,6 +308,7 @@ public class DataEvolutionCompactCoordinator {
         private final long vectorTargetFileSize;
         @Nullable private final Set<Integer> currentVectorFieldIds;
         private Set<String> completedNormalFiles = Collections.emptySet();
+        private Set<String> completedAudioFiles = Collections.emptySet();
         private Set<String> completedVectorFiles = Collections.emptySet();
         @Nullable private final DataEvolutionIncrementalCompactPlanner incrementalPlanner;
 
@@ -336,6 +343,11 @@ public class DataEvolutionCompactCoordinator {
 
         CompactPlanner withCompletedVectorFiles(Set<String> fileNames) {
             this.completedVectorFiles = checkNotNull(fileNames);
+            return this;
+        }
+
+        CompactPlanner withCompletedAudioFiles(Set<String> fileNames) {
+            this.completedAudioFiles = checkNotNull(fileNames);
             return this;
         }
 
@@ -666,7 +678,12 @@ public class DataEvolutionCompactCoordinator {
 
             List<List<DataFileMeta>> result = new ArrayList<>();
             for (List<DataFileMeta> files : fieldIdToFiles.values()) {
-                result.addAll(fileGroupsToCompact(files));
+                for (List<DataFileMeta> group : fileGroupsToCompact(files)) {
+                    if (group.stream()
+                            .anyMatch(file -> !completedAudioFiles.contains(file.fileName()))) {
+                        result.add(group);
+                    }
+                }
             }
             return result;
         }
