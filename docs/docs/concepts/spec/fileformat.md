@@ -537,6 +537,11 @@ sums locate the payloads. Each span array has one entry per span.
 
 A sample frame contains one value per channel. Row `i` within a span (counting from zero)
 selects `sample_count` frames starting at `first_sample + i * stride`.
+Every span must have `row_count > 0` and `first_sample >= 0`.
+For spans with a nonnegative payload reference,
+`sample_count` and `stride` must both be positive, even for a single row.
+The last window must satisfy
+`first_sample + (row_count - 1) * stride + sample_count <= 2^63 - 1`.
 
 For example, a three-row span with `first_sample = 0`, `sample_count = 16000` and
 `stride = 8000` selects `[0, 16000)`, `[8000, 24000)` and `[16000, 32000)`.

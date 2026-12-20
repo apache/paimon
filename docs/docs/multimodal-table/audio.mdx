@@ -41,8 +41,8 @@ CREATE TABLE audio_samples (
 );
 ```
 
-To add an audio column to an existing Data Evolution table in Flink SQL, use
-`ALTER TABLE clips ADD audio BYTES COMMENT '__AUDIO_FRAME_FIELD'`.
+To add another audio column in Flink SQL, use
+`ALTER TABLE audio_samples ADD narration BYTES COMMENT '__AUDIO_FRAME_FIELD'`.
 Existing rows read as `NULL`. Flink SQL `MERGE INTO` cannot update audio frames from raw bytes.
 
 Write a `BlobRef` with an `AudioFrameDescriptor(uri, offset, length, startSample, sampleCount, streamIndex)`.

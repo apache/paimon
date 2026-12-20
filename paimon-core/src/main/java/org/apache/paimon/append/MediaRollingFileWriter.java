@@ -35,9 +35,8 @@ import java.util.function.Supplier;
 /**
  * Rolls media packs between payload groups unless the format reaches a hard limit.
  *
- * <p>The target size is soft: after it is reached, immediately following frames backed by the same
- * encoded payload remain in the current file. A different payload, NULL, or placeholder starts a
- * new file.
+ * <p>After reaching the soft size target, the writer rolls when the payload changes.
+ * Consecutive NULLs and placeholders form one group because they have no payload.
  */
 class MediaRollingFileWriter<R> extends RollingFileWriterImpl<InternalRow, R> {
 
