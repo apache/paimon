@@ -25,6 +25,7 @@ import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Triple;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterables;
@@ -283,17 +284,43 @@ public class IndexManifestFileHandler {
                     : meta.getIndexedFieldIds();
         }
 
+        // A shard append inherits one router's fields, but visibility requires every field
+        // in the partition. A concurrent field change must also cover disconnected ranges.
+        private static void checkCentroidFields(
+                IndexManifestEntry entry,
+                Map<Pair<BucketIdentifier, Integer>, Map<Integer, String>> definitions,
+                boolean adding) {
+            if (!CentroidIndexMeta.isRoutingModel(entry.indexFile())) {
+                return;
+            }
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            Pair<BucketIdentifier, Integer> key = Pair.of(identifier(entry), meta.indexFieldId());
+            Map<Integer, String> fields = CentroidIndexMeta.scalarFieldTypes(meta);
+            Map<Integer, String> previous =
+                    adding ? definitions.putIfAbsent(key, fields) : definitions.get(key);
+            checkState(
+                    previous == null || previous.equals(fields),
+                    "Conflicting centroid scalar fields %s and %s on vector field %s. "
+                            + "Retry the operation against the latest snapshot.",
+                    previous,
+                    fields,
+                    meta.indexFieldId());
+        }
+
         private void validateOverlaps(
                 Iterable<IndexManifestEntry> retainedIndexFiles,
                 List<IndexManifestEntry> addedIndexFiles,
                 boolean fileLocalAdditions) {
             Map<BinaryRow, Map<List<Integer>, TreeRangeMap<Long, IndexManifestEntry>>> additions =
                     new HashMap<>();
+            Map<Pair<BucketIdentifier, Integer>, Map<Integer, String>> definitions =
+                    new HashMap<>();
             for (IndexManifestEntry entry : addedIndexFiles) {
                 GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
                 if (meta == null || fileLocal(meta) != fileLocalAdditions) {
                     continue;
                 }
+                checkCentroidFields(entry, definitions, true);
                 TreeRangeMap<Long, IndexManifestEntry> ranges =
                         additions
                                 .computeIfAbsent(entry.partition(), p -> new HashMap<>())
@@ -322,6 +349,9 @@ public class IndexManifestFileHandler {
                         partition.get(overlapFieldIds(retainedMeta));
                 if (ranges == null) {
                     continue;
+                }
+                if (!definitions.isEmpty()) {
+                    checkCentroidFields(retained, definitions, false);
                 }
                 Range<Long> range =
                         Range.closed(retainedMeta.rowRangeStart(), retainedMeta.rowRangeEnd());

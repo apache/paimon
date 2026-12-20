@@ -259,7 +259,7 @@ class IndexManifestFile:
         survivors = [e for e in previous
                      if (e.index_file.index_type, e.index_file.file_name) not in delete_files]
         check_centroid_deletes(survivors, deletes)
-        routers = centroid_routers(adds)
+        routers = centroid_routers(adds, survivors)
         if routers:
             ordinary_adds = [entry for entry in adds if not _is_centroid_entry(entry)]
             _validate_retained_global_index_files(routers, ordinary_adds)

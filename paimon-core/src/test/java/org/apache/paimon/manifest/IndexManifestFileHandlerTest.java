@@ -25,6 +25,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -39,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -400,6 +403,59 @@ public class IndexManifestFileHandlerTest {
 
         List<IndexManifestEntry> entries = indexManifestFile.read(newManifestFileName);
         assertThat(entries).containsExactlyInAnyOrder(previous, added);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testCentroidFieldChangesConflictWithConcurrentShards(boolean changeType) {
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        int bitmap = changeType ? 2 : 3;
+        int[] fields = changeType ? new int[] {2} : new int[] {3, 2};
+        IndexManifestEntry original = centroidRouter("old", 0, false, bitmap);
+        IndexManifestEntry appended = centroidRouter("appended", 2, false, bitmap);
+        IndexManifestEntry rebuilt = centroidRouter("rebuilt", 0, true, fields);
+        List<IndexManifestEntry> before = Collections.singletonList(original);
+        List<IndexManifestEntry> rebuild = Arrays.asList(original.toDeleteEntry(), rebuilt);
+        List<IndexManifestEntry> append = Collections.singletonList(appended);
+
+        // A disconnected append can commit on either side of a field addition or type change.
+        List<IndexManifestEntry> extended = combiner.combine(before, append);
+        assertThatThrownBy(() -> combiner.combine(extended, rebuild))
+                .hasMessageContaining("Conflicting centroid scalar fields");
+        List<IndexManifestEntry> replaced = combiner.combine(before, rebuild);
+        assertThatThrownBy(() -> combiner.combine(replaced, append))
+                .hasMessageContaining("Conflicting centroid scalar fields");
+        IndexManifestEntry tail = centroidRouter("tail", 2, true, fields);
+        assertThat(combiner.combine(replaced, Collections.singletonList(tail)))
+                .containsExactlyInAnyOrder(rebuilt, tail);
+    }
+
+    private static IndexManifestEntry centroidRouter(
+            String name, long rowId, boolean fullText, int... fields) {
+        byte[] source =
+                new DataEvolutionIndexSourceMeta(
+                                1,
+                                0,
+                                fullText
+                                        ? Collections.singletonMap(2, "full-text")
+                                        : Collections.emptyMap())
+                        .serialize();
+        byte[] descriptor =
+                CentroidIndexMeta.router(
+                                new ResultEntry(name, 0, "l2".getBytes(StandardCharsets.UTF_8)), 0)
+                        .meta();
+        return new IndexManifestEntry(
+                FileKind.ADD,
+                BinaryRow.EMPTY_ROW,
+                0,
+                new IndexFileMeta(
+                        "ivf-flat",
+                        name,
+                        0,
+                        0,
+                        new GlobalIndexMeta(rowId, rowId, 1, fields, descriptor, source),
+                        null));
     }
 
     @Test

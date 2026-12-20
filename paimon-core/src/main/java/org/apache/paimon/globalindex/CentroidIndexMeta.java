@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -94,12 +95,25 @@ public final class CentroidIndexMeta {
         return role == BITMAP || role == FULL_TEXT;
     }
 
-    /** Extra field types in the range definition. Older definitions imply Bitmap. */
+    /** Explicit extra field types in the range definition. Older definitions imply Bitmap. */
     public static Map<Integer, String> extraFieldIndexTypes(GlobalIndexMeta meta) {
         byte[] source = meta.sourceMeta();
         return DataEvolutionIndexSourceMeta.isDataEvolutionMeta(source)
                 ? DataEvolutionIndexSourceMeta.deserialize(source).extraFieldIndexTypes()
                 : Collections.emptyMap();
+    }
+
+    /** All scalar fields of a centroid router, including implicit Bitmap fields. */
+    public static Map<Integer, String> scalarFieldTypes(GlobalIndexMeta meta) {
+        if (!hasScalarFields(meta)) {
+            return Collections.emptyMap();
+        }
+        Map<Integer, String> types = extraFieldIndexTypes(meta);
+        Map<Integer, String> fields = new HashMap<>();
+        for (int field : meta.extraFieldIds()) {
+            fields.put(field, types.getOrDefault(field, BitmapGlobalIndexerFactory.IDENTIFIER));
+        }
+        return fields;
     }
 
     /** Scalar files belong to the primary vector index for create and drop operations. */

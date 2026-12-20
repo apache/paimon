@@ -101,12 +101,21 @@ class GlobalIndexVisibilityCheckerTest {
     void centroidFieldIndexTypesArePartOfTheCoverageDefinition() {
         Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
         FileStoreTable table = mockTable(entries);
-        Snapshot before = snapshot(entries, fullTextRouter(0, 9, 2));
+        Snapshot before = snapshot(entries, typedRouter(0, 9, 2, "full-text"));
         GlobalIndexVisibilityChecker checker =
                 GlobalIndexVisibilityChecker.create(
                         table, before, Collections.singletonList(appendedRows()));
         assertThat(checker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isFalse();
-        assertThat(checker.visibleIn(snapshot(entries, fullTextRouter(0, 20, 2)))).isTrue();
+        assertThat(checker.visibleIn(snapshot(entries, typedRouter(0, 20, 2, "full-text"))))
+                .isTrue();
+
+        Snapshot bitmap = snapshot(entries, typedRouter(0, 9, 2, "bitmap"));
+        GlobalIndexVisibilityChecker bitmapChecker =
+                GlobalIndexVisibilityChecker.create(
+                        table, bitmap, Collections.singletonList(appendedRows()));
+        assertThat(bitmapChecker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isTrue();
+        assertThat(bitmapChecker.visibleIn(snapshot(entries, typedRouter(0, 20, 2, "full-text"))))
+                .isFalse();
     }
 
     @Test
@@ -380,10 +389,10 @@ class GlobalIndexVisibilityCheckerTest {
                         null));
     }
 
-    private static IndexManifestEntry fullTextRouter(long start, long end, int field) {
+    private static IndexManifestEntry typedRouter(long start, long end, int field, String type) {
         ResultEntry file = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 0);
         byte[] source =
-                new DataEvolutionIndexSourceMeta(1, 0, Collections.singletonMap(field, "full-text"))
+                new DataEvolutionIndexSourceMeta(1, 0, Collections.singletonMap(field, type))
                         .serialize();
         return new IndexManifestEntry(
                 FileKind.ADD,

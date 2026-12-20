@@ -387,7 +387,7 @@ class GlobalIndexVisibilityChecker {
                     indexedRangesByPartition.computeIfAbsent(
                             entry.partition().copy(), k -> new HashMap<>());
             Range range = entry.indexFile().globalIndexMeta().rowRange();
-            if (identifier.centroidScalar) {
+            if (!identifier.centroidFields.isEmpty()) {
                 for (GlobalIndexIdentifier required : identifiers) {
                     if (identifier.coversCentroidFields(required)) {
                         indexed.computeIfAbsent(required, k -> new ArrayList<>()).add(range);
@@ -562,16 +562,8 @@ class GlobalIndexVisibilityChecker {
     }
 
     private static GlobalIndexIdentifier identifierOf(IndexManifestEntry entry) {
-        GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-        boolean centroidScalar = CentroidIndexMeta.hasScalarFields(meta);
         return new GlobalIndexIdentifier(
-                entry.indexFile().indexType(),
-                meta.indexFieldId(),
-                meta.extraFieldIds(),
-                centroidScalar,
-                centroidScalar
-                        ? CentroidIndexMeta.extraFieldIndexTypes(meta)
-                        : Collections.emptyMap());
+                entry.indexFile().indexType(), entry.indexFile().globalIndexMeta());
     }
 
     private static class GlobalIndexIdentifier {
@@ -579,38 +571,25 @@ class GlobalIndexVisibilityChecker {
         private final String indexType;
         private final int indexFieldId;
         private final int[] extraFieldIds;
-        private final boolean centroidScalar;
-        private final Map<Integer, String> extraFieldIndexTypes;
+        private final Map<Integer, String> centroidFields;
 
-        private GlobalIndexIdentifier(
-                String indexType,
-                int indexFieldId,
-                int[] extraFieldIds,
-                boolean centroidScalar,
-                Map<Integer, String> extraFieldIndexTypes) {
+        private GlobalIndexIdentifier(String indexType, GlobalIndexMeta meta) {
             this.indexType = indexType;
-            this.indexFieldId = indexFieldId;
+            this.indexFieldId = meta.indexFieldId();
+            this.centroidFields = CentroidIndexMeta.scalarFieldTypes(meta);
+            int[] fields = meta.extraFieldIds();
+            // Only ordinary composite indexes depend on field order.
             this.extraFieldIds =
-                    extraFieldIds == null
-                            ? null
-                            : Arrays.copyOf(extraFieldIds, extraFieldIds.length);
-            this.centroidScalar = centroidScalar;
-            this.extraFieldIndexTypes = extraFieldIndexTypes;
+                    centroidFields.isEmpty() && fields != null
+                            ? Arrays.copyOf(fields, fields.length)
+                            : null;
         }
 
         private boolean coversCentroidFields(GlobalIndexIdentifier required) {
-            return required.centroidScalar
+            return !required.centroidFields.isEmpty()
                     && indexFieldId == required.indexFieldId
                     && indexType.equals(required.indexType)
-                    && Arrays.stream(required.extraFieldIds)
-                            .allMatch(
-                                    field ->
-                                            Objects.equals(
-                                                            extraFieldIndexTypes.get(field),
-                                                            required.extraFieldIndexTypes.get(
-                                                                    field))
-                                                    && Arrays.stream(extraFieldIds)
-                                                            .anyMatch(id -> id == field));
+                    && centroidFields.entrySet().containsAll(required.centroidFields.entrySet());
         }
 
         @Override
@@ -624,16 +603,14 @@ class GlobalIndexVisibilityChecker {
 
             GlobalIndexIdentifier that = (GlobalIndexIdentifier) o;
             return indexFieldId == that.indexFieldId
-                    && centroidScalar == that.centroidScalar
                     && Objects.equals(indexType, that.indexType)
                     && Arrays.equals(extraFieldIds, that.extraFieldIds)
-                    && extraFieldIndexTypes.equals(that.extraFieldIndexTypes);
+                    && centroidFields.equals(that.centroidFields);
         }
 
         @Override
         public int hashCode() {
-            int result =
-                    Objects.hash(indexType, indexFieldId, centroidScalar, extraFieldIndexTypes);
+            int result = Objects.hash(indexType, indexFieldId, centroidFields);
             result = 31 * result + Arrays.hashCode(extraFieldIds);
             return result;
         }

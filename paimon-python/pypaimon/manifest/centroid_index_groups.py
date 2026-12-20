@@ -45,14 +45,39 @@ def check_centroid_deletes(survivors, deletes):
                                    % entry.index_file.file_name)
 
 
-def centroid_routers(entries):
+def centroid_routers(entries, retained):
     groups = defaultdict(list)
     for entry in entries:
         if entry.kind == 0:
             key = _group_key(entry)
             if key is not None:
                 groups[key].append(entry)
-    return [_validate_group(group) for group in groups.values()]
+    routers = [_validate_group(group) for group in groups.values()]
+    # An append inherits one router's fields, but visibility requires every field in the partition.
+    definitions = {}
+    for router in routers:
+        _check_scalar_fields(router, definitions, adding=True)
+    if definitions:
+        for entry in retained:
+            meta = entry.index_file.global_index_meta
+            if meta is not None and meta.is_centroid_router():
+                _check_scalar_fields(entry, definitions, adding=False)
+    return routers
+
+
+def _check_scalar_fields(entry, definitions, adding):
+    meta = entry.index_file.global_index_meta
+    index = (tuple(entry.partition.values), entry.bucket, entry.index_file.index_type, meta.index_field_id)
+    if not adding and index not in definitions:
+        return
+    types = {}
+    if DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
+        types = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta).extra_field_index_types or {}
+    fields = {field: types.get(field, 'bitmap') for field in meta.extra_field_ids or []}
+    if definitions.setdefault(index, fields) != fields:
+        raise RuntimeError("Conflicting centroid scalar fields %s and %s on vector field %s. "
+                           "Retry the operation against the latest snapshot."
+                           % (definitions[index], fields, meta.index_field_id))
 
 
 def _validate_group(entries):
