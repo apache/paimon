@@ -47,6 +47,6 @@ Write a `BlobRef` with an `AudioFrameDescriptor(uri, offset, length, startSample
 - `startSample` and `sampleCount` select frames in the decoded stream. Stream indexes start at zero.
 
 Reads return descriptors without decoding audio. Within one [`.audio` file](../concepts/spec/fileformat#audio),
-windows share a recording when they use the same reader or FileIO instance and the same
-`(uri, offset, length)`. Keep the source immutable during writes. File rolling can duplicate
+windows with the same `(uri, offset, length)` share one recording. All readers must
+resolve that range to the same bytes throughout the write. File rolling can duplicate
 a recording across files.

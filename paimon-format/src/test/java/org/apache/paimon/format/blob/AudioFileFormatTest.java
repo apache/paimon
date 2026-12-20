@@ -26,6 +26,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileAwareFormatWriter;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatWriter;
+import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
@@ -160,9 +161,10 @@ class AudioFileFormatTest {
     }
 
     @Test
-    void sameUriFromDifferentReadersDoesNotReusePayload() throws Exception {
-        UriReader a = ignored -> new org.apache.paimon.fs.ByteArraySeekableStream(new byte[] {1});
-        UriReader b = ignored -> new org.apache.paimon.fs.ByteArraySeekableStream(new byte[] {2});
+    void sameRangeFromDifferentReadersSharesPayload() throws Exception {
+        byte[] source = {1, 2};
+        UriReader a = ignored -> new ByteArraySeekableStream(source);
+        UriReader b = ignored -> new ByteArraySeekableStream(source);
         Path pack = new Path(temp.resolve("identity.audio").toUri());
         try (PositionOutputStream out = io.newOutputStream(pack, false)) {
             FormatWriter writer = format.createWriterFactory(type).create(out, null);
@@ -173,6 +175,9 @@ class AudioFileFormatTest {
             writer.addElement(
                     GenericRow.of(
                             Blob.fromDescriptor(b, new AudioFrameDescriptor("same", 0, 1, 1))));
+            writer.addElement(
+                    GenericRow.of(
+                            Blob.fromDescriptor(b, new AudioFrameDescriptor("same", 1, 1, 0))));
             writer.close();
         }
         byte[] bytes = Files.readAllBytes(temp.resolve("identity.audio"));

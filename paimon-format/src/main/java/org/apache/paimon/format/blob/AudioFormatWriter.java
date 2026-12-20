@@ -23,7 +23,6 @@ import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobFetchMetricReporter;
 import org.apache.paimon.data.BlobPlaceholder;
-import org.apache.paimon.data.BlobRef;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileAwareFormatWriter;
 import org.apache.paimon.fs.Path;
@@ -31,13 +30,11 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DeltaVarintCompressor;
 import org.apache.paimon.utils.LongArrayList;
-import org.apache.paimon.utils.UriReader;
 import org.apache.paimon.utils.VarLengthIntUtils;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.zip.CRC32;
 
@@ -64,9 +61,7 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     private final LongArrayList spanStreamIndexes = new LongArrayList(16);
     private final LongArrayList spanFirstSamples = new LongArrayList(16);
     private final LongArrayList spanSampleCounts = new LongArrayList(16);
-    private final Map<Object, Map<BlobDescriptor, Integer>> physicalAudios =
-            new IdentityHashMap<>();
-
+    private final Map<BlobDescriptor, Integer> physicalAudios = new HashMap<>();
     private final LongArrayList spanStrides = new LongArrayList(16);
     private int flags;
     private long currentStride;
@@ -125,15 +120,8 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
         checkArgument(
                 frame != null,
                 "Audio fields require an exact BlobRef containing an AudioFrameDescriptor.");
-        UriReader reader = ((BlobRef) blob).uriReader();
-        Object source =
-                reader.getClass() == UriReader.FileUriReader.class
-                        ? ((UriReader.FileUriReader) reader).fileIO()
-                        : reader;
-        Map<BlobDescriptor, Integer> sources =
-                physicalAudios.computeIfAbsent(source, ignored -> new HashMap<>());
         BlobDescriptor payload = frame.payloadDescriptor();
-        Integer ordinal = sources.get(payload);
+        Integer ordinal = physicalAudios.get(payload);
         if (ordinal == null) {
             long length = payloadWriter.write(element);
             if (length == BlobFormatWriter.NULL_LENGTH) {
@@ -142,7 +130,7 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
             }
             ordinal = physicalAudioLengths.size();
             physicalAudioLengths.add(length);
-            sources.put(payload, ordinal);
+            physicalAudios.put(payload, ordinal);
         }
         append(ordinal, frame.streamIndex(), frame.startSample(), frame.sampleCount());
     }
