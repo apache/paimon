@@ -682,7 +682,6 @@ public class CompactProcedure extends BaseProcedure {
         AtomicReference<DataEvolutionCompactCoordinator> coordinatorRef = new AtomicReference<>();
         Set<String> completedNormalFiles = new HashSet<>();
         Set<String> completedVectorFiles = new HashSet<>();
-        Set<String> completedBlobFiles = new HashSet<>();
         Function<Snapshot, DataEvolutionRewriteExecutor.PlanResult> taskPlanner =
                 planningSnapshot -> {
                     DataEvolutionCompactCoordinator coordinator = coordinatorRef.get();
@@ -705,8 +704,7 @@ public class CompactProcedure extends BaseProcedure {
                                                 candidateFilesPerBatch);
                         coordinator
                                 .withCompletedNormalFiles(completedNormalFiles)
-                                .withCompletedVectorFiles(completedVectorFiles)
-                                .withCompletedBlobFiles(completedBlobFiles);
+                                .withCompletedVectorFiles(completedVectorFiles);
                         coordinatorRef.set(coordinator);
                     }
                     List<DataEvolutionCompactTask> tasks =
@@ -720,13 +718,12 @@ public class CompactProcedure extends BaseProcedure {
                 };
         boolean trackNormalFiles = table.coreOptions().dataEvolutionCompactionSplitLargeFiles();
         boolean trackVectorFiles = table.coreOptions().vectorCompactionEnabled();
-        boolean trackBlobFiles = table.coreOptions().blobCompactionEnabled();
         Consumer<List<CommitMessage>> commitObserver = null;
-        if (trackNormalFiles || trackVectorFiles || trackBlobFiles) {
+        if (trackNormalFiles || trackVectorFiles) {
             commitObserver =
                     messages -> {
                         // Output sizes can still trigger splitting or small-file merging.
-                        // Skip groups containing only this invocation's outputs.
+                        // Skip bins and vector groups containing only this invocation's outputs.
                         for (CommitMessage message : messages) {
                             for (DataFileMeta file :
                                     ((CommitMessageImpl) message)
@@ -736,11 +733,7 @@ public class CompactProcedure extends BaseProcedure {
                                     if (trackVectorFiles) {
                                         completedVectorFiles.add(file.fileName());
                                     }
-                                } else if (isBlobFile(file.fileName())) {
-                                    if (trackBlobFiles) {
-                                        completedBlobFiles.add(file.fileName());
-                                    }
-                                } else if (trackNormalFiles) {
+                                } else if (trackNormalFiles && !isBlobFile(file.fileName())) {
                                     completedNormalFiles.add(file.fileName());
                                 }
                             }

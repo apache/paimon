@@ -1903,6 +1903,46 @@ public class BlobTableTest extends TableTestBase {
         }
     }
 
+    @Test
+    public void testAudioCompactionDoesNotRollAtIndexTarget() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("audio", DataTypes.BLOB())
+                        .option(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "1 kb")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.AUDIO_FRAME_FIELD.key(), "audio")
+                        .build();
+        catalog.createTable(identifier(), schema, true);
+        FileStoreTable table = getTableDefault();
+        String uri =
+                java.nio.file.Files.write(tempPath.resolve("source.wav"), new byte[] {1})
+                        .toUri()
+                        .toString();
+        UriReader reader = UriReader.fromFile(table.fileIO());
+        Blob first = Blob.fromDescriptor(reader, new AudioFrameDescriptor(uri, 0, 1, 0));
+        Blob second =
+                Blob.fromDescriptor(reader, new AudioFrameDescriptor(uri, 0, 1, 1L << 40, 2, 1));
+        List<InternalRow> rows = new ArrayList<>();
+        for (int i = 0; i < 160; i++) {
+            rows.add(GenericRow.of(i, i % 2 == 0 ? first : second));
+        }
+        writeRows(table, rows);
+        assertThat(liveAudioFiles(table).size()).isEqualTo(2);
+
+        DataEvolutionCompactCoordinator coordinator =
+                new DataEvolutionCompactCoordinator(
+                        table, true, false, table.latestSnapshot().get());
+        List<DataEvolutionCompactTask> tasks = coordinator.plan();
+        assertThat(tasks.size()).isOne();
+        commitDefault(Collections.singletonList(tasks.get(0).doCompact(table, commitUser)));
+        List<DataFileMeta> files = liveAudioFiles(table);
+        assertThat(files.size()).isOne();
+        assertThat(files.get(0).rowCount()).isEqualTo(rows.size());
+        assertThat(files.get(0).fileSize()).isGreaterThan(1024L);
+    }
+
     private List<DataFileMeta> liveAudioFiles(FileStoreTable table) {
         return table.store().newScan().plan().files().stream()
                 .map(org.apache.paimon.manifest.ManifestEntry::file)

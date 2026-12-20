@@ -207,12 +207,6 @@ public class DataEvolutionCompactCoordinator {
         return this;
     }
 
-    /** Skips BLOB groups containing only this run's outputs after a format forces a roll. */
-    public DataEvolutionCompactCoordinator withCompletedBlobFiles(Set<String> fileNames) {
-        planner.withCompletedBlobFiles(fileNames);
-        return this;
-    }
-
     public List<DataEvolutionCompactTask> plan() {
         // scan files in snapshot
         List<ManifestEntry> entries = scanner.scan();
@@ -308,7 +302,6 @@ public class DataEvolutionCompactCoordinator {
         private final long vectorTargetFileSize;
         @Nullable private final Set<Integer> currentVectorFieldIds;
         private Set<String> completedNormalFiles = Collections.emptySet();
-        private Set<String> completedBlobFiles = Collections.emptySet();
         private Set<String> completedVectorFiles = Collections.emptySet();
         @Nullable private final DataEvolutionIncrementalCompactPlanner incrementalPlanner;
 
@@ -343,11 +336,6 @@ public class DataEvolutionCompactCoordinator {
 
         CompactPlanner withCompletedVectorFiles(Set<String> fileNames) {
             this.completedVectorFiles = checkNotNull(fileNames);
-            return this;
-        }
-
-        CompactPlanner withCompletedBlobFiles(Set<String> fileNames) {
-            this.completedBlobFiles = checkNotNull(fileNames);
             return this;
         }
 
@@ -678,12 +666,7 @@ public class DataEvolutionCompactCoordinator {
 
             List<List<DataFileMeta>> result = new ArrayList<>();
             for (List<DataFileMeta> files : fieldIdToFiles.values()) {
-                for (List<DataFileMeta> group : fileGroupsToCompact(files)) {
-                    if (group.stream()
-                            .anyMatch(file -> !completedBlobFiles.contains(file.fileName()))) {
-                        result.add(group);
-                    }
-                }
+                result.addAll(fileGroupsToCompact(files));
             }
             return result;
         }
