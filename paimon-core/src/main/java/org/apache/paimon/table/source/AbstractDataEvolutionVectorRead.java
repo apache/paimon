@@ -225,7 +225,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     private GlobalIndexer createGlobalIndexer(String indexType, GlobalIndexMeta meta) {
-        if (meta.extraFieldIds() == null || CentroidIndexMeta.hasBitmapFields(meta)) {
+        if (meta.extraFieldIds() == null || CentroidIndexMeta.hasScalarFields(meta)) {
             return createGlobalIndexer(indexType);
         }
         return GlobalIndexer.createForRead(
@@ -264,7 +264,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         List<IndexVectorSearchSplit> otherSplits = new ArrayList<>();
         for (IndexVectorSearchSplit split : indexSplits) {
             IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
-                    CentroidBitmapFilter.create(
+                    CentroidScalarFilter.create(
                             table, filter, split.vectorIndexFiles(), shardBuildSchemas);
             shardFilters.put(split.vectorIndexFiles(), shardFilter);
             if (shardFilter == null) {
@@ -292,7 +292,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         if (shardBuildSchemas == null) {
             shardBuildSchemas = new HashMap<>();
         }
-        return CentroidBitmapFilter.create(table, filter, files, shardBuildSchemas);
+        return CentroidScalarFilter.create(table, filter, files, shardBuildSchemas);
     }
 
     protected List<RoaringNavigableMap64> preFilters(List<IndexVectorSearchSplit> splits) {

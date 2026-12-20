@@ -125,8 +125,10 @@ def test_centroid_shards_and_bitmap_filter(catalog):
 def test_all_null_centroid_range_has_a_zero_byte_router(catalog):
     table = _table(catalog)
     indexes._append(table, [dict(ROWS[-1], id=0)], SCHEMA)
-    assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
-                                     extra_fields={'status': 'bitmap'}) == 1
+    with pytest.raises(RuntimeError, match='at least one non-null vector'):
+        table.create_global_index('embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
+    assert indexes._files(table) == []
+    assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID) == 1
     router, = indexes._files(table)
     meta = router.global_index_meta
     assert meta.index_meta[:14] == b'PAIMCENT\x01R\x00\x00\x00\x00'
@@ -327,7 +329,7 @@ def test_centroid_bitmap_commit_checks_source_and_retained_index(catalog):
 
     ignore = table.copy({'global-index.column-update-action': 'IGNORE'})
     update(ignore, 'tenant', [3])
-    with pytest.raises(RuntimeError, match='active centroid index with Bitmap fields'):
+    with pytest.raises(RuntimeError, match='active centroid index with scalar fields'):
         update(ignore, 'status', ['drop'])
     predicate = table.new_read_builder().new_predicate_builder().equal('status', 'keep')
     result = _single(table, [0, 0], 1).with_filter(predicate).with_option('centroid.nprobe', 2).execute_local()

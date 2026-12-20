@@ -34,7 +34,6 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -75,7 +74,7 @@ public class NativeFullTextGlobalIndexReader implements GlobalIndexReader {
         return CompletableFuture.supplyAsync(
                 () -> {
                     try {
-                        if (!matchesBuildOptions(options)) {
+                        if (!NativeFullTextIndexOptions.matches(ioMeta.metadata(), options)) {
                             return Optional.empty();
                         }
                         ensureLoaded();
@@ -92,16 +91,6 @@ public class NativeFullTextGlobalIndexReader implements GlobalIndexReader {
                     }
                 },
                 executor);
-    }
-
-    private boolean matchesBuildOptions(String options) {
-        byte[] metadata = ioMeta.metadata();
-        // Compare the recorded build options before using the index to exclude rows.
-        return metadata != null
-                && metadata.length > 0
-                && JsonSerdeUtil.parseJsonMap(
-                                new String(metadata, StandardCharsets.UTF_8), String.class)
-                        .equals(JsonSerdeUtil.parseJsonMap(options, String.class));
     }
 
     @Override
