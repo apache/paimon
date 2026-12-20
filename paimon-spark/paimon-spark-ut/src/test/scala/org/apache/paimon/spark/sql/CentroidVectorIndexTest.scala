@@ -24,7 +24,7 @@ import org.apache.paimon.globalindex.{CentroidIndexFile, CentroidIndexMeta}
 import org.apache.paimon.index.{DataEvolutionIndexSourceMeta, IndexFileMeta}
 import org.apache.paimon.manifest.ManifestCommittable
 import org.apache.paimon.options.Options
-import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder, TextMatch, VectorDistanceRange}
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.globalindex.{CentroidGlobalIndexTopoBuilder, CentroidIndexFieldAppender, CentroidIndexFields}
 import org.apache.paimon.spark.utils.SparkProcedureUtils
@@ -411,6 +411,50 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       assert(indexTypes(0) == Map(contentId -> "full-text"))
       assert(indexTypes(1) == indexTypes(0))
       assert(nearest(all) == Set(6))
+    }
+  }
+
+  test("centroid full-text uses the column analyzer across batches without a Bitmap") {
+    withTable("T") {
+      runSql("""CREATE TABLE T (id INT, v ARRAY<FLOAT>, content STRING) TBLPROPERTIES (
+               |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+               |'fields.content.index-options'='{"tokenizer":"raw"}',
+               |'vector-index.post-filter.candidates-factor'='1')""".stripMargin)
+      runSql("INSERT INTO T VALUES (0, array(0.0f, 0.0f), NULL)")
+      runSql(
+        """CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"content":"full-text"}',
+          |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1')""".stripMargin)
+      val sql =
+        """SELECT id FROM vector_search('T','v',array(0.0f,0.0f),1)
+          |WHERE MATCH_ANY(content, 'lake')""".stripMargin
+      assert(runSql(sql).isEmpty)
+      runSql("""INSERT INTO T VALUES (1, array(1.0f, 0.0f), 'lake storage'),
+               |(2, array(2.0f, 0.0f), 'lake')""".stripMargin)
+      runSql(
+        """CALL sys.add_global_index_shards(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |options=>'ivf-flat.nlist=1')""".stripMargin)
+      assert(runSql(sql) == Seq(Row(2)))
+
+      val table = loadTable("T")
+      val predicates = new PredicateBuilder(table.rowType())
+      val content = table.rowType().getFieldIndex("content")
+      def rangeMatches(filter: Predicate): Long = table
+        .newVectorSearchBuilder()
+        .withVectorColumn("v")
+        .withLimit(3)
+        .withFilter(filter)
+        .newVectorRangeRead(VectorDistanceRange.atMost(4))
+        .searchTopK(Array(Array(0f, 0f)))
+        .results()
+        .get(0)
+        .results()
+        .getLongCardinality
+
+      val options = TextMatch.options(table.coreOptions(), "content")
+      assert(rangeMatches(predicates.textMatch(content, "lake", false, options)) == 1)
+      // The default analyzer also matches "lake storage" and must bypass the raw index.
+      assert(rangeMatches(predicates.matchAny(content, "lake")) == 2)
     }
   }
 

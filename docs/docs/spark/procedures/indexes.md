@@ -55,6 +55,9 @@ Create global index files for a given column. The table must have `row-tracking.
 - `index_type` (`STRING`, required): type of the index to build, e.g. 'btree', 'bitmap', or 'fm'.
 - `partitions` (`STRING`, optional): partition filter to limit the partitions on which to build the index. The comma (",") represents "AND", the semicolon (";") represents "OR". Omit for all partitions.
 - `options` (`STRING`, optional): additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
+- `extra_fields` (`STRING`, optional) maps scalar columns to `bitmap` or `full-text` in a JSON object.
+  It requires [centroid sharding](../../multimodal-table/global-index/centroid-vector#scalar-filters-in-centroid-shards)
+  and one vector column in `index_column`.
 
 ```sql
 CALL sys.create_global_index(table => 'default.T', index_column => 'name', index_type => 'btree');
@@ -135,12 +138,14 @@ mapping existing scalar column names to `bitmap` or `full-text`. Use the optiona
 argument to select partitions with the same syntax as `create_global_index`.
 At least one selected range must have a centroid index with scalar fields.
 
+For example, add Full Text on `content` to a centroid index that already has a Bitmap on `tenant_id`.
+
 ```sql
 CALL sys.add_global_index_fields(
   table => 'db.model_embeddings',
   index_column => 'embedding',
   index_type => 'ivf-pq',
-  extra_fields => '{"region":"bitmap"}',
+  extra_fields => '{"content":"full-text"}',
   partitions => 'dt="2026-11-17"'
 );
 ```
@@ -164,7 +169,7 @@ CALL sys.drop_global_index_fields(
   table => 'db.model_embeddings',
   index_column => 'embedding',
   index_type => 'ivf-pq',
-  extra_fields => '{"region":"bitmap"}',
+  extra_fields => '{"content":"full-text"}',
   partitions => 'dt="2026-11-17"'
 );
 ```

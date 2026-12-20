@@ -427,7 +427,8 @@ snapshot selected during planning, so engines can distribute tasks to workers. `
 back with the zero-based index of the input query and a chunk of up to 4,096 row IDs and scores.
 Use `createBatchReader` when the query also needs table columns.
 
-Range search uses compatible centroid bitmaps for scalar predicates where available.
+Range search uses compatible [centroid Bitmap and Full Text indexes](./centroid-vector#scalar-index-files)
+for scalar predicates where available.
 Other scalar predicates are evaluated from table data at the task's snapshot, including
 predicates on columns that have standalone scalar global indexes.
 

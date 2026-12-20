@@ -41,7 +41,7 @@ filter columns.
 CREATE TABLE db.model_embeddings (
     embedding ARRAY<FLOAT>,
     tenant_id STRING,
-    status STRING,
+    content STRING,
     dt STRING
 )
 PARTITIONED BY (dt)
@@ -252,18 +252,27 @@ these predicates with `PredicateBuilder.matchAny` or `matchAll` and pass them to
 or `OR`. The reader applies exact matches before ranking and skips opening the ANN file when
 no visible vector matches.
 
+For example, given a 768-dimensional `float[] queryVector`, search for the ten nearest
+embeddings belonging to one tenant whose content contains both terms.
+
 ```java
 PredicateBuilder predicates = new PredicateBuilder(table.rowType());
 Predicate filter = PredicateBuilder.and(
-    predicates.equal(table.rowType().getFieldIndex("tenant_id"), 42),
+    predicates.equal(table.rowType().getFieldIndex("tenant_id"), BinaryString.fromString("acme")),
     predicates.matchAll(table.rowType().getFieldIndex("content"), "lake storage"));
-table.newVectorSearchBuilder().withFilter(filter);
+GlobalIndexResult result = table.newVectorSearchBuilder()
+    .withVectorColumn("embedding")
+    .withVector(queryVector)
+    .withLimit(10)
+    .withFilter(filter)
+    .executeLocal();
 ```
 
-Full Text fields require the `paimon-full-text` plugin. For custom analysis options, pass the
-same unprefixed options as a JSON object to `PredicateBuilder.textMatch`. If any branch
-cannot be evaluated exactly with the stored field indexes, the reader uses the existing row
-filter path.
+Full Text fields require the `paimon-full-text` plugin. For custom analysis options, pass
+`TextMatch.options(table.coreOptions(), "content")` as the last argument to
+`PredicateBuilder.textMatch` on a `FileStoreTable`. If any branch cannot be evaluated exactly
+with the stored field indexes, the reader tries standalone scalar indexes and may filter ANN
+candidates after ranking. This can return fewer than the requested number of rows.
 
 Use Spark's [`sys.add_global_index_fields`](../../spark/procedures/indexes#add_global_index_fields)
 to add scalar columns to existing centroid ranges. Populated ranges require a Bitmap field to
@@ -284,6 +293,11 @@ configured scalar index column within a source range, the index commit fails and
 build must be retried. Updates to unindexed columns and appends outside the source
 ranges can proceed. When a row-ID reassignment moves a whole range by a constant
 offset, the router and shards can be reused with the updated manifest range.
+
+All ranges of a centroid index in a partition share the same scalar fields and index
+types. To switch a field between Bitmap and Full Text, rebuild the index for that
+partition. If a concurrent shard append uses an older field definition, the second
+commit fails. Retry that operation against the latest snapshot.
 
 Spark builds and vector searches require the vector plugin and a matching native
 library with centroid model APIs. Use Spark or Java vector search for ranges configured with
