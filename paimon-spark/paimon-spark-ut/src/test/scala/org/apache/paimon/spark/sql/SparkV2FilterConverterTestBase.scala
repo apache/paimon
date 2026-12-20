@@ -118,6 +118,12 @@ abstract class SparkV2FilterConverterTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("V2Filter: preserve malformed UTF-8 in string literals") {
+    val filter = v2Filter("string_col = CAST(X'FF78' AS STRING)")
+    val expected = BinaryString.fromBytes(Array(0xff.toByte, 0x78.toByte))
+    assert(converter.convert(filter).contains(builder.equal(0, expected)))
+  }
+
   test("V2Filter: all types") {
     var filter = "string_col = 'hello'"
     var actual = converter.convert(v2Filter(filter)).get

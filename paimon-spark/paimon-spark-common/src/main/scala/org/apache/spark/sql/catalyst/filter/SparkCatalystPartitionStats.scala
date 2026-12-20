@@ -277,8 +277,8 @@ final private[filter] class SparkCatalystPartitionStats(
   }
 
   private def nativeLiteralsSafe(expression: Expression): Boolean = {
-    // SparkExpressionConverter converts UTF8String literals through a Java String. Malformed
-    // UTF-8 would be replaced during that round trip and could move a literal outside the range.
+    // Keep malformed UTF-8 out of native statistics pruning. A Java String round trip
+    // can replace malformed bytes and move a literal outside the range.
     def lossless(value: Any): Boolean = value match {
       case string: UTF8String => UTF8String.fromString(string.toString) == string
       case _ => true
