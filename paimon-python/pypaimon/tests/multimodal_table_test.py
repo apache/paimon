@@ -426,10 +426,10 @@ class MultimodalTableTest(unittest.TestCase):
         closed = []
         timed_packets = video._timed_hevc_packets
 
-        def track(container, time_base, replay):
+        def track(container, time_base, replay, validate_frames):
             def packets():
                 try:
-                    yield from timed_packets(container, time_base, replay)
+                    yield from timed_packets(container, time_base, replay, validate_frames)
                 finally:
                     closed.append(replay.closed)
 
@@ -469,6 +469,72 @@ class MultimodalTableTest(unittest.TestCase):
         with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
             table.add_video(descriptor, source_fps=24)
         self.assertEqual(24, len(table.scan().to_list()))
+
+    def test_default_hevc_packet_order_matches_decoded_frames(self):
+        av = pytest.importorskip("av")
+        from fractions import Fraction
+        from pypaimon.multimodal.video import _ordered_hevc_packets, _HevcOrderError
+
+        for b_frames in (0, 2):
+            path = self._raw_hevc_file(b_frames)
+            with av.open(path) as source:
+                try:
+                    parser = av.bitstream.BitStreamFilterContext("dts2pts", source.streams.video[0])
+                    list(_ordered_hevc_packets(source, parser))
+                except (AttributeError, ValueError, av.error.FFmpegError, _HevcOrderError):
+                    self.skipTest("FFmpeg lacks usable HEVC dts2pts support")
+            table = self._auto_video_table("trusted_%d" % b_frames)
+            fps = Fraction(30000, 1001)
+            with patch("pypaimon.multimodal.video._hevc_packets") as decode, \
+                    patch("pypaimon.multimodal.video._inspect_video_frames") as inspect:
+                table.add_video(path, source_fps=fps)
+                decode.assert_not_called()
+                inspect.assert_not_called()
+            rows = sorted(table.scan().to_list(), key=lambda row: row["frame_index"])
+            self.assertEqual([float(i / fps) for i in range(24)], [r["timestamp"] for r in rows])
+            _, blobs = table.scan().read_blobs("video")
+            with av.open(path) as source, av.open(io.BytesIO(blobs["video"][0])) as result:
+                frames = list(result.decode(video=0))
+                self.assertEqual([i / fps for i in range(24)], [f.pts * f.time_base for f in frames])
+                self.assertEqual([f.to_ndarray().tobytes() for f in source.decode(video=0)],
+                                 [f.to_ndarray().tobytes() for f in frames])
+
+    def test_raw_hevc_explicit_validation_decodes_frames(self):
+        from pypaimon.multimodal.video import _hevc_packets
+        table = self._auto_video_table()
+        with patch("pypaimon.multimodal.video._ordered_hevc_packets") as order, \
+                patch("pypaimon.multimodal.video._hevc_packets", wraps=_hevc_packets) as decode:
+            table.add_video(self._raw_hevc_file(0), source_fps=30, validate_frames=True)
+            order.assert_not_called()
+            decode.assert_called_once()
+
+    def test_raw_hevc_reopens_source_on_late_fallback(self):
+        from fractions import Fraction
+        from pathlib import Path
+        from unittest.mock import Mock
+        from pypaimon.multimodal.video import _HevcOrderError, _remux_raw_hevc
+
+        class ShortReads(io.BytesIO):
+            def read(self, size=-1):
+                return super().read(min(size, 1024))
+
+        def invalid_order(container, parser):
+            # Start muxing before packet timing becomes inconclusive.
+            yield next(container.demux(video=0)), 0
+            raise _HevcOrderError
+
+        data = Path(self._raw_hevc_file(0)).read_bytes()
+        streams = [ShortReads(data), ShortReads(data)]
+        source = Mock()
+        source.new_input_stream.side_effect = streams
+        output = os.path.join(self.temp_dir, "retry.mp4")
+        with patch("pypaimon.multimodal.video._ordered_hevc_packets", side_effect=invalid_order) as order:
+            count = _remux_raw_hevc(source, output, Fraction(1, 30), False)
+        # Builds without the filter decode on the first pass.
+        opened = 2 if order.called else 1
+        self.assertEqual(opened, source.new_input_stream.call_count)
+        self.assertTrue(all(stream.closed for stream in streams[:opened]))
+        self.assertEqual(24, count)
 
     def test_auto_video_raw_hevc_remote_descriptor(self):
         from pathlib import Path
@@ -574,6 +640,17 @@ class MultimodalTableTest(unittest.TestCase):
                 table.add_video(path, source_fps=30)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
+    def test_validate_frames_requires_automatic_raw_hevc_import(self):
+        table = self._auto_video_table()
+        path = self._auto_video_file(tuple(range(24)))
+        rows = [dict(frame_index=i, timestamp=i / 30, episode_id=1) for i in range(25)]
+        for validate in (True, False):
+            for options in ({}, {"frames": rows}, {"frames": rows, "source_fps": 30}):
+                with self.subTest(validate=validate, options=list(options)):
+                    with self.assertRaisesRegex(ValueError, "validate_frames"):
+                        table.add_video(path, validate_frames=validate, **options)
+        self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+
     def test_auto_video_raw_hevc_frame_count_mismatch(self):
         from unittest.mock import MagicMock
         av = pytest.importorskip("av")
@@ -603,6 +680,10 @@ class MultimodalTableTest(unittest.TestCase):
                 table.add_video("oss://bucket/video.h265", source_fps=30)
             create.assert_not_called()
         with patch.object(factory, "create") as create:
+            with self.assertRaisesRegex(ValueError, "validate_frames"):
+                table.add_video("video.mp4", validate_frames=False)
+            with self.assertRaisesRegex(ValueError, "validate_frames"):
+                table.add_video("video.h265", source_fps=30, validate_frames="false")
             for fps in [0, -1, True, "30", float("nan"), float("inf"), 1e20]:
                 with self.subTest(fps=fps), self.assertRaisesRegex(ValueError, "source_fps"):
                     table.add_video("oss://bucket/video.h265", source_fps=fps)

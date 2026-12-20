@@ -145,14 +145,23 @@ def _raw_video_time_base(fps):
 class _SequentialVideoInput:
     """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
-    def __init__(self, source, replay):
+    def __init__(self, source):
         self.source = source
-        self.replay = replay
+        self.replay = None
+        self.first_chunk = None
+        self.prefix = None
 
     def read(self, size):
+        if self.prefix is not None:
+            data = self.prefix.read(size)
+            if data:
+                return data
+            self.prefix = None
         data = self.source.read(size)
         if self.replay is not None:
             self.replay.write(data)
+        elif data:
+            self.first_chunk = data if self.first_chunk is None else b""
         return data
 
 
@@ -195,8 +204,61 @@ def _hevc_packets(container, time_base):
         raise ValueError("Raw HEVC must contain one decodable frame per packet.")
 
 
-def _timed_hevc_packets(container, time_base, replay):
-    packets = _hevc_packets(container, time_base)
+class _HevcOrderError(Exception):
+    """Packet timing is inconclusive. Retry the import with the decoder."""
+
+
+def _ordered_hevc_packets(container, parser):
+    """Stream packets in decode order with their display ordinals."""
+    received = emitted = first_missing = 0
+    seen = set()
+    duration = origin = None
+    av = _require_video_av()
+    for packet in container.demux(video=0):
+        if packet.size:
+            if not received:
+                duration = packet.duration
+            if duration is None or duration <= 0 or packet.duration != duration or packet.is_corrupt:
+                raise _HevcOrderError
+            packet.dts = received * duration
+            packet.pts = None
+            received += 1
+        try:
+            packets = parser.filter(packet if packet.size else None)
+        except (ValueError, av.error.FFmpegError) as exc:
+            raise _HevcOrderError from exc
+        for parsed in packets:
+            if (not received or parsed.dts != emitted * duration or parsed.pts is None
+                    or parsed.is_corrupt or parsed.is_discard):
+                raise _HevcOrderError
+            if not emitted:
+                origin = parsed.pts
+            ordinal, remainder = divmod(parsed.pts - origin, duration)
+            if remainder or not first_missing <= ordinal < received or ordinal in seen:
+                raise _HevcOrderError
+            seen.add(ordinal)
+            while first_missing in seen:
+                seen.remove(first_missing)
+                first_missing += 1
+            emitted += 1
+            yield parsed, ordinal
+        if received - first_missing > _MAX_PENDING_HEVC_PACKETS:
+            raise _HevcOrderError
+    if not received or first_missing != received:
+        raise _HevcOrderError
+
+
+def _timed_hevc_packets(container, time_base, replay, validate_frames):
+    parser = None
+    if not validate_frames and replay is None:
+        av = _require_video_av()
+        try:
+            parser = av.bitstream.BitStreamFilterContext("dts2pts", container.streams.video[0])
+        except (AttributeError, ValueError, av.error.FFmpegError):
+            # Older PyAV/FFmpeg builds lack the filter or its HEVC support.
+            pass
+    packets = (_hevc_packets(container, time_base) if parser is None else
+               _ordered_hevc_packets(container, parser))
     if replay is None:
         for index, (packet, pts) in enumerate(packets):
             yield packet, pts, index - _MAX_HEVC_DELAY
@@ -223,8 +285,24 @@ def _timed_hevc_packets(container, time_base, replay):
             raise ValueError("Raw HEVC packet count changed during remux.")
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Read the source once and preserve HEVC packets at a constant frame rate."""
+def _remux_raw_hevc(source, output_path, time_base, validate_frames):
+    """Retry with the decoder if packet timing cannot establish frame order."""
+    with source.new_input_stream() as stream:
+        raw = _SequentialVideoInput(stream)
+        try:
+            return _mux_hevc(raw, output_path, time_base, validate_frames)
+        except _HevcOrderError:
+            # Replay the first buffer in place, even for forward-only streams.
+            if raw.first_chunk:
+                raw.prefix = io.BytesIO(raw.first_chunk)
+                return _mux_hevc(raw, output_path, time_base, True)
+
+    # Later failures require a fresh stream from the same descriptor.
+    with source.new_input_stream() as stream:
+        return _mux_hevc(_SequentialVideoInput(stream), output_path, time_base, True)
+
+
+def _mux_hevc(raw, output_path, time_base, validate_frames):
     av = _require_video_av()
     with ExitStack() as stack:
         # Large tick counts can overflow the composition offset with a fixed
@@ -236,14 +314,14 @@ def _remux_raw_hevc(source, output_path, time_base):
             import tempfile
             replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
         # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
-        raw = _SequentialVideoInput(source, replay)
+        raw.replay = replay
         container = stack.enter_context(av.open(raw, buffer_size=1024 * 1024))
         if container.format.name != "hevc" or len(container.streams) != 1:
             raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
         # Represent the edit list duration exactly even at fractional frame rates.
         scale = str(time_base.denominator)
         options = {"movie_timescale": scale, "video_track_timescale": scale}
-        packets = _timed_hevc_packets(container, time_base, replay)
+        packets = _timed_hevc_packets(container, time_base, replay, validate_frames)
         with av.open(output_path, "w", format="mp4", options=options) as output, closing(packets):
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
