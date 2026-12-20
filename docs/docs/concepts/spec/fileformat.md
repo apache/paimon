@@ -502,6 +502,8 @@ For usage details, configuration options, and examples, see [Blob Type](../../mu
 
 ### Audio
 
+![Audio payloads, run metadata and footer.](/img/multimodal-audio-layout.svg)
+
 `.audio` v1 stores complete encoded payloads, a metadata block and a 13-byte footer.
 Fixed-width integers are little-endian.
 

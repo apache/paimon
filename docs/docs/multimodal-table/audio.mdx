@@ -23,12 +23,10 @@ under the License.
 
 # Audio Sample Storage
 
-Store one row per sample frame or window, sharing encoded audio in `.audio` files.
-A sample frame contains one value per channel. Store timestamps in ordinary columns.
+Each row selects a range of audio sample frames. A frame contains one sample per channel.
+Store timestamps in ordinary columns.
 
-![Logical sample rows share complete encoded audio; the run index maps each row to a payload and sample range.](/img/multimodal-audio-pack.svg)
-
-## Create an Audio Table
+![Overlapping windows share one recording.](/img/multimodal-audio-pack.svg)
 
 ```sql
 CREATE TABLE audio_samples (
@@ -43,27 +41,12 @@ CREATE TABLE audio_samples (
 );
 ```
 
-Write `BlobRef` values using `AudioFrameDescriptor(uri, offset, length,
-startSample, sampleCount, streamIndex)`: `offset/length` locate a complete encoded
-payload; `startSample/sampleCount` select decoded sample frames. Use `sampleCount=1`
-for one frame per row and `streamIndex=0` for the first audio stream. Keep sources immutable during writes.
+Write a `BlobRef` with an `AudioFrameDescriptor(uri, offset, length, startSample, sampleCount, streamIndex)`.
 
-## Descriptors and Physical Layout
+- `offset` and `length` locate the complete encoded recording in bytes.
+- `startSample` and `sampleCount` select frames in the decoded stream. Stream indexes start at zero.
 
-![Audio layout with encoded payloads, run metadata and a 13-byte footer.](/img/multimodal-audio-layout.svg)
-
-A run groups equal-sized windows from one payload and stream at a fixed stride.
-For example, 16,000-sample windows with stride 8,000 overlap by half.
-Payload reuse is local to each file and requires the same source reader/FileIO identity and
-`(uri, offset, length)`.
-
-With audio and video columns, the parent file waits for all payloads active at the row or size
-limit to change before rolling. A payload that starts during this wait can span two files
-and be stored twice. Media files can also roll independently. See the
-[file format specification](../concepts/spec/fileformat#audio) for encodings and row mapping.
-
-## Read Samples
-
-The run index resolves each row to an `AudioFrameDescriptor` without decoding the audio.
-Use the descriptor's byte range to open the encoded payload, then seek to `startSample`
-and decode `sampleCount` sample frames in the selected stream.
+Reads return descriptors without decoding audio. Within one [`.audio` file](../concepts/spec/fileformat#audio),
+windows share a recording when they use the same reader or FileIO instance and the same
+`(uri, offset, length)`. Keep the source immutable during writes. File rolling can duplicate
+a recording across files.
