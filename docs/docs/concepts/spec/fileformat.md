@@ -510,7 +510,7 @@ Fixed-width integers are little-endian.
 +------------------------------+
 | Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
 +------------------------------+
-| Flags                        | 4 bytes, bit 0 for strides, bit 1 for stream indexes
+| Flags                        | 4-byte bitmask indicating which optional arrays are stored
 | Payload Lengths              | Byte length of each payload
 | Run Row Counts               | Number of logical rows in each run
 | Run Payload References       | Zero-based payload ordinal, -1 for NULL, -2 for placeholder
@@ -528,9 +528,12 @@ Fixed-width integers are little-endian.
 
 Each array starts with its encoded byte length (unsigned varint), followed by
 Delta-ZigZag-Varint values. Payload lengths sum to the data region size. Their prefix
-sums locate the payloads. Each run array has one entry per run. If bit 0 is clear,
-strides are omitted and default to the sample counts. If bit 1 is clear, stream
-indexes are omitted and default to zero.
+sums locate the payloads. Each run array has one entry per run.
+
+| Flag bit | Array stored when set | Default when omitted |
+| --- | --- | --- |
+| 0 | Run Strides | Each run's sample count |
+| 1 | Run Stream Indexes | Stream 0 |
 
 A sample frame contains one value per channel. Row `i` within a run (counting from zero)
 selects `sample_count` frames starting at `first_sample + i * stride`.
