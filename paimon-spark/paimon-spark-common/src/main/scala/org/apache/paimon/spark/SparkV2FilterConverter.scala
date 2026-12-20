@@ -20,7 +20,7 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.data.Timestamp
 import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
-import org.apache.paimon.spark.catalyst.optimizer.PushDownArrayPredicates
+import org.apache.paimon.spark.catalyst.optimizer.{PushDownArrayPredicates, PushDownTextMatch}
 import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonArrayTransform, toPaimonLiteral, toPaimonTransform}
 import org.apache.paimon.types.{ArrayType, DataType, DataTypeChecks, DataTypeFamily, MapType, RowType, VariantType}
 
@@ -195,6 +195,8 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
+
+      case PushDownTextMatch.Symbol => PushDownTextMatch.convert(sparkPredicate, builder)
 
       case ARRAY_MEMBERSHIP | STRING_CONTAINS =>
         sparkPredicate match {
