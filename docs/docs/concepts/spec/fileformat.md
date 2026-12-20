@@ -502,37 +502,43 @@ For usage details, configuration options, and examples, see [Blob Type](../../mu
 
 ### Audio
 
-![Audio payloads, run metadata and footer.](/img/multimodal-audio-layout.svg)
-
 `.audio` v1 stores complete encoded payloads, a metadata block and a 13-byte footer.
+A run maps consecutive rows to equal-sized windows in one audio stream at a fixed stride.
 Fixed-width integers are little-endian.
 
 ```
 +------------------------------+
-| Encoded Audio Payload 1..N   | Concatenated without transcoding
+| Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
 +------------------------------+
-| Flags                        | 4 bytes
-| Payload Lengths              | N byte lengths
-| Run Row Counts               | R logical row counts
-| Run Payload References       | Payload ordinals, -1 NULL, -2 placeholder
-| Run First Samples            | Starting sample positions
-| Run Sample Counts            | Sample frames per row
-| Run Strides                  | Bit 0 set, otherwise use sample counts
-| Run Stream Indexes           | Bit 1 set, otherwise use stream 0
+| Flags                        | 4 bytes, bit 0 for strides, bit 1 for stream indexes
+| Payload Lengths              | Byte length of each payload
+| Run Row Counts               | Number of logical rows in each run
+| Run Payload References       | Zero-based payload ordinal, -1 for NULL, -2 for placeholder
+| Run First Samples            | Zero-based sample frame where the first window starts
+| Run Sample Counts            | Number of sample frames per window
+| Run Strides                  | Sample frames between consecutive window starts
+| Run Stream Indexes           | Zero-based audio stream ordinal within the payload
 +------------------------------+
-| Metadata Length              | 4 bytes
-| Metadata CRC32               | 4 bytes, covers flags through the last array
+| Metadata Length              | 4 bytes, metadata byte count
+| Metadata CRC32               | 4 bytes, checksum from flags through the last array
 | Magic Number                 | 4 bytes, 0x4F494455
 | Version                      | 1 byte, 1
 +------------------------------+
 ```
 
 Each array starts with its encoded byte length (unsigned varint), followed by
-Delta-ZigZag-Varint values. Each run array has R entries. Payload lengths sum
-to the data region size. Their prefix sums locate the payloads.
+Delta-ZigZag-Varint values. Payload lengths sum to the data region size. Their prefix
+sums locate the payloads. Each run array has one entry per run. If bit 0 is clear,
+strides are omitted and default to the sample counts. If bit 1 is clear, stream
+indexes are omitted and default to zero.
 
-Row `i` within a run selects `sample_count` sample frames starting at
-`first_sample + i * stride` (zero-based). A sample frame contains one value per channel.
+A sample frame contains one value per channel. Row `i` within a run (counting from zero)
+selects `sample_count` frames starting at `first_sample + i * stride`.
+
+For example, a three-row run with `first_sample = 0`, `sample_count = 16000` and
+`stride = 8000` selects `[0, 16000)`, `[8000, 24000)` and `[16000, 32000)`.
+At 16 kHz, these are one-second windows with 50% overlap.
+
 Readers reject unknown flags and versions. Metadata is limited to 64 MiB and each
 file to `Integer.MAX_VALUE` rows.
 
