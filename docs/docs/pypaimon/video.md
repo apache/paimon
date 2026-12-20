@@ -60,9 +60,9 @@ frame. `metadata` supplies per-video constants. Containerized videos retain
 original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
-Raw HEVC is remuxed to MP4 without re-encoding. `source_fps` generates fixed-rate
-timestamps, not original capture times. Temporary raw/MP4 files are cleaned up
-after import, including failures. Omit `source_fps` for containerized videos.
+Set `source_fps` only for raw HEVC to generate fixed-rate timestamps.
+PyPaimon remuxes the stream to a temporary MP4 without re-encoding.
+Some frame rates also require a temporary local copy of the input.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.
