@@ -513,11 +513,11 @@ Fixed-width integers are little-endian.
 | Flags                        | 4 bytes, each bit indicates whether an index array is stored
 | Payload Lengths              | Byte length of each payload
 | Span Row Counts              | Number of logical rows in each span
-| Span Payload References      | Zero-based payload ordinal, -1 for NULL, -2 for placeholder
+| Span Payload References      | Zero-based payload index, -1 for NULL, -2 for placeholder
 | Span First Samples           | Zero-based sample frame where the first window starts
 | Span Sample Counts           | Number of sample frames per window
 | Span Strides                 | Sample frames between consecutive window starts
-| Span Stream Indexes          | Zero-based audio stream ordinal within the payload
+| Span Stream Indexes          | Audio stream index within each payload, starting at 0
 +------------------------------+
 | Metadata Length              | 4 bytes, metadata byte count
 | Metadata CRC32               | 4 bytes, checksum from flags through the last array
@@ -557,7 +557,7 @@ A little-endian `AudioFrameDescriptor` identifies one decoded sample range:
 | Length | 8 bytes | Complete encoded payload byte length |
 | Start sample | 8 bytes | Zero-based decoded sample position |
 | Sample count | 8 bytes | Positive decoded sample frame count |
-| Stream index | 8 bytes | Audio stream ordinal, limited to `Integer.MAX_VALUE` |
+| Stream index | 8 bytes | Zero-based audio stream index, limited to `Integer.MAX_VALUE` |
 
 A `.audio` file serves one scalar BLOB field. Payloads are copied without decoding or
 re-encoding; the decoder seeks within them without an additional codec seek-point index.
