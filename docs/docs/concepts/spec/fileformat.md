@@ -510,14 +510,14 @@ Fixed-width integers are little-endian.
 +------------------------------+
 | Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
 +------------------------------+
-| Flags                        | 4 bytes, each bit indicates whether an index array is stored
+| Flags                        | 4 bytes, bit 0 indicates Span Strides, bit 1 indicates Span Stream Indexes
 | Payload Lengths              | Byte length of each payload
 | Span Row Counts              | Number of logical rows in each span
 | Span Payload References      | Zero-based payload index, -1 for NULL, -2 for placeholder
 | Span First Samples           | Zero-based sample frame where the first window starts
 | Span Sample Counts           | Number of sample frames per window
-| Span Strides                 | Sample frames between consecutive window starts
-| Span Stream Indexes          | Audio stream index within each payload, starting at 0
+| Span Strides                 | Present if bit 0 is set. Sample frames between window starts
+| Span Stream Indexes          | Present if bit 1 is set. Zero-based audio stream index
 +------------------------------+
 | Metadata Length              | 4 bytes, metadata byte count
 | Metadata CRC32               | 4 bytes, checksum from flags through the last array
@@ -530,10 +530,13 @@ Each array starts with its encoded byte length (unsigned varint), followed by
 Delta-ZigZag-Varint values. Payload lengths sum to the data region size. Their prefix
 sums locate the payloads. Each span array has one entry per span.
 
-| Flag bit | Array stored when set | Default when omitted |
-| --- | --- | --- |
-| 0 | Span Strides | Each span's sample count |
-| 1 | Span Stream Indexes | Stream 0 |
+`Flags` applies to the entire file. A set bit includes the corresponding array
+for **all** spans. A clear bit omits the array. Bits 2–31 must be zero.
+
+| Bit (mask) | Array | Writer sets the bit if any span has | Reader default when clear |
+| --- | --- | --- | --- |
+| 0 (`0x01`) | Span Strides | A stride different from its sample count | Each span's own sample count |
+| 1 (`0x02`) | Span Stream Indexes | A nonzero audio stream index | Stream 0 for every span |
 
 `streamIndex` counts only audio streams in the container, starting at zero.
 Channel selection is independent. Each sample frame contains one value per channel.
