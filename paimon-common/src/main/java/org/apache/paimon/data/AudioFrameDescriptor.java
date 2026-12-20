@@ -170,9 +170,6 @@ public class AudioFrameDescriptor extends BlobDescriptor {
         if (buffer.hasRemaining()) {
             throw invalidPayload("trailing bytes");
         }
-        if (startSample < 0) {
-            throw invalidPayload("negative start sample: " + startSample);
-        }
         checkArgument(
                 streamIndex >= 0 && streamIndex <= Integer.MAX_VALUE,
                 "Invalid audio stream index.");

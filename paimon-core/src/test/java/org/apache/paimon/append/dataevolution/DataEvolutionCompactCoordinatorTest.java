@@ -466,7 +466,7 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
-    public void testCompactPlannerSkipsOnlyCompletedAudioGroups() {
+    public void testCompactPlannerSkipsOnlyCompletedBlobGroups() {
         List<ManifestEntry> entries = new ArrayList<>();
         entries.add(makeEntry("data.parquet", 0L, 50L, 100));
         for (int i = 0; i < 5; i++) {
@@ -477,7 +477,7 @@ public class DataEvolutionCompactCoordinatorTest {
         assertThat(planner.compactPlan(entries)).hasSize(2);
 
         Set<String> completed = new HashSet<>(Arrays.asList("0.audio", "1.audio", "2.audio"));
-        planner.withCompletedAudioFiles(completed);
+        planner.withCompletedBlobFiles(completed);
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
         assertThat(tasks).hasSize(1);
         assertThat(tasks.get(0).compactBefore())

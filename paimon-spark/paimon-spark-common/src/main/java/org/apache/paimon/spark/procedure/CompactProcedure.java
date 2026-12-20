@@ -30,7 +30,6 @@ import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.compact.CompactUnit;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
-import org.apache.paimon.format.blob.AudioFileFormatFactory;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -683,7 +682,7 @@ public class CompactProcedure extends BaseProcedure {
         AtomicReference<DataEvolutionCompactCoordinator> coordinatorRef = new AtomicReference<>();
         Set<String> completedNormalFiles = new HashSet<>();
         Set<String> completedVectorFiles = new HashSet<>();
-        Set<String> completedAudioFiles = new HashSet<>();
+        Set<String> completedBlobFiles = new HashSet<>();
         Function<Snapshot, DataEvolutionRewriteExecutor.PlanResult> taskPlanner =
                 planningSnapshot -> {
                     DataEvolutionCompactCoordinator coordinator = coordinatorRef.get();
@@ -707,7 +706,7 @@ public class CompactProcedure extends BaseProcedure {
                         coordinator
                                 .withCompletedNormalFiles(completedNormalFiles)
                                 .withCompletedVectorFiles(completedVectorFiles)
-                                .withCompletedAudioFiles(completedAudioFiles);
+                                .withCompletedBlobFiles(completedBlobFiles);
                         coordinatorRef.set(coordinator);
                     }
                     List<DataEvolutionCompactTask> tasks =
@@ -721,11 +720,9 @@ public class CompactProcedure extends BaseProcedure {
                 };
         boolean trackNormalFiles = table.coreOptions().dataEvolutionCompactionSplitLargeFiles();
         boolean trackVectorFiles = table.coreOptions().vectorCompactionEnabled();
-        boolean trackAudioFiles =
-                table.coreOptions().blobCompactionEnabled()
-                        && !table.coreOptions().audioFrameFields().isEmpty();
+        boolean trackBlobFiles = table.coreOptions().blobCompactionEnabled();
         Consumer<List<CommitMessage>> commitObserver = null;
-        if (trackNormalFiles || trackVectorFiles || trackAudioFiles) {
+        if (trackNormalFiles || trackVectorFiles || trackBlobFiles) {
             commitObserver =
                     messages -> {
                         // Output sizes can still trigger splitting or small-file merging.
@@ -739,12 +736,11 @@ public class CompactProcedure extends BaseProcedure {
                                     if (trackVectorFiles) {
                                         completedVectorFiles.add(file.fileName());
                                     }
-                                } else if (trackAudioFiles
-                                        && file.fileName()
-                                                .endsWith(
-                                                        "." + AudioFileFormatFactory.IDENTIFIER)) {
-                                    completedAudioFiles.add(file.fileName());
-                                } else if (trackNormalFiles && !isBlobFile(file.fileName())) {
+                                } else if (isBlobFile(file.fileName())) {
+                                    if (trackBlobFiles) {
+                                        completedBlobFiles.add(file.fileName());
+                                    }
+                                } else if (trackNormalFiles) {
                                     completedNormalFiles.add(file.fileName());
                                 }
                             }

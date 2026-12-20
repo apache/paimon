@@ -834,6 +834,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
         // fields are rewritten into a blob file, with placeholders for unchanged rows.
         Set<String> inlineBlobFields = coreOptions.blobInlineField();
         Set<String> videoFrameFields = coreOptions.videoFrameFields();
+        Set<String> audioFrameFields = coreOptions.audioFrameFields();
 
         List<Column> flinkColumns = source.getResolvedSchema().getColumns();
         boolean foundRowIdColumn = false;
@@ -854,13 +855,18 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                     throw new IllegalStateException(
                             "Column not found in target table: " + flinkColumn.getName());
                 }
-                if (videoFrameFields.contains(flinkColumn.getName())) {
+                boolean audio = audioFrameFields.contains(flinkColumn.getName());
+                if (audio || videoFrameFields.contains(flinkColumn.getName())) {
                     throw new IllegalStateException(
                             String.format(
-                                    "Cannot update video-frame field '%s' through data-evolution MERGE INTO. "
-                                            + "Video fields require a VideoFrameDescriptor, and BYTES input is not a video frame. "
-                                            + "The field is configured by '%s'.",
-                                    flinkColumn.getName(), CoreOptions.VIDEO_FRAME_FIELD.key()));
+                                    "Cannot update %s-frame field '%s' through data-evolution MERGE INTO. "
+                                            + "BYTES input cannot supply the required %s. The field is configured by '%s'.",
+                                    audio ? "audio" : "video",
+                                    flinkColumn.getName(),
+                                    audio ? "AudioFrameDescriptor" : "VideoFrameDescriptor",
+                                    audio
+                                            ? CoreOptions.AUDIO_FRAME_FIELD.key()
+                                            : CoreOptions.VIDEO_FRAME_FIELD.key()));
                 }
                 DataType paimonType =
                         LogicalTypeConversion.toDataType(

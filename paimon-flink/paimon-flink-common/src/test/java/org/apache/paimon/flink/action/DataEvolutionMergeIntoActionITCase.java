@@ -1527,11 +1527,12 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                 Arrays.asList(changelogRow("+I", 1, null), changelogRow("+I", 2, new byte[] {2})));
     }
 
-    @Test
-    public void testUpdateVideoFrameFieldThrowsError() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"video", "audio"})
+    public void testUpdateMediaFrameFieldThrowsError(String media) throws Exception {
         sEnv.executeSql(
                 buildDdl(
-                        "VIDEO_FRAME_T",
+                        "MEDIA_FRAME_T",
                         Arrays.asList("id INT", "frame BYTES"),
                         Collections.emptyList(),
                         Collections.emptyList(),
@@ -1539,33 +1540,33 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                             {
                                 put(ROW_TRACKING_ENABLED.key(), "true");
                                 put(DATA_EVOLUTION_ENABLED.key(), "true");
-                                put("video-frame-field", "frame");
+                                put(media + "-frame-field", "frame");
                             }
                         }));
-        insertInto("VIDEO_FRAME_T", "(1, CAST(NULL AS BYTES))");
+        insertInto("MEDIA_FRAME_T", "(1, CAST(NULL AS BYTES))");
         sEnv.executeSql(
                 buildDdl(
-                        "VIDEO_FRAME_S",
+                        "MEDIA_FRAME_S",
                         Arrays.asList("id INT", "frame BYTES"),
                         Collections.emptyList(),
                         Collections.emptyList(),
                         Collections.emptyMap()));
-        insertInto("VIDEO_FRAME_S", "(1, X'01')");
+        insertInto("MEDIA_FRAME_S", "(1, X'01')");
 
         IllegalStateException thrown =
                 Assertions.assertThrows(
                         IllegalStateException.class,
                         () ->
-                                builder(warehouse, database, "VIDEO_FRAME_T")
-                                        .withMergeCondition("VIDEO_FRAME_T.id=VIDEO_FRAME_S.id")
+                                builder(warehouse, database, "MEDIA_FRAME_T")
+                                        .withMergeCondition("MEDIA_FRAME_T.id=MEDIA_FRAME_S.id")
                                         .withMatchedUpdateSet(
-                                                "VIDEO_FRAME_T.frame=VIDEO_FRAME_S.frame")
-                                        .withSourceTable("VIDEO_FRAME_S")
+                                                "MEDIA_FRAME_T.frame=MEDIA_FRAME_S.frame")
+                                        .withSourceTable("MEDIA_FRAME_S")
                                         .withSinkParallelism(1)
                                         .build()
                                         .run());
-        assertTrue(thrown.getMessage().contains("video-frame field"));
-        assertTrue(thrown.getMessage().contains("frame"));
+        assertTrue(thrown.getMessage().contains(media + "-frame field"));
+        assertTrue(thrown.getMessage().contains(media + "-frame-field"));
     }
 
     @ParameterizedTest

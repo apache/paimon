@@ -115,7 +115,6 @@ public class DedicatedFormatRollingFileWriter
     private final long targetFileSize;
     private final long targetFileRowNum;
     private final int[] mediaFieldIndexes;
-    private final boolean mixedMedia;
 
     // State management
     private final List<FileWriterAbortExecutor> closedWriters;
@@ -159,10 +158,6 @@ public class DedicatedFormatRollingFileWriter
         this.targetFileSize = targetFileSize;
         this.targetFileRowNum = targetFileRowNum;
         this.mediaFieldIndexes = mediaFieldIndexes(writeSchema, context);
-        this.mixedMedia =
-                context != null
-                        && context.audioFrameFields().stream().anyMatch(writeSchema::containsField)
-                        && context.videoFrameFields().stream().anyMatch(writeSchema::containsField);
         this.results = new ArrayList<>();
         this.closedWriters = new ArrayList<>();
 
@@ -533,8 +528,8 @@ public class DedicatedFormatRollingFileWriter
     }
 
     private boolean continuesPendingGroup(@Nullable List<BlobDescriptor> next) {
-        if (!mixedMedia || next == null) {
-            return pendingMediaGroup.equals(next);
+        if (next == null) {
+            return false;
         }
         // Only payloads active at the roll threshold may defer it. Staggered changes
         // must not keep the parent file open indefinitely.

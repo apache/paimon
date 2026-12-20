@@ -1532,6 +1532,40 @@ public class BlobTableTest extends TableTestBase {
     }
 
     @Test
+    public void testAddAudioFrameColumn() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .build(),
+                false);
+        writeRows(getTableDefault(), Collections.singletonList(GenericRow.of(0)));
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.addColumn(
+                        "audio", DataTypes.BYTES(), "__AUDIO_FRAME_FIELD; recording"),
+                false);
+        FileStoreTable table = getTableDefault();
+        assertThat(table.rowType().getField("audio").type()).isEqualTo(DataTypes.BLOB());
+        assertThat(table.rowType().getField("audio").description()).isEqualTo("recording");
+        assertThat(table.coreOptions().audioFrameFields())
+                .isEqualTo(Collections.singleton("audio"));
+        assertThat(read(table).get(0).isNullAt(1)).isTrue();
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        identifier(),
+                                        SchemaChange.updateColumnComment(
+                                                "id", "__AUDIO_FRAME_FIELD"),
+                                        false))
+                .isInstanceOf(IllegalArgumentException.class);
+        catalog.alterTable(identifier(), SchemaChange.dropColumn("audio"), false);
+        assertThat(getTableDefault().coreOptions().audioFrameFields().isEmpty()).isTrue();
+    }
+
+    @Test
     public void testAddVideoColumnToExistingImages() throws Exception {
         catalog.createTable(
                 identifier(),
@@ -2123,15 +2157,17 @@ public class BlobTableTest extends TableTestBase {
         }
     }
 
-    @Test
-    public void testMultipleVideoFieldsAllowNestedEpisodeBoundaries() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4})
+    public void testMultipleVideoFieldsAllowNestedEpisodeBoundaries(int rowTarget)
+            throws Exception {
         Schema.Builder schemaBuilder = Schema.newBuilder();
         schemaBuilder.column("id", DataTypes.INT());
         schemaBuilder.column("camera_a", DataTypes.BLOB());
         schemaBuilder.column("camera_b", DataTypes.BLOB());
         schemaBuilder.option(CoreOptions.TARGET_FILE_SIZE.key(), "1 GB");
         schemaBuilder.option(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "1 GB");
-        schemaBuilder.option(CoreOptions.TARGET_FILE_ROW_NUM.key(), "4");
+        schemaBuilder.option(CoreOptions.TARGET_FILE_ROW_NUM.key(), String.valueOf(rowTarget));
         schemaBuilder.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.VIDEO_FRAME_FIELD.key(), "camera_a,camera_b");

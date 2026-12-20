@@ -158,9 +158,6 @@ public class DeltaVarintCompressor {
                 break;
             }
             shift += 7;
-            if (shift > 63) {
-                throw new RuntimeException("Varint overflow");
-            }
         }
         // Reverse ZigZag transformation
         long zigzag = result >>> 1;

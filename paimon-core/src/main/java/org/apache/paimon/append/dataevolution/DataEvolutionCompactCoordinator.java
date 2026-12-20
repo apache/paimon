@@ -207,9 +207,9 @@ public class DataEvolutionCompactCoordinator {
         return this;
     }
 
-    /** Audio indexes can force a roll before the target size, even during compaction. */
-    public DataEvolutionCompactCoordinator withCompletedAudioFiles(Set<String> fileNames) {
-        planner.withCompletedAudioFiles(fileNames);
+    /** Skips BLOB groups containing only this run's outputs after a format forces a roll. */
+    public DataEvolutionCompactCoordinator withCompletedBlobFiles(Set<String> fileNames) {
+        planner.withCompletedBlobFiles(fileNames);
         return this;
     }
 
@@ -308,7 +308,7 @@ public class DataEvolutionCompactCoordinator {
         private final long vectorTargetFileSize;
         @Nullable private final Set<Integer> currentVectorFieldIds;
         private Set<String> completedNormalFiles = Collections.emptySet();
-        private Set<String> completedAudioFiles = Collections.emptySet();
+        private Set<String> completedBlobFiles = Collections.emptySet();
         private Set<String> completedVectorFiles = Collections.emptySet();
         @Nullable private final DataEvolutionIncrementalCompactPlanner incrementalPlanner;
 
@@ -346,8 +346,8 @@ public class DataEvolutionCompactCoordinator {
             return this;
         }
 
-        CompactPlanner withCompletedAudioFiles(Set<String> fileNames) {
-            this.completedAudioFiles = checkNotNull(fileNames);
+        CompactPlanner withCompletedBlobFiles(Set<String> fileNames) {
+            this.completedBlobFiles = checkNotNull(fileNames);
             return this;
         }
 
@@ -680,7 +680,7 @@ public class DataEvolutionCompactCoordinator {
             for (List<DataFileMeta> files : fieldIdToFiles.values()) {
                 for (List<DataFileMeta> group : fileGroupsToCompact(files)) {
                     if (group.stream()
-                            .anyMatch(file -> !completedAudioFiles.contains(file.fileName()))) {
+                            .anyMatch(file -> !completedBlobFiles.contains(file.fileName()))) {
                         result.add(group);
                     }
                 }
