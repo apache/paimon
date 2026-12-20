@@ -161,6 +161,32 @@ class AudioFileFormatTest {
     }
 
     @Test
+    void irregularWindowsReachIndexLimitWithOnePayload() throws Exception {
+        Path pack = new Path(temp.resolve("windows.audio").toUri());
+        Blob first = frame("source.wav", "a", 0, 1, 0);
+        Blob second = frame("source.wav", "a", 1L << 40, 2, 1);
+        int limit = 1024;
+        int rows = 0;
+        try (PositionOutputStream out = io.newOutputStream(pack, false)) {
+            AudioFormatWriter writer =
+                    (AudioFormatWriter) format.createWriterFactory(type).create(out, null);
+            writer.setFile(pack);
+            while (rows < limit && !writer.reachesIndexLimit(limit)) {
+                writer.addElement(GenericRow.of(rows++ % 2 == 0 ? first : second));
+            }
+            assertThat(rows).isBetween(2, limit - 1);
+            assertThat(out.getPos()).isOne();
+            writer.close();
+        }
+        assertThat(io.getFileSize(pack)).isLessThan(limit);
+        try (SeekableInputStream in = io.newInputStream(pack)) {
+            AudioFileMeta meta = new AudioFileMeta(in, io.getFileSize(pack), null);
+            assertThat(meta.rowCount()).isEqualTo(rows);
+            assertThat(meta.physicalAudioNumber()).isOne();
+        }
+    }
+
+    @Test
     void sameRangeFromDifferentReadersSharesPayload() throws Exception {
         byte[] source = {1, 2};
         UriReader a = ignored -> new ByteArraySeekableStream(source);

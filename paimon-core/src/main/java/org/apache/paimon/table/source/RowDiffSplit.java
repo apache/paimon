@@ -68,6 +68,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
 
 /** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
@@ -359,23 +360,32 @@ public final class RowDiffSplit extends IndexedSplit {
     }
 
     static final class RowComparison {
-        // Adjacent frames often share a payload. Keep only the last pair for this split.
-        private BlobDescriptor lastLeft;
-        private BlobDescriptor lastRight;
-        private boolean lastEqual;
+        private BlobComparison[] columns;
 
         boolean equalValues(InternalRow a, InternalRow b, RowType type) {
+            if (columns == null) {
+                columns = new BlobComparison[type.getFieldCount() - 1];
+                Arrays.setAll(columns, i -> new BlobComparison());
+            }
             for (int i = 0; i < type.getFieldCount() - 1; i++) {
                 Object left = InternalRowUtils.get(a, i, type.getTypeAt(i));
                 Object right = InternalRowUtils.get(b, i, type.getTypeAt(i));
-                if (!InternalRowUtils.equals(left, right, type.getTypeAt(i), this::equalBlobs)) {
+                if (!InternalRowUtils.equals(left, right, type.getTypeAt(i), columns[i])) {
                     return false;
                 }
             }
             return true;
         }
+    }
 
-        private boolean equalBlobs(Blob left, Blob right) {
+    private static final class BlobComparison implements BiPredicate<Blob, Blob> {
+        // Adjacent frames often share a payload. Keep only the last pair per column.
+        private BlobDescriptor lastLeft;
+        private BlobDescriptor lastRight;
+        private boolean lastEqual;
+
+        @Override
+        public boolean test(Blob left, Blob right) {
             if ((left instanceof BlobView && !((BlobView) left).isResolved())
                     || (right instanceof BlobView && !((BlobView) right).isResolved())) {
                 return left instanceof BlobView

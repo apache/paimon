@@ -92,7 +92,7 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
             afterWrite(row);
 
             if (rollingFile(false)) {
-                onRollingCondition(row);
+                onRollingCondition(currentWriter);
             }
         } catch (Throwable e) {
             LOG.warn(
@@ -143,7 +143,7 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
     protected void afterWrite(T row) {}
 
     /** Handles a reached size or row target. The default policy rolls immediately. */
-    protected void onRollingCondition(T row) throws IOException {
+    protected void onRollingCondition(SingleFileWriter<T, R> writer) throws IOException {
         closeCurrentWriter();
     }
 

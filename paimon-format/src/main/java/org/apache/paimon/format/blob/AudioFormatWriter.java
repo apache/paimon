@@ -53,6 +53,10 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     static final int HAS_STREAM_INDEX = 2;
     public static final int MAX_INDEX_BYTES = 64 * 1024 * 1024;
 
+    // Reserve the flags, seven array lengths, the open span and one more row (including
+    // a new payload). A later span can enable either optional array for the whole file.
+    private static final int INDEX_RESERVE = Integer.BYTES + 7 * 5 + (6 + 7) * 10;
+
     private final PositionOutputStream out;
     private final RawAudioPayloadWriter payloadWriter;
     private final LongArrayList physicalAudioLengths = new LongArrayList(16);
@@ -63,6 +67,7 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     private final LongArrayList spanSampleCounts = new LongArrayList(16);
     private final Map<BlobDescriptor, Integer> physicalAudios = new HashMap<>();
     private final LongArrayList spanStrides = new LongArrayList(16);
+    private long indexBytes;
     private int flags;
     private long currentStride;
     private long currentSpanLength;
@@ -129,7 +134,7 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
                 return;
             }
             ordinal = physicalAudioLengths.size();
-            physicalAudioLengths.add(length);
+            addIndex(physicalAudioLengths, length);
             physicalAudios.put(payload, ordinal);
         }
         append(ordinal, frame.streamIndex(), frame.startSample(), frame.sampleCount());
@@ -164,12 +169,12 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
         if (currentSpanLength == 0) {
             return;
         }
-        spanLengths.add(currentSpanLength);
-        spanReferences.add(currentReference);
-        spanStreamIndexes.add(currentStreamIndex);
-        spanFirstSamples.add(currentFirstSample);
-        spanSampleCounts.add(currentSampleCount);
-        spanStrides.add(currentStride);
+        addIndex(spanLengths, currentSpanLength);
+        addIndex(spanReferences, currentReference);
+        addIndex(spanStreamIndexes, currentStreamIndex);
+        addIndex(spanFirstSamples, currentFirstSample);
+        addIndex(spanSampleCounts, currentSampleCount);
+        addIndex(spanStrides, currentStride);
         if (currentStride != currentSampleCount) {
             flags |= HAS_STRIDE;
         }
@@ -179,9 +184,23 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
         currentSpanLength = 0;
     }
 
+    private void addIndex(LongArrayList values, long value) {
+        long delta = values.size() == 0 ? value : value - values.get(values.size() - 1);
+        // Match DeltaVarintCompressor without encoding or rescanning previous spans.
+        long zigzag = (delta << 1) ^ (delta >> 63);
+        indexBytes += Math.max(1, (Long.SIZE - Long.numberOfLeadingZeros(zigzag) + 6) / 7);
+        values.add(value);
+    }
+
     @Override
     public boolean reachTargetSize(boolean suggestedCheck, long targetSize) throws IOException {
-        return out.getPos() >= targetSize;
+        return rowCount >= Integer.MAX_VALUE
+                || reachesIndexLimit(MAX_INDEX_BYTES)
+                || out.getPos() >= targetSize;
+    }
+
+    boolean reachesIndexLimit(int limit) {
+        return indexBytes + INDEX_RESERVE >= limit;
     }
 
     private static void writeIndex(ByteArrayOutputStream metadata, LongArrayList values)

@@ -33,7 +33,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * Rolls media pack files only between complete physical-payload groups.
+ * Rolls media packs between payload groups unless the format reaches a hard limit.
  *
  * <p>The target size is soft: after it is reached, immediately following frames backed by the same
  * encoded payload remain in the current file. A different payload, NULL, or placeholder starts a
@@ -69,8 +69,13 @@ class MediaRollingFileWriter<R> extends RollingFileWriterImpl<InternalRow, R> {
     }
 
     @Override
-    protected void onRollingCondition(InternalRow row) {
-        pendingRoll = true;
+    protected void onRollingCondition(SingleFileWriter<InternalRow, R> writer) throws IOException {
+        // Ignore the soft size target to check whether the format itself requires a roll.
+        if (writer.reachTargetSize(true, Long.MAX_VALUE)) {
+            closeCurrentWriter();
+        } else {
+            pendingRoll = true;
+        }
     }
 
     @Override

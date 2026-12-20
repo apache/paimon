@@ -29,8 +29,8 @@ import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.format.blob.VideoFileFormat;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
-import org.apache.paimon.io.FileWriter;
 import org.apache.paimon.io.RollingFileWriter;
+import org.apache.paimon.io.RollingFileWriterImpl;
 import org.apache.paimon.io.RowDataFileWriter;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.reader.RecordReader;
@@ -97,8 +97,18 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                         .withKeepBlobPlaceholders()
                         .withReadType(blobWriteType)
                         .createReader(dataSplit);
-        FileWriter<InternalRow, DataFileMeta> writer =
-                createBlobFileWriter(table, options, blobWriteType, blobField.name(), pathFactory);
+        // Keep a single output unless the format reaches a hard limit.
+        RollingFileWriter<InternalRow, DataFileMeta> writer =
+                new RollingFileWriterImpl<>(
+                        () ->
+                                createBlobFileWriter(
+                                        table,
+                                        options,
+                                        blobWriteType,
+                                        blobField.name(),
+                                        pathFactory),
+                        Long.MAX_VALUE,
+                        Long.MAX_VALUE);
 
         try {
             reader.forEachRemaining(
@@ -115,20 +125,21 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
             throw e;
         }
 
-        DataFileMeta compactedFile =
-                writer.result()
-                        .assignFirstRowId(compactBeforeRange.from)
-                        .assignSequenceNumber(
-                                minSequenceId(sortedCompactBefore),
-                                maxSequenceId(sortedCompactBefore));
-        compactAfter.add(compactedFile);
-        checkArgument(compactAfter.size() == 1, "Blob file compaction should produce one file.");
+        long firstRowId = compactBeforeRange.from;
+        long minSequence = minSequenceId(sortedCompactBefore);
+        long maxSequence = maxSequenceId(sortedCompactBefore);
+        for (DataFileMeta file : writer.result()) {
+            compactAfter.add(
+                    file.assignFirstRowId(firstRowId)
+                            .assignSequenceNumber(minSequence, maxSequence));
+            firstRowId += file.rowCount();
+        }
         checkSameRowRange("Blob compact files", sortedCompactBefore, compactAfter);
 
         return commitMessage(sortedCompactBefore, compactAfter);
     }
 
-    private FileWriter<InternalRow, DataFileMeta> createBlobFileWriter(
+    private RowDataFileWriter createBlobFileWriter(
             FileStoreTable table,
             CoreOptions options,
             RowType blobWriteType,

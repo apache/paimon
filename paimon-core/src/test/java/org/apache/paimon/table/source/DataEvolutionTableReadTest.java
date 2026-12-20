@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.AudioFrameDescriptor;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobView;
 import org.apache.paimon.data.BlobViewStruct;
@@ -87,6 +88,30 @@ class DataEvolutionTableReadTest {
     private static GenericRow frame(UriReader reader, String uri, int index) {
         return GenericRow.of(
                 Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri, 0, 1, index)), 0L);
+    }
+
+    @Test
+    void testRowDiffSharesPayloadsPerColumn() {
+        AtomicInteger opens = new AtomicInteger();
+        UriReader reader =
+                uri -> {
+                    opens.incrementAndGet();
+                    return new ByteArraySeekableStream(new byte[] {1});
+                };
+        RowType type = DataTypes.ROW(DataTypes.BLOB(), DataTypes.BLOB(), DataTypes.BIGINT());
+        for (int i = 0; i < 32; i++) {
+            GenericRow left = mediaRow(reader, "original", i);
+            GenericRow right = mediaRow(reader, "copy", i);
+            assertThat(comparison.equalValues(left, right, type)).isTrue();
+        }
+        assertThat(opens.get()).isEqualTo(4);
+    }
+
+    private static GenericRow mediaRow(UriReader reader, String uri, int index) {
+        return GenericRow.of(
+                Blob.fromDescriptor(reader, new AudioFrameDescriptor(uri + ".audio", 0, 1, index)),
+                Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri + ".video", 0, 1, index)),
+                0L);
     }
 
     @Test
