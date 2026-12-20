@@ -89,6 +89,8 @@ from pypaimon.execution.python.read.reader.key_value_wrap_reader import KeyValue
 from pypaimon.execution.python.read.reader.shard_batch_reader import ShardBatchReader
 from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     AggregateMergeFunction, build_field_aggregators)
+from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import \
+    ReducerMergeFunctionWrapper
 from pypaimon.execution.python.read.reader.sort_merge_reader import (
     SortMergeReaderWithMinHeap, builtin_seq_comparator)
 from pypaimon.read.split import DataSplit, Split
@@ -1238,11 +1240,11 @@ class MergeFileSplitRead(SplitRead):
                 self.table.primary_keys,
                 self.table.options,
             )
-            return AggregateMergeFunction(
+            return ReducerMergeFunctionWrapper(AggregateMergeFunction(
                 key_arity=len(self.trimmed_primary_key),
                 value_arity=self.value_arity,
                 field_aggregators=field_aggregators,
-            )
+            ))
         return build_merge_function(
             engine=engine,
             raw_options=self.table.options.options.to_map(),
