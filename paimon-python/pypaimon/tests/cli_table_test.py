@@ -1883,6 +1883,24 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('Ivy', output)
                 self.assertIn('Jack', output)
 
+    def test_cli_table_import_empty_file(self):
+        """Test table import warns with formatted input file path when file has no rows."""
+        empty_csv = os.path.join(self.tempdir, 'empty_import.csv')
+        with open(empty_csv, 'w', encoding='utf-8') as f:
+            f.write('id,name,age,city\n')
+
+        with patch('sys.argv',
+                   ['paimon', '-c', self.config_file, 'table', 'import', 'test_db.users', '-i', empty_csv]):
+            with patch('sys.stderr', new_callable=StringIO) as mock_stderr:
+                try:
+                    main()
+                except SystemExit:
+                    pass
+
+                err_output = mock_stderr.getvalue()
+                self.assertIn(f"Warning: No data found in file '{empty_csv}'.", err_output)
+                self.assertNotIn('{input_file}', err_output)
+
     def test_cli_table_drop_basic(self):
         """Test basic table drop via CLI."""
         import json
