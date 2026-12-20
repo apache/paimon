@@ -547,8 +547,8 @@ For example, a three-row span with `first_sample = 0`, `sample_count = 16000` an
 `stride = 8000` selects `[0, 16000)`, `[8000, 24000)` and `[16000, 32000)`.
 At 16 kHz, these are one-second windows with 50% overlap.
 
-Readers reject unknown flags and versions. Metadata is limited to 64 MiB and each
-file to `Integer.MAX_VALUE` rows.
+Readers reject unknown flags and versions. Metadata length in bytes and row count
+must each fit in a signed 32-bit integer.
 
 A little-endian `AudioFrameDescriptor` identifies one decoded sample range:
 

@@ -54,7 +54,7 @@ class AudioFileFormatTest {
     @TempDir java.nio.file.Path temp;
     private final FileIO io = LocalFileIO.create();
     private final RowType type = RowType.of(DataTypes.BLOB());
-    private final AudioFileFormat format = new AudioFileFormat(1024);
+    private final AudioFileFormat format = new AudioFileFormat(1024, Long.MAX_VALUE);
 
     @Test
     void goldenPackPreservesSampleRangesAndSelection() throws Exception {
@@ -161,24 +161,30 @@ class AudioFileFormatTest {
     }
 
     @Test
-    void irregularWindowsReachIndexLimitWithOnePayload() throws Exception {
+    void irregularWindowsCountTowardsTargetSize() throws Exception {
         Path pack = new Path(temp.resolve("windows.audio").toUri());
         Blob first = frame("source.wav", "a", 0, 1, 0);
         Blob second = frame("source.wav", "a", 1L << 40, 2, 1);
-        int limit = 1024;
+        int target = 1024;
+        AudioFileFormat small = new AudioFileFormat(1024, target);
         int rows = 0;
         try (PositionOutputStream out = io.newOutputStream(pack, false)) {
             AudioFormatWriter writer =
-                    (AudioFormatWriter) format.createWriterFactory(type).create(out, null);
+                    (AudioFormatWriter) small.createWriterFactory(type).create(out, null);
             writer.setFile(pack);
-            while (rows < limit && !writer.reachesIndexLimit(limit)) {
+            while (rows < target && !writer.reachTargetSize(true, target / 2)) {
                 writer.addElement(GenericRow.of(rows++ % 2 == 0 ? first : second));
             }
-            assertThat(rows).isBetween(2, limit - 1);
+            assertThat(rows).isBetween(2, target - 1);
+            // Compaction and shared payloads can defer the ordinary file size target.
+            assertThat(writer.reachTargetSize(true, Long.MAX_VALUE)).isFalse();
+            while (rows < target && !writer.reachTargetSize(true, Long.MAX_VALUE)) {
+                writer.addElement(GenericRow.of(rows++ % 2 == 0 ? first : second));
+            }
+            assertThat(rows).isLessThan(target);
             assertThat(out.getPos()).isOne();
             writer.close();
         }
-        assertThat(io.getFileSize(pack)).isLessThan(limit);
         try (SeekableInputStream in = io.newInputStream(pack)) {
             AudioFileMeta meta = new AudioFileMeta(in, io.getFileSize(pack), null);
             assertThat(meta.rowCount()).isEqualTo(rows);

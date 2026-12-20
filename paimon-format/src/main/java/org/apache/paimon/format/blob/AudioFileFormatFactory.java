@@ -37,6 +37,7 @@ public class AudioFileFormatFactory implements FileFormatFactory {
         int copyBufferSize =
                 CoreOptions.checkedBlobCopyBufferSize(
                         formatContext.options().get(CoreOptions.BLOB_COPY_BUFFER_SIZE).getBytes());
-        return new AudioFileFormat(copyBufferSize);
+        return new AudioFileFormat(
+                copyBufferSize, new CoreOptions(formatContext.options()).blobTargetFileSize());
     }
 }

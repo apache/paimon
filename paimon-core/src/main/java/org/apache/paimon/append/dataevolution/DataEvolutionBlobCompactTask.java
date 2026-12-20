@@ -149,7 +149,8 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         boolean audio = options.audioFrameFields().contains(blobFieldName);
         FileFormat blobFileFormat =
                 audio
-                        ? new AudioFileFormat(options.blobCopyBufferSize())
+                        ? new AudioFileFormat(
+                                options.blobCopyBufferSize(), options.blobTargetFileSize())
                         : video
                                 ? new VideoFileFormat(options.blobCopyBufferSize())
                                 : new BlobFileFormat(false, options.blobCopyBufferSize());

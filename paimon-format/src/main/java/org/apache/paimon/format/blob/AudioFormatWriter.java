@@ -32,11 +32,12 @@ import org.apache.paimon.utils.DeltaVarintCompressor;
 import org.apache.paimon.utils.LongArrayList;
 import org.apache.paimon.utils.VarLengthIntUtils;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.zip.CRC32;
+import java.util.zip.CheckedOutputStream;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.StreamUtils.intToLittleEndian;
@@ -51,7 +52,6 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     public static final int FILE_FOOTER_LENGTH = Integer.BYTES * 3 + Byte.BYTES;
     static final int HAS_STRIDE = 1;
     static final int HAS_STREAM_INDEX = 2;
-    public static final int MAX_INDEX_BYTES = 64 * 1024 * 1024;
 
     // Reserve the flags, seven array lengths, the open span and one more row (including
     // a new payload). A later span can enable either optional array for the whole file.
@@ -67,6 +67,7 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     private final LongArrayList spanSampleCounts = new LongArrayList(16);
     private final Map<BlobDescriptor, Integer> physicalAudios = new HashMap<>();
     private final LongArrayList spanStrides = new LongArrayList(16);
+    private final long indexTargetSize;
     private long indexBytes;
     private int flags;
     private long currentStride;
@@ -85,9 +86,11 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
             boolean writeNullOnMissingFile,
             boolean writeNullOnFetchFailure,
             BlobFetchMetricReporter reporter,
-            int copyBufferSize) {
+            int copyBufferSize,
+            long indexTargetSize) {
         checkArgument(type.getFieldCount() == 1, "AudioFormatWriter only supports one field.");
         this.out = out;
+        this.indexTargetSize = indexTargetSize;
         this.payloadWriter =
                 new RawAudioPayloadWriter(
                         out,
@@ -195,21 +198,15 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     @Override
     public boolean reachTargetSize(boolean suggestedCheck, long targetSize) throws IOException {
         return rowCount >= Integer.MAX_VALUE
-                || reachesIndexLimit(MAX_INDEX_BYTES)
-                || out.getPos() >= targetSize;
+                || indexBytes + INDEX_RESERVE >= Integer.MAX_VALUE
+                // A shared payload may defer rolling, but its span index keeps growing.
+                || (spanLengths.size() > 0 && indexBytes >= indexTargetSize)
+                || out.getPos() >= targetSize - indexBytes;
     }
 
-    boolean reachesIndexLimit(int limit) {
-        return indexBytes + INDEX_RESERVE >= limit;
-    }
-
-    private static void writeIndex(ByteArrayOutputStream metadata, LongArrayList values)
-            throws IOException {
+    private static void writeIndex(OutputStream metadata, LongArrayList values) throws IOException {
         byte[] encoded = DeltaVarintCompressor.compressLongArrayList(values);
         VarLengthIntUtils.encodeInt(metadata, encoded.length);
-        if (encoded.length > MAX_INDEX_BYTES - metadata.size()) {
-            throw new IOException("Audio pack indexes exceed 64 MiB.");
-        }
         metadata.write(encoded);
     }
 
@@ -221,7 +218,9 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
         try {
             flushSpan();
             payloadWriter.close();
-            ByteArrayOutputStream metadata = new ByteArrayOutputStream();
+            long start = out.getPos();
+            CRC32 checksum = new CRC32();
+            CheckedOutputStream metadata = new CheckedOutputStream(out, checksum);
             metadata.write(intToLittleEndian(flags));
             writeIndex(metadata, physicalAudioLengths);
             writeIndex(metadata, spanLengths);
@@ -234,11 +233,7 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
             if ((flags & HAS_STREAM_INDEX) != 0) {
                 writeIndex(metadata, spanStreamIndexes);
             }
-            byte[] bytes = metadata.toByteArray();
-            CRC32 checksum = new CRC32();
-            checksum.update(bytes);
-            out.write(bytes);
-            out.write(intToLittleEndian(bytes.length));
+            out.write(intToLittleEndian(Math.toIntExact(out.getPos() - start)));
             out.write(intToLittleEndian((int) checksum.getValue()));
             out.write(intToLittleEndian(MAGIC_NUMBER));
             out.write(VERSION);

@@ -65,9 +65,7 @@ public class AudioFileMeta {
             throw corrupt("unsupported version " + tail[footer + 12]);
         }
         int total = BytesUtils.getInt(tail, footer);
-        if (total < Integer.BYTES
-                || total > footerStart
-                || total > AudioFormatWriter.MAX_INDEX_BYTES) {
+        if (total < Integer.BYTES || total > footerStart) {
             throw corrupt("invalid metadata length");
         }
         long indexStart = footerStart - total;

@@ -52,13 +52,15 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class AudioFileFormat extends FileFormat {
 
     private final int copyBufferSize;
+    private final long targetFileSize;
     private boolean writeNullOnMissingFile;
     private boolean writeNullOnFetchFailure;
     private BlobFetchMetricReporter blobFetchMetricReporter = BlobFetchMetricReporter.NOOP;
 
-    public AudioFileFormat(int copyBufferSize) {
+    public AudioFileFormat(int copyBufferSize, long targetFileSize) {
         super(AudioFileFormatFactory.IDENTIFIER);
         this.copyBufferSize = copyBufferSize;
+        this.targetFileSize = targetFileSize;
     }
 
     public void setWriteNullOnMissingFile(boolean writeNullOnMissingFile) {
@@ -117,7 +119,8 @@ public class AudioFileFormat extends FileFormat {
                     writeNullOnMissingFile,
                     writeNullOnFetchFailure,
                     blobFetchMetricReporter,
-                    copyBufferSize);
+                    copyBufferSize,
+                    targetFileSize);
         }
     }
 

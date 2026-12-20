@@ -89,7 +89,8 @@ public class MultipleBlobFileWriter implements Closeable {
                 format.setBlobFetchMetricReporter(context.blobFetchMetricReporter());
                 blobFileFormat = format;
             } else if (audio) {
-                AudioFileFormat format = new AudioFileFormat(context.copyBufferSize());
+                AudioFileFormat format =
+                        new AudioFileFormat(context.copyBufferSize(), targetFileSize);
                 format.setWriteNullOnMissingFile(context.writeNullOnMissingFile());
                 format.setWriteNullOnFetchFailure(context.writeNullOnFetchFailure());
                 format.setBlobFetchMetricReporter(context.blobFetchMetricReporter());
