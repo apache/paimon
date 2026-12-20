@@ -116,6 +116,25 @@ class GlobalIndexVisibilityCheckerTest {
         assertThat(bitmapChecker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isTrue();
         assertThat(bitmapChecker.visibleIn(snapshot(entries, typedRouter(0, 20, 2, "full-text"))))
                 .isFalse();
+
+        // A populated range gets the type from its scalar file, in either manifest order.
+        byte[] text =
+                CentroidIndexMeta.fullTextIndex(new ResultEntry("text", 1, null), 2, 0, 21).meta();
+        IndexManifestEntry scalar =
+                new IndexManifestEntry(
+                        FileKind.ADD,
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        new IndexFileMeta(
+                                "ivf-flat",
+                                "text",
+                                100,
+                                1,
+                                new GlobalIndexMeta(0, 20, 1, new int[] {2}, text),
+                                null));
+        assertThat(checker.visibleIn(snapshot(entries, scalar, index(0, 20, true, 2)))).isTrue();
+        assertThat(bitmapChecker.visibleIn(snapshot(entries, index(0, 20, true, 2), scalar)))
+                .isFalse();
     }
 
     @Test
@@ -391,9 +410,10 @@ class GlobalIndexVisibilityCheckerTest {
 
     private static IndexManifestEntry typedRouter(long start, long end, int field, String type) {
         ResultEntry file = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 0);
-        byte[] source =
-                new DataEvolutionIndexSourceMeta(1, 0, Collections.singletonMap(field, type))
-                        .serialize();
+        byte[] source = new DataEvolutionIndexSourceMeta(1, 0).serialize();
+        byte[] descriptor =
+                CentroidIndexMeta.withEmptyRangeTypes(
+                        file.meta(), new int[] {field}, Collections.singletonMap(field, type));
         return new IndexManifestEntry(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,
@@ -403,7 +423,7 @@ class GlobalIndexVisibilityCheckerTest {
                         "router",
                         0,
                         0,
-                        new GlobalIndexMeta(start, end, 1, new int[] {field}, file.meta(), source),
+                        new GlobalIndexMeta(start, end, 1, new int[] {field}, descriptor, source),
                         null));
     }
 

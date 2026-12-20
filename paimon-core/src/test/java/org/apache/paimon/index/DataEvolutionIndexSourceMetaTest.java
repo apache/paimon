@@ -24,7 +24,6 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
-import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,7 +54,6 @@ class DataEvolutionIndexSourceMetaTest {
 
         assertThat(restored.scanSnapshotId()).isEqualTo(42L);
         assertThat(restored.sourceSchemaId()).isZero();
-        assertThat(restored.extraFieldIndexTypes()).isEmpty();
         assertThat(source.serialize())
                 .isEqualTo(
                         ByteBuffer.allocate(24)
@@ -64,26 +62,6 @@ class DataEvolutionIndexSourceMetaTest {
                                 .putLong(42)
                                 .putLong(0)
                                 .array());
-    }
-
-    @Test
-    void testOptionalExtraFieldIndexTypes() {
-        byte[] original = new DataEvolutionIndexSourceMeta(42L, 0L).serialize();
-        byte[] typed =
-                new DataEvolutionIndexSourceMeta(42L, 0L, Collections.singletonMap(7, "full-text"))
-                        .serialize();
-
-        assertThat(Arrays.copyOf(typed, original.length)).containsExactly(original);
-        DataEvolutionIndexSourceMeta restored = DataEvolutionIndexSourceMeta.deserialize(typed);
-        assertThat(restored.scanSnapshotId()).isEqualTo(42L);
-        assertThat(restored.sourceSchemaId()).isZero();
-        assertThat(restored.extraFieldIndexTypes())
-                .containsExactlyEntriesOf(Collections.singletonMap(7, "full-text"));
-        assertThatThrownBy(
-                        () ->
-                                DataEvolutionIndexSourceMeta.deserialize(
-                                        Arrays.copyOf(typed, typed.length - 1)))
-                .hasMessageContaining("Invalid extra field index type metadata length");
     }
 
     @Test

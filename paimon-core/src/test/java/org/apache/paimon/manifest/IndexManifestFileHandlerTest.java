@@ -433,18 +433,16 @@ public class IndexManifestFileHandlerTest {
 
     private static IndexManifestEntry centroidRouter(
             String name, long rowId, boolean fullText, int... fields) {
-        byte[] source =
-                new DataEvolutionIndexSourceMeta(
-                                1,
-                                0,
-                                fullText
-                                        ? Collections.singletonMap(2, "full-text")
-                                        : Collections.emptyMap())
-                        .serialize();
+        byte[] source = new DataEvolutionIndexSourceMeta(1, 0).serialize();
         byte[] descriptor =
                 CentroidIndexMeta.router(
                                 new ResultEntry(name, 0, "l2".getBytes(StandardCharsets.UTF_8)), 0)
                         .meta();
+        if (fullText) {
+            descriptor =
+                    CentroidIndexMeta.withEmptyRangeTypes(
+                            descriptor, fields, Collections.singletonMap(2, "full-text"));
+        }
         return new IndexManifestEntry(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,

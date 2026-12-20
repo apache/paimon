@@ -131,24 +131,26 @@ class IndexManifestDefinitionTest(unittest.TestCase):
         self._assert_entries(current, [old, new])
 
     def test_disjoint_centroid_ranges_require_compatible_scalar_fields(self):
-        def router(name, row_id, types=None, fields=None):
+        def router(name, row_id, roles=None, fields=None):
             entry = self._entry(name, fields or (self.a, self.b), row_id, row_id, 'ivf-flat')
             entry.index_file.file_size = entry.index_file.row_count = 0
             meta = entry.index_file.global_index_meta
             meta.index_meta = struct.pack('>8sBciqq', b'PAIMCENT', 1, b'R', 0, 0, 0) + b'l2'
-            meta.source_meta = DataEvolutionIndexSourceMeta(1, 0, types).serialize()
+            if roles:
+                meta.index_meta += b'\0' + roles
+            meta.source_meta = DataEvolutionIndexSourceMeta(1, 0).serialize()
             return entry
 
         bitmap = router('bitmap', 0)
         previous = self.manifest.write([bitmap])
-        text = router('text', 2, {self.b: 'full-text'})
-        mixed = router('mixed', 2, {self.c: 'full-text'}, (self.a, self.b, self.c))
+        text = router('text', 2, b'T')
+        mixed = router('mixed', 2, b'BT', (self.a, self.b, self.c))
         for conflict in (mixed, text):
             with self.assertRaisesRegex(RuntimeError, 'Conflicting centroid scalar fields'):
                 self.manifest.combine_changes(previous, [conflict], [])
             with self.assertRaisesRegex(RuntimeError, 'Conflicting centroid scalar fields'):
                 self.manifest.combine_changes(None, [bitmap, conflict], [])
-        rebuilt = router('rebuilt', 0, {self.b: 'full-text'})
+        rebuilt = router('rebuilt', 0, b'T')
         deleted = IndexManifestEntry(1, bitmap.partition, bitmap.bucket, bitmap.index_file)
         current = self.manifest.combine_changes(previous, [rebuilt, text], [deleted])
         self._assert_entries(current, [rebuilt, text])

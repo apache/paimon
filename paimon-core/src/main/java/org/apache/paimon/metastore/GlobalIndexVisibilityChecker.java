@@ -377,12 +377,17 @@ class GlobalIndexVisibilityChecker {
             Snapshot snapshot, Map<BinaryRow, List<Range>> rangesToCheck, boolean checkLiveRows) {
         Map<BinaryRow, Map<GlobalIndexIdentifier, List<Range>>> indexedRangesByPartition =
                 new HashMap<>();
-        for (IndexManifestEntry entry :
-                scanGlobalIndexes(table, snapshot, globalIndexesByPartition.keySet())) {
+        List<IndexManifestEntry> entries =
+                scanGlobalIndexes(table, snapshot, globalIndexesByPartition.keySet());
+        CentroidIndexMeta.ScalarFields fields = new CentroidIndexMeta.ScalarFields(entries);
+        for (IndexManifestEntry entry : entries) {
+            if (CentroidIndexMeta.isFullTextIndex(entry.indexFile())) {
+                continue;
+            }
             Set<GlobalIndexIdentifier> identifiers =
                     globalIndexesByPartition.get(entry.partition());
 
-            GlobalIndexIdentifier identifier = identifierOf(entry);
+            GlobalIndexIdentifier identifier = new GlobalIndexIdentifier(entry, fields);
             Map<GlobalIndexIdentifier, List<Range>> indexed =
                     indexedRangesByPartition.computeIfAbsent(
                             entry.partition().copy(), k -> new HashMap<>());
@@ -538,10 +543,15 @@ class GlobalIndexVisibilityChecker {
     private static Map<BinaryRow, Set<GlobalIndexIdentifier>> collectGlobalIndexesByPartition(
             FileStoreTable table, Snapshot snapshot, Set<BinaryRow> partitionsToTrack) {
         Map<BinaryRow, Set<GlobalIndexIdentifier>> indexesByPartition = new HashMap<>();
-        for (IndexManifestEntry entry : scanGlobalIndexes(table, snapshot, partitionsToTrack)) {
+        List<IndexManifestEntry> entries = scanGlobalIndexes(table, snapshot, partitionsToTrack);
+        CentroidIndexMeta.ScalarFields fields = new CentroidIndexMeta.ScalarFields(entries);
+        for (IndexManifestEntry entry : entries) {
+            if (CentroidIndexMeta.isFullTextIndex(entry.indexFile())) {
+                continue;
+            }
             indexesByPartition
                     .computeIfAbsent(entry.partition().copy(), k -> new HashSet<>())
-                    .add(identifierOf(entry));
+                    .add(new GlobalIndexIdentifier(entry, fields));
         }
         return indexesByPartition;
     }
@@ -557,13 +567,10 @@ class GlobalIndexVisibilityChecker {
                             return partitions.contains(entry.partition())
                                     && meta != null
                                     && (!CentroidIndexMeta.hasScalarFields(meta)
-                                            || CentroidIndexMeta.isRoutingModel(entry.indexFile()));
+                                            || CentroidIndexMeta.isRoutingModel(entry.indexFile())
+                                            || CentroidIndexMeta.isFullTextIndex(
+                                                    entry.indexFile()));
                         });
-    }
-
-    private static GlobalIndexIdentifier identifierOf(IndexManifestEntry entry) {
-        return new GlobalIndexIdentifier(
-                entry.indexFile().indexType(), entry.indexFile().globalIndexMeta());
     }
 
     private static class GlobalIndexIdentifier {
@@ -573,10 +580,12 @@ class GlobalIndexVisibilityChecker {
         private final int[] extraFieldIds;
         private final Map<Integer, String> centroidFields;
 
-        private GlobalIndexIdentifier(String indexType, GlobalIndexMeta meta) {
-            this.indexType = indexType;
+        private GlobalIndexIdentifier(
+                IndexManifestEntry entry, CentroidIndexMeta.ScalarFields scalarFields) {
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            this.indexType = entry.indexFile().indexType();
             this.indexFieldId = meta.indexFieldId();
-            this.centroidFields = CentroidIndexMeta.scalarFieldTypes(meta);
+            this.centroidFields = scalarFields.forRouter(entry);
             int[] fields = meta.extraFieldIds();
             // Only ordinary composite indexes depend on field order.
             this.extraFieldIds =

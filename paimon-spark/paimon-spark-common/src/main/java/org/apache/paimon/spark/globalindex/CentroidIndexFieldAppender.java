@@ -26,12 +26,15 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.CentroidVectorGlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.VectorIndexUtils;
+import org.apache.paimon.globalindex.VectorTrainingModel;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
@@ -56,6 +59,7 @@ import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
 import org.apache.paimon.shade.guava30.com.google.common.collect.PeekingIterator;
@@ -82,8 +86,10 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -97,7 +103,7 @@ import static org.apache.paimon.spark.globalindex.CentroidIndexFields.withExtraF
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Adds scalar indexes using the vector positions persisted in an existing Bitmap. */
+/** Adds scalar indexes using an existing Bitmap or the persisted vector routing model. */
 public final class CentroidIndexFieldAppender {
 
     private CentroidIndexFieldAppender() {}
@@ -140,7 +146,7 @@ public final class CentroidIndexFieldAppender {
                 scanGroups(table, snapshot, indexType, vectorField, partitionFilter);
 
         List<CommitMessage> messages = new ArrayList<>();
-        List<BitmapRange> ranges = new ArrayList<>();
+        List<FieldRange> ranges = new ArrayList<>();
         int fieldFileCount = 0;
         Set<DataField> projectedFields = new LinkedHashSet<>();
         Map<Long, RowType> buildSchemas = new HashMap<>();
@@ -186,10 +192,6 @@ public final class CentroidIndexFieldAppender {
                     "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX.");
             Map<Integer, String> extraFieldIndexTypes = new HashMap<>(oldTypes);
             extraFieldIndexTypes.putAll(requestedTypes);
-            byte[] routerSourceMeta =
-                    new DataEvolutionIndexSourceMeta(snapshotId, schemaId, extraFieldIndexTypes)
-                            .serialize();
-
             List<DataField> fields = new ArrayList<>();
             fields.add(vectorField);
             for (int id : oldFieldIds) {
@@ -204,7 +206,7 @@ public final class CentroidIndexFieldAppender {
             List<IndexFileMeta> replaced = new ArrayList<>(group.size());
             List<IndexFileMeta> retained = new ArrayList<>(group.size());
             Map<Long, ScalarBatch> batches = new HashMap<>();
-            int nlist = -1;
+            CentroidIndexFile router = null;
             for (IndexManifestEntry entry : group) {
                 IndexFileMeta file = entry.indexFile();
                 GlobalIndexMeta current = file.globalIndexMeta();
@@ -215,8 +217,8 @@ public final class CentroidIndexFieldAppender {
                 CentroidIndexFile descriptor =
                         (CentroidIndexFile) CentroidIndexMeta.file(file, paths);
                 if (descriptor.routingModel()) {
-                    checkState(nlist == -1, "Duplicate centroid router.");
-                    nlist = descriptor.nlist();
+                    checkState(router == null, "Duplicate centroid router.");
+                    router = descriptor;
                 } else {
                     ScalarBatch batch =
                             batches.computeIfAbsent(
@@ -243,14 +245,15 @@ public final class CentroidIndexFieldAppender {
                         withExtraFields(
                                 file,
                                 extraFieldIds,
-                                descriptor.routingModel() ? routerSourceMeta : sourceMeta));
+                                sourceMeta,
+                                group.size() == 1 ? extraFieldIndexTypes : Collections.emptyMap()));
             }
             IndexManifestEntry first = group.get(0);
-            checkState(nlist >= 0, "Missing centroid routing model.");
+            checkState(router != null, "Missing centroid routing model.");
             for (ScalarBatch batch : batches.values()) {
                 checkState(
                         batch.vectorCount > 0
-                                && nlist > 0
+                                && router.nlist() > 0
                                 && batch.indexes.size() == oldFieldIds.length,
                         "Centroid scalar index files do not cover the range's fields.");
                 for (CentroidIndexFile index : batch.indexes.values()) {
@@ -266,19 +269,18 @@ public final class CentroidIndexFieldAppender {
                                                 BitmapGlobalIndexerFactory.IDENTIFIER.equals(
                                                         index.scalarIndexType()))
                                 .findFirst()
-                                .orElseThrow(
-                                        () ->
-                                                new IllegalArgumentException(
-                                                        "Adding centroid fields requires an existing Bitmap in each populated range. Rebuild the centroid index to set the extra fields."));
+                                .orElse(null);
+                CentroidIndexFile batchIndex =
+                        bitmap == null ? batch.indexes.get(oldFieldIds[0]) : bitmap;
                 ranges.add(
-                        new BitmapRange(
+                        new FieldRange(
                                 first,
-                                bitmap,
-                                rowType.getField(bitmap.fieldId()),
+                                batchIndex,
+                                router,
+                                bitmap == null ? null : rowType.getField(bitmap.fieldId()),
                                 fields,
                                 extraFieldIndexTypes,
                                 oldFieldIds.length,
-                                nlist,
                                 fieldFileCount));
                 fieldFileCount += addedFields.size();
                 projectedFields.addAll(addedFields);
@@ -353,7 +355,7 @@ public final class CentroidIndexFieldAppender {
             Options options,
             long snapshotId,
             byte[] sourceMeta,
-            List<BitmapRange> ranges,
+            List<FieldRange> ranges,
             int fieldFileCount,
             List<IndexedSplit> splits,
             RowType keyType)
@@ -362,17 +364,40 @@ public final class CentroidIndexFieldAppender {
         JavaSparkContext sc = new JavaSparkContext(spark.sparkContext());
         int writeTasks = DefaultGlobalIndexTopoBuilder.parallelism(fieldFileCount, options);
         int readTasks = DefaultGlobalIndexTopoBuilder.parallelism(splits.size(), options);
+        // A Bitmap supplies positions for a whole batch. Otherwise route each overlapping split.
+        List<Tuple2<Integer, byte[]>> positionTasks = new ArrayList<>();
+        NavigableMap<Long, Integer> routed = new TreeMap<>();
+        for (int i = 0; i < ranges.size(); i++) {
+            FieldRange range = ranges.get(i);
+            if (range.bitmapField == null) {
+                routed.put(range.range.to, i);
+            } else {
+                positionTasks.add(new Tuple2<>(i, null));
+            }
+        }
         List<byte[]> splitBytes = new ArrayList<>(splits.size());
         for (IndexedSplit split : splits) {
             splitBytes.add(InstantiationUtil.serializeObject(split));
+            // One source split can span several adjacent batches with different local row IDs.
+            Range source = split.rowRanges().get(0);
+            for (int id : routed.tailMap(source.from, true).values()) {
+                Range batch = ranges.get(id).range;
+                if (batch.from > source.to) {
+                    break;
+                }
+                IndexedSplit part =
+                        new IndexedSplit(
+                                split.dataSplit(),
+                                Collections.singletonList(Range.intersection(source, batch)),
+                                null);
+                positionTasks.add(new Tuple2<>(id, InstantiationUtil.serializeObject(part)));
+            }
         }
-        List<Integer> ordinals =
-                IntStream.range(0, ranges.size()).boxed().collect(Collectors.toList());
         int[] outputRanges = new int[fieldFileCount];
         int[] rangeOutputOffsets = new int[ranges.size() + 1];
         int[] outputFieldPositions = new int[fieldFileCount];
         for (int i = 0; i < ranges.size(); i++) {
-            BitmapRange range = ranges.get(i);
+            FieldRange range = ranges.get(i);
             int outputId = range.firstOutputId;
             rangeOutputOffsets[i] = outputId;
             for (DataField field : range.addedFields()) {
@@ -384,24 +409,23 @@ public final class CentroidIndexFieldAppender {
         rangeOutputOffsets[ranges.size()] = fieldFileCount;
         Broadcast<Tuple2<byte[], int[]>> rangePlans = sc.broadcast(serializeRanges(ranges));
         try {
+            checkState(!positionTasks.isEmpty(), "No vector positions for centroid scalar fields.");
             JavaPairRDD<Long, Tuple2<Integer, Long>> membership =
-                    sc.parallelize(ordinals, Math.min(writeTasks, ranges.size()))
-                            .mapPartitionsToPair(
-                                    ids -> {
-                                        Tuple2<byte[], int[]> plans = rangePlans.value();
-                                        GlobalIndexFileReadWrite files = indexFiles(table);
-                                        return Iterators.concat(
-                                                Iterators.transform(
-                                                        ids,
-                                                        id ->
-                                                                rangePlan(plans, id)
-                                                                        .rows(files, id)));
+                    sc.parallelizePairs(
+                                    positionTasks,
+                                    DefaultGlobalIndexTopoBuilder.parallelism(
+                                            positionTasks.size(), options))
+                            .flatMapToPair(
+                                    task -> {
+                                        int id = task._1();
+                                        FieldRange range = rangePlan(rangePlans.value(), id);
+                                        return range.rows(table, id, task._2());
                                     });
             JavaPairRDD<Long, byte[]> values =
                     sc.parallelize(splitBytes, readTasks)
                             .mapPartitionsToPair(ids -> new ScalarRows(table, keyType, ids));
 
-            // Read each source split once and repartition its values by output index file.
+            // Read the new fields once and repartition their values by output index file.
             JavaPairRDD<Integer, Tuple2<Long, byte[]>> rowsByFieldFile =
                     values.join(membership, Math.max(writeTasks, readTasks))
                             .mapPartitionsToPair(
@@ -492,7 +516,7 @@ public final class CentroidIndexFieldAppender {
                 table.fileIO(), table.store().pathFactory().globalIndexFileFactory());
     }
 
-    private static Tuple2<byte[], int[]> serializeRanges(List<BitmapRange> ranges)
+    private static Tuple2<byte[], int[]> serializeRanges(List<FieldRange> ranges)
             throws IOException {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         int[] offsets = new int[ranges.size() + 1];
@@ -503,7 +527,7 @@ public final class CentroidIndexFieldAppender {
         return new Tuple2<>(payload.toByteArray(), offsets);
     }
 
-    private static BitmapRange rangePlan(Tuple2<byte[], int[]> plans, int id) {
+    private static FieldRange rangePlan(Tuple2<byte[], int[]> plans, int id) {
         int[] offsets = plans._2();
         try {
             return InstantiationUtil.deserializeObject(
@@ -523,7 +547,7 @@ public final class CentroidIndexFieldAppender {
                 bytes, CentroidIndexFieldAppender.class.getClassLoader());
     }
 
-    private static final class BitmapRange implements Serializable {
+    private static final class FieldRange implements Serializable {
 
         private static final long serialVersionUID = 1L;
 
@@ -536,21 +560,21 @@ public final class CentroidIndexFieldAppender {
         private final Path path;
         private final long fileSize;
         private final long rowCount;
-        private final byte[] bitmapMetadata;
-        private final DataField bitmapField;
+        private final byte[] metadata;
+        @Nullable private final DataField bitmapField;
         private final List<DataField> fields;
         private final Map<Integer, String> extraFieldIndexTypes;
         private final int oldFieldCount;
         private final int firstOutputId;
 
-        private BitmapRange(
+        private FieldRange(
                 IndexManifestEntry entry,
                 CentroidIndexFile descriptor,
-                DataField bitmapField,
+                CentroidIndexFile router,
+                @Nullable DataField bitmapField,
                 List<DataField> fields,
                 Map<Integer, String> extraFieldIndexTypes,
                 int oldFieldCount,
-                int nlist,
                 int firstOutputId) {
             this.partition = entry.partition();
             this.bucket = entry.bucket();
@@ -558,11 +582,12 @@ public final class CentroidIndexFieldAppender {
             long firstRowId = indexRange.from + descriptor.rowIdOffset();
             this.range = new Range(firstRowId, firstRowId + descriptor.rowRangeSize() - 1);
             this.indexType = entry.indexFile().indexType();
-            this.nlist = nlist;
-            this.path = descriptor.filePath();
-            this.fileSize = descriptor.fileSize();
+            this.nlist = router.nlist();
+            CentroidIndexFile source = bitmapField == null ? router : descriptor;
+            this.path = source.filePath();
+            this.fileSize = source.fileSize();
             this.rowCount = descriptor.rowCount();
-            this.bitmapMetadata = descriptor.metadata();
+            this.metadata = source.metadata();
             this.bitmapField = bitmapField;
             this.fields = fields;
             this.extraFieldIndexTypes = extraFieldIndexTypes;
@@ -575,24 +600,65 @@ public final class CentroidIndexFieldAppender {
         }
 
         private Iterator<Tuple2<Long, Tuple2<Integer, Long>>> rows(
-                GlobalIndexFileReadWrite files, int id) {
-            GlobalIndexIOMeta bitmap =
-                    new GlobalIndexIOMeta(path, fileSize, rowCount, bitmapMetadata);
-            long rangeSize = range.count();
-            try {
-                return Iterators.transform(
-                        CentroidScalarIndex.rowIds(files, bitmap, bitmapField).iterator(),
-                        encoded -> {
-                            checkState(
-                                    encoded >= 0 && encoded / rangeSize < nlist,
-                                    "Invalid centroid Bitmap position: %s.",
-                                    encoded);
-                            long rowId = range.from + encoded % rangeSize;
-                            return new Tuple2<>(rowId, new Tuple2<>(id, encoded));
-                        });
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+                FileStoreTable table, int id, @Nullable byte[] split) throws Exception {
+            RoaringNavigableMap64 rows;
+            if (bitmapField != null) {
+                GlobalIndexIOMeta bitmap =
+                        new GlobalIndexIOMeta(path, fileSize, rowCount, metadata);
+                rows = CentroidScalarIndex.rowIds(indexFiles(table), bitmap, bitmapField);
+            } else {
+                rows = route(table, deserialize(split));
             }
+            long rangeSize = range.count();
+            return Iterators.transform(
+                    rows.iterator(),
+                    encoded -> {
+                        checkState(
+                                encoded >= 0 && encoded / rangeSize < nlist,
+                                "Invalid centroid position: %s.",
+                                encoded);
+                        long rowId = range.from + encoded % rangeSize;
+                        return new Tuple2<>(rowId, new Tuple2<>(id, encoded));
+                    });
+        }
+
+        // A Full Text file omits null strings, so it cannot enumerate every indexed vector.
+        private RoaringNavigableMap64 route(FileStoreTable table, IndexedSplit split)
+                throws Exception {
+            DataField vector = fields.get(0);
+            Options options = new Options(table.options());
+            options.setString(indexType + ".sharding", "centroid");
+            CentroidVectorGlobalIndexer indexer =
+                    CentroidGlobalIndexTopoBuilder.createIndexer(indexType, vector, options);
+            CentroidIndexFile router =
+                    new CentroidIndexFile(path, fileSize, 0, metadata, true, false, nlist, 0, 0);
+            byte[] payload = indexer.readRoutingModel(indexFiles(table), router);
+            TableRead read =
+                    table.newReadBuilder()
+                            .withReadType(RowType.of(vector, SpecialFields.ROW_ID))
+                            .newRead();
+            InternalRow.FieldGetter getter = InternalRow.createFieldGetter(vector.type(), 0);
+            RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+            Range part = split.rowRanges().get(0);
+            try (VectorTrainingModel model = indexer.restoreTrainingModel(payload);
+                    CloseableIterator<InternalRow> input =
+                            read.createReader(split).toCloseableIterator()) {
+                checkState(model.nlist() == nlist, "Routing nlist differs from manifest metadata.");
+                while (input.hasNext()) {
+                    InternalRow row = input.next();
+                    long rowId = row.getLong(1);
+                    if (rowId < part.from || rowId > part.to || row.isNullAt(0)) {
+                        continue;
+                    }
+                    float[] value = VectorIndexUtils.toFloatArray(getter.getFieldOrNull(row));
+                    rows.add(
+                            CentroidScalarIndex.encodeRowId(
+                                    model.assignCentroid(value),
+                                    range.count(),
+                                    rowId - range.from));
+                }
+            }
+            return rows;
         }
 
         private byte[] write(

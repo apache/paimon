@@ -52,32 +52,46 @@ def centroid_routers(entries, retained):
             key = _group_key(entry)
             if key is not None:
                 groups[key].append(entry)
-    routers = [_validate_group(group) for group in groups.values()]
-    # An append inherits one router's fields, but visibility requires every field in the partition.
+    routers = []
     definitions = {}
-    for router in routers:
-        _check_scalar_fields(router, definitions, adding=True)
+    for key, group in groups.items():
+        router, roles = _validate_group(group)
+        routers.append(router)
+        _check_scalar_fields(key, definitions, roles)
     if definitions:
+        # Only the router and Full Text entries are needed to resolve the retained fields.
+        types = defaultdict(set)
+        retained_routers = {}
         for entry in retained:
+            key = _group_key(entry)
+            if key is None or key[:4] not in definitions:
+                continue
             meta = entry.index_file.global_index_meta
-            if meta is not None and meta.is_centroid_router():
-                _check_scalar_fields(entry, definitions, adding=False)
+            if meta.is_centroid_router():
+                retained_routers[key] = meta
+            elif meta.index_meta[9:10] == b'T':
+                types[key].add(_HEADER.unpack_from(meta.index_meta)[3])
+        for key, meta in retained_routers.items():
+            _check_scalar_fields(key, definitions, _scalar_roles(meta, types.get(key, ())))
     return routers
 
 
-def _check_scalar_fields(entry, definitions, adding):
-    meta = entry.index_file.global_index_meta
-    index = (tuple(entry.partition.values), entry.bucket, entry.index_file.index_type, meta.index_field_id)
-    if not adding and index not in definitions:
-        return
-    types = {}
-    if DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
-        types = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta).extra_field_index_types or {}
-    fields = {field: types.get(field, 'bitmap') for field in meta.extra_field_ids or []}
-    if definitions.setdefault(index, fields) != fields:
+def _scalar_roles(meta, full_text):
+    extra = meta.extra_field_ids or []
+    _, separator, roles = meta.index_meta[_HEADER.size:].partition(b'\0')
+    if separator:
+        if len(roles) != len(extra) or any(role not in b'BT' for role in roles):
+            raise RuntimeError("Invalid centroid scalar field definition.")
+        return {field: roles[i:i + 1] for i, field in enumerate(extra)}
+    return {field: b'T' if field in full_text else b'B' for field in extra}
+
+
+def _check_scalar_fields(key, definitions, roles):
+    # An append inherits one router's fields, but visibility requires every field in the partition.
+    previous = definitions.setdefault(key[:4], roles)
+    if previous != roles:
         raise RuntimeError("Conflicting centroid scalar fields %s and %s on vector field %s. "
-                           "Retry the operation against the latest snapshot."
-                           % (definitions[index], fields, meta.index_field_id))
+                           "Retry the operation against the latest snapshot." % (previous, roles, key[3]))
 
 
 def _validate_group(entries):
@@ -110,21 +124,19 @@ def _validate_group(entries):
     router, nlist = routers[0]
     file = router.index_file
     meta = file.global_index_meta
-    metric = meta.index_meta[_HEADER.size:]
+    metric, separator, _ = meta.index_meta[_HEADER.size:].partition(b'\0')
     extra = meta.extra_field_ids or []
     extra_ids = set(extra)
     range_length = meta.row_range_end - meta.row_range_start + 1
     if (file.row_count != 0 or (file.file_size == 0) != (nlist == 0)
-            or metric not in (b'l2', b'inner_product', b'cosine')
+            or (separator and batches) or metric not in (b'l2', b'inner_product', b'cosine')
             or meta.index_field_id in extra_ids or len(extra_ids) != len(extra)
             or meta.row_range_start < 0 or range_length <= 0 or (batches and nlist == 0)
             or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)):
         raise invalid
     router_source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)
-    types = router_source.extra_field_index_types or {}
-    if not extra_ids.issuperset(types) or any(kind not in ('bitmap', 'full-text') for kind in types.values()):
-        raise invalid
-    roles = {field: b'T' if types.get(field) == 'full-text' else b'B' for field in extra}
+    first_batch = next(iter(batches.values()))[1] if batches else {}
+    roles = _scalar_roles(meta, {field for field, (_, role) in first_batch.items() if role == b'T'})
     for entry in entries:
         part = entry.index_file.global_index_meta
         if (part.extra_field_ids != meta.extra_field_ids
@@ -157,4 +169,4 @@ def _validate_group(entries):
         }
         if len(scalar_schemas) > 1 or any(schema is None or schema < 0 for schema in scalar_schemas):
             raise invalid
-    return router
+    return router, roles

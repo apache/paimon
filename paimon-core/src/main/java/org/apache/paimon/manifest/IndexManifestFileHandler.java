@@ -288,6 +288,7 @@ public class IndexManifestFileHandler {
         // in the partition. A concurrent field change must also cover disconnected ranges.
         private static void checkCentroidFields(
                 IndexManifestEntry entry,
+                CentroidIndexMeta.ScalarFields scalarFields,
                 Map<Pair<BucketIdentifier, Integer>, Map<Integer, String>> definitions,
                 boolean adding) {
             if (!CentroidIndexMeta.isRoutingModel(entry.indexFile())) {
@@ -295,7 +296,7 @@ public class IndexManifestFileHandler {
             }
             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
             Pair<BucketIdentifier, Integer> key = Pair.of(identifier(entry), meta.indexFieldId());
-            Map<Integer, String> fields = CentroidIndexMeta.scalarFieldTypes(meta);
+            Map<Integer, String> fields = scalarFields.forRouter(entry);
             Map<Integer, String> previous =
                     adding ? definitions.putIfAbsent(key, fields) : definitions.get(key);
             checkState(
@@ -315,12 +316,16 @@ public class IndexManifestFileHandler {
                     new HashMap<>();
             Map<Pair<BucketIdentifier, Integer>, Map<Integer, String>> definitions =
                     new HashMap<>();
+            CentroidIndexMeta.ScalarFields addedFields =
+                    fileLocalAdditions ? null : new CentroidIndexMeta.ScalarFields(addedIndexFiles);
             for (IndexManifestEntry entry : addedIndexFiles) {
                 GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
                 if (meta == null || fileLocal(meta) != fileLocalAdditions) {
                     continue;
                 }
-                checkCentroidFields(entry, definitions, true);
+                if (addedFields != null) {
+                    checkCentroidFields(entry, addedFields, definitions, true);
+                }
                 TreeRangeMap<Long, IndexManifestEntry> ranges =
                         additions
                                 .computeIfAbsent(entry.partition(), p -> new HashMap<>())
@@ -336,6 +341,10 @@ public class IndexManifestFileHandler {
             if (additions.isEmpty()) {
                 return;
             }
+            CentroidIndexMeta.ScalarFields retainedFields =
+                    definitions.isEmpty()
+                            ? null
+                            : new CentroidIndexMeta.ScalarFields(retainedIndexFiles);
             for (IndexManifestEntry retained : retainedIndexFiles) {
                 Map<List<Integer>, TreeRangeMap<Long, IndexManifestEntry>> partition =
                         additions.get(retained.partition());
@@ -350,8 +359,8 @@ public class IndexManifestFileHandler {
                 if (ranges == null) {
                     continue;
                 }
-                if (!definitions.isEmpty()) {
-                    checkCentroidFields(retained, definitions, false);
+                if (retainedFields != null) {
+                    checkCentroidFields(retained, retainedFields, definitions, false);
                 }
                 Range<Long> range =
                         Range.closed(retainedMeta.rowRangeStart(), retainedMeta.rowRangeEnd());

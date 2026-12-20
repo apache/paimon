@@ -269,19 +269,19 @@ class GlobalIndexBuildTest(
         partition = GenericRow([], [])
         from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         source = DataEvolutionIndexSourceMeta(1, table.table_schema.id).serialize()
-        types = {status_id: 'full-text'} if scalar_role == b'T' else None
-        router_source = DataEvolutionIndexSourceMeta(1, table.table_schema.id, types).serialize()
 
-        def entry(name, rows, metadata, fields=None, size=100, source_meta=source):
+        def entry(name, rows, metadata, fields=None, size=100):
             return IndexManifestEntry(0, partition, 0, IndexFileMeta(
                 'ivf-flat', name, size, rows,
-                global_index_meta=GlobalIndexMeta(0, 1, vector_id, fields, metadata, source_meta)))
+                global_index_meta=GlobalIndexMeta(0, 1, vector_id, fields, metadata, source)))
 
         def descriptor(role, number, offset, size):
             return struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, size)
 
         router = descriptor(b'R', 2 if trained else 0, 0, 0) + b'l2'
-        centroid_files = [entry('router', 0, router, [status_id], 100 if trained else 0, router_source)]
+        if not populated and scalar_role == b'T':
+            router += b'\0T'
+        centroid_files = [entry('router', 0, router, [status_id], 100 if trained else 0)]
         if populated:
             scalar_payload = (b'{}' if scalar_role == b'T'
                               else SortedIndexFileMeta(b'ready', b'ready', False).serialize())

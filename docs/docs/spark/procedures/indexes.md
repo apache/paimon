@@ -124,9 +124,10 @@ CALL sys.add_global_index_shards(
 ## add_global_index_fields
 
 Append scalar fields to existing [Centroid Vector indexes](../../multimodal-table/global-index/centroid-vector)
-on a Data Evolution table. Each populated row-ID range needs an existing Bitmap to recover its
-vector positions. The procedure writes one index file per new field in each batch with vectors and
-reuses its existing scalar index, router, and vector shard files.
+on a Data Evolution table. The procedure recovers vector positions from an existing Bitmap.
+For ranges with only Full Text fields, it reads the vector column and uses the existing vector
+router. It writes one index file per new field in each batch with vectors and reuses the
+existing scalar index, router, and vector shard files.
 For an all-null vector range, the procedure records the new fields in the manifest so the first
 batch with vectors can build them.
 It returns `true` on success, including when all requested fields already have compatible indexes.

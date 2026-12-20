@@ -179,6 +179,38 @@ class CentroidIndexMetaTest {
     }
 
     @Test
+    void emptyRangeKeepsFieldRolesOnlyUntilTheFirstScalarFiles() {
+        byte[] metric = new byte[] {'l', '2'};
+        byte[] router = CentroidIndexMeta.router(new ResultEntry("router", 0, metric), 2).meta();
+        int[] fields = new int[] {3, 7};
+        assertThat(CentroidIndexMeta.withEmptyRangeTypes(router, fields, Collections.emptyMap()))
+                .isSameAs(router);
+        byte[] empty =
+                CentroidIndexMeta.withEmptyRangeTypes(
+                        router, fields, Collections.singletonMap(7, TextMatch.INDEX_TYPE));
+        assertThat(empty).hasSize(router.length + 3).endsWith((byte) 0, (byte) 'B', (byte) 'T');
+        assertThat(CentroidIndexMeta.decode(path, 40, 0, empty).metadata()).containsExactly(metric);
+        IndexFileMeta file =
+                new IndexFileMeta(
+                        "ivf-flat",
+                        "router",
+                        40,
+                        0,
+                        new GlobalIndexMeta(1, 9, 1, fields, empty),
+                        null);
+        assertThat(CentroidIndexMeta.extraFieldIndexTypes(Collections.singletonList(file)))
+                .containsExactlyEntriesOf(Collections.singletonMap(7, TextMatch.INDEX_TYPE));
+        assertThat(CentroidIndexMeta.withEmptyRangeTypes(empty, fields, Collections.emptyMap()))
+                .containsExactly(router);
+        empty[empty.length - 1] = 'X';
+        assertThatThrownBy(
+                        () ->
+                                CentroidIndexMeta.extraFieldIndexTypes(
+                                        Collections.singletonList(file)))
+                .hasMessageContaining("Invalid centroid scalar type");
+    }
+
+    @Test
     void fullTextUsesItsOwnRoleInV1() {
         ResultEntry index =
                 CentroidIndexMeta.fullTextIndex(

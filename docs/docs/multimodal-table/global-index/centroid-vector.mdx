@@ -177,7 +177,7 @@ The role determines the payload starting at byte 30.
 
 | Role | Payload |
 | --- | --- |
-| `R` (vector router) | Build-time vector distance metric in UTF-8. |
+| `R` (vector router) | Build-time vector distance metric in UTF-8. An all-null range with Full Text fields also records the scalar roles as described [below](#scalar-index-files). |
 | `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards end at the header. |
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
 | `T` (Full Text) | Full Text build options as a UTF-8 JSON object for a populated batch. |
@@ -214,14 +214,15 @@ loaded model's centroid count matches the manifest.
 ### Scalar Index Files
 
 Each batch with indexed vectors has one [Bitmap](./bitmap#file-format) or [Full Text](./full-text)
-file per field in `_EXTRA_FIELD_IDS`. The build schema ID in `_SOURCE_META` identifies the
-column data type. The vector router's manifest entry can also record explicit index types for
-the extra fields in `_SOURCE_META`. An optional big-endian `int32` length after the
-source snapshot and schema metadata prefixes a UTF-8 JSON object mapping field IDs to
-index types. Fields without an explicit type use Bitmap.
-An all-null vector range has just the vector router. Its manifest entry carries the
-field definitions used when the first populated batch is appended.
-Full Text files index non-null strings of rows with indexed vectors.
+file per field in `_EXTRA_FIELD_IDS`. The file role identifies its index type, and the build
+schema ID in `_SOURCE_META` identifies the column data type. Full Text files index non-null
+strings of rows with indexed vectors.
+
+An all-null vector range has just the vector router. If any field uses Full Text, the
+router's `_INDEX_META` stores a zero byte after the metric followed by one role byte
+(`B` or `T`) per field in `_EXTRA_FIELD_IDS` order. Without this suffix, all fields in an
+empty range use Bitmap. The first batch with vectors replaces the suffix with the actual
+scalar file descriptors. The routing model file keeps its original format.
 
 For a vector assigned to centroid `c`, the scalar index stores the position
 `c * batch_size + (row_id - batch_start)`. Paimon evaluates a scalar predicate per batch
@@ -275,9 +276,11 @@ with the stored field indexes, the reader tries standalone scalar indexes and ma
 candidates after ranking. This can return fewer than the requested number of rows.
 
 Use Spark's [`sys.add_global_index_fields`](../../spark/procedures/indexes#add_global_index_fields)
-to add scalar columns to existing centroid ranges. Populated ranges require a Bitmap field to
-recover vector positions. The procedure writes the new fields' index files and reuses the existing
-scalar index, router, and vector shard files. Use
+to add scalar columns to existing centroid ranges. The procedure reads vector positions
+from an existing Bitmap when available. If a range has only Full Text fields, it reads
+the vector column and applies the stored routing model to recover the same positions,
+including those of vectors with null text. It writes only the new scalar files and reuses
+the existing scalar index, router, and vector shard files. Use
 [`sys.drop_global_index_fields`](../../spark/procedures/indexes#drop_global_index_fields)
 to remove selected scalar fields while keeping at least one per affected range. Predicates that
 depend on a removed field use the existing scalar-filter path. To set

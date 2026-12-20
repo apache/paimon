@@ -80,12 +80,8 @@ public final class CentroidIndexFields {
     }
 
     static Map<Integer, String> extraFieldIndexTypes(List<IndexManifestEntry> group) {
-        return group.stream()
-                .map(IndexManifestEntry::indexFile)
-                .filter(CentroidIndexMeta::isRoutingModel)
-                .findFirst()
-                .map(file -> CentroidIndexMeta.extraFieldIndexTypes(file.globalIndexMeta()))
-                .orElseThrow(() -> new IllegalStateException("Missing centroid routing model."));
+        return CentroidIndexMeta.extraFieldIndexTypes(
+                () -> group.stream().map(IndexManifestEntry::indexFile).iterator());
     }
 
     static void checkExistingTypes(
@@ -180,14 +176,13 @@ public final class CentroidIndexFields {
                 // Check source changes from this snapshot and keep the reused file's schema.
                 long schemaId = DataEvolutionIndexSourceMeta.fromIndexFile(file).sourceSchemaId();
                 byte[] sourceMeta =
-                        new DataEvolutionIndexSourceMeta(
-                                        snapshotId,
-                                        schemaId,
-                                        CentroidIndexMeta.isRoutingModel(file)
-                                                ? remainingTypes
-                                                : Collections.emptyMap())
-                                .serialize();
-                retained.add(withExtraFields(file, remainingIds, sourceMeta));
+                        new DataEvolutionIndexSourceMeta(snapshotId, schemaId).serialize();
+                retained.add(
+                        withExtraFields(
+                                file,
+                                remainingIds,
+                                sourceMeta,
+                                group.size() == 1 ? remainingTypes : Collections.emptyMap()));
             }
             messages.add(
                     commitMessage(
@@ -235,7 +230,11 @@ public final class CentroidIndexFields {
         return groups.values();
     }
 
-    static IndexFileMeta withExtraFields(IndexFileMeta file, int[] fieldIds, byte[] sourceMeta) {
+    static IndexFileMeta withExtraFields(
+            IndexFileMeta file,
+            int[] fieldIds,
+            byte[] sourceMeta,
+            Map<Integer, String> emptyRangeTypes) {
         GlobalIndexMeta current = file.globalIndexMeta();
         return new IndexFileMeta(
                 file.indexType(),
@@ -247,7 +246,10 @@ public final class CentroidIndexFields {
                         current.rowRangeEnd(),
                         current.indexFieldId(),
                         fieldIds,
-                        current.indexMeta(),
+                        CentroidIndexMeta.isRoutingModel(file)
+                                ? CentroidIndexMeta.withEmptyRangeTypes(
+                                        current.indexMeta(), fieldIds, emptyRangeTypes)
+                                : current.indexMeta(),
                         sourceMeta),
                 file.externalPath());
     }
