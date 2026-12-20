@@ -535,8 +535,20 @@ sums locate the payloads. Each span array has one entry per span.
 | 0 | Span Strides | Each span's sample count |
 | 1 | Span Stream Indexes | Stream 0 |
 
-A sample frame contains one value per channel. Row `i` within a span (counting from zero)
-selects `sample_count` frames starting at `first_sample + i * stride`.
+`streamIndex` counts only audio streams in the container, starting at zero.
+Channel selection is independent. Each sample frame contains one value per channel.
+
+The half-open range `[startSample, startSample + sampleCount)` counts sample frames
+on the selected stream's native playback timeline. **Sample 0** is the first frame
+after codec and container trimming, before any user-requested resampling.
+For Ogg Opus, apply [pre-skip](https://www.rfc-editor.org/rfc/rfc7845.html#section-4.2)
+and [end trimming](https://www.rfc-editor.org/rfc/rfc7845.html#section-4.4).
+Use the native decoded playback rate (the stream header rate for WAV and FLAC,
+48 kHz for Opus). Direct seeking and decoding from the beginning followed by
+slicing must return the same first and last sample frames.
+
+For zero-based row `i` within a span, `startSample = first_sample + i * stride`
+and `sampleCount = sample_count`.
 Every span must have `row_count > 0` and `first_sample >= 0`.
 For spans with a nonnegative payload reference,
 `sample_count` and `stride` must both be positive, even for a single row.

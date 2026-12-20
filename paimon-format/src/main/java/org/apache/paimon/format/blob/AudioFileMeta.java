@@ -34,7 +34,19 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.zip.CRC32;
 
-/** Validated payload and sample-span indexes of an audio pack. */
+/**
+ * Validated payload and sample-span indexes of an audio pack.
+ *
+ * <p>{@code streamIndex} counts only audio streams in the container, starting at zero. Channel
+ * selection is independent. Each sample frame contains one value per channel.
+ *
+ * <p>{@code [startSample, startSample + sampleCount)} is a half-open range of sample frames on the
+ * selected stream's native playback timeline. Sample 0 is the first frame after codec and container
+ * trimming (e.g., Ogg Opus pre-skip and end trimming), before any user-requested resampling. The
+ * native decoded playback rate is the stream header rate for WAV and FLAC and 48 kHz for Opus.
+ * Direct seeking and decoding from the beginning followed by slicing must return the same first and
+ * last sample frames.
+ */
 public class AudioFileMeta {
     private final long[] lengths;
     private final long[] offsets;

@@ -32,6 +32,16 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 /**
  * A decoded sample range in one audio stream of a complete encoded payload.
  *
+ * <p>{@code streamIndex} counts only audio streams in the container, starting at zero. Channel
+ * selection is independent. Each sample frame contains one value per channel.
+ *
+ * <p>{@code [startSample, startSample + sampleCount)} is a half-open range of sample frames on the
+ * selected stream's native playback timeline. Sample 0 is the first frame after codec and container
+ * trimming (e.g., Ogg Opus pre-skip and end trimming), before any user-requested resampling. The
+ * native decoded playback rate is the stream header rate for WAV and FLAC and 48 kHz for Opus.
+ * Direct seeking and decoding from the beginning followed by slicing must return the same first and
+ * last sample frames.
+ *
  * <p>Version 1 uses little-endian integers: version byte, 64-bit magic, 32-bit UTF-8 URI length,
  * URI bytes, then five 64-bit values: payload offset, payload length, start sample, sample count,
  * and audio stream ordinal.

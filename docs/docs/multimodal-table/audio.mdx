@@ -52,5 +52,18 @@ Write a `BlobRef` with an `AudioFrameDescriptor(uri, offset, length, startSample
 
 Reads return descriptors without decoding audio. Within one [`.audio` file](../concepts/spec/fileformat#audio),
 windows with the same `(uri, offset, length)` share one recording. All readers must
-resolve that range to the same bytes throughout the write. File rolling can duplicate
-a recording across files.
+resolve that range to the same bytes throughout the write.
+
+## Storage Amplification and When to Use `.audio`
+
+For example, selecting one second from a one-hour, 115 MB WAV file still writes
+the full 115 MB. File rolling can repeat that cost across `.audio` files.
+
+- **Dense slices or overlapping windows** — Use `.audio` so rows share the recording within each file.
+- **Independent clips or very sparse slices** — Cut the clips first and store them as ordinary `.blob` values.
+- **Sparse windows with future reuse** — Keep the full recording separately. Store `recording_id`,
+  `start_sample` and `sample_count` in the clip table and slice the recording at read time.
+
+If a `.video` column and an `.audio` column reference the same MP4, their writers
+each copy the entire container. To avoid storing the MP4 twice, extract the audio
+to a separate FLAC or WAV file first.
