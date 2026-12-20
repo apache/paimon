@@ -133,12 +133,16 @@ public class AudioFileMeta {
                     && (reference < 0 || reference >= lengths.length)) {
                 throw corrupt("invalid payload reference");
             }
+            if (streamIndexes[i] < 0
+                    || streamIndexes[i] > Integer.MAX_VALUE
+                    || firstSamples[i] < 0
+                    || sampleCounts[i] < 0
+                    || strides[i] < 0) {
+                throw corrupt("invalid audio span");
+            }
             if (reference >= 0
-                    && (streamIndexes[i] < 0
-                            || streamIndexes[i] > Integer.MAX_VALUE
-                            || firstSamples[i] < 0
-                            || sampleCounts[i] <= 0
-                            || strides[i] <= 0
+                    && (sampleCounts[i] == 0
+                            || strides[i] == 0
                             || firstSamples[i] > Long.MAX_VALUE - sampleCounts[i]
                             || length - 1
                                     > (Long.MAX_VALUE - firstSamples[i] - sampleCounts[i])
@@ -165,7 +169,7 @@ public class AudioFileMeta {
             }
             byte[] encoded = new byte[size];
             metadata.get(encoded);
-            return DeltaVarintCompressor.decompress(encoded, true);
+            return DeltaVarintCompressor.decompress(encoded);
         } catch (RuntimeException e) {
             throw new IOException("Corrupt audio file: invalid index encoding", e);
         }
