@@ -71,6 +71,25 @@ class StringSerializer(KeySerializer):
         return compare
 
 
+class BinarySerializer(KeySerializer):
+    """Serializer for BINARY / VARBINARY keys in unsigned lexicographic byte order."""
+
+    def serialize(self, key: object) -> bytes:
+        if isinstance(key, bytes):
+            return key
+        if isinstance(key, (bytearray, memoryview)):
+            return bytes(key)
+        raise TypeError("Expected bytes-like key, got %s" % type(key).__name__)
+
+    def deserialize(self, data: bytes) -> object:
+        return bytes(data)
+
+    def create_comparator(self) -> Callable[[object, object], int]:
+        def compare(a: object, b: object) -> int:
+            return _cmp(bytes(a), bytes(b))
+        return compare
+
+
 class LongSerializer(KeySerializer):
     """Serializer for BIGINT type."""
 
@@ -367,6 +386,12 @@ def _timestamp_to_millis_nanos(
 ) -> Tuple[int, int]:
     if hasattr(value, "get_millisecond") and hasattr(value, "get_nano_of_millisecond"):
         return int(value.get_millisecond()), int(value.get_nano_of_millisecond())
+    if hasattr(value, "type") and hasattr(value, "value") and hasattr(value.type, "unit"):
+        unit = value.type.unit
+        unit_scale = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}.get(unit)
+        if unit_scale is not None:
+            total_nanos = int(value.value) * (10 ** unit_scale)
+            return divmod(total_nanos, 1_000_000)
     if isinstance(value, datetime.datetime):
         # LTZ keys represent instants; ordinary TIMESTAMP keys retain wall time.
         # Naive LTZ values (including deserialized keys) already represent UTC.
@@ -379,7 +404,9 @@ def _timestamp_to_millis_nanos(
             + delta.microseconds
         )
         millis, micros_in_milli = divmod(total_micros, 1000)
-        return millis, micros_in_milli * 1000
+        # Preserve sub-microsecond nanoseconds on datetime subclasses such as pandas.Timestamp.
+        extra_nanos = getattr(value, 'nanosecond', 0) % 1000
+        return millis, micros_in_milli * 1000 + extra_nanos
     if precision <= 3:
         return int(value), 0
     micros = int(value)
@@ -423,6 +450,10 @@ def create_serializer(data_type: DataType) -> KeySerializer:
         return ShortSerializer()
     if type_name in ('CHAR', 'VARCHAR', 'STRING') or type_name.startswith('CHAR') or type_name.startswith('VARCHAR'):
         return StringSerializer()
+    if (type_name in ('BINARY', 'VARBINARY', 'BYTES')
+            or type_name.startswith('BINARY(')
+            or type_name.startswith('VARBINARY(')):
+        return BinarySerializer()
     if type_name in ('INT', 'INTEGER'):
         return IntSerializer()
     if type_name == 'BIGINT':

@@ -15,17 +15,18 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from pypaimon.common.like_optimization import try_optimize_like
 from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
 
 
 class PredicateBuilder:
     """Implementation of PredicateBuilder using Predicate."""
 
     def __init__(self, row_field: List[DataField]):
+        self._fields = list(row_field)
         self.field_names = [field.name for field in row_field]
         self._field_types = [field.type for field in row_field]
 
@@ -36,8 +37,41 @@ class PredicateBuilder:
         except ValueError:
             raise ValueError(f'The field {field} is not in field list {self.field_names}.')
 
+    def _resolve_array_child(self, field: str) -> Tuple[int, DataField, int, DataField]:
+        parent_name, child_name = field.split('.', 1)
+        if parent_name not in self.field_names:
+            raise ValueError(f'The field {field} is not in field list {self.field_names}.')
+        parent_index = self.field_names.index(parent_name)
+        parent_field = self._fields[parent_index]
+        if not (isinstance(parent_field.type, ArrayType)
+                and isinstance(parent_field.type.element, RowType)):
+            raise ValueError(
+                "Expected an ARRAY<ROW> field for {!r}, got {}".format(field, parent_field.type)
+            )
+        for child_index, child_field in enumerate(parent_field.type.element.fields):
+            if child_field.name == child_name:
+                return parent_index, parent_field, child_index, child_field
+        raise ValueError(
+            "The child field {!r} is not in ARRAY<ROW> column {!r}.".format(child_name, parent_name)
+        )
+
     def _build_predicate(self, method: str, field: str, literals: Optional[List[Any]] = None) -> Predicate:
         """Build a predicate with the given method, field, and literals."""
+        if method in ARRAY_METHODS and field not in self.field_names and '.' in field:
+            parent_index, parent_field, child_index, child_field = self._resolve_array_child(field)
+            array_literals = ArrayLiterals(
+                field,
+                parent_field.type,
+                literals,
+                child_field=child_field,
+                child_index=child_index,
+            )
+            return Predicate(
+                method=method,
+                index=parent_index,
+                field=parent_field.name,
+                literals=array_literals,
+            )
         index = self._get_field_index(field)
         if method in ARRAY_METHODS:
             literals = ArrayLiterals(field, self._field_types[index], literals)

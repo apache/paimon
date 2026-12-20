@@ -30,14 +30,14 @@ from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.read.push_down_utils import _get_all_fields
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import ArrayType, DataField, RowType
 from pypaimon.utils.range import Range
 
 
-_SUPPORTED_SCALAR_INDEX_TYPES = frozenset(('btree', 'bitmap'))
+_SUPPORTED_SCALAR_INDEX_TYPES = frozenset(('btree', 'bitmap', 'multivalue'))
 
 
 class CompositeIndexReadError(RuntimeError):
@@ -66,12 +66,18 @@ class DataEvolutionGlobalIndexScanner:
             max_workers=thread_num or 32
         )
         self._fields = fields
+        self._fields_by_id = {f.id: f for f in fields}
+        self._fields_by_name = {f.name: f for f in fields}
         self._file_io = file_io
         self._index_path = index_path
         self._composite_groups = _group_composite_files(composite_files or [])
         self._composite_readers = {}
         self._composite_reader_lock = threading.Lock()
         self._composite_reader_locks = {}
+        self._array_row_groups = _group_array_row_multivalue_files(index_files, self._fields_by_id)
+        self._array_row_readers = {}
+        self._array_row_reader_lock = threading.Lock()
+        self._array_row_reader_locks = {}
         self._coverage = (
             DataEvolutionGlobalIndexCoverage(table, snapshot, partition_filter, index_files)
             if table is not None
@@ -90,6 +96,8 @@ class DataEvolutionGlobalIndexScanner:
 
             index_type = index_file.index_type
             index_field_id = global_index_meta.index_field_id
+            if _is_array_row_multivalue(index_file, self._fields_by_id):
+                continue
             field_ids = [index_field_id]
             if global_index_meta.extra_field_ids is not None:
                 field_ids.extend(global_index_meta.extra_field_ids)
@@ -216,7 +224,7 @@ class DataEvolutionGlobalIndexScanner:
     def scan_with_coverage(
         self, predicate: Optional[Predicate]
     ) -> Optional[GlobalIndexEvaluation]:
-        if not self._composite_groups or predicate is None:
+        if (not self._composite_groups and not self._array_row_groups) or predicate is None:
             return self._evaluator.evaluate_with_contributing_fields(predicate)
         return self._evaluate(predicate)
 
@@ -265,7 +273,7 @@ class DataEvolutionGlobalIndexScanner:
                 if remaining:
                     rest = (remaining[0] if len(remaining) == 1
                             else Predicate('and', None, None, remaining))
-                    if not self._may_use_composite(rest):
+                    if not self._may_use_special(rest):
                         rest_future = self._evaluator._visit_async(rest)
                         try:
                             composite = self._read_composite(
@@ -286,24 +294,132 @@ class DataEvolutionGlobalIndexScanner:
 
         if predicate.method in ('and', 'or'):
             scalar_children = []
-            composite_children = []
+            special_children = []
             for child in predicate.literals:
-                if self._may_use_composite(child):
-                    composite_children.append(child)
+                if self._may_use_special(child):
+                    special_children.append(child)
                 else:
                     scalar_children.append(child)
-            if not composite_children:
+            if not special_children:
                 return self._evaluator.evaluate_with_contributing_fields(predicate)
             scalar_future = None
             if scalar_children:
                 scalar = (scalar_children[0] if len(scalar_children) == 1
                           else Predicate(predicate.method, None, None, scalar_children))
                 scalar_future = self._evaluator._visit_async(scalar)
-            evaluations = [self._evaluate(child) for child in composite_children]
+            evaluations = [self._evaluate(child) for child in special_children]
             if scalar_future is not None:
                 evaluations.append(scalar_future.result())
             return self._combine_evaluations(evaluations, predicate.method)
+        if self._is_array_row_leaf(predicate):
+            return self._evaluate_array_row_leaf(predicate)
         return self._evaluator.evaluate_with_contributing_fields(predicate)
+
+    def _may_use_special(self, predicate):
+        return self._may_use_composite(predicate) or self._may_use_array_row(predicate)
+
+    @staticmethod
+    def _is_array_row_leaf(predicate: Optional[Predicate]) -> bool:
+        return (
+            predicate is not None
+            and predicate.method in ARRAY_METHODS
+            and isinstance(predicate.literals, ArrayLiterals)
+            and predicate.literals.child_id is not None
+        )
+
+    def _has_array_row_predicate(self, predicate: Optional[Predicate]) -> bool:
+        if predicate is None:
+            return False
+        if predicate.method in ('and', 'or'):
+            return any(self._has_array_row_predicate(child) for child in (predicate.literals or ()))
+        return self._is_array_row_leaf(predicate)
+
+    def _may_use_array_row(self, predicate: Optional[Predicate]) -> bool:
+        if not self._array_row_groups or predicate is None:
+            return False
+        if predicate.method in ('and', 'or'):
+            return any(self._may_use_array_row(child) for child in (predicate.literals or ()))
+        if not self._is_array_row_leaf(predicate):
+            return False
+        field = self._fields_by_name.get(predicate.field)
+        return field is not None and field.id in self._array_row_groups
+
+    def _evaluate_array_row_leaf(self, predicate: Predicate) -> Optional[GlobalIndexEvaluation]:
+        from pypaimon.execution.python.globalindex.multivalue.multi_value_bitmap_index_reader import (
+            MultiValueBitmapIndexReader,
+        )
+        from pypaimon.execution.python.globalindex.multivalue.multi_value_index_file_meta import (
+            MultiValueIndexFileMeta,
+        )
+        from pypaimon.execution.python.globalindex.offset_global_index_reader import (
+            OffsetGlobalIndexReader,
+        )
+
+        field = self._fields_by_name.get(predicate.field)
+        if field is None:
+            return None
+        shards = self._array_row_groups.get(field.id)
+        if not shards:
+            return None
+
+        child_id = predicate.literals.child_id
+        covering_shards = []
+        for row_range, io_metas in shards.items():
+            if io_metas and all(
+                MultiValueIndexFileMeta.contains_child(meta.metadata, child_id)
+                for meta in io_metas
+            ):
+                covering_shards.append((row_range, io_metas))
+
+        if not covering_shards:
+            return None
+
+        futures = []
+        covered_ranges = []
+        core_options = CoreOptions(self._options.global_index_options('multivalue', field.name))
+        fallback_scan_max_size = core_options.bitmap_index_fallback_scan_max_size()
+        for row_range, io_metas in covering_shards:
+            cache_key = (field.id, row_range)
+            with self._array_row_reader_lock:
+                reader = self._array_row_readers.get(cache_key)
+                if reader is None:
+                    reader_lock = self._array_row_reader_locks.setdefault(
+                        cache_key, threading.Lock())
+                else:
+                    reader_lock = None
+            if reader is None:
+                with reader_lock:
+                    with self._array_row_reader_lock:
+                        reader = self._array_row_readers.get(cache_key)
+                    if reader is None:
+                        inner = MultiValueBitmapIndexReader(
+                            file_io=self._file_io,
+                            index_path=self._index_path,
+                            io_metas=io_metas,
+                            element_type=field.type.element,
+                            executor=self._executor,
+                            fallback_scan_max_size=fallback_scan_max_size,
+                        )
+                        reader = OffsetGlobalIndexReader(inner, row_range.from_, row_range.to)
+                        with self._array_row_reader_lock:
+                            self._array_row_readers[cache_key] = reader
+            covered_ranges.append(row_range)
+            futures.append(reader.visit_non_field_leaf(predicate))
+
+        combined: Optional[GlobalIndexResult] = None
+        for future in futures:
+            current = future.result()
+            if current is None:
+                return None
+            if combined is None:
+                combined = current
+            else:
+                combined = combined.or_(current)
+
+        if combined is None:
+            return None
+        merged_ranges = tuple(Range.sort_and_merge_overlap(covered_ranges, True))
+        return GlobalIndexEvaluation(combined, frozenset([field.id]), merged_ranges)
 
     def _may_use_composite(self, predicate):
         from pypaimon.execution.python.globalindex.btree.composite_btree import plan_composite
@@ -445,6 +561,15 @@ class DataEvolutionGlobalIndexScanner:
         if contributing_field_ids is not None:
             return self._coverage.unindexed_ranges(
                 contributing_field_ids, search_mode=search_mode)
+        if predicate is not None and self._has_array_row_predicate(predicate):
+            evaluation = self.scan_with_coverage(predicate)
+            if evaluation is None:
+                return self._coverage.unindexed_ranges_from_indexed([], search_mode=search_mode)
+            if evaluation.indexed_ranges is not None:
+                return self._coverage.unindexed_ranges_from_indexed(
+                    evaluation.indexed_ranges, search_mode=search_mode)
+            return self._coverage.unindexed_ranges(
+                evaluation.contributing_field_ids, search_mode=search_mode)
         return self._coverage.unindexed_ranges(
             self._fields, predicate, search_mode=search_mode)
 
@@ -452,6 +577,8 @@ class DataEvolutionGlobalIndexScanner:
         """Close the scanner and release resources."""
         self._evaluator.close()
         for reader in self._composite_readers.values():
+            reader.close()
+        for reader in self._array_row_readers.values():
             reader.close()
         self._executor.shutdown(wait=False)
 
@@ -513,6 +640,36 @@ def is_supported_scalar_index(index_file):
 def _supported_scalar_index_files(index_files):
     return [index_file for index_file in index_files
             if is_supported_scalar_index(index_file)]
+
+
+def _is_array_row_multivalue(index_file, fields_by_id):
+    meta = index_file.global_index_meta
+    if index_file.index_type != 'multivalue' or meta is None:
+        return False
+    field = fields_by_id.get(meta.index_field_id)
+    return (
+        field is not None
+        and isinstance(field.type, ArrayType)
+        and isinstance(field.type.element, RowType)
+    )
+
+
+def _group_array_row_multivalue_files(index_files, fields_by_id):
+    groups = {}
+    for index_file in index_files:
+        if not _is_array_row_multivalue(index_file, fields_by_id):
+            continue
+        meta = index_file.global_index_meta
+        row_range = Range(meta.row_range_start, meta.row_range_end)
+        io_meta = GlobalIndexIOMeta(
+            file_name=index_file.file_name,
+            file_size=index_file.file_size,
+            metadata=meta.index_meta,
+            external_path=index_file.external_path,
+            row_count=index_file.row_count,
+        )
+        groups.setdefault(meta.index_field_id, {}).setdefault(row_range, []).append(io_meta)
+    return groups
 
 
 def _is_composite_btree(index_file):
@@ -612,6 +769,24 @@ def _create_inner_readers(
             file_io=file_io,
             index_path=index_path,
             io_metas=io_metas,
+            executor=executor,
+            fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
+        )]
+
+    if index_type == 'multivalue':
+        from pypaimon.execution.python.globalindex.multivalue.multi_value_bitmap_index_reader import (
+            MultiValueBitmapIndexReader,
+        )
+        if not isinstance(field.type, ArrayType):
+            raise ValueError(
+                "Multivalue index requires an ARRAY column, got %s for '%s'"
+                % (field.type, field.name)
+            )
+        return [MultiValueBitmapIndexReader(
+            file_io=file_io,
+            index_path=index_path,
+            io_metas=io_metas,
+            element_type=field.type.element,
             executor=executor,
             fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
         )]

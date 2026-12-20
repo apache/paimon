@@ -132,7 +132,7 @@ class _ReadPredicateBuilder(PredicateBuilder):
 
     def _build_predicate(self, method, field, literals=None):
         predicate = super()._build_predicate(method, field, literals)
-        path = self._paths.get(field)
+        path = self._paths.get(predicate.field) or self._paths.get(field)
         if path:
             predicate.field_path = list(path)
         return predicate

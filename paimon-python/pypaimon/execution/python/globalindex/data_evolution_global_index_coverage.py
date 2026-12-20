@@ -23,7 +23,7 @@ from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchM
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.push_down_utils import _get_all_fields
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import ArrayType, DataField, RowType
 from pypaimon.utils.range import Range
 
 
@@ -41,12 +41,23 @@ class DataEvolutionGlobalIndexCoverage:
         self._snapshot = snapshot
         self._partition_filter = partition_filter
         self._coverage_by_field: Dict[int, List[Range]] = {}
+        fields_by_id = {
+            f.id: f for f in (getattr(table, 'fields', None) or ())
+        }
         for index_file in index_files:
             meta = index_file.global_index_meta
             if meta is None:
                 continue
             if getattr(index_file, 'index_type', None) == 'btree' and meta.extra_field_ids:
                 continue
+            if getattr(index_file, 'index_type', None) == 'multivalue':
+                field = fields_by_id.get(meta.index_field_id)
+                if (field is not None
+                        and isinstance(field.type, ArrayType)
+                        and isinstance(field.type.element, RowType)):
+                    # ARRAY<ROW> multivalue coverage is per indexed child field and
+                    # supplied explicitly via GlobalIndexEvaluation.indexed_ranges.
+                    continue
             row_range = Range(meta.row_range_start, meta.row_range_end)
             self._add_coverage(meta.index_field_id, row_range)
 

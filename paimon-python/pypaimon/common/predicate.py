@@ -36,7 +36,7 @@ from pypaimon.common.decimal_arrow_predicate import (
     decimal_arrow_expression,
 )
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser, RowType
 from pypaimon.table.row.internal_row import InternalRow
 
 
@@ -187,7 +187,13 @@ class Predicate:
 
     def new_literals(self, literals: List[Any]):
         if isinstance(self.literals, ArrayLiterals):
-            literals = ArrayLiterals(self.field, self.literals.column_type, literals)
+            literals = ArrayLiterals(
+                self.literals.target_field,
+                self.literals.column_type,
+                literals,
+                child_field=self.literals.child_field,
+                child_index=self.literals.child_index,
+            )
         return Predicate(
             method=self.method,
             index=self.index,
@@ -899,16 +905,57 @@ def _array_element_key(value, float_format=None):
     return bytes(value) if isinstance(value, bytearray) else value
 
 
+def _extract_struct_field(elem, child_name: str, child_index: Optional[int]):
+    if isinstance(elem, dict):
+        return elem.get(child_name)
+    if isinstance(elem, InternalRow):
+        if child_index is None:
+            raise ValueError("Missing child_index for InternalRow struct element")
+        return elem.get_field(child_index)
+    if isinstance(elem, pyarrow.StructScalar):
+        if not elem.is_valid:
+            return None
+        field_val = elem[child_name]
+        if not field_val.is_valid:
+            return None
+        if isinstance(field_val, pyarrow.TimestampScalar):
+            return field_val
+        return field_val.as_py()
+    if isinstance(elem, (tuple, list)) and child_index is not None:
+        return elem[child_index] if child_index < len(elem) else None
+    if hasattr(elem, child_name):
+        return getattr(elem, child_name)
+    raise ValueError("Expected a ROW/struct element for ARRAY<ROW> membership filtering")
+
+
 class ArrayLiterals(list):
     """Typed literals and their lookup keys, prepared once by the builder."""
 
-    def __init__(self, field, column_type, literals):
+    def __init__(
+        self,
+        field,
+        column_type,
+        literals,
+        child_field: Optional[DataField] = None,
+        child_index: Optional[int] = None,
+    ):
         if not isinstance(column_type, ArrayType):
             raise ValueError("Expected an ARRAY field for {!r}, got {}".format(field, column_type))
-        element = column_type.element
+        if child_field is not None:
+            if not isinstance(column_type.element, RowType):
+                raise ValueError("Expected an ARRAY<ROW> field for {!r}, got {}".format(field, column_type))
+            element = child_field.type
+        else:
+            element = column_type.element
         if not isinstance(element, AtomicType) or element.type.upper() in ('BLOB', 'VARIANT'):
             raise ValueError("Unsupported ARRAY element type {} for {!r}".format(element, field))
+        self.target_field = field
         self.column_type = column_type
+        self.child_field = child_field
+        self.child_name = child_field.name if child_field is not None else None
+        self.child_id = child_field.id if child_field is not None else None
+        self.child_index = child_index
+        self.element_type = element
         element_type = PyarrowFieldParser.from_paimon_type(element)
         self.key = _array_element_key
         if pyarrow.types.is_floating(element_type):
@@ -922,6 +969,18 @@ class ArrayLiterals(list):
                 raise ValueError("Invalid literal at position {} for {!r} ({}): {!r}".format(
                     i, field, column_type, value))
         self.keys = frozenset(self.key(v) for v in self)
+
+    def __eq__(self, other):
+        if isinstance(other, ArrayLiterals):
+            return (
+                self.child_id == other.child_id
+                and self.child_name == other.child_name
+                and super().__eq__(other)
+            )
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
 
     @staticmethod
     def _valid_literal(t, value):
@@ -950,10 +1009,23 @@ class ArrayContains(Tester):
             raise ValueError("Expected an ARRAY value for membership filtering")
         if isinstance(literals, ArrayLiterals):
             key, keys = literals.key, literals.keys
+            child_name = literals.child_name
+            child_index = literals.child_index
         else:
             key = _array_element_key
             keys = frozenset(map(key, literals))
-        values = (key(v) for v in val if v is not None)
+            child_name = None
+            child_index = None
+        if child_name is not None:
+            values = (
+                key(cv)
+                for elem in val
+                if elem is not None
+                for cv in (_extract_struct_field(elem, child_name, child_index),)
+                if cv is not None
+            )
+        else:
+            values = (key(v) for v in val if v is not None)
         return self.matches(values, keys)
 
     def matches(self, values, keys):

@@ -20,7 +20,7 @@
 import json
 from typing import List, Optional
 
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ArrayLiterals, Predicate
 from pypaimon.execution.native import table as native_table
 from pypaimon.schema.data_types import DataField, RowType
 
@@ -35,6 +35,8 @@ def _predicate_to_native(predicate: Predicate) -> dict:
             'method': predicate.method,
             'children': [_predicate_to_native(child) for child in children],
         }
+    if isinstance(predicate.literals, ArrayLiterals) and predicate.literals.child_name is not None:
+        raise NotImplementedError("Native backend does not support ARRAY<ROW> child predicates")
     result = {
         'method': predicate.method,
         'field': predicate.field,
