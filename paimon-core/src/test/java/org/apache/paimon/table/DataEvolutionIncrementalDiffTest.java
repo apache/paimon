@@ -26,6 +26,7 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.data.AudioFrameDescriptor;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
@@ -1109,6 +1110,49 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         update(table, new String[] {"payload"}, 0, GenericRow.of(second), GenericRow.of(second));
         assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,1,0", "0,2,0", "0,1,1"})
+    void testAudioDiff(int start, int count, int stream) throws Exception {
+        FileStoreTable table = createAudioTable();
+        UriReader reader = UriReader.fromFile(table.fileIO());
+        String uri = tempPath.resolve("source.wav").toUri().toString();
+        Blob first = Blob.fromDescriptor(reader, new AudioFrameDescriptor(uri, 0, 3, 0));
+        Blob second =
+                Blob.fromDescriptor(
+                        reader, new AudioFrameDescriptor(uri, 0, 3, start, count, stream));
+        write(table, GenericRow.of(0, first), GenericRow.of(1, second));
+        update(table, new String[] {"payload"}, 0, GenericRow.of(second), GenericRow.of(second));
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
+    }
+
+    @Test
+    void testAudioTimeTravelAfterDrop() throws Exception {
+        FileStoreTable table = createAudioTable();
+        String uri = tempPath.resolve("source.wav").toUri().toString();
+        Blob audio =
+                Blob.fromDescriptor(
+                        UriReader.fromFile(table.fileIO()), new AudioFrameDescriptor(uri, 0, 3, 0));
+        write(table, GenericRow.of(0, audio));
+        catalog.alterTable(identifier(), SchemaChange.dropColumn("payload"), false);
+        table = getTableDefault();
+        write(table, GenericRow.of(1));
+        FileStoreTable historical =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        assertThat(historical.coreOptions().audioFrameFields()).containsExactly("payload");
+    }
+
+    private FileStoreTable createAudioTable() throws Exception {
+        Files.write(tempPath.resolve("source.wav"), new byte[] {1, 2, 3});
+        catalog.createTable(
+                identifier(),
+                payloadSchema(DataTypes.BLOB())
+                        .option(CoreOptions.AUDIO_FRAME_FIELD.key(), "payload")
+                        .build(),
+                false);
+        return getTableDefault();
     }
 
     @ParameterizedTest

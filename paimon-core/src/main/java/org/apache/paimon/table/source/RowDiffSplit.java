@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.data.AudioFrameDescriptor;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobRef;
@@ -392,14 +393,32 @@ public final class RowDiffSplit extends IndexedSplit {
                 }
                 BlobDescriptor a = ((VideoFrameDescriptor) aDesc).payloadDescriptor();
                 BlobDescriptor b = ((VideoFrameDescriptor) bDesc).payloadDescriptor();
-                if (!a.equals(lastLeft) || !b.equals(lastRight)) {
-                    lastEqual = equalPayloads(left, right, a, b);
-                    lastLeft = a;
-                    lastRight = b;
+                return equalMediaPayloads(left, right, a, b);
+            }
+            if (aDesc instanceof AudioFrameDescriptor || bDesc instanceof AudioFrameDescriptor) {
+                if (!(aDesc instanceof AudioFrameDescriptor)
+                        || !(bDesc instanceof AudioFrameDescriptor)) {
+                    return false;
                 }
-                return lastEqual;
+                AudioFrameDescriptor a = (AudioFrameDescriptor) aDesc;
+                AudioFrameDescriptor b = (AudioFrameDescriptor) bDesc;
+                return a.startSample() == b.startSample()
+                        && a.sampleCount() == b.sampleCount()
+                        && a.streamIndex() == b.streamIndex()
+                        && equalMediaPayloads(
+                                left, right, a.payloadDescriptor(), b.payloadDescriptor());
             }
             return equalPayloads(left, right, aDesc, bDesc);
+        }
+
+        private boolean equalMediaPayloads(
+                Blob left, Blob right, BlobDescriptor a, BlobDescriptor b) {
+            if (!a.equals(lastLeft) || !b.equals(lastRight)) {
+                lastEqual = equalPayloads(left, right, a, b);
+                lastLeft = a;
+                lastRight = b;
+            }
+            return lastEqual;
         }
     }
 

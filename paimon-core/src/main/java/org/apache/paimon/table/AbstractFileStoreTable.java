@@ -746,7 +746,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                         CoreOptions.BLOB_FIELD,
                         CoreOptions.BLOB_DESCRIPTOR_FIELD,
                         CoreOptions.BLOB_VIEW_FIELD,
-                        CoreOptions.VIDEO_FRAME_FIELD)) {
+                        CoreOptions.VIDEO_FRAME_FIELD,
+                        CoreOptions.AUDIO_FRAME_FIELD)) {
             // Restore the canonical key and aliases together, or a stale alias may take effect
             // when the historical schema has no canonical value.
             List<String> keys = new ArrayList<>();
