@@ -19,8 +19,11 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot}
+import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.spark.{PaimonAppendTable, PaimonPrimaryKeyTable, PaimonSparkTestBase, PaimonTableTest}
 import org.apache.paimon.spark.catalyst.analysis.MergeInto
+import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.types.DataTypes
 import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.{AnalysisException, Row}
@@ -33,8 +36,9 @@ import org.apache.spark.sql.util.QueryExecutionListener
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
 
 import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, Executors}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 
+import scala.collection.JavaConverters._
 import scala.concurrent.{Await, Future}
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration.DurationInt
@@ -1004,6 +1008,161 @@ abstract class MergeIntoTableTestBase extends PaimonSparkTestBase with PaimonTab
     }
   }
 
+  for {
+    (targetType, pad) <- Seq("VARCHAR(4)" -> "", "CHAR(4)" -> "  ")
+    (clauses, updated) <- Seq(
+      "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *" -> true,
+      "WHEN NOT MATCHED THEN INSERT *" -> false)
+  } {
+    val label = if (updated) "" else ", insert only"
+    test(
+      s"Paimon MergeInto: merge-schema adds a column to a target with a $targetType column$label") {
+      withTable("source", "target") {
+        withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+          createTable("source", "a INT, b STRING, c INT", Seq("a"))
+          spark.sql("INSERT INTO source VALUES (1, 'u1', 10), (3, 'u3', 30), (4, 'toolong', 40)")
+
+          def mergeInto(condition: String): Unit = {
+            sql("DROP TABLE IF EXISTS target")
+            createTable("target", s"a INT, b $targetType", Seq("a"))
+            sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+            sql(s"""
+                   |MERGE INTO target
+                   |USING (SELECT * FROM source WHERE $condition) s
+                   |ON target.a = s.a
+                   |$clauses
+                   |""".stripMargin)
+          }
+
+          mergeInto("a < 4")
+          val first = if (updated) Row(1, s"u1$pad", 10) else Row(1, s"v1$pad", null)
+          checkAnswer(
+            sql("SELECT * FROM target ORDER BY a"),
+            Seq(first, Row(2, s"v2$pad", null), Row(3, s"u3$pad", 30)))
+
+          // `b` keeps its type, so the length limit still applies.
+          assertThatThrownBy(() => mergeInto("a = 4"))
+            .hasMessageContaining("Exceeds char/varchar type length limitation")
+        }
+      }
+    }
+  }
+
+  test("Paimon MergeInto: CHAR column that is read or left untouched") {
+    withTable("source", "target") {
+      createTable("target", "a INT, b CHAR(3), x INT", Seq("a"))
+      sql("INSERT INTO target VALUES (1, 'v1', 1), (2, 'v2', 2)")
+      createTable("source", "a INT, b CHAR(3), x INT", Seq("a"))
+      sql("INSERT INTO source VALUES (1, 'u1', 10), (2, 'u2', 20), (3, 'u3', 30)")
+
+      // The CHAR column is neither assigned nor read.
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.a = 1 THEN UPDATE SET x = source.x
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 10), Row(2, "v2 ", 2)))
+
+      // A clause condition and an assignment value read it.
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.b = 'v2' THEN UPDATE SET x = length(target.b)
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 10), Row(2, "v2 ", 3)))
+
+      // The merge condition reads the CHAR columns of both sides, and an explicit assignment
+      // writes one.
+      sql("""
+            |MERGE INTO target USING source
+            |ON target.a = source.a AND target.b = 'v2' AND source.b = 'u2'
+            |WHEN MATCHED THEN UPDATE SET b = source.b
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 10), Row(2, "u2 ", 3)))
+
+      // `*` and a literal assign it; the stored values are padded on write.
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.a = 1 THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT (a, b, x) VALUES (source.a, 'w', source.x)
+            |""".stripMargin)
+      val expected = Seq(Row(1, "u1 ", 10), Row(2, "u2 ", 3), Row(3, "w  ", 30))
+      if (gteqSpark3_4) {
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+          checkAnswer(sql("SELECT * FROM target ORDER BY a"), expected)
+        }
+      } else {
+        checkAnswer(sql("SELECT * FROM target ORDER BY a"), expected)
+      }
+
+      assertThatThrownBy(() => sql("""
+                                     |MERGE INTO target USING source ON target.a = source.a
+                                     |WHEN MATCHED THEN UPDATE SET b = 'toolong'
+                                     |""".stripMargin))
+        .hasMessageContaining("Exceeds char/varchar type length limitation")
+    }
+  }
+
+  test("Paimon MergeInto: CHAR column stored without padding is read padded") {
+    // The ORC reader drops the trailing spaces of a CHAR value; Spark pads it back on read since
+    // 3.4, and the MERGE must see the same value as a SELECT.
+    assume(gteqSpark3_4)
+    withTable("source", "target") {
+      createTable("target", "a INT, b CHAR(3), x INT", Seq("a"), extraProps = orcProps)
+      sql("INSERT INTO target VALUES (1, 'v1', 1), (2, 'v2', 2)")
+      createTable("source", "a INT, b CHAR(3), x INT", Seq("a"))
+      sql("INSERT INTO source VALUES (1, 'v1', 10), (3, 'v3', 30)")
+      checkAnswer(sql("SELECT a FROM target WHERE b = 'v1'"), Seq(Row(1)))
+
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.b = 'v1' THEN UPDATE SET x = length(target.b)
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 3), Row(2, "v2 ", 2)))
+
+      // Shift the source keys, so a source row that fails to match is inserted as a new row
+      // instead of upserting onto key 1 of a primary-key target.
+      sql("""
+            |MERGE INTO target USING (SELECT a + 10 AS a, b, x FROM source) s ON target.b = s.b
+            |WHEN MATCHED THEN UPDATE SET x = s.x
+            |WHEN NOT MATCHED THEN INSERT *
+            |""".stripMargin)
+      checkAnswer(
+        sql("SELECT * FROM target ORDER BY a"),
+        Seq(Row(1, "v1 ", 10), Row(2, "v2 ", 2), Row(13, "v3 ", 30)))
+    }
+  }
+
+  private val orcProps = Map("file.format" -> "orc")
+
+  test("Paimon MergeInto: merge-schema widens a VARCHAR column and adds a column") {
+    withTable("source", "target") {
+      createTable("target", "a INT, b VARCHAR(4)", Seq("a"))
+      spark.sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+
+      createTable("source", "a INT, b STRING, c INT", Seq("a"))
+      spark.sql("INSERT INTO source VALUES (1, 'toolong', 10), (3, 'u3', 30)")
+
+      withSparkSQLConf(
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        spark.sql("""
+                    |MERGE INTO target
+                    |USING source
+                    |ON target.a = source.a
+                    |WHEN MATCHED THEN
+                    |UPDATE SET *
+                    |WHEN NOT MATCHED THEN
+                    |INSERT *
+                    |""".stripMargin)
+
+        // `b` is widened to STRING, so the old length limit no longer applies.
+        checkAnswer(
+          spark.sql("SELECT * FROM target ORDER BY a"),
+          Seq(Row(1, "toolong", 10), Row(2, "v2", null), Row(3, "u3", 30)))
+        assert(loadTable("target").rowType().getField("b").`type`().asSQLString() == "STRING")
+      }
+    }
+  }
+
   test("Paimon MergeInto: merge-schema disabled silently drops source-extra columns") {
     withTable("source", "target") {
       withSparkSQLConf("spark.paimon.write.merge-schema" -> "false") {
@@ -1536,6 +1695,938 @@ abstract class MergeIntoTableTestBase extends PaimonSparkTestBase with PaimonTab
 
 trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimaryKeyTable {
   import testImplicits._
+
+  for (partitionedUpdate <- Seq(false, true)) {
+    test(
+      s"Paimon MergeInto: schema evolution skips an unused CHAR key preflight ($partitionedUpdate)") {
+      assume(gteqSpark3_4)
+      withTable("char_target") {
+        withTempView("char_source") {
+          withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+            val partition = if (partitionedUpdate) "PARTITIONED BY (k)" else ""
+            val update = if (partitionedUpdate) "WHEN MATCHED THEN UPDATE SET v = s.v" else ""
+            spark.sql(s"""
+                         |CREATE TABLE char_target (k CHAR(3), id INT, v INT)
+                         |$partition
+                         |TBLPROPERTIES ('primary-key'='k,id', 'bucket'='8', 'file.format'='parquet')
+                         |""".stripMargin)
+            spark.sql("INSERT INTO char_target VALUES ('a', 1, 10)")
+            Seq(("a  ", 1, 15, "existing"), ("b  ", 1, 20, "new"))
+              .toDF("k", "id", "v", "extra")
+              .createOrReplaceTempView("char_source")
+
+            val actions = new ConcurrentLinkedQueue[String]()
+            val listener = new QueryExecutionListener {
+              override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+
+              override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = {
+                actions.add(name)
+              }
+            }
+
+            spark.listenerManager.register(listener)
+            try {
+              spark.sql(s"""
+                           |MERGE INTO char_target t USING char_source s ON t.k = s.k AND t.id = s.id
+                           |$update
+                           |WHEN NOT MATCHED THEN INSERT *
+                           |""".stripMargin)
+              Utils.waitUntilEventEmpty(spark)
+            } finally {
+              spark.listenerManager.unregister(listener)
+            }
+
+            // A matched update counts duplicate source matches. Neither case needs a preflight.
+            val expectedCounts = if (partitionedUpdate) 1 else 0
+            assert(actions.asScala.count(_ == "count") == expectedCounts, actions)
+            val updatedValue = if (partitionedUpdate) 15 else 10
+            checkAnswer(
+              spark.sql("SELECT v, extra FROM char_target"),
+              Seq(Row(updatedValue, null), Row(20, "new")))
+          }
+        }
+      }
+    }
+  }
+
+  for (originalType <- Seq("CHAR", "VARCHAR")) {
+    test(s"Paimon MergeInto: widening a $originalType column accepts the new value") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true",
+          "spark.paimon.write.merge-schema.type-widening" -> "true") {
+          spark.sql(s"""
+                       |CREATE TABLE char_target (k CHAR(3), c $originalType(3), v INT)
+                       |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                       |""".stripMargin)
+          writeWithJavaApi(
+            "char_target",
+            GenericRow.of(BinaryString.fromString("a"), BinaryString.fromString("b"), Int.box(10)))
+          spark.sql("CREATE TABLE char_source (sk CHAR(3), c STRING, v INT)")
+          spark.sql("INSERT INTO char_source VALUES ('a', 'widened', 20)")
+          spark.sql("""
+                      |MERGE INTO char_target t USING char_source s ON t.k = s.sk AND t.c = 'b'
+                      |WHEN MATCHED THEN UPDATE SET *
+                      |""".stripMargin)
+
+          assertThat(loadTable("char_target").rowType().getTypeAt(1)).isEqualTo(DataTypes.STRING())
+          withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+            checkAnswer(spark.sql("SELECT k, c, v FROM char_target"), Row("a", "widened", 20))
+          }
+        }
+      }
+    }
+  }
+
+  for (readBucket <- Seq(false, true)) {
+    test(s"Paimon MergeInto: schema evolution preserves metadata used by the match ($readBucket)") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true") {
+          spark.sql("""
+                      |CREATE TABLE char_target (k CHAR(3), v INT)
+                      |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                      |""".stripMargin)
+          writeWithJavaApi("char_target", GenericRow.of(BinaryString.fromString("a"), Int.box(10)))
+          val bucketField = if (readBucket) "" else ", __paimon_bucket INT"
+          val bucketValue = if (readBucket) "" else ", 43"
+          val bucketCondition = if (readBucket) "AND t.__paimon_bucket >= 0" else ""
+          spark.sql(s"""
+                       |CREATE TABLE char_source (
+                       |  sk CHAR(3), v INT, __paimon_char_key_bucket INT$bucketField)
+                       |""".stripMargin)
+          spark.sql(s"INSERT INTO char_source VALUES ('a', 20, 42$bucketValue)")
+          spark.sql(s"""
+                       |MERGE INTO char_target t USING char_source s
+                       |ON t.k = s.sk AND t.__paimon_char_key_bucket >= 0 $bucketCondition
+                       |WHEN MATCHED THEN UPDATE SET *
+                       |""".stripMargin)
+
+          withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+            val bucketProjection = if (readBucket) "" else ", __paimon_bucket"
+            val expected = if (readBucket) Row("a", 20, 42) else Row("a", 20, 42, 43)
+            checkAnswer(
+              spark.sql(s"SELECT k, v, __paimon_char_key_bucket$bucketProjection FROM char_target"),
+              expected)
+          }
+        }
+      }
+    }
+  }
+
+  for (partitioned <- Seq(false, true)) {
+    test(
+      s"Paimon MergeInto: reject a changed CHAR primary key before schema evolution ($partitioned)") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true") {
+          val partition = if (partitioned) "PARTITIONED BY (k)" else ""
+          spark.sql(s"""
+                       |CREATE TABLE char_target (k CHAR(3), id INT, v INT)
+                       |$partition
+                       |TBLPROPERTIES ('primary-key'='k,id', 'bucket'='8', 'file.format'='parquet')
+                       |""".stripMargin)
+          writeWithJavaApi(
+            "char_target",
+            GenericRow.of(BinaryString.fromString("a"), Int.box(1), Int.box(10)))
+          spark.sql("CREATE TABLE char_source (k CHAR(3), id INT, v INT, extra STRING)")
+          spark.sql("INSERT INTO char_source VALUES ('a', 1, 20, 'new')")
+          val target = loadTable("char_target")
+          val schemaId = target.schema().id()
+          val snapshotId = target.snapshotManager().latestSnapshotId()
+          val clauses = Seq(
+            """ON t.k = s.k AND t.id = s.id
+              |WHEN MATCHED THEN UPDATE SET k = 'b', v = 20
+              |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+            """ON false
+              |WHEN NOT MATCHED THEN INSERT *
+              |WHEN NOT MATCHED BY SOURCE THEN UPDATE SET k = 'b', v = 20""".stripMargin
+          )
+
+          clauses.foreach {
+            clause =>
+              assertThatThrownBy(
+                () => {
+                  spark.sql(s"MERGE INTO char_target t USING char_source s $clause").collect()
+                }).hasStackTraceContaining("Can't update the CHAR primary key column in MERGE.")
+              val after = loadTable("char_target")
+              assertThat(after.schema().id()).isEqualTo(schemaId)
+              assertThat(after.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+              checkAnswer(spark.sql("SELECT k, id, v FROM char_target"), Row("a  ", 1, 10))
+          }
+        }
+      }
+    }
+  }
+
+  for (format <- Seq("parquet", "orc")) {
+    test(s"Paimon MergeInto: schema evolution with an existing $format CHAR primary key") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true") {
+          spark.sql(s"""
+                       |CREATE TABLE char_target (k CHAR(3), v INT)
+                       |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='$format')
+                       |""".stripMargin)
+          writeWithJavaApi("char_target", GenericRow.of(BinaryString.fromString("a"), Int.box(10)))
+          spark.sql("ALTER TABLE char_target SET TBLPROPERTIES ('file.format' = 'parquet')")
+          spark.sql("CREATE TABLE char_source (k CHAR(3), v INT, extra STRING)")
+          spark.sql("INSERT INTO char_source VALUES ('a', 20, 'new')")
+          val merge = """
+                        |MERGE INTO char_target t USING char_source s ON t.k = s.k
+                        |WHEN MATCHED THEN UPDATE SET *
+                        |""".stripMargin
+
+          if (format == "parquet") {
+            spark.sql(merge)
+            withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+              checkAnswer(spark.sql("SELECT k, v, extra FROM char_target"), Row("a", 20, "new"))
+            }
+          } else {
+            val target = loadTable("char_target")
+            val schemaId = target.schema().id()
+            val snapshotId = target.snapshotManager().latestSnapshotId()
+            assertThatThrownBy(() => spark.sql(merge).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            val after = loadTable("char_target")
+            assertThat(after.schema().id()).isEqualTo(schemaId)
+            assertThat(after.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+            checkAnswer(spark.sql("SELECT * FROM char_target"), Row("a  ", 10))
+          }
+        }
+      }
+    }
+  }
+
+  for {
+    action <- Seq("MATCHED", "NOT MATCHED BY SOURCE")
+    format <- Seq("parquet", "orc")
+  } {
+    test(s"Paimon MergeInto: CHAR primary key DELETE on $action with $format files") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true") {
+          spark.sql(s"""
+                       |CREATE TABLE char_target (k CHAR(3), v INT)
+                       |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='$format')
+                       |""".stripMargin)
+          // Write the key that the DELETE must retract without Spark's CHAR padding.
+          writeWithJavaApi(
+            "char_target",
+            GenericRow.of(BinaryString.fromString("a"), Int.box(10)),
+            GenericRow.of(BinaryString.fromString("b"), Int.box(20)))
+          spark.sql("ALTER TABLE char_target SET TBLPROPERTIES ('file.format' = 'parquet')")
+          spark.sql("CREATE TABLE char_source (k CHAR(3), v INT, extra STRING)")
+          val matchedDelete = action == "MATCHED"
+          val sourceKey = if (matchedDelete) "a" else "b"
+          spark.sql(s"INSERT INTO char_source VALUES ('$sourceKey', 99, 'match'), ('c', 30, 'new')")
+
+          val matched = if (matchedDelete) "WHEN MATCHED THEN DELETE" else ""
+          val notMatchedBySource =
+            if (matchedDelete) "" else "WHEN NOT MATCHED BY SOURCE THEN DELETE"
+          val merge = s"""
+                         |MERGE INTO char_target t USING char_source s ON t.k = s.k
+                         |$matched
+                         |WHEN NOT MATCHED THEN INSERT *
+                         |$notMatchedBySource
+                         |""".stripMargin
+
+          if (format == "parquet") {
+            spark.sql(merge)
+            checkAnswer(
+              spark.sql("SELECT k, v, extra FROM char_target"),
+              Seq(Row("b  ", 20, null), Row("c  ", 30, "new")))
+          } else {
+            val target = loadTable("char_target")
+            val schemaId = target.schema().id()
+            val snapshotId = target.snapshotManager().latestSnapshotId()
+            assertThatThrownBy(() => spark.sql(merge).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            val after = loadTable("char_target")
+            assertThat(after.schema().id()).isEqualTo(schemaId)
+            assertThat(after.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+            checkAnswer(
+              spark.sql("SELECT k, v FROM char_target"),
+              Seq(Row("a  ", 10), Row("b  ", 20)))
+          }
+        }
+      }
+    }
+  }
+
+  test("Paimon MergeInto: equal composite CHAR keys retain each stored key and bucket") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (p CHAR(3), k CHAR(3), v INT)
+                    |PARTITIONED BY (p)
+                    |TBLPROPERTIES ('primary-key'='p,k', 'bucket'='8', 'file.format'='parquet')
+                    |""".stripMargin)
+        writeWithJavaApi(
+          "char_target",
+          GenericRow.of(BinaryString.fromString("x"), BinaryString.fromString("a"), Int.box(10)),
+          GenericRow.of(BinaryString.fromString("x"), BinaryString.fromString("a  "), Int.box(11))
+        )
+        spark.sql("CREATE TABLE char_source (p CHAR(3), k CHAR(3), v INT)")
+        spark.sql("INSERT INTO char_source VALUES ('x', 'a', 20)")
+
+        def bucketByKey(): Map[(String, String), Int] = {
+          val builder = loadTable("char_target").newReadBuilder()
+          val read = builder.newRead()
+          builder
+            .newScan()
+            .plan()
+            .splits()
+            .asScala
+            .flatMap {
+              case split: DataSplit =>
+                val rows = read.createReader(split).toCloseableIterator()
+                try {
+                  rows.asScala.map {
+                    row => (row.getString(0).toString, row.getString(1).toString) -> split.bucket()
+                  }.toList
+                } finally {
+                  rows.close()
+                }
+              case split => fail(s"Unexpected split: $split")
+            }
+            .toMap
+        }
+
+        val originalBuckets = bucketByKey()
+        assert(originalBuckets.keySet == Set(("x", "a"), ("x", "a  ")))
+        assert(originalBuckets.values.toSet.size == 2)
+
+        spark.sql("""
+                    |MERGE INTO char_target t USING char_source s ON t.p = s.p AND t.k = s.k
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |""".stripMargin)
+        checkAnswer(
+          spark.sql("SELECT p, k, v FROM char_target"),
+          Seq(Row("x  ", "a  ", 20), Row("x  ", "a  ", 20)))
+        assert(bucketByKey() == originalBuckets)
+      }
+    }
+  }
+
+  test("Paimon MergeInto: merge-schema adds the first CHAR column in V1") {
+    withTable("source", "target") {
+      createTable("target", "a INT, b STRING", Seq("a"))
+      sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+      createTable("source", "a INT, b STRING, c CHAR(4)", Seq("a"))
+      sql("INSERT INTO source VALUES (1, 's1', 'c1'), (2, 's2', 'c2'), (3, 's3', 'c3')")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""
+              |MERGE INTO target USING source ON target.a = source.a
+              |WHEN MATCHED AND target.a = 1 THEN UPDATE SET b = source.b
+              |WHEN MATCHED THEN DELETE
+              |WHEN NOT MATCHED THEN INSERT *
+              |""".stripMargin)
+      }
+
+      assert(loadTable("target").rowType().getTypeAt(2).asSQLString() == "CHAR(4)")
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, "s1", null), Row(3, "s3", "c3  ")))
+    }
+  }
+
+  test("Paimon MergeInto: CHAR partition value stored without padding is read padded") {
+    // Paimon's Java API stores a CHAR value as given; Spark pads it on read since 3.4, and the
+    // MERGE must see the same value as a SELECT.
+    assume(gteqSpark3_4)
+    Seq(
+      "'primary-key' = 'id,p', 'bucket' = '1'",
+      "'bucket' = '-1'",
+      "'bucket' = '-1', 'deletion-vectors.enabled' = 'true'",
+      "'bucket' = '2', 'bucket-key' = 'id'"
+    ).foreach {
+      props =>
+        withTable("source", "target") {
+          sql(s"""CREATE TABLE target (id INT, p CHAR(3), v INT) PARTITIONED BY (p)
+                 |TBLPROPERTIES ($props)""".stripMargin)
+          writeWithJavaApi("target", GenericRow.of(1, BinaryString.fromString("x"), 10))
+          Seq((1, 20)).toDF("id", "v").createOrReplaceTempView("source")
+
+          sql("""
+                |MERGE INTO target USING source ON target.id = source.id
+                |WHEN MATCHED AND length(target.p) = 1 THEN UPDATE SET v = source.v
+                |""".stripMargin)
+          checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x  ", 10)))
+
+          sql("""
+                |MERGE INTO target USING source ON target.id = source.id AND target.p = 'x'
+                |WHEN MATCHED THEN UPDATE SET v = length(target.p)
+                |""".stripMargin)
+          checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x  ", 3)))
+          // A row whose partition is not assigned stays in the partition as stored.
+          withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+            checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x", 3)))
+          }
+        }
+    }
+  }
+
+  test("Paimon MergeInto: matched update keeps the stored CHAR primary key") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "target") {
+      sql("""CREATE TABLE target (id INT, p CHAR(3), v INT) PARTITIONED BY (p)
+            |TBLPROPERTIES ('primary-key' = 'id,p', 'bucket' = '1')""".stripMargin)
+      writeWithJavaApi("target", GenericRow.of(1, BinaryString.fromString("x"), 10))
+      sql("CREATE TABLE char_source (id INT, p CHAR(3), v INT)")
+      sql("INSERT INTO char_source VALUES (1, 'x', 20), (2, 'y', 30)")
+
+      sql("""
+            |MERGE INTO target t USING char_source s ON t.id = s.id AND t.p = s.p
+            |WHEN MATCHED THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT *
+            |""".stripMargin)
+      checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x  ", 20), Row(2, "y  ", 30)))
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "x", 20), Row(2, "y  ", 30)))
+      }
+    }
+  }
+
+  test("Paimon MergeInto: matched update keeps unpadded partition and data CHAR keys") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+        sql("""
+              |CREATE TABLE char_target (p CHAR(3), k CHAR(3), v INT) PARTITIONED BY (p)
+              |TBLPROPERTIES ('primary-key' = 'p,k', 'bucket' = '8', 'file.format' = 'parquet')
+              |""".stripMargin)
+        writeWithJavaApi(
+          "char_target",
+          GenericRow.of(BinaryString.fromString("x"), BinaryString.fromString("a"), Int.box(10)))
+        sql("CREATE TABLE char_source (p CHAR(3), k CHAR(3), v INT)")
+        sql("INSERT INTO char_source VALUES ('x', 'a', 20), ('y', 'b', 30)")
+
+        sql("""
+              |MERGE INTO char_target t USING char_source s ON t.p = s.p AND t.k = s.k
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *
+              |""".stripMargin)
+
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+          checkAnswer(
+            sql("SELECT p, k, v FROM char_target"),
+            Seq(Row("x", "a", 20), Row("y  ", "b  ", 30)))
+        }
+      }
+    }
+  }
+
+  test("Paimon MergeInto: reject changing non-CHAR primary key in composite CHAR key update") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (k CHAR(3), id INT, v INT)
+                    |TBLPROPERTIES ('primary-key'='k,id', 'bucket'='8', 'file.format'='parquet')
+                    |""".stripMargin)
+        spark.sql("CREATE TABLE char_source (k CHAR(3), id INT, v INT)")
+        spark.sql("INSERT INTO char_target VALUES ('a', 1, 10), ('a', 2, 99)")
+        spark.sql("INSERT INTO char_source VALUES ('a', 1, 20)")
+
+        val before = loadTable("char_target")
+        val schemaId = before.schema().id()
+        val snapshotId = before.snapshotManager().latestSnapshotId()
+        val beforeRows =
+          spark.sql("SELECT k, id, v, __paimon_bucket FROM char_target ORDER BY id").collect()
+
+        assertThatThrownBy {
+          () =>
+            spark
+              .sql("""
+                     |MERGE INTO char_target t
+                     |USING (SELECT k, id, v, 'new' AS extra FROM char_source) s
+                     |ON t.k = s.k AND t.id = s.id
+                     |WHEN MATCHED THEN UPDATE SET id = s.id + 1, v = s.v
+                     |WHEN NOT MATCHED THEN INSERT *
+                     |""".stripMargin)
+              .collect()
+        }.hasStackTraceContaining("Can't update the primary key column in update clause.")
+
+        assertThatThrownBy {
+          () =>
+            spark
+              .sql("""
+                     |MERGE INTO char_target t
+                     |USING (SELECT k, id, v, 'new' AS extra FROM char_source) s
+                     |ON t.k = s.k AND t.id = s.id
+                     |WHEN NOT MATCHED THEN INSERT *
+                     |WHEN NOT MATCHED BY SOURCE THEN UPDATE SET id = id + 1
+                     |""".stripMargin)
+              .collect()
+        }.hasStackTraceContaining("Can't update the primary key column in update clause.")
+
+        val after = loadTable("char_target")
+        assertThat(after.schema().id()).isEqualTo(schemaId)
+        assertThat(after.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+        checkAnswer(
+          spark.sql("SELECT k, id, v, __paimon_bucket FROM char_target ORDER BY id"),
+          beforeRows)
+
+        // Assigning the same non-CHAR key succeeds.
+        spark.sql("""
+                    |MERGE INTO char_target t
+                    |USING (SELECT k, id, v, 'new' AS extra FROM char_source) s
+                    |ON t.k = s.k AND t.id = s.id
+                    |WHEN MATCHED THEN UPDATE SET id = s.id, v = s.v, extra = s.extra
+                    |WHEN NOT MATCHED THEN INSERT *
+                    |""".stripMargin)
+        checkAnswer(
+          spark.sql("SELECT k, id, v, extra FROM char_target ORDER BY id"),
+          Seq(Row("a  ", 1, 20, "new"), Row("a  ", 2, 99, null)))
+      }
+    }
+  }
+
+  for (format <- Seq("orc", "parquet")) {
+    test(s"Paimon DML: reject a legacy ORC composite CHAR key when writing $format") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true") {
+          sql("""
+                |CREATE TABLE char_target (k CHAR(3), p CHAR(3), v INT) PARTITIONED BY (p)
+                |TBLPROPERTIES ('primary-key' = 'p,k', 'bucket' = '8', 'file.format' = 'orc')
+                |""".stripMargin)
+          writeWithJavaApi(
+            "char_target",
+            GenericRow.of(
+              BinaryString.fromString("a  "),
+              BinaryString.fromString("x"),
+              Int.box(10)))
+          if (format == "parquet") {
+            sql("ALTER TABLE char_target SET TBLPROPERTIES ('file.format' = 'parquet')")
+          }
+          sql("CREATE TABLE char_source (k CHAR(3), p CHAR(3), v INT, extra STRING)")
+          sql("INSERT INTO char_source VALUES ('a', 'x', 20, 'matched'), ('b', 'y', 30, 'new')")
+
+          val original = loadTable("char_target")
+          val schemaId = original.schema().id()
+          val snapshotId = original.snapshotManager().latestSnapshotId()
+          val statements = Seq(
+            """MERGE INTO char_target t USING char_source s ON t.p = s.p AND t.k = s.k
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *
+              |""".stripMargin,
+            "UPDATE char_target SET v = 20 WHERE p = 'x' AND v = 10",
+            "DELETE FROM char_target WHERE p = 'x' AND v = 10"
+          )
+          statements.foreach {
+            statement =>
+              assertThatThrownBy(() => sql(statement).collect())
+                .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+              val unchanged = loadTable("char_target")
+              assertThat(unchanged.schema().id()).isEqualTo(schemaId)
+              assertThat(unchanged.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+              checkAnswer(sql("SELECT k, p, v FROM char_target"), Row("a  ", "x  ", 10))
+          }
+
+          sql("""
+                |MERGE INTO char_target t USING char_source s ON t.p = s.p AND t.k = s.k
+                |WHEN NOT MATCHED THEN INSERT (k, p, v) VALUES (s.k, s.p, s.v)
+                |""".stripMargin)
+          checkAnswer(
+            sql("SELECT k, p, v FROM char_target"),
+            Seq(Row("a  ", "x  ", 10), Row("b  ", "y  ", 30)))
+        }
+      }
+    }
+  }
+
+  for (javaWritten <- Seq(false, true)) {
+    val writer = if (javaWritten) "unpadded Java API" else "Spark"
+    test(s"Paimon DML: reject short CHAR keys read back from ORC ($writer)") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "target") {
+        sql("""CREATE TABLE target (p CHAR(3), v INT)
+              |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'orc')
+              |""".stripMargin)
+        val keys = 'a' to 'p'
+        if (javaWritten) {
+          writeWithJavaApi(
+            "target",
+            keys.map(key => GenericRow.of(BinaryString.fromString(key.toString), Int.box(10))): _*)
+        } else {
+          sql(s"INSERT INTO target VALUES ${keys.map(key => s"('$key', 10)").mkString(", ")}")
+        }
+        sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+        sql(s"INSERT INTO char_source VALUES ${keys.map(key => s"('$key', 30)").mkString(", ")}")
+        val buckets = sql("SELECT p, __paimon_bucket FROM target").collect().toSeq
+        val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+        Seq(
+          "UPDATE target SET v = 20 WHERE length(p) = 3",
+          "UPDATE target SET p = p, v = 20 WHERE length(p) = 3",
+          "MERGE INTO target t USING char_source s ON t.p = s.p " +
+            "WHEN MATCHED THEN UPDATE SET v = s.v",
+          "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN UPDATE SET *",
+          "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN DELETE",
+          "DELETE FROM target WHERE length(p) = 3 AND substring(p, 1, 1) <= 'h'"
+        ).foreach {
+          statement =>
+            assertThatThrownBy(() => sql(statement).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            assertThat(loadTable("target").snapshotManager().latestSnapshotId())
+              .isEqualTo(snapshotId)
+            checkAnswer(sql("SELECT p, v FROM target"), keys.map(key => Row(s"$key  ", 10)))
+            checkAnswer(sql("SELECT p, __paimon_bucket FROM target"), buckets)
+        }
+      }
+    }
+  }
+
+  Seq("orc", "parquet", "avro").foreach {
+    writer =>
+      test(s"Paimon DML: write back full-length CHAR keys stored in ORC ($writer)") {
+        assume(gteqSpark3_4)
+        withTable("char_source", "target") {
+          sql("""CREATE TABLE target (p CHAR(3), v INT)
+                |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'orc')
+                |""".stripMargin)
+          val keys = ('a' to 'p').map(key => s"$key$key$key")
+          sql(s"INSERT INTO target VALUES ${keys.map(key => s"('$key', 10)").mkString(", ")}")
+          sql(s"INSERT INTO target VALUES ${keys.map(key => s"('$key', 11)").mkString(", ")}")
+          sql("CALL sys.compact(table => 'target')")
+          sql(s"ALTER TABLE target SET TBLPROPERTIES ('file.format' = '$writer')")
+          val buckets = sql("SELECT p, __paimon_bucket FROM target").collect().toSeq
+          def checkTarget(remaining: Seq[String], v: Int): Unit = {
+            checkAnswer(sql("SELECT p, v FROM target"), remaining.map(key => Row(key, v)))
+            checkAnswer(
+              sql("SELECT p, __paimon_bucket FROM target"),
+              buckets.filter(row => remaining.contains(row.getString(0))))
+          }
+
+          sql("UPDATE target SET v = 20 WHERE length(p) = 3")
+          checkTarget(keys, 20)
+
+          sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+          sql(s"INSERT INTO char_source VALUES ${keys.map(key => s"('$key', 30)").mkString(", ")}")
+          sql(
+            "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN UPDATE SET v = s.v")
+          checkTarget(keys, 30)
+
+          sql("""
+                |MERGE INTO target t USING (SELECT * FROM char_source WHERE p <= 'ddd') s
+                |ON t.p = s.p
+                |WHEN MATCHED THEN DELETE
+                |""".stripMargin)
+          checkTarget(keys.drop(4), 30)
+
+          sql("DELETE FROM target WHERE length(p) = 3 AND substring(p, 1, 1) <= 'h'")
+          checkTarget(keys.drop(8), 30)
+        }
+      }
+  }
+
+  test("Paimon DML: reject a short ORC CHAR key outside the bucket key") {
+    assume(gteqSpark3_4)
+    withTable("target") {
+      sql("""CREATE TABLE target (id INT, p CHAR(3), v INT)
+            |TBLPROPERTIES ('primary-key' = 'id,p', 'bucket-key' = 'id', 'bucket' = '8',
+            |'file.format' = 'orc')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 'e', 10), (2, 'fff', 10)")
+      val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(() => sql("UPDATE target SET v = 20 WHERE id = 1").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("target").snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+
+      sql("UPDATE target SET v = 20 WHERE id = 2")
+      checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "e  ", 10), Row(2, "fff", 20)))
+    }
+  }
+
+  for (mergeEngine <- Seq("deduplicate", "partial-update")) {
+    test(s"Paimon DML: reject short ORC CHAR keys in dynamic buckets ($mergeEngine)") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "target") {
+        sql(s"""CREATE TABLE target (p CHAR(3), v INT)
+               |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '-1', 'file.format' = 'orc',
+               |'merge-engine' = '$mergeEngine', 'dynamic-bucket.initial-buckets' = '1',
+               |'dynamic-bucket.assigner-parallelism' = '1')
+               |""".stripMargin)
+        // One file, so that deleting `a` by rewriting the file must write `b` back.
+        sql("INSERT INTO target SELECT /*+ REPARTITION(1) */ * FROM VALUES ('a', 10), ('b', 10)")
+        sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+        sql("INSERT INTO char_source VALUES ('a', 30)")
+        val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+        // Partial-update deletes by rewriting the files.
+        val statements = if (mergeEngine == "partial-update") {
+          Seq("DELETE FROM target WHERE length(p) = 3 AND p = 'a'")
+        } else {
+          Seq(
+            "UPDATE target SET v = 20 WHERE length(p) = 3",
+            "DELETE FROM target WHERE length(p) = 3 AND p = 'a'",
+            "MERGE INTO target t USING char_source s ON t.p = s.p " +
+              "WHEN MATCHED THEN UPDATE SET v = s.v",
+            "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN DELETE"
+          )
+        }
+        statements.foreach {
+          statement =>
+            assertThatThrownBy(() => sql(statement).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            assertThat(loadTable("target").snapshotManager().latestSnapshotId())
+              .isEqualTo(snapshotId)
+            checkAnswer(sql("SELECT p, v FROM target"), Seq(Row("a  ", 10), Row("b  ", 10)))
+        }
+      }
+    }
+  }
+
+  test("Paimon MergeInto: concurrent ADD COLUMN during preflight fails without corrupting values") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (k CHAR(3), id INT, v INT)
+                    |TBLPROPERTIES ('primary-key'='k,id', 'bucket'='8', 'file.format'='parquet')
+                    |""".stripMargin)
+        spark.sql("CREATE TABLE char_source (k CHAR(3), id INT, v INT)")
+        spark.sql("INSERT INTO char_target VALUES ('b', 2, 10)")
+        spark.sql("INSERT INTO char_source VALUES ('a', 1, 20)")
+
+        val beforeSnapshot = loadTable("char_target").snapshotManager().latestSnapshotId()
+        val sessionB = spark.newSession()
+        val started = new CountDownLatch(1)
+        val proceed = new CountDownLatch(1)
+        MergePreflightPause.reset(started, proceed)
+        spark.udf.register("review_pause", (v: Int) => MergePreflightPause.pause(v))
+        val currentDb = spark.catalog.currentDatabase
+        val alterError = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+        val alterFuture = Future {
+          try {
+            assert(started.await(30, TimeUnit.SECONDS))
+            sessionB.sql(s"ALTER TABLE paimon.$currentDb.char_target ADD COLUMN other STRING")
+          } catch {
+            case t: Throwable =>
+              alterError.set(t)
+              throw t
+          } finally {
+            proceed.countDown()
+          }
+        }
+        try {
+          val mergeError = intercept[Throwable] {
+            spark
+              .sql("""
+                     |MERGE INTO char_target t
+                     |USING (SELECT k, id, review_pause(v) AS v, 'new' AS extra FROM char_source) s
+                     |ON t.id = s.id
+                     |WHEN NOT MATCHED THEN INSERT *
+                     |WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = 21
+                     |""".stripMargin)
+              .collect()
+          }
+          assertThat(alterError.get()).isNull()
+          assertThat(ExceptionUtils.stringifyException(mergeError)).contains("schema")
+          Await.result(alterFuture, 30.seconds)
+        } finally {
+          proceed.countDown()
+          spark.sessionState.catalog.dropTempFunction("review_pause", ignoreIfNotExists = true)
+          MergePreflightPause.clear()
+        }
+
+        // The failed MERGE must not have committed a snapshot or published an extra schema.
+        val afterFail = loadTable("char_target")
+        assertThat(afterFail.snapshotManager().latestSnapshotId()).isEqualTo(beforeSnapshot)
+        assertThat(afterFail.schema().id()).isEqualTo(1L)
+
+        // Replanning after the concurrent ALTER succeeds with the right field mapping.
+        spark.sql("REFRESH TABLE char_target")
+        spark.sql("""
+                    |MERGE INTO char_target t
+                    |USING (SELECT k, id, v, 'new' AS extra FROM char_source) s
+                    |ON t.id = s.id
+                    |WHEN NOT MATCHED THEN INSERT *
+                    |WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = 21
+                    |""".stripMargin)
+        checkAnswer(
+          spark.sql("SELECT id, v, other, extra FROM char_target ORDER BY id"),
+          Seq(Row(1, 20, null, "new"), Row(2, 21, null, null)))
+      }
+    }
+  }
+
+  test("Paimon DML: Avro CHAR keys stay writable in dynamic buckets") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "target") {
+      sql("""CREATE TABLE target (p CHAR(3), v INT)
+            |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '-1', 'file.format' = 'avro')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES ('a', 10), ('b', 10)")
+      sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+      sql("INSERT INTO char_source VALUES ('a', 30)")
+
+      sql("UPDATE target SET v = 20 WHERE length(p) = 3")
+      sql(
+        "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN UPDATE SET v = s.v")
+      sql("DELETE FROM target WHERE length(p) = 3 AND p = 'b'")
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(sql("SELECT p, v FROM target"), Row("a  ", 30))
+      }
+    }
+  }
+
+  test("Paimon MergeInto: legacy charVarcharAsString rejects trailing-space CHAR key updates") {
+    withTable("char_target") {
+      withSparkSQLConf("spark.sql.legacy.charVarcharAsString" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (k CHAR(5), v INT)
+                    |TBLPROPERTIES ('primary-key'='k', 'bucket'='4', 'file.format'='parquet')
+                    |""".stripMargin)
+        spark.sql("INSERT INTO char_target VALUES ('a', 10)")
+        val snapshot = loadTable("char_target").snapshotManager().latestSnapshotId()
+        assertThatThrownBy {
+          () =>
+            spark
+              .sql("""
+                     |MERGE INTO char_target t USING (SELECT 'a' AS k, 20 AS v) s ON t.k = s.k
+                     |WHEN MATCHED THEN UPDATE SET t.k = 'a  ', t.v = s.v
+                     |""".stripMargin)
+              .collect()
+        }.hasStackTraceContaining("Can't update the CHAR primary key column in MERGE.")
+        assertThat(loadTable("char_target").snapshotManager().latestSnapshotId())
+          .isEqualTo(snapshot)
+      }
+    }
+  }
+
+  test("Paimon DML: reject a padded Parquet CHAR key once the table writes ORC") {
+    assume(gteqSpark3_4)
+    withTable("target") {
+      sql("""CREATE TABLE target (p CHAR(3), v INT)
+            |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'parquet')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES ('a', 10)")
+      sql("ALTER TABLE target SET TBLPROPERTIES ('file.format' = 'orc')")
+      val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+      Seq(
+        "UPDATE target SET v = 20 WHERE length(p) = 3",
+        "DELETE FROM target WHERE length(p) = 3 AND p = 'a'"
+      ).foreach {
+        statement =>
+          assertThatThrownBy(() => sql(statement).collect())
+            .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+          assertThat(loadTable("target").snapshotManager().latestSnapshotId())
+            .isEqualTo(snapshotId)
+          checkAnswer(sql("SELECT p, v FROM target"), Row("a  ", 10))
+      }
+    }
+  }
+
+  test("Paimon MergeInto: schema evolution on a branch keeps branch routing") {
+    withTable("char_source", "char_target") {
+      spark.sql("""
+                  |CREATE TABLE char_target (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='4', 'file.format'='parquet')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO char_target VALUES ('a', 10)")
+      val mainSnapshot = loadTable("char_target").snapshotManager().latestSnapshotId()
+      spark.sql("CALL paimon.sys.create_branch(table => 'char_target', branch => 'dev')")
+      spark.sql("CREATE TABLE char_source (k CHAR(3), v INT, extra STRING)")
+      spark.sql("INSERT INTO char_source VALUES ('b', 20, 'dev_val')")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        spark.sql("""
+                    |MERGE INTO `char_target$branch_dev` t
+                    |USING char_source s ON t.k = s.k
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |WHEN NOT MATCHED THEN INSERT *
+                    |""".stripMargin)
+      }
+
+      // The main branch must stay untouched while dev receives the evolved schema and row.
+      assertThat(loadTable("char_target").snapshotManager().latestSnapshotId())
+        .isEqualTo(mainSnapshot)
+      checkAnswer(spark.sql("SELECT k, v FROM char_target"), Seq(Row("a  ", 10)))
+      checkAnswer(
+        spark.sql("SELECT k, v, extra FROM `char_target$branch_dev` ORDER BY k"),
+        Seq(Row("b  ", 20, "dev_val")))
+    }
+  }
+
+  test(
+    "Paimon MergeInto: merge-schema preserves VARCHAR type when colliding with bucket metadata") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (k CHAR(3), v INT)
+                    |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                    |""".stripMargin)
+        spark.sql("INSERT INTO char_target VALUES ('a', 10)")
+        spark.sql(
+          "CREATE TABLE char_source (sk CHAR(3), v INT, __paimon_char_key_bucket VARCHAR(5))")
+        spark.sql("INSERT INTO char_source VALUES ('a', 20, 'hello')")
+        spark.sql("""
+                    |MERGE INTO char_target t USING char_source s
+                    |ON t.k = s.sk AND t.__paimon_char_key_bucket >= 0
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |""".stripMargin)
+
+        assert(
+          loadTable("char_target")
+            .rowType()
+            .getField("__paimon_char_key_bucket")
+            .`type`()
+            .asSQLString() ==
+            "VARCHAR(5)")
+        checkAnswer(
+          spark.sql("SELECT k, v, __paimon_char_key_bucket FROM char_target"),
+          Seq(Row("a  ", 20, "hello")))
+      }
+    }
+  }
+
+  test(
+    "Paimon MergeInto: merge-schema preserves CHAR and VARCHAR types on new nested struct fields") {
+    withTable("source", "target") {
+      createTable("target", "id INT, s STRUCT<a: INT>", Seq("id"))
+      sql("INSERT INTO target VALUES (1, named_struct('a', 10))")
+      sql("CREATE TABLE source (id INT, s STRUCT<a: INT, b: VARCHAR(4), c: CHAR(4)>)")
+      sql("INSERT INTO source VALUES (1, named_struct('a', 20, 'b', 'v1', 'c', 'c1'))")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""
+              |MERGE INTO target t USING source s ON t.id = s.id
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *
+              |""".stripMargin)
+      }
+
+      val structType =
+        loadTable("target")
+          .rowType()
+          .getField("s")
+          .`type`()
+          .asInstanceOf[org.apache.paimon.types.RowType]
+      assert(structType.getField("b").`type`().asSQLString() == "VARCHAR(4)")
+      assert(structType.getField("c").`type`().asSQLString() == "CHAR(4)")
+      checkAnswer(sql("SELECT id, s.a, s.b, s.c FROM target"), Seq(Row(1, 20, "v1", "c1  ")))
+    }
+  }
 
   test("Paimon MergeInto: wide pk table with update set star + insert star keeps pruned columns") {
     withTable("source", "target") {
@@ -2147,5 +3238,32 @@ trait MergeIntoAppendTableTest extends PaimonSparkTestBase with PaimonAppendTabl
     val random = new Random()
     val positiveInt = random.nextInt()
     if (positiveInt > 0) positiveInt else -positiveInt
+  }
+}
+
+private object MergePreflightPause {
+  @volatile private var started: CountDownLatch = _
+  @volatile private var proceed: CountDownLatch = _
+
+  def reset(startedLatch: CountDownLatch, proceedLatch: CountDownLatch): Unit = {
+    started = startedLatch
+    proceed = proceedLatch
+  }
+
+  def clear(): Unit = {
+    started = null
+    proceed = null
+  }
+
+  def pause(value: Int): Int = {
+    val s = started
+    val p = proceed
+    if (s != null) {
+      s.countDown()
+    }
+    if (p != null) {
+      p.await(30, TimeUnit.SECONDS)
+    }
+    value
   }
 }

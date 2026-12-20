@@ -94,6 +94,11 @@ public final class LimitRecordReader<T> implements RecordReader<T> {
         }
 
         @Override
+        public boolean lastRecordPreservedCharKeyBytes() {
+            return iterator.lastRecordPreservedCharKeyBytes();
+        }
+
+        @Override
         public void releaseBatch() {
             iterator.releaseBatch();
         }

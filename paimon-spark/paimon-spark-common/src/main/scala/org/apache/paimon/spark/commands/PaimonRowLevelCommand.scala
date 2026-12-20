@@ -29,7 +29,7 @@ import org.apache.paimon.spark.commands.SparkDataFileMeta.convertToSparkDataFile
 import org.apache.paimon.spark.leafnode.PaimonLeafRunnableCommand
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
 import org.apache.paimon.spark.util.ScanPlanHelper
-import org.apache.paimon.table.BucketMode
+import org.apache.paimon.table.{BucketMode, FileStoreTable}
 import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl}
 import org.apache.paimon.table.source.{DataSplit, Split}
 import org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile
@@ -61,8 +61,10 @@ trait PaimonRowLevelCommand
   with ScanPlanHelper
   with SQLConfHelper {
 
-  lazy val writer: PaimonSparkWriter = {
-    if (table.primaryKeys().isEmpty && table.bucketMode() == BucketMode.HASH_FIXED) {
+  lazy val writer: PaimonSparkWriter = createWriter(table)
+
+  protected def createWriter(targetTable: FileStoreTable): PaimonSparkWriter = {
+    if (targetTable.primaryKeys().isEmpty && targetTable.bucketMode() == BucketMode.HASH_FIXED) {
       // todo: fix out why fix bucket non-pk table need write only
       /**
        * Writer without compaction, note that some operations may generate Deletion Vectors, and
@@ -72,9 +74,10 @@ trait PaimonRowLevelCommand
        *
        * For example: Update bucketed append table with deletion vectors enabled
        */
-      PaimonSparkWriter(table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true")))
+      PaimonSparkWriter(
+        targetTable.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true")))
     } else {
-      PaimonSparkWriter(table)
+      PaimonSparkWriter(targetTable)
     }
   }
 

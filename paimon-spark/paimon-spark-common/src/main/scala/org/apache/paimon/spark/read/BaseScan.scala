@@ -20,13 +20,13 @@ package org.apache.paimon.spark.read
 
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.partition.PartitionPredicate
-import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, Predicate, TopN, VectorSearch}
+import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, Predicate, PredicateBuilder, TopN, VectorSearch}
 import org.apache.paimon.spark.{PaimonBatch, PaimonInputPartition, PaimonNumSplitMetric, PaimonPartitionSizeMetric, PaimonReadBatchTimeMetric, PaimonResultedTableFilesMetric, PaimonResultedTableFilesTaskMetric, PhysicalBucketFilter, SparkTypeUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
 import org.apache.paimon.spark.util.{OptionUtils, SplitUtils}
 import org.apache.paimon.stats
-import org.apache.paimon.table.{FileStoreTable, SpecialFields, Table}
+import org.apache.paimon.table.{BucketMode, FallbackReadFileStoreTable, FileStoreTable, KnownSplitsTable, SpecialFields, Table}
 import org.apache.paimon.table.BlobDescriptorReadUtils
 import org.apache.paimon.table.source.{DataSplit, ReadBuilder, Split}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
@@ -139,6 +139,31 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     }
   }
 
+  private lazy val charKeyBucketColumn = PaimonMetadataColumn.charKeyBucketColumn(table)
+
+  private lazy val needsCharKeyBucketMetadata: Boolean =
+    metadataFields.exists(_.name == charKeyBucketColumn.name)
+
+  private def collectBranchTables(fileStore: FileStoreTable): Seq[FileStoreTable] =
+    fileStore match {
+      case fallback: FallbackReadFileStoreTable =>
+        collectBranchTables(fallback.wrapped()) ++ collectBranchTables(fallback.other())
+      case other => Seq(other)
+    }
+
+  private lazy val fileStoreTable: Option[FileStoreTable] = table match {
+    case fileStore: FileStoreTable => Some(fileStore)
+    case known: KnownSplitsTable =>
+      known.origin() match {
+        case fileStore: FileStoreTable => Some(fileStore)
+        case _ => None
+      }
+    case _ => None
+  }
+
+  private lazy val charKeyVerifyTable: Option[FileStoreTable] =
+    if (needsCharKeyBucketMetadata) fileStoreTable else None
+
   // Metadata fields are user-visible dependencies: read and authorize only the requested
   // partition fields, including when no ordinary columns are projected.
   private lazy val readRowTypeWithPartitions: RowType = {
@@ -146,7 +171,48 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
       .filter(_.name == PARTITION_COLUMN)
       .flatMap(_.dataType.asInstanceOf[StructType].fieldNames)
       .toSet
-    TypeUtils.withMissingFields(tableRowType, readTableRowType, partitionFields.asJava)
+    val charKeyFields = charKeyVerifyTable
+      .map {
+        fileStore =>
+          collectBranchTables(fileStore)
+            .flatMap {
+              branch =>
+                branch.bucketMode() match {
+                  case BucketMode.HASH_DYNAMIC =>
+                    branch.schema().trimmedPrimaryKeys().asScala
+                  case BucketMode.HASH_FIXED | BucketMode.POSTPONE_MODE =>
+                    branch.schema().bucketKeys().asScala
+                  case _ => Seq.empty
+                }
+            }
+            .filter(tableRowType.containsField)
+            .toSet
+      }
+      .getOrElse(Set.empty[String])
+    TypeUtils.withMissingFields(
+      tableRowType,
+      readTableRowType,
+      (partitionFields ++ charKeyFields).asJava)
+  }
+
+  private lazy val effectiveDataFilters: Seq[Predicate] = {
+    val branchTables = fileStoreTable.map(collectBranchTables).getOrElse(Seq.empty)
+    val clusteringBranches = branchTables.filter(_.coreOptions().pkClusteringMergeOnRead())
+    if (pushedDataFilters.nonEmpty && needsCharKeyBucketMetadata && clusteringBranches.nonEmpty) {
+      // Pushing value predicates into clustered files hides older versions of a key, forcing
+      // MergeFileSplitRead to clear per-key CHAR provenance for the whole split. Keep only
+      // key predicates here and let Spark apply value predicates after merging.
+      val commonTrimmedPrimaryKeys = clusteringBranches
+        .map(_.schema().trimmedPrimaryKeys().asScala.toSet)
+        .reduce(_ intersect _)
+      val nonPrimaryKeys =
+        tableRowType.getFieldNames.asScala.filterNot(commonTrimmedPrimaryKeys.contains).toSet
+      pushedDataFilters.flatMap(PredicateBuilder.splitAnd(_).asScala).filterNot {
+        predicate => PredicateBuilder.containsFields(predicate, nonPrimaryKeys.asJava)
+      }
+    } else {
+      pushedDataFilters
+    }
   }
 
   private lazy val initialReadBuilder: ReadBuilder = buildReadBuilder(pushedPartitionFilters)
@@ -163,8 +229,8 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     if (partitionFilters.nonEmpty) {
       _readBuilder.withPartitionFilter(PartitionPredicate.and(partitionFilters.asJava))
     }
-    if (pushedDataFilters.nonEmpty) {
-      _readBuilder.withFilter(pushedDataFilters.asJava)
+    if (effectiveDataFilters.nonEmpty) {
+      _readBuilder.withFilter(effectiveDataFilters.asJava)
     }
     PhysicalBucketFilter.push(
       _readBuilder,
@@ -196,6 +262,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   override def toBatch: Batch = {
     val metadataColumns = metadataFields.map {
+      case field if field.name == charKeyBucketColumn.name => charKeyBucketColumn
       case field if field.name == PARTITION_COLUMN =>
         // Preserve nested column pruning in both the output struct and its read dependencies.
         PaimonMetadataColumn.PARTITION(field.dataType)
@@ -219,7 +286,8 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
       readBuilder = batchReadBuilder,
       blobAsDescriptor = blobAsDescriptor,
       metadataColumns = metadataColumns,
-      dataProjection = dataProjection
+      dataProjection = dataProjection,
+      charKeyVerifyTable = charKeyVerifyTable
     )(uriReaderFactory = uriReaderFactory, blobDescriptorFieldIndices = blobDescriptorFieldIndices)
   }
 

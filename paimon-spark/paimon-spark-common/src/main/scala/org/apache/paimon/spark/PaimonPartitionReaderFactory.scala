@@ -19,6 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
+import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.ReadBuilder
 import org.apache.paimon.utils.UriReaderFactory
 
@@ -33,7 +34,8 @@ case class PaimonPartitionReaderFactory(
     blobAsDescriptor: Boolean,
     uriReaderFactory: UriReaderFactory = null,
     blobDescriptorFieldIndices: Array[Int] = Array.empty[Int],
-    dataProjection: Array[Int] = null)
+    dataProjection: Array[Int] = null,
+    charKeyVerifyTable: Option[FileStoreTable] = None)
   extends PartitionReaderFactory {
 
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
@@ -46,7 +48,8 @@ case class PaimonPartitionReaderFactory(
           blobAsDescriptor = blobAsDescriptor,
           uriReaderFactory = uriReaderFactory,
           blobDescriptorFieldIndices = blobDescriptorFieldIndices,
-          dataProjection = dataProjection
+          dataProjection = dataProjection,
+          charKeyVerifyTable = charKeyVerifyTable
         )
       case _ =>
         throw new RuntimeException(s"It's not a Paimon input partition, $partition")
@@ -58,7 +61,8 @@ case class PaimonPartitionReaderFactory(
       case other: PaimonPartitionReaderFactory =>
         this.readBuilder.equals(
           other.readBuilder) && this.metadataColumns == other.metadataColumns &&
-        Arrays.equals(this.dataProjection, other.dataProjection)
+        Arrays.equals(this.dataProjection, other.dataProjection) &&
+        this.charKeyVerifyTable.isDefined == other.charKeyVerifyTable.isDefined
 
       case _ => false
     }
