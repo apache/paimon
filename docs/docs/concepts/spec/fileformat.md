@@ -510,7 +510,7 @@ Fixed-width integers are little-endian.
 +------------------------------+
 | Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
 +------------------------------+
-| Flags                        | 4-byte bitmask indicating which optional arrays are stored
+| Flags                        | 4 bytes, each bit indicates whether an index array is stored
 | Payload Lengths              | Byte length of each payload
 | Run Row Counts               | Number of logical rows in each run
 | Run Payload References       | Zero-based payload ordinal, -1 for NULL, -2 for placeholder
