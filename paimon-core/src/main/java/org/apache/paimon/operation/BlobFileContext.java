@@ -35,6 +35,7 @@ public class BlobFileContext {
     private final Set<String> blobDescriptorFields;
     private final Set<String> blobInlineFields;
     private final Set<String> videoFrameFields;
+    private final Set<String> audioFrameFields;
     private final boolean writeNullOnMissingFile;
     private final boolean writeNullOnFetchFailure;
     private final int copyBufferSize;
@@ -46,12 +47,14 @@ public class BlobFileContext {
             Set<String> blobDescriptorFields,
             Set<String> blobInlineFields,
             Set<String> videoFrameFields,
+            Set<String> audioFrameFields,
             boolean writeNullOnMissingFile,
             boolean writeNullOnFetchFailure,
             int copyBufferSize) {
         this.blobDescriptorFields = blobDescriptorFields;
         this.blobInlineFields = blobInlineFields;
         this.videoFrameFields = videoFrameFields;
+        this.audioFrameFields = audioFrameFields;
         this.writeNullOnMissingFile = writeNullOnMissingFile;
         this.writeNullOnFetchFailure = writeNullOnFetchFailure;
         this.copyBufferSize = copyBufferSize;
@@ -78,6 +81,7 @@ public class BlobFileContext {
                 descriptorFields,
                 inlineFields,
                 options.videoFrameFields(),
+                options.audioFrameFields(),
                 options.blobWriteNullOnMissingFile(),
                 options.blobWriteNullOnFetchFailure(),
                 options.blobCopyBufferSize());
@@ -111,6 +115,10 @@ public class BlobFileContext {
 
     public Set<String> videoFrameFields() {
         return videoFrameFields;
+    }
+
+    public Set<String> audioFrameFields() {
+        return audioFrameFields;
     }
 
     @Nullable

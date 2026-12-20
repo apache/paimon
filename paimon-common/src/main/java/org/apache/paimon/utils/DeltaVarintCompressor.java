@@ -87,6 +87,11 @@ public class DeltaVarintCompressor {
 
     // Decompresses a byte array back to the original long array
     public static long[] decompress(byte[] compressed) {
+        return decompress(compressed, false);
+    }
+
+    /** Decodes indexes, optionally rejecting 64-bit varint and delta overflow. */
+    public static long[] decompress(byte[] compressed, boolean strict) {
         if (compressed == null || compressed.length == 0) {
             return new long[0];
         }
@@ -96,7 +101,7 @@ public class DeltaVarintCompressor {
         LongArrayList deltas = new LongArrayList(compressed.length);
         while (in.available() > 0) {
             // Decode Varints and reverse ZigZag
-            deltas.add(decodeVarint(in));
+            deltas.add(decodeVarint(in, strict));
         }
 
         long[] result = new long[deltas.size()];
@@ -104,7 +109,10 @@ public class DeltaVarintCompressor {
         result[0] = deltas.get(0);
         for (int i = 1; i < result.length; i++) {
             // Reconstruct using deltas
-            result[i] = result[i - 1] + deltas.get(i);
+            result[i] =
+                    strict
+                            ? Math.addExact(result[i - 1], deltas.get(i))
+                            : result[i - 1] + deltas.get(i);
         }
         return result;
     }
@@ -139,13 +147,16 @@ public class DeltaVarintCompressor {
     }
 
     // Decodes a Varints-encoded value and reverses ZigZag transformation
-    private static long decodeVarint(ByteArrayInputStream in) {
+    private static long decodeVarint(ByteArrayInputStream in, boolean strict) {
         long result = 0;
         int shift = 0;
         while (true) {
             long b = in.read();
             if (b == -1) {
                 throw new RuntimeException("Unexpected end of input");
+            }
+            if (strict && shift == 63 && (b & 0xFE) != 0) {
+                throw new RuntimeException("Varint overflow");
             }
             // Extract 7 bits
             result |= (b & 0x7F) << shift;

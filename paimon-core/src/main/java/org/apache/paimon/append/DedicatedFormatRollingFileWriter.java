@@ -18,6 +18,8 @@
 
 package org.apache.paimon.append;
 
+import org.apache.paimon.data.AudioFrameDescriptor;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.VideoFrameDescriptor;
@@ -52,7 +54,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -113,7 +114,8 @@ public class DedicatedFormatRollingFileWriter
             vectorStoreWriterFactory;
     private final long targetFileSize;
     private final long targetFileRowNum;
-    private final int[] videoFrameFieldIndexes;
+    private final int[] mediaFieldIndexes;
+    private final boolean mixedMedia;
 
     // State management
     private final List<FileWriterAbortExecutor> closedWriters;
@@ -127,8 +129,7 @@ public class DedicatedFormatRollingFileWriter
             vectorStoreWriter;
     private long recordCount = 0;
     private long currentFileRecordCount = 0;
-    private @Nullable List<BlobDescriptor> currentVideoGroup;
-    private boolean pendingGroupAwareRoll;
+    private @Nullable List<BlobDescriptor> pendingMediaGroup;
     private boolean closed = false;
 
     public DedicatedFormatRollingFileWriter(
@@ -157,7 +158,11 @@ public class DedicatedFormatRollingFileWriter
                 targetFileRowNum);
         this.targetFileSize = targetFileSize;
         this.targetFileRowNum = targetFileRowNum;
-        this.videoFrameFieldIndexes = videoFrameFieldIndexes(writeSchema, context);
+        this.mediaFieldIndexes = mediaFieldIndexes(writeSchema, context);
+        this.mixedMedia =
+                context != null
+                        && context.audioFrameFields().stream().anyMatch(writeSchema::containsField)
+                        && context.videoFrameFields().stream().anyMatch(writeSchema::containsField);
         this.results = new ArrayList<>();
         this.closedWriters = new ArrayList<>();
 
@@ -351,8 +356,8 @@ public class DedicatedFormatRollingFileWriter
     @Override
     public void write(InternalRow row) throws IOException {
         try {
-            List<BlobDescriptor> nextVideoGroup = videoPayloadDescriptors(row);
-            if (pendingGroupAwareRoll && !Objects.equals(currentVideoGroup, nextVideoGroup)) {
+            List<BlobDescriptor> nextMediaGroup = mediaPayloadDescriptors(row);
+            if (pendingMediaGroup != null && !continuesPendingGroup(nextMediaGroup)) {
                 closeCurrentWriter();
             }
             if (writerFactory != null && currentWriter == null) {
@@ -375,13 +380,12 @@ public class DedicatedFormatRollingFileWriter
             }
             recordCount++;
             currentFileRecordCount++;
-            currentVideoGroup = nextVideoGroup;
 
-            if (rollingFile()) {
-                if (nextVideoGroup == null) {
+            if (pendingMediaGroup == null && rollingFile()) {
+                if (nextMediaGroup == null) {
                     closeCurrentWriter();
                 } else {
-                    pendingGroupAwareRoll = true;
+                    pendingMediaGroup = nextMediaGroup;
                 }
             }
         } catch (Throwable e) {
@@ -492,37 +496,58 @@ public class DedicatedFormatRollingFileWriter
         // Reset current writer
         currentWriter = null;
         currentFileRecordCount = 0;
-        currentVideoGroup = null;
-        pendingGroupAwareRoll = false;
+        pendingMediaGroup = null;
     }
 
-    private static int[] videoFrameFieldIndexes(
-            RowType writeSchema, @Nullable BlobFileContext context) {
-        if (context == null || context.videoFrameFields().isEmpty()) {
+    private static int[] mediaFieldIndexes(RowType writeSchema, @Nullable BlobFileContext context) {
+        if (context == null) {
             return new int[0];
         }
-        Set<String> configured = context.videoFrameFields();
+        Set<String> configured = new java.util.HashSet<>(context.videoFrameFields());
+        configured.addAll(context.audioFrameFields());
         return writeSchema.getFieldNames().stream()
                 .filter(configured::contains)
                 .mapToInt(writeSchema::getFieldIndex)
                 .toArray();
     }
 
-    private @Nullable List<BlobDescriptor> videoPayloadDescriptors(InternalRow row) {
-        if (videoFrameFieldIndexes.length == 0) {
+    private @Nullable List<BlobDescriptor> mediaPayloadDescriptors(InternalRow row) {
+        if (mediaFieldIndexes.length == 0) {
             return null;
         }
-        List<BlobDescriptor> descriptors = new ArrayList<>(videoFrameFieldIndexes.length);
-        boolean hasVideo = false;
-        for (int index : videoFrameFieldIndexes) {
+        List<BlobDescriptor> descriptors = new ArrayList<>(mediaFieldIndexes.length);
+        boolean hasMedia = false;
+        for (int index : mediaFieldIndexes) {
+            Blob blob = row.isNullAt(index) ? null : row.getBlob(index);
+            AudioFrameDescriptor audio = blob == null ? null : AudioFrameDescriptor.fromBlob(blob);
             BlobDescriptor descriptor =
-                    row.isNullAt(index)
+                    blob == null
                             ? null
-                            : VideoFrameDescriptor.payloadDescriptor(row.getBlob(index));
+                            : audio != null
+                                    ? audio.payloadDescriptor()
+                                    : VideoFrameDescriptor.payloadDescriptor(blob);
             descriptors.add(descriptor);
-            hasVideo |= descriptor != null;
+            hasMedia |= descriptor != null;
         }
-        return hasVideo ? descriptors : null;
+        return hasMedia ? descriptors : null;
+    }
+
+    private boolean continuesPendingGroup(@Nullable List<BlobDescriptor> next) {
+        if (!mixedMedia || next == null) {
+            return pendingMediaGroup.equals(next);
+        }
+        // Only payloads active at the roll threshold may defer it. Staggered changes
+        // must not keep the parent file open indefinitely.
+        boolean shared = false;
+        for (int i = 0; i < next.size(); i++) {
+            BlobDescriptor payload = pendingMediaGroup.get(i);
+            if (payload != null && payload.equals(next.get(i))) {
+                shared = true;
+            } else {
+                pendingMediaGroup.set(i, null);
+            }
+        }
+        return shared;
     }
 
     /** Closes the main writer and returns its metadata. */

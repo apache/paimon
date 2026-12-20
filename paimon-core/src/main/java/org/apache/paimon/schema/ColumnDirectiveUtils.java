@@ -346,7 +346,8 @@ public final class ColumnDirectiveUtils {
                 CoreOptions.BLOB_FIELD,
                 CoreOptions.BLOB_DESCRIPTOR_FIELD,
                 CoreOptions.BLOB_VIEW_FIELD,
-                CoreOptions.VIDEO_FRAME_FIELD
+                CoreOptions.VIDEO_FRAME_FIELD,
+                CoreOptions.AUDIO_FRAME_FIELD
             };
 
     private static final ConfigOption<String>[] VECTOR_OPTIONS =

@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.format.FileFormat;
+import org.apache.paimon.format.blob.AudioFileFormat;
 import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.format.blob.VideoFileFormat;
 import org.apache.paimon.io.DataFileMeta;
@@ -134,10 +135,13 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
             String blobFieldName,
             DataFilePathFactory pathFactory) {
         boolean video = options.videoFrameFields().contains(blobFieldName);
+        boolean audio = options.audioFrameFields().contains(blobFieldName);
         FileFormat blobFileFormat =
-                video
-                        ? new VideoFileFormat(options.blobCopyBufferSize())
-                        : new BlobFileFormat(false, options.blobCopyBufferSize());
+                audio
+                        ? new AudioFileFormat(options.blobCopyBufferSize())
+                        : video
+                                ? new VideoFileFormat(options.blobCopyBufferSize())
+                                : new BlobFileFormat(false, options.blobCopyBufferSize());
         return new RowDataFileWriter(
                 table.fileIO(),
                 RollingFileWriter.createFileWriterContext(
@@ -145,7 +149,9 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                         blobWriteType,
                         new SimpleColStatsCollector.Factory[] {NoneSimpleColStatsCollector::new},
                         "none"),
-                video ? pathFactory.newVideoPath() : pathFactory.newBlobPath(),
+                audio
+                        ? pathFactory.newAudioPath()
+                        : video ? pathFactory.newVideoPath() : pathFactory.newBlobPath(),
                 blobWriteType,
                 table.schema().id(),
                 () -> new LongCounter(0),
