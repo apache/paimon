@@ -503,7 +503,7 @@ For usage details, configuration options, and examples, see [Blob Type](../../mu
 ### Audio
 
 `.audio` v1 stores complete encoded payloads, a metadata block and a 13-byte footer.
-A run maps consecutive rows to equal-sized windows in one audio stream at a fixed stride.
+A span maps consecutive rows to equal-sized windows in one audio stream at a fixed stride.
 Fixed-width integers are little-endian.
 
 ```
@@ -512,12 +512,12 @@ Fixed-width integers are little-endian.
 +------------------------------+
 | Flags                        | 4 bytes, each bit indicates whether an index array is stored
 | Payload Lengths              | Byte length of each payload
-| Run Row Counts               | Number of logical rows in each run
-| Run Payload References       | Zero-based payload ordinal, -1 for NULL, -2 for placeholder
-| Run First Samples            | Zero-based sample frame where the first window starts
-| Run Sample Counts            | Number of sample frames per window
-| Run Strides                  | Sample frames between consecutive window starts
-| Run Stream Indexes           | Zero-based audio stream ordinal within the payload
+| Span Row Counts              | Number of logical rows in each span
+| Span Payload References      | Zero-based payload ordinal, -1 for NULL, -2 for placeholder
+| Span First Samples           | Zero-based sample frame where the first window starts
+| Span Sample Counts           | Number of sample frames per window
+| Span Strides                 | Sample frames between consecutive window starts
+| Span Stream Indexes          | Zero-based audio stream ordinal within the payload
 +------------------------------+
 | Metadata Length              | 4 bytes, metadata byte count
 | Metadata CRC32               | 4 bytes, checksum from flags through the last array
@@ -528,17 +528,17 @@ Fixed-width integers are little-endian.
 
 Each array starts with its encoded byte length (unsigned varint), followed by
 Delta-ZigZag-Varint values. Payload lengths sum to the data region size. Their prefix
-sums locate the payloads. Each run array has one entry per run.
+sums locate the payloads. Each span array has one entry per span.
 
 | Flag bit | Array stored when set | Default when omitted |
 | --- | --- | --- |
-| 0 | Run Strides | Each run's sample count |
-| 1 | Run Stream Indexes | Stream 0 |
+| 0 | Span Strides | Each span's sample count |
+| 1 | Span Stream Indexes | Stream 0 |
 
-A sample frame contains one value per channel. Row `i` within a run (counting from zero)
+A sample frame contains one value per channel. Row `i` within a span (counting from zero)
 selects `sample_count` frames starting at `first_sample + i * stride`.
 
-For example, a three-row run with `first_sample = 0`, `sample_count = 16000` and
+For example, a three-row span with `first_sample = 0`, `sample_count = 16000` and
 `stride = 8000` selects `[0, 16000)`, `[8000, 24000)` and `[16000, 32000)`.
 At 16 kHz, these are one-second windows with 50% overlap.
 

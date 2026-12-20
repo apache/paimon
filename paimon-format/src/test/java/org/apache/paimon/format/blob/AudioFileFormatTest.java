@@ -92,7 +92,7 @@ class AudioFileFormatTest {
             AudioFileMeta meta = new AudioFileMeta(in, expected.length, null);
             assertThat(meta.rowCount()).isEqualTo(7);
             assertThat(meta.physicalAudioNumber()).isEqualTo(2);
-            assertThat(meta.runNumber()).isEqualTo(5);
+            assertThat(meta.spanNumber()).isEqualTo(5);
             assertThat(meta.isNull(2)).isTrue();
             assertThat(meta.isPlaceHolder(3)).isTrue();
             assertThat(meta.frame(5, pack.toString()).startSample()).isEqualTo(960);
@@ -133,7 +133,7 @@ class AudioFileFormatTest {
     }
 
     @Test
-    void oneMillionSampleRowsKeepOnePayloadAndOneRun() throws Exception {
+    void oneMillionSampleRowsKeepOnePayloadAndOneSpan() throws Exception {
         Path pack = new Path(temp.resolve("million.audio").toUri());
         Blob first = frame("long.wav", "encoded", 0, 1, 0);
         String uri = first.toDescriptor().uri();
@@ -154,7 +154,7 @@ class AudioFileFormatTest {
             AudioFileMeta meta = new AudioFileMeta(in, io.getFileSize(pack), null);
             assertThat(meta.rowCount()).isEqualTo(1_000_000);
             assertThat(meta.physicalAudioNumber()).isOne();
-            assertThat(meta.runNumber()).isOne();
+            assertThat(meta.spanNumber()).isOne();
             assertThat(meta.frame(999_999, pack.toString()).startSample()).isEqualTo(999_999);
         }
     }

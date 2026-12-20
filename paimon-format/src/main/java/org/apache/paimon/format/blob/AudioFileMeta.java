@@ -34,11 +34,11 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.zip.CRC32;
 
-/** Validated payload and sample-run indexes of an audio pack. */
+/** Validated payload and sample-span indexes of an audio pack. */
 public class AudioFileMeta {
     private final long[] lengths;
     private final long[] offsets;
-    private final long[] runEnds;
+    private final long[] spanEnds;
     private final long[] references;
     private final long[] streamIndexes;
     private final long[] firstSamples;
@@ -90,7 +90,7 @@ public class AudioFileMeta {
         ByteBuffer metadata = ByteBuffer.wrap(bytes);
         metadata.position(Integer.BYTES);
         lengths = readIndex(metadata);
-        long[] runLengths = readIndex(metadata);
+        long[] spanLengths = readIndex(metadata);
         references = readIndex(metadata);
         firstSamples = readIndex(metadata);
         sampleCounts = readIndex(metadata);
@@ -98,7 +98,7 @@ public class AudioFileMeta {
         streamIndexes =
                 (flags & AudioFormatWriter.HAS_STREAM_INDEX) != 0
                         ? readIndex(metadata)
-                        : new long[runLengths.length];
+                        : new long[spanLengths.length];
         if (metadata.hasRemaining()) {
             throw corrupt("unexpected trailing metadata");
         }
@@ -116,14 +116,14 @@ public class AudioFileMeta {
         }
         for (long[] index :
                 new long[][] {references, firstSamples, sampleCounts, strides, streamIndexes}) {
-            if (index.length != runLengths.length) {
-                throw corrupt("run indexes have different counts");
+            if (index.length != spanLengths.length) {
+                throw corrupt("span indexes have different counts");
             }
         }
-        runEnds = new long[runLengths.length];
+        spanEnds = new long[spanLengths.length];
         long rows = 0;
-        for (int i = 0; i < runLengths.length; i++) {
-            long length = runLengths[i];
+        for (int i = 0; i < spanLengths.length; i++) {
+            long length = spanLengths[i];
             if (length <= 0 || rows > Integer.MAX_VALUE - length) {
                 throw corrupt("invalid logical row count");
             }
@@ -146,7 +146,7 @@ public class AudioFileMeta {
                 throw corrupt("invalid decoded sample range");
             }
             rows += length;
-            runEnds[i] = rows;
+            spanEnds[i] = rows;
         }
         rowCount = (int) rows;
         if (selection != null
@@ -179,8 +179,8 @@ public class AudioFileMeta {
         return lengths.length;
     }
 
-    public int runNumber() {
-        return runEnds.length;
+    public int spanNumber() {
+        return spanEnds.length;
     }
 
     public @Nullable Iterator<Integer> selectionIterator() {
@@ -188,36 +188,36 @@ public class AudioFileMeta {
     }
 
     public boolean isNull(int row) {
-        return references[run(row)] == AudioFormatWriter.NULL_REFERENCE;
+        return references[span(row)] == AudioFormatWriter.NULL_REFERENCE;
     }
 
     public boolean isPlaceHolder(int row) {
-        return references[run(row)] == AudioFormatWriter.PLACEHOLDER_REFERENCE;
+        return references[span(row)] == AudioFormatWriter.PLACEHOLDER_REFERENCE;
     }
 
     public AudioFrameDescriptor frame(int row, String uri) {
-        int run = run(row);
-        long reference = references[run];
+        int span = span(row);
+        long reference = references[span];
         if (reference < 0) {
             throw new IllegalStateException("Row does not reference an audio payload.");
         }
         int payload = (int) reference;
-        long firstRow = run == 0 ? 0 : runEnds[run - 1];
+        long firstRow = span == 0 ? 0 : spanEnds[span - 1];
         return new AudioFrameDescriptor(
                 uri,
                 offsets[payload],
                 lengths[payload],
-                firstSamples[run] + (row - firstRow) * strides[run],
-                sampleCounts[run],
-                (int) streamIndexes[run]);
+                firstSamples[span] + (row - firstRow) * strides[span],
+                sampleCounts[span],
+                (int) streamIndexes[span]);
     }
 
-    private int run(int row) {
+    private int span(int row) {
         if (row < 0 || row >= rowCount) {
             throw new IndexOutOfBoundsException("Audio row outside the pack: " + row);
         }
-        int run = Arrays.binarySearch(runEnds, row + 1L);
-        return run >= 0 ? run : -run - 1;
+        int span = Arrays.binarySearch(spanEnds, row + 1L);
+        return span >= 0 ? span : -span - 1;
     }
 
     private static IOException corrupt(String message) {

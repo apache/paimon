@@ -1800,7 +1800,7 @@ public class BlobTableTest extends TableTestBase {
             try (SeekableInputStream in = table.fileIO().newInputStream(path)) {
                 AudioFileMeta meta = new AudioFileMeta(in, table.fileIO().getFileSize(path), null);
                 assertThat(meta.physicalAudioNumber()).isOne();
-                assertThat(meta.runNumber()).isOne();
+                assertThat(meta.spanNumber()).isOne();
                 assertThat(meta.rowCount()).isEqualTo(audioFile.rowCount());
             }
         }
@@ -1835,7 +1835,7 @@ public class BlobTableTest extends TableTestBase {
                     new AudioFileMeta(in, table.fileIO().getFileSize(compactedPath), null);
             assertThat(meta.rowCount()).isEqualTo(5);
             assertThat(meta.physicalAudioNumber()).isEqualTo(2);
-            assertThat(meta.runNumber()).isEqualTo(2);
+            assertThat(meta.spanNumber()).isEqualTo(2);
         }
         assertAudioSampleRows(table, firstBytes, secondBytes);
     }

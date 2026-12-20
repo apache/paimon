@@ -59,18 +59,18 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     private final PositionOutputStream out;
     private final RawAudioPayloadWriter payloadWriter;
     private final LongArrayList physicalAudioLengths = new LongArrayList(16);
-    private final LongArrayList runLengths = new LongArrayList(16);
-    private final LongArrayList runReferences = new LongArrayList(16);
-    private final LongArrayList runStreamIndexes = new LongArrayList(16);
-    private final LongArrayList runFirstSamples = new LongArrayList(16);
-    private final LongArrayList runSampleCounts = new LongArrayList(16);
+    private final LongArrayList spanLengths = new LongArrayList(16);
+    private final LongArrayList spanReferences = new LongArrayList(16);
+    private final LongArrayList spanStreamIndexes = new LongArrayList(16);
+    private final LongArrayList spanFirstSamples = new LongArrayList(16);
+    private final LongArrayList spanSampleCounts = new LongArrayList(16);
     private final Map<Object, Map<BlobDescriptor, Integer>> physicalAudios =
             new IdentityHashMap<>();
 
-    private final LongArrayList runStrides = new LongArrayList(16);
+    private final LongArrayList spanStrides = new LongArrayList(16);
     private int flags;
     private long currentStride;
-    private long currentRunLength;
+    private long currentSpanLength;
     private long currentReference;
     private int currentStreamIndex;
     private long currentFirstSample;
@@ -150,45 +150,45 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
     private void append(long reference, int streamIndex, long startSample, long sampleCount) {
         rowCount++;
         long stride = startSample - currentLastSample;
-        if (currentRunLength > 0
+        if (currentSpanLength > 0
                 && currentReference == reference
                 && (reference < 0
                         || (currentStreamIndex == streamIndex
                                 && currentSampleCount == sampleCount
                                 && stride > 0
-                                && (currentRunLength == 1 || stride == currentStride)))) {
+                                && (currentSpanLength == 1 || stride == currentStride)))) {
             currentStride = stride;
-            currentRunLength++;
+            currentSpanLength++;
             currentLastSample = startSample;
             return;
         }
-        flushRun();
+        flushSpan();
         currentReference = reference;
         currentStreamIndex = streamIndex;
         currentFirstSample = startSample;
         currentLastSample = startSample;
         currentSampleCount = sampleCount;
         currentStride = sampleCount;
-        currentRunLength = 1;
+        currentSpanLength = 1;
     }
 
-    private void flushRun() {
-        if (currentRunLength == 0) {
+    private void flushSpan() {
+        if (currentSpanLength == 0) {
             return;
         }
-        runLengths.add(currentRunLength);
-        runReferences.add(currentReference);
-        runStreamIndexes.add(currentStreamIndex);
-        runFirstSamples.add(currentFirstSample);
-        runSampleCounts.add(currentSampleCount);
-        runStrides.add(currentStride);
+        spanLengths.add(currentSpanLength);
+        spanReferences.add(currentReference);
+        spanStreamIndexes.add(currentStreamIndex);
+        spanFirstSamples.add(currentFirstSample);
+        spanSampleCounts.add(currentSampleCount);
+        spanStrides.add(currentStride);
         if (currentStride != currentSampleCount) {
             flags |= HAS_STRIDE;
         }
         if (currentStreamIndex != 0) {
             flags |= HAS_STREAM_INDEX;
         }
-        currentRunLength = 0;
+        currentSpanLength = 0;
     }
 
     @Override
@@ -212,20 +212,20 @@ public class AudioFormatWriter implements FileAwareFormatWriter {
             return;
         }
         try {
-            flushRun();
+            flushSpan();
             payloadWriter.close();
             ByteArrayOutputStream metadata = new ByteArrayOutputStream();
             metadata.write(intToLittleEndian(flags));
             writeIndex(metadata, physicalAudioLengths);
-            writeIndex(metadata, runLengths);
-            writeIndex(metadata, runReferences);
-            writeIndex(metadata, runFirstSamples);
-            writeIndex(metadata, runSampleCounts);
+            writeIndex(metadata, spanLengths);
+            writeIndex(metadata, spanReferences);
+            writeIndex(metadata, spanFirstSamples);
+            writeIndex(metadata, spanSampleCounts);
             if ((flags & HAS_STRIDE) != 0) {
-                writeIndex(metadata, runStrides);
+                writeIndex(metadata, spanStrides);
             }
             if ((flags & HAS_STREAM_INDEX) != 0) {
-                writeIndex(metadata, runStreamIndexes);
+                writeIndex(metadata, spanStreamIndexes);
             }
             byte[] bytes = metadata.toByteArray();
             CRC32 checksum = new CRC32();
