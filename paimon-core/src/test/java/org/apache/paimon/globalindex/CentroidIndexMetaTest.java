@@ -193,19 +193,5 @@ class CentroidIndexMetaTest {
         assertThat(decoded.rowIdOffset()).isEqualTo(3);
         assertThat(decoded.rowRangeSize()).isEqualTo(4);
         assertThat(decoded.metadata()).containsExactly((byte) '{', (byte) '}');
-
-        ResultEntry empty =
-                CentroidIndexMeta.fullTextIndex(new ResultEntry("empty", 0, null), 7, 0, 11);
-        IndexFileMeta file =
-                new IndexFileMeta(
-                        "ivf-flat",
-                        "empty",
-                        0,
-                        0,
-                        new GlobalIndexMeta(0, 10, 1, new int[] {4, 7}, empty.meta()),
-                        null);
-        assertThat(CentroidIndexMeta.fullTextFieldId(file)).hasValue(7);
-        assertThat(CentroidIndexMeta.isEmptyFullTextIndex(file)).isTrue();
-        assertThat(CentroidIndexMeta.isRoutingModel(file)).isFalse();
     }
 }

@@ -306,15 +306,22 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                |(2, array(5.0f, 0.0f), 'orchard apple', 0, 'target', 1),
                |(3, array(4.0f, 0.0f), 'apple orchard', 1, 'other', 1)""".stripMargin)
       runSql("INSERT INTO T VALUES (4, NULL, 'orchard apple', 0, 'target', 0)")
-      runSql(
-        """CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
-          |extra_fields=>'{"content":"full-text","tenant":"bitmap"}',
-          |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')""".stripMargin)
+      def build(partition: Int, extraFields: String): Unit = {
+        runSql(
+          s"""CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+             |partitions=>'p=$partition', extra_fields=>'$extraFields',
+             |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')""".stripMargin)
+      }
+      build(1, """{"tenant":"bitmap"}""")
+      build(0, """{"content":"full-text","tenant":"bitmap"}""")
 
       val table = loadTable("T")
       val predicates = new PredicateBuilder(table.rowType())
       val content = table.rowType().getFieldIndex("content")
       val tenant = table.rowType().getFieldIndex("tenant")
+      val note = table.rowType().getFieldIndex("note")
+      val contentId = Int.box(table.rowType().getField("content").id())
+      val noteId = Int.box(table.rowType().getField("note").id())
       val all = predicates.matchAll(content, "orchard apple")
       def files(partition: Int): Seq[IndexFileMeta] = table
         .store()
@@ -324,12 +331,16 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
         .filter(_.partition().getInt(0) == partition)
         .map(_.indexFile())
         .toSeq
-      def routerMeta(partition: Int): Seq[Byte] = files(partition)
+      def routerFile(partition: Int): IndexFileMeta = files(partition)
         .find(CentroidIndexMeta.isRoutingModel)
         .get
-        .globalIndexMeta()
-        .indexMeta()
-        .toSeq
+      def routerMeta(partition: Int): Seq[Byte] =
+        routerFile(partition).globalIndexMeta().indexMeta().toSeq
+      def indexTypes(partition: Int): Map[Integer, String] =
+        CentroidIndexMeta
+          .extraFieldIndexTypes(routerFile(partition).globalIndexMeta())
+          .asScala
+          .toMap
       def append(): Unit = {
         runSql(
           """CALL sys.add_global_index_shards(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
@@ -356,41 +367,50 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       val header = "PAIMCENT".getBytes(StandardCharsets.US_ASCII).toSeq ++ Seq(1.toByte, 'R'.toByte)
       val metric = "l2".getBytes(StandardCharsets.UTF_8).toSeq
       assert(routers.forall(meta => meta.take(10) == header && meta.drop(30) == metric))
-      val emptyIndex = files(0).find(CentroidIndexMeta.isEmptyFullTextIndex).get
-      assert(files(0).size == 2)
-      assert(
-        CentroidIndexMeta.fullTextFieldId(emptyIndex).getAsInt ==
-          table.rowType().getField("content").id())
+      val emptyRouter = routerFile(0)
+      assert(files(0) == Seq(emptyRouter) && CentroidIndexMeta.isEmptyRouter(emptyRouter))
+      assert(indexTypes(0) == Map(contentId -> "full-text"))
+      assert(indexTypes(1).isEmpty)
+      val bitmapGeneration = files(1).map(_.fileName()).toSet
+
+      val addFields =
+        """CALL sys.add_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"content":"full-text","note":"full-text"}')""".stripMargin
+      assert(runSql(addFields).head.getBoolean(0))
+      assert(indexTypes(0) == Map(contentId -> "full-text", noteId -> "full-text"))
+      assert(indexTypes(1) == indexTypes(0))
+      assert(Seq(routerMeta(0), routerMeta(1)) == routers)
+      assert(files(0).map(_.fileName()) == Seq(emptyRouter.fileName()))
+      assert(bitmapGeneration.subsetOf(files(1).map(_.fileName()).toSet))
       assert(nearest(predicates.matchAny(content, "plum lime")) == Set(1))
       assert(nearest(all) == Set(3))
       assert(nearest(PredicateBuilder.and(all, predicates.equal(tenant, Int.box(0)))) == Set(2))
       assert(nearest(PredicateBuilder.or(all, predicates.equal(tenant, Int.box(9)))) == Set(0))
       assert(nearest(predicates.matchAll(content, "missing")).isEmpty)
-
-      runSql(
-        """CALL sys.add_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
-          |extra_fields=>'{"note":"full-text"}')""".stripMargin)
-      assert(
-        nearest(predicates.matchAny(table.rowType().getFieldIndex("note"), "target")) == Set(2))
-      assert(files(0).count(CentroidIndexMeta.isEmptyFullTextIndex) == 2)
-      assert(Seq(routerMeta(0), routerMeta(1)) == routers)
-      runSql(
-        """CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
-          |extra_fields=>'{"note":"full-text"}')""".stripMargin)
+      assert(nearest(predicates.matchAny(note, "target")) == Set(2))
+      val sql =
+        """SELECT id FROM vector_search('T','v',array(0.0f,0.0f),1,
+          |map('centroid.nprobe','2','ivf.nprobe','1'))
+          |WHERE MATCH_ALL(content, 'orchard apple') AND MATCH_ANY(note, 'target')""".stripMargin
+      assert(runSql(sql) == Seq(Row(2)))
 
       runSql("INSERT INTO T VALUES (5, NULL, 'orchard apple', 0, 'new', 0)")
       append()
       assert(Seq(routerMeta(0), routerMeta(1)) == routers)
-      assert(
-        files(0).filter(CentroidIndexMeta.isEmptyFullTextIndex).map(_.fileName()) ==
-          Seq(emptyIndex.fileName()))
+      assert(files(0).map(_.fileName()) == Seq(emptyRouter.fileName()))
       assert(nearest(all) == Set(3))
 
-      runSql("INSERT INTO T VALUES (6, array(0.5f, 0.0f), 'orchard apple', 0, 'new', 0)")
+      runSql("INSERT INTO T VALUES (6, array(0.5f, 0.0f), 'orchard apple', 0, 'avocado', 0)")
       append()
-      assert(files(0).forall(file => !CentroidIndexMeta.isEmptyFullTextIndex(file)))
       assert(nearest(all) == Set(6))
+      assert(nearest(predicates.matchAny(note, "avocado")) == Set(6))
       assert(nearest(PredicateBuilder.and(all, predicates.equal(tenant, Int.box(1)))) == Set(3))
+      runSql(
+        """CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"note":"full-text"}')""".stripMargin)
+      assert(indexTypes(0) == Map(contentId -> "full-text"))
+      assert(indexTypes(1) == indexTypes(0))
+      assert(nearest(all) == Set(6))
     }
   }
 

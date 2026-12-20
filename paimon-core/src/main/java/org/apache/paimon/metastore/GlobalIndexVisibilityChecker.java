@@ -26,7 +26,6 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.GlobalIndexMeta;
-import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
@@ -41,11 +40,9 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
-import org.apache.paimon.utils.Triple;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,7 +60,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Set;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
@@ -381,13 +377,12 @@ class GlobalIndexVisibilityChecker {
             Snapshot snapshot, Map<BinaryRow, List<Range>> rangesToCheck, boolean checkLiveRows) {
         Map<BinaryRow, Map<GlobalIndexIdentifier, List<Range>>> indexedRangesByPartition =
                 new HashMap<>();
-        for (Map.Entry<IndexManifestEntry, GlobalIndexIdentifier> index :
-                scanGlobalIndexes(table, snapshot, globalIndexesByPartition.keySet()).entrySet()) {
-            IndexManifestEntry entry = index.getKey();
+        for (IndexManifestEntry entry :
+                scanGlobalIndexes(table, snapshot, globalIndexesByPartition.keySet())) {
             Set<GlobalIndexIdentifier> identifiers =
                     globalIndexesByPartition.get(entry.partition());
 
-            GlobalIndexIdentifier identifier = index.getValue();
+            GlobalIndexIdentifier identifier = identifierOf(entry);
             Map<GlobalIndexIdentifier, List<Range>> indexed =
                     indexedRangesByPartition.computeIfAbsent(
                             entry.partition().copy(), k -> new HashMap<>());
@@ -543,76 +538,40 @@ class GlobalIndexVisibilityChecker {
     private static Map<BinaryRow, Set<GlobalIndexIdentifier>> collectGlobalIndexesByPartition(
             FileStoreTable table, Snapshot snapshot, Set<BinaryRow> partitionsToTrack) {
         Map<BinaryRow, Set<GlobalIndexIdentifier>> indexesByPartition = new HashMap<>();
-        scanGlobalIndexes(table, snapshot, partitionsToTrack)
-                .forEach(
-                        (entry, identifier) ->
-                                indexesByPartition
-                                        .computeIfAbsent(
-                                                entry.partition().copy(), k -> new HashSet<>())
-                                        .add(identifier));
+        for (IndexManifestEntry entry : scanGlobalIndexes(table, snapshot, partitionsToTrack)) {
+            indexesByPartition
+                    .computeIfAbsent(entry.partition().copy(), k -> new HashSet<>())
+                    .add(identifierOf(entry));
+        }
         return indexesByPartition;
     }
 
-    private static Map<IndexManifestEntry, GlobalIndexIdentifier> scanGlobalIndexes(
+    private static List<IndexManifestEntry> scanGlobalIndexes(
             FileStoreTable table, Snapshot snapshot, Set<BinaryRow> partitions) {
-        List<IndexManifestEntry> entries =
-                table.store()
-                        .newIndexFileHandler()
-                        .scan(
-                                snapshot,
-                                entry -> {
-                                    IndexFileMeta file = entry.indexFile();
-                                    GlobalIndexMeta meta = file.globalIndexMeta();
-                                    return partitions.contains(entry.partition())
-                                            && meta != null
-                                            && (!CentroidIndexMeta.hasScalarFields(meta)
-                                                    || CentroidIndexMeta.isRoutingModel(file)
-                                                    || CentroidIndexMeta.fullTextFieldId(file)
-                                                            .isPresent());
-                                });
-        Map<Triple<Pair<BinaryRow, Integer>, Pair<String, Integer>, Range>, Set<Integer>>
-                fullTextFields = new HashMap<>();
-        List<IndexManifestEntry> indexes = new ArrayList<>();
-        for (IndexManifestEntry entry : entries) {
-            OptionalInt field = CentroidIndexMeta.fullTextFieldId(entry.indexFile());
-            if (field.isPresent()) {
-                fullTextFields
-                        .computeIfAbsent(centroidGroup(entry), ignored -> new HashSet<>())
-                        .add(field.getAsInt());
-            } else {
-                indexes.add(entry);
-            }
-        }
-        Map<IndexManifestEntry, GlobalIndexIdentifier> identifiers = new HashMap<>();
-        for (IndexManifestEntry entry : indexes) {
-            IndexFileMeta file = entry.indexFile();
-            GlobalIndexMeta meta = file.globalIndexMeta();
-            boolean centroidScalar = CentroidIndexMeta.hasScalarFields(meta);
-            Set<Integer> fields =
-                    centroidScalar && !fullTextFields.isEmpty()
-                            ? fullTextFields.getOrDefault(
-                                    centroidGroup(entry), Collections.emptySet())
-                            : Collections.emptySet();
-            identifiers.put(
-                    entry,
-                    new GlobalIndexIdentifier(
-                            file.indexType(),
-                            meta.indexFieldId(),
-                            meta.extraFieldIds(),
-                            centroidScalar,
-                            fields));
-        }
-        return identifiers;
+        return table.store()
+                .newIndexFileHandler()
+                .scan(
+                        snapshot,
+                        entry -> {
+                            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+                            return partitions.contains(entry.partition())
+                                    && meta != null
+                                    && (!CentroidIndexMeta.hasScalarFields(meta)
+                                            || CentroidIndexMeta.isRoutingModel(entry.indexFile()));
+                        });
     }
 
-    private static Triple<Pair<BinaryRow, Integer>, Pair<String, Integer>, Range> centroidGroup(
-            IndexManifestEntry entry) {
-        IndexFileMeta file = entry.indexFile();
-        GlobalIndexMeta meta = file.globalIndexMeta();
-        return Triple.of(
-                Pair.of(entry.partition(), entry.bucket()),
-                Pair.of(file.indexType(), meta.indexFieldId()),
-                meta.rowRange());
+    private static GlobalIndexIdentifier identifierOf(IndexManifestEntry entry) {
+        GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+        boolean centroidScalar = CentroidIndexMeta.hasScalarFields(meta);
+        return new GlobalIndexIdentifier(
+                entry.indexFile().indexType(),
+                meta.indexFieldId(),
+                meta.extraFieldIds(),
+                centroidScalar,
+                centroidScalar
+                        ? CentroidIndexMeta.extraFieldIndexTypes(meta)
+                        : Collections.emptyMap());
     }
 
     private static class GlobalIndexIdentifier {
@@ -621,14 +580,14 @@ class GlobalIndexVisibilityChecker {
         private final int indexFieldId;
         private final int[] extraFieldIds;
         private final boolean centroidScalar;
-        private final Set<Integer> fullTextFields;
+        private final Map<Integer, String> extraFieldIndexTypes;
 
         private GlobalIndexIdentifier(
                 String indexType,
                 int indexFieldId,
                 int[] extraFieldIds,
                 boolean centroidScalar,
-                Set<Integer> fullTextFields) {
+                Map<Integer, String> extraFieldIndexTypes) {
             this.indexType = indexType;
             this.indexFieldId = indexFieldId;
             this.extraFieldIds =
@@ -636,7 +595,7 @@ class GlobalIndexVisibilityChecker {
                             ? null
                             : Arrays.copyOf(extraFieldIds, extraFieldIds.length);
             this.centroidScalar = centroidScalar;
-            this.fullTextFields = fullTextFields;
+            this.extraFieldIndexTypes = extraFieldIndexTypes;
         }
 
         private boolean coversCentroidFields(GlobalIndexIdentifier required) {
@@ -646,9 +605,10 @@ class GlobalIndexVisibilityChecker {
                     && Arrays.stream(required.extraFieldIds)
                             .allMatch(
                                     field ->
-                                            fullTextFields.contains(field)
-                                                            == required.fullTextFields.contains(
-                                                                    field)
+                                            Objects.equals(
+                                                            extraFieldIndexTypes.get(field),
+                                                            required.extraFieldIndexTypes.get(
+                                                                    field))
                                                     && Arrays.stream(extraFieldIds)
                                                             .anyMatch(id -> id == field));
         }
@@ -667,12 +627,13 @@ class GlobalIndexVisibilityChecker {
                     && centroidScalar == that.centroidScalar
                     && Objects.equals(indexType, that.indexType)
                     && Arrays.equals(extraFieldIds, that.extraFieldIds)
-                    && fullTextFields.equals(that.fullTextFields);
+                    && extraFieldIndexTypes.equals(that.extraFieldIndexTypes);
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(indexType, indexFieldId, centroidScalar, fullTextFields);
+            int result =
+                    Objects.hash(indexType, indexFieldId, centroidScalar, extraFieldIndexTypes);
             result = 31 * result + Arrays.hashCode(extraFieldIds);
             return result;
         }

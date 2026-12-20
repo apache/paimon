@@ -44,6 +44,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -77,7 +78,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -132,7 +132,8 @@ public final class CentroidIndexFieldAppender {
                 "Centroid scalar fields require a Data Evolution table.");
         checkArgument(!requestedFields.isEmpty(), "Specify at least one extra field.");
         CentroidGlobalIndexTopoBuilder.validateScalarFields(requestedFields);
-        Set<Integer> requestedFullTextFields = CentroidIndexFields.fullTextFields(requestedFields);
+        Map<Integer, String> requestedTypes =
+                CentroidIndexFields.extraFieldIndexTypes(requestedFields);
 
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         Collection<List<IndexManifestEntry>> groups =
@@ -149,16 +150,14 @@ public final class CentroidIndexFieldAppender {
                 requestedFields.keySet().stream()
                         .collect(Collectors.toMap(DataField::id, Function.identity()));
         long snapshotId = snapshot.id();
-        byte[] sourceMeta =
-                new DataEvolutionIndexSourceMeta(snapshotId, table.schema().id()).serialize();
+        long schemaId = table.schema().id();
+        byte[] sourceMeta = new DataEvolutionIndexSourceMeta(snapshotId, schemaId).serialize();
         IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
         for (List<IndexManifestEntry> group : groups) {
             GlobalIndexMeta meta = group.get(0).indexFile().globalIndexMeta();
             int[] oldFieldIds = meta.extraFieldIds();
-            Set<Integer> oldFullTextFields =
-                    CentroidIndexFields.fullTextFields(
-                            group.stream().map(IndexManifestEntry::indexFile));
-            CentroidIndexFields.checkExistingTypes(oldFieldIds, oldFullTextFields, requestedFields);
+            Map<Integer, String> oldTypes = CentroidIndexFields.extraFieldIndexTypes(group);
+            CentroidIndexFields.checkExistingTypes(oldFieldIds, oldTypes, requestedFields);
             List<DataField> addedFields =
                     requestedFields.keySet().stream()
                             .filter(
@@ -169,8 +168,7 @@ public final class CentroidIndexFieldAppender {
             if (addedFields.isEmpty()) {
                 for (IndexManifestEntry entry : group) {
                     IndexFileMeta file = entry.indexFile();
-                    if (!CentroidIndexMeta.isScalarIndex(file)
-                            || CentroidIndexMeta.isEmptyFullTextIndex(file)) {
+                    if (!CentroidIndexMeta.isScalarIndex(file)) {
                         continue;
                     }
                     CentroidIndexFile descriptor =
@@ -186,8 +184,11 @@ public final class CentroidIndexFieldAppender {
                     table.coreOptions().globalIndexColumnUpdateAction()
                             != CoreOptions.GlobalIndexColumnUpdateAction.IGNORE,
                     "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX.");
-            Set<Integer> fullTextFields = new HashSet<>(oldFullTextFields);
-            fullTextFields.addAll(requestedFullTextFields);
+            Map<Integer, String> extraFieldIndexTypes = new HashMap<>(oldTypes);
+            extraFieldIndexTypes.putAll(requestedTypes);
+            byte[] routerSourceMeta =
+                    new DataEvolutionIndexSourceMeta(snapshotId, schemaId, extraFieldIndexTypes)
+                            .serialize();
 
             List<DataField> fields = new ArrayList<>();
             fields.add(vectorField);
@@ -216,7 +217,7 @@ public final class CentroidIndexFieldAppender {
                 if (descriptor.routingModel()) {
                     checkState(nlist == -1, "Duplicate centroid router.");
                     nlist = descriptor.nlist();
-                } else if (!CentroidIndexMeta.isEmptyFullTextIndex(file)) {
+                } else {
                     ScalarBatch batch =
                             batches.computeIfAbsent(
                                     descriptor.rowIdOffset(), ignored -> new ScalarBatch());
@@ -227,33 +228,25 @@ public final class CentroidIndexFieldAppender {
                                         && batch.indexes.put(fieldId, descriptor) == null,
                                 "Unexpected centroid scalar index file for field %s.",
                                 fieldId);
-                        long schemaId =
+                        long buildSchemaId =
                                 checkFieldType(
                                         table, buildSchemas, file, rowType.getField(fieldId));
                         checkState(
-                                batch.schemaId == -1 || batch.schemaId == schemaId,
+                                batch.schemaId == -1 || batch.schemaId == buildSchemaId,
                                 "Mixed centroid scalar index schemas.");
-                        batch.schemaId = schemaId;
+                        batch.schemaId = buildSchemaId;
                     } else {
                         batch.vectorCount = Math.addExact(batch.vectorCount, file.rowCount());
                     }
                 }
-                retained.add(withExtraFields(file, extraFieldIds, sourceMeta));
+                retained.add(
+                        withExtraFields(
+                                file,
+                                extraFieldIds,
+                                descriptor.routingModel() ? routerSourceMeta : sourceMeta));
             }
             IndexManifestEntry first = group.get(0);
             checkState(nlist >= 0, "Missing centroid routing model.");
-            if (nlist == 0) {
-                Set<Integer> addedFullTextFields = new HashSet<>(fullTextFields);
-                addedFullTextFields.removeAll(oldFullTextFields);
-                retained.addAll(
-                        CentroidIndexFields.writeEmptyFullTextIndexes(
-                                table,
-                                meta.rowRange(),
-                                fields,
-                                indexType,
-                                addedFullTextFields,
-                                sourceMeta));
-            }
             for (ScalarBatch batch : batches.values()) {
                 checkState(
                         batch.vectorCount > 0
@@ -283,7 +276,7 @@ public final class CentroidIndexFieldAppender {
                                 bitmap,
                                 rowType.getField(bitmap.fieldId()),
                                 fields,
-                                fullTextFields,
+                                extraFieldIndexTypes,
                                 oldFieldIds.length,
                                 nlist,
                                 fieldFileCount));
@@ -546,7 +539,7 @@ public final class CentroidIndexFieldAppender {
         private final byte[] bitmapMetadata;
         private final DataField bitmapField;
         private final List<DataField> fields;
-        private final Set<Integer> fullTextFields;
+        private final Map<Integer, String> extraFieldIndexTypes;
         private final int oldFieldCount;
         private final int firstOutputId;
 
@@ -555,7 +548,7 @@ public final class CentroidIndexFieldAppender {
                 CentroidIndexFile descriptor,
                 DataField bitmapField,
                 List<DataField> fields,
-                Set<Integer> fullTextFields,
+                Map<Integer, String> extraFieldIndexTypes,
                 int oldFieldCount,
                 int nlist,
                 int firstOutputId) {
@@ -572,7 +565,7 @@ public final class CentroidIndexFieldAppender {
             this.bitmapMetadata = descriptor.metadata();
             this.bitmapField = bitmapField;
             this.fields = fields;
-            this.fullTextFields = fullTextFields;
+            this.extraFieldIndexTypes = extraFieldIndexTypes;
             this.oldFieldCount = oldFieldCount;
             this.firstOutputId = firstOutputId;
         }
@@ -618,7 +611,7 @@ public final class CentroidIndexFieldAppender {
                             rows,
                             id,
                             field,
-                            fullTextFields.contains(field.id()),
+                            TextMatch.INDEX_TYPE.equals(extraFieldIndexTypes.get(field.id())),
                             range.from - indexRange.from,
                             range.count(),
                             Function.identity());

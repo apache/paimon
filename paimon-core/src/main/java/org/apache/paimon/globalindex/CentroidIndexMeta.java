@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -29,8 +30,9 @@ import org.apache.paimon.utils.Range;
 import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.List;
-import java.util.OptionalInt;
+import java.util.Map;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -92,18 +94,12 @@ public final class CentroidIndexMeta {
         return role == BITMAP || role == FULL_TEXT;
     }
 
-    /** Field ID carried by a Full Text file descriptor. */
-    public static OptionalInt fullTextFieldId(IndexFileMeta file) {
-        GlobalIndexMeta meta = file.globalIndexMeta();
-        byte[] descriptor = meta == null ? null : meta.indexMeta();
-        return isWrapped(descriptor) && role(descriptor) == FULL_TEXT
-                ? OptionalInt.of(ByteBuffer.wrap(descriptor).getInt(MAGIC.length + 2))
-                : OptionalInt.empty();
-    }
-
-    /** A zero-byte Full Text file records the field type for an all-null vector range. */
-    public static boolean isEmptyFullTextIndex(IndexFileMeta file) {
-        return file.fileSize() == 0 && file.rowCount() == 0 && fullTextFieldId(file).isPresent();
+    /** Extra field types in the range definition. Older definitions imply Bitmap. */
+    public static Map<Integer, String> extraFieldIndexTypes(GlobalIndexMeta meta) {
+        byte[] source = meta.sourceMeta();
+        return DataEvolutionIndexSourceMeta.isDataEvolutionMeta(source)
+                ? DataEvolutionIndexSourceMeta.deserialize(source).extraFieldIndexTypes()
+                : Collections.emptyMap();
     }
 
     /** Scalar files belong to the primary vector index for create and drop operations. */

@@ -190,10 +190,6 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                 continue;
             }
             boolean centroid = CentroidIndexMeta.isWrapped(indexMeta.indexMeta());
-            if (CentroidIndexMeta.isEmptyFullTextIndex(indexEntry.indexFile())) {
-                // An empty Full Text file carries the field type without covering a vector batch.
-                continue;
-            }
             if (centroid && CentroidIndexMeta.isRoutingModel(indexEntry.indexFile())) {
                 centroidRouters.add(i);
                 continue;

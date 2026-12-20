@@ -100,7 +100,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NoSuchElementException;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -182,7 +181,8 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                 != GlobalIndexColumnUpdateAction.IGNORE,
                 "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX.");
         validateScalarFields(scalarFields);
-        Set<Integer> fullTextFields = CentroidIndexFields.fullTextFields(scalarFields);
+        Map<Integer, String> extraFieldIndexTypes =
+                CentroidIndexFields.extraFieldIndexTypes(scalarFields);
         List<DataField> extraFields = new ArrayList<>(scalarFields.keySet());
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         if (snapshot == null) {
@@ -199,7 +199,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                 readType,
                                 indexField,
                                 extraFields,
-                                fullTextFields,
+                                extraFieldIndexTypes,
                                 options,
                                 partition.getKey(),
                                 snapshot.id(),
@@ -304,8 +304,10 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                                         "Missing centroid router."));
                 GlobalIndexMeta meta = router.globalIndexMeta();
                 List<DataField> extras = meta.getExtraFields(rowType);
-                Set<Integer> fullTextFields = CentroidIndexFields.fullTextFields(template.stream());
-                validateScalarFields(CentroidIndexFields.scalarFields(extras, fullTextFields));
+                Map<Integer, String> extraFieldIndexTypes =
+                        CentroidIndexMeta.extraFieldIndexTypes(meta);
+                validateScalarFields(
+                        CentroidIndexFields.scalarFields(extras, extraFieldIndexTypes));
                 checkArgument(
                         extras.isEmpty()
                                 || table.coreOptions().globalIndexColumnUpdateAction()
@@ -323,7 +325,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                 readType,
                                 indexField,
                                 extras,
-                                fullTextFields,
+                                extraFieldIndexTypes,
                                 centroidOptions,
                                 partition.getKey(),
                                 snapshot.id(),
@@ -507,9 +509,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         if (!build.replaced.isEmpty()) {
             List<IndexFileMeta> retained = new ArrayList<>();
             for (IndexFileMeta file : build.replaced) {
-                if (reuseRouter
-                        || (!CentroidIndexMeta.isRoutingModel(file)
-                                && !CentroidIndexMeta.isEmptyFullTextIndex(file))) {
+                if (reuseRouter || !CentroidIndexMeta.isRoutingModel(file)) {
                     retained.add(CentroidIndexMeta.extendRange(file, context.indexRange.to));
                 }
             }
@@ -520,12 +520,16 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         // Replacing an empty router must also carry the scan that established the old null range.
         byte[] routerSourceMeta =
                 build.replaced.isEmpty()
-                        ? context.sourceMeta()
+                        ? new DataEvolutionIndexSourceMeta(
+                                        context.snapshotId,
+                                        context.schemaId,
+                                        context.extraFieldIndexTypes)
+                                .serialize()
                         : build.router.globalIndexMeta().sourceMeta();
         if (payload == null) {
             // Record coverage so an all-null interval also satisfies index visibility checks.
             if (!reuseRouter) {
-                writeEmptyRange(context, indexer, routerSourceMeta, messages);
+                messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta));
             }
             return messages;
         }
@@ -569,7 +573,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             messages.addAll(CommitMessageSerializer.deserializeAll(results));
             if (!reuseRouter) {
                 if (results.isEmpty()) {
-                    writeEmptyRange(context, indexer, routerSourceMeta, messages);
+                    messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta));
                 } else {
                     messages.add(writeRouter(context, indexer, payload, nlist, routerSourceMeta));
                 }
@@ -577,26 +581,6 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             return messages;
         } finally {
             broadcast.destroy();
-        }
-    }
-
-    private static void writeEmptyRange(
-            BuildContext context,
-            CentroidVectorGlobalIndexer indexer,
-            @Nullable byte[] sourceMeta,
-            List<CommitMessage> messages)
-            throws IOException {
-        messages.add(writeRouter(context, indexer, new byte[0], 0, sourceMeta));
-        List<IndexFileMeta> fullTextFiles =
-                CentroidIndexFields.writeEmptyFullTextIndexes(
-                        context.table,
-                        context.indexRange,
-                        context.indexFields,
-                        context.indexType,
-                        context.fullTextFields,
-                        sourceMeta);
-        if (!fullTextFiles.isEmpty()) {
-            messages.add(context.message(fullTextFiles));
         }
     }
 
@@ -801,7 +785,8 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                     input,
                                     key,
                                     field,
-                                    context.fullTextFields.contains(field.id()),
+                                    TextMatch.INDEX_TYPE.equals(
+                                            context.extraFieldIndexTypes.get(field.id())),
                                     context.rowIdOffset(),
                                     context.rowRange.count(),
                                     Tuple2::_2)));
@@ -1002,7 +987,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         private final RowType readType;
         private final DataField field;
         private final List<DataField> indexFields;
-        private final Set<Integer> fullTextFields;
+        private final Map<Integer, String> extraFieldIndexTypes;
         private final Options options;
         private final BinaryRow partition;
         private final long snapshotId;
@@ -1016,7 +1001,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                 RowType readType,
                 DataField field,
                 List<DataField> extraFields,
-                Set<Integer> fullTextFields,
+                Map<Integer, String> extraFieldIndexTypes,
                 Options options,
                 BinaryRow partition,
                 long snapshotId,
@@ -1030,7 +1015,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             this.indexFields = new ArrayList<>(1 + extraFields.size());
             this.indexFields.add(field);
             this.indexFields.addAll(extraFields);
-            this.fullTextFields = fullTextFields;
+            this.extraFieldIndexTypes = extraFieldIndexTypes;
             this.options = options;
             this.partition = partition;
             this.snapshotId = snapshotId;

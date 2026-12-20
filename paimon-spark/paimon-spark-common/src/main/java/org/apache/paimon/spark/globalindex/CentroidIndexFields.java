@@ -22,9 +22,6 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
-import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
-import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
-import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -34,7 +31,6 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
@@ -45,19 +41,16 @@ import org.apache.paimon.utils.Triple;
 
 import javax.annotation.Nullable;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -68,77 +61,51 @@ public final class CentroidIndexFields {
     private CentroidIndexFields() {}
 
     static Map<DataField, String> bitmapFields(List<DataField> fields) {
-        return scalarFields(fields, Collections.emptySet());
+        return scalarFields(fields, Collections.emptyMap());
     }
 
     static Map<DataField, String> scalarFields(
-            List<DataField> fields, Set<Integer> fullTextFields) {
+            List<DataField> fields, Map<Integer, String> extraFieldIndexTypes) {
         Map<DataField, String> types = new LinkedHashMap<>();
         for (DataField field : fields) {
-            types.put(field, fieldType(field, fullTextFields));
+            types.put(field, fieldType(field, extraFieldIndexTypes));
         }
         return types;
     }
 
-    static Set<Integer> fullTextFields(Map<DataField, String> fields) {
+    static Map<Integer, String> extraFieldIndexTypes(Map<DataField, String> fields) {
         return fields.entrySet().stream()
-                .filter(entry -> TextMatch.INDEX_TYPE.equals(entry.getValue()))
-                .map(entry -> entry.getKey().id())
-                .collect(Collectors.toSet());
+                .filter(entry -> !BitmapGlobalIndexerFactory.IDENTIFIER.equals(entry.getValue()))
+                .collect(Collectors.toMap(entry -> entry.getKey().id(), Map.Entry::getValue));
     }
 
-    static Set<Integer> fullTextFields(Stream<IndexFileMeta> files) {
-        Set<Integer> fields = new HashSet<>();
-        files.forEach(file -> CentroidIndexMeta.fullTextFieldId(file).ifPresent(fields::add));
-        return fields;
-    }
-
-    static List<IndexFileMeta> writeEmptyFullTextIndexes(
-            FileStoreTable table,
-            Range range,
-            List<DataField> fields,
-            String indexType,
-            Set<Integer> fullTextFields,
-            @Nullable byte[] sourceMeta)
-            throws IOException {
-        if (fullTextFields.isEmpty()) {
-            return Collections.emptyList();
-        }
-        GlobalIndexFileReadWrite files =
-                new GlobalIndexFileReadWrite(
-                        table.fileIO(), table.store().pathFactory().globalIndexFileFactory());
-        List<ResultEntry> entries = new ArrayList<>(fullTextFields.size());
-        for (int fieldId : fullTextFields) {
-            String path = files.newFilePath(TextMatch.INDEX_TYPE);
-            files.newOutputStream(path).close();
-            entries.add(
-                    CentroidIndexMeta.fullTextIndex(
-                            new ResultEntry(path, 0, null), fieldId, 0, range.count()));
-        }
-        return GlobalIndexBuilderUtils.toIndexFileMetas(
-                table.fileIO(), table.coreOptions(), range, fields, indexType, entries, sourceMeta);
+    static Map<Integer, String> extraFieldIndexTypes(List<IndexManifestEntry> group) {
+        return group.stream()
+                .map(IndexManifestEntry::indexFile)
+                .filter(CentroidIndexMeta::isRoutingModel)
+                .findFirst()
+                .map(file -> CentroidIndexMeta.extraFieldIndexTypes(file.globalIndexMeta()))
+                .orElseThrow(() -> new IllegalStateException("Missing centroid routing model."));
     }
 
     static void checkExistingTypes(
             int[] existingFields,
-            Set<Integer> fullTextFields,
+            Map<Integer, String> extraFieldIndexTypes,
             Map<DataField, String> requestedFields) {
         for (Map.Entry<DataField, String> entry : requestedFields.entrySet()) {
             DataField field = entry.getKey();
             if (Arrays.stream(existingFields).anyMatch(id -> id == field.id())) {
                 checkArgument(
-                        fieldType(field, fullTextFields).equals(entry.getValue()),
+                        fieldType(field, extraFieldIndexTypes).equals(entry.getValue()),
                         "Centroid field '%s' has index type '%s'. Rebuild the centroid index to change its type.",
                         field.name(),
-                        fieldType(field, fullTextFields));
+                        fieldType(field, extraFieldIndexTypes));
             }
         }
     }
 
-    private static String fieldType(DataField field, Set<Integer> fullTextFields) {
-        return fullTextFields.contains(field.id())
-                ? TextMatch.INDEX_TYPE
-                : BitmapGlobalIndexerFactory.IDENTIFIER;
+    private static String fieldType(DataField field, Map<Integer, String> extraFieldIndexTypes) {
+        return extraFieldIndexTypes.getOrDefault(field.id(), BitmapGlobalIndexerFactory.IDENTIFIER);
     }
 
     public static List<CommitMessage> drop(
@@ -174,9 +141,8 @@ public final class CentroidIndexFields {
             IndexManifestEntry first = group.get(0);
             GlobalIndexMeta meta = first.indexFile().globalIndexMeta();
             int[] oldIds = meta.extraFieldIds();
-            Set<Integer> fullTextFields =
-                    fullTextFields(group.stream().map(IndexManifestEntry::indexFile));
-            checkExistingTypes(oldIds, fullTextFields, requestedFields);
+            Map<Integer, String> types = extraFieldIndexTypes(group);
+            checkExistingTypes(oldIds, types, requestedFields);
             int[] remainingIds =
                     Arrays.stream(oldIds).filter(id -> !requestedIds.contains(id)).toArray();
             if (remainingIds.length == oldIds.length) {
@@ -197,6 +163,8 @@ public final class CentroidIndexFields {
 
             List<IndexFileMeta> removed = new ArrayList<>(group.size());
             List<IndexFileMeta> retained = new ArrayList<>(group.size());
+            Map<Integer, String> remainingTypes = new HashMap<>(types);
+            remainingTypes.keySet().removeAll(requestedIds);
             for (IndexManifestEntry entry : group) {
                 IndexFileMeta file = entry.indexFile();
                 checkState(
@@ -212,7 +180,13 @@ public final class CentroidIndexFields {
                 // Check source changes from this snapshot and keep the reused file's schema.
                 long schemaId = DataEvolutionIndexSourceMeta.fromIndexFile(file).sourceSchemaId();
                 byte[] sourceMeta =
-                        new DataEvolutionIndexSourceMeta(snapshotId, schemaId).serialize();
+                        new DataEvolutionIndexSourceMeta(
+                                        snapshotId,
+                                        schemaId,
+                                        CentroidIndexMeta.isRoutingModel(file)
+                                                ? remainingTypes
+                                                : Collections.emptyMap())
+                                .serialize();
                 retained.add(withExtraFields(file, remainingIds, sourceMeta));
             }
             messages.add(

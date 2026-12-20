@@ -59,7 +59,6 @@ def _validate_group(entries):
     invalid = RuntimeError("Incomplete or conflicting centroid generation for '%s'" % entries[0].index_file.file_name)
     routers = []
     batches = {}
-    empty_full_text = {}
     for entry in entries:
         file = entry.index_file
         descriptor = file.global_index_meta.index_meta
@@ -73,10 +72,6 @@ def _validate_group(entries):
             if offset != 0 or size != 0:
                 raise invalid
             routers.append((entry, number))
-        elif role == b'T' and file.file_size == 0 and file.row_count == 0:
-            if offset != 0 or size <= 0 or number in empty_full_text or len(descriptor) != _HEADER.size:
-                raise invalid
-            empty_full_text[number] = size
         else:
             if offset < 0 or size <= 0 or file.file_size == 0 or file.row_count == 0:
                 raise invalid
@@ -98,11 +93,13 @@ def _validate_group(entries):
             or metric not in (b'l2', b'inner_product', b'cosine')
             or meta.index_field_id in extra_ids or len(extra_ids) != len(extra)
             or meta.row_range_start < 0 or range_length <= 0 or bool(batches) != (nlist > 0)
-            or (empty_full_text and (nlist > 0 or not extra_ids.issuperset(empty_full_text)
-                                     or any(size > range_length for size in empty_full_text.values())))
             or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)):
         raise invalid
     router_source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)
+    types = router_source.extra_field_index_types or {}
+    if not extra_ids.issuperset(types) or any(kind not in ('bitmap', 'full-text') for kind in types.values()):
+        raise invalid
+    roles = {field: b'T' if types.get(field) == 'full-text' else b'B' for field in extra}
     for entry in entries:
         part = entry.index_file.global_index_meta
         if (part.extra_field_ids != meta.extra_field_ids
@@ -112,7 +109,6 @@ def _validate_group(entries):
         if part_source.scan_snapshot_id < router_source.scan_snapshot_id:
             raise invalid
     previous_end = 0
-    index_roles = None
     for (offset, size), (shards, scalar_indexes) in sorted(batches.items()):
         vector_count = sum(shard.row_count for shard, _ in shards.values())
         if (offset < previous_end or offset + size > range_length
@@ -126,13 +122,10 @@ def _validate_group(entries):
                     raise invalid
             elif payload:
                 raise invalid
-        if (scalar_indexes.keys() != extra_ids
-                or any(index.row_count != vector_count for index, _ in scalar_indexes.values())):
+        if (scalar_indexes.keys() != extra_ids or any(
+                index.row_count != vector_count or role != roles[field]
+                for field, (index, role) in scalar_indexes.items())):
             raise invalid
-        roles = {field: role for field, (_, role) in scalar_indexes.items()}
-        if index_roles is not None and index_roles != roles:
-            raise invalid
-        index_roles = roles
         scalar_schemas = {
             DataEvolutionIndexSourceMeta.deserialize(index.global_index_meta.source_meta).source_schema_id
             for index, _ in scalar_indexes.values()

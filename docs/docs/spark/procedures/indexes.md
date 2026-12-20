@@ -124,8 +124,10 @@ Append scalar fields to existing [Centroid Vector indexes](../../multimodal-tabl
 on a Data Evolution table. Each populated row-ID range needs an existing Bitmap to recover its
 vector positions. The procedure writes one index file per new field in each batch with vectors and
 reuses its existing scalar index, router, and vector shard files.
+For an all-null vector range, the procedure records the new fields in the manifest so the first
+batch with vectors can build them.
 It returns `true` on success, including when all requested fields already have compatible indexes.
-Rebuild the centroid index if an index being reused was built with a different field type.
+Rebuild the centroid index to change an existing field's data type or index type.
 
 Pass the table identifier in `table`, the vector column in `index_column`, and the
 existing vector index type in `index_type`. Set `extra_fields` to a JSON object

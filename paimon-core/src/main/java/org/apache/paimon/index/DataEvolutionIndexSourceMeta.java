@@ -20,14 +20,21 @@ package org.apache.paimon.index;
 
 import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
+import org.apache.paimon.utils.JsonSerdeUtil;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
+import java.util.TreeMap;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Snapshot and table schema used to build a global index for a Data Evolution table. */
+/** Source snapshot, schema, and optional extra field indexes for a Data Evolution index. */
 public final class DataEvolutionIndexSourceMeta {
 
     public static final long UNKNOWN_SCHEMA_ID = -1L;
@@ -39,18 +46,37 @@ public final class DataEvolutionIndexSourceMeta {
 
     private final long scanSnapshotId;
     private final long sourceSchemaId;
+    private final Map<Integer, String> extraFieldIndexTypes;
 
     public DataEvolutionIndexSourceMeta(long scanSnapshotId) {
         this(scanSnapshotId, UNKNOWN_SCHEMA_ID);
     }
 
     public DataEvolutionIndexSourceMeta(long scanSnapshotId, long sourceSchemaId) {
+        this(scanSnapshotId, sourceSchemaId, Collections.emptyMap());
+    }
+
+    public DataEvolutionIndexSourceMeta(
+            long scanSnapshotId, long sourceSchemaId, Map<Integer, String> extraFieldIndexTypes) {
         checkArgument(scanSnapshotId > 0, "Scan snapshot id must be positive.");
         checkArgument(
                 sourceSchemaId >= UNKNOWN_SCHEMA_ID,
                 "Source schema id must be -1 or non-negative.");
+        checkArgument(
+                extraFieldIndexTypes.entrySet().stream()
+                        .allMatch(
+                                entry ->
+                                        entry.getKey() != null
+                                                && entry.getKey() >= 0
+                                                && entry.getValue() != null
+                                                && !entry.getValue().isEmpty()),
+                "Invalid extra field index types.");
         this.scanSnapshotId = scanSnapshotId;
         this.sourceSchemaId = sourceSchemaId;
+        this.extraFieldIndexTypes =
+                extraFieldIndexTypes.isEmpty()
+                        ? Collections.emptyMap()
+                        : Collections.unmodifiableMap(new TreeMap<>(extraFieldIndexTypes));
     }
 
     public long scanSnapshotId() {
@@ -61,6 +87,11 @@ public final class DataEvolutionIndexSourceMeta {
         return sourceSchemaId;
     }
 
+    /** Explicit index types of extra fields in the source range's index definition. */
+    public Map<Integer, String> extraFieldIndexTypes() {
+        return extraFieldIndexTypes;
+    }
+
     public byte[] serialize() {
         try {
             DataOutputSerializer output =
@@ -69,6 +100,13 @@ public final class DataEvolutionIndexSourceMeta {
             output.writeInt(VERSION);
             output.writeLong(scanSnapshotId);
             output.writeLong(sourceSchemaId);
+            if (!extraFieldIndexTypes.isEmpty()) {
+                byte[] types =
+                        JsonSerdeUtil.toFlatJson(extraFieldIndexTypes)
+                                .getBytes(StandardCharsets.UTF_8);
+                output.writeInt(types.length);
+                output.write(types);
+            }
             return output.getCopyOfBuffer();
         } catch (IOException e) {
             throw new RuntimeException(
@@ -99,10 +137,23 @@ public final class DataEvolutionIndexSourceMeta {
                     version);
             long scanSnapshotId = input.readLong();
             long sourceSchemaId = version == VERSION ? input.readLong() : UNKNOWN_SCHEMA_ID;
+            if (input.available() == 0) {
+                return new DataEvolutionIndexSourceMeta(scanSnapshotId, sourceSchemaId);
+            }
             checkArgument(
-                    input.available() == 0,
+                    version == VERSION && input.available() > Integer.BYTES,
                     "Unexpected trailing bytes in data-evolution index source metadata.");
-            return new DataEvolutionIndexSourceMeta(scanSnapshotId, sourceSchemaId);
+            int length = input.readInt();
+            checkArgument(
+                    length == input.available(), "Invalid extra field index type metadata length.");
+            byte[] types = new byte[length];
+            input.readFully(types);
+            Map<Integer, String> extraFieldIndexTypes =
+                    JsonSerdeUtil.fromJson(
+                            new String(types, StandardCharsets.UTF_8),
+                            new TypeReference<Map<Integer, String>>() {});
+            return new DataEvolutionIndexSourceMeta(
+                    scanSnapshotId, sourceSchemaId, extraFieldIndexTypes);
         } catch (IOException e) {
             throw new IllegalArgumentException(
                     "Failed to deserialize data-evolution index source metadata.", e);

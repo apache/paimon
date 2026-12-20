@@ -109,9 +109,6 @@ final class CentroidScalarFilter {
                 nlist = entry.nlist();
                 continue;
             }
-            if (CentroidIndexMeta.isEmptyFullTextIndex(file)) {
-                continue;
-            }
             long size = entry.rowRangeSize();
             Batch batch = batches.computeIfAbsent(entry.rowIdOffset(), offset -> new Batch(size));
             checkState(batch.size == size, "Mixed centroid batch sizes.");

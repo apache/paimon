@@ -25,6 +25,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -97,21 +98,15 @@ class GlobalIndexVisibilityCheckerTest {
     }
 
     @Test
-    void centroidFullTextFilesIdentifyTheirFieldTypeForCoverage() {
+    void centroidFieldIndexTypesArePartOfTheCoverageDefinition() {
         Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
         FileStoreTable table = mockTable(entries);
-        Snapshot before = snapshot(entries, index(0, 9, true, 2), emptyFullTextIndex(0, 9, 2));
+        Snapshot before = snapshot(entries, fullTextRouter(0, 9, 2));
         GlobalIndexVisibilityChecker checker =
                 GlobalIndexVisibilityChecker.create(
                         table, before, Collections.singletonList(appendedRows()));
         assertThat(checker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isFalse();
-        assertThat(
-                        checker.visibleIn(
-                                snapshot(
-                                        entries,
-                                        index(0, 20, true, 2),
-                                        emptyFullTextIndex(0, 20, 2))))
-                .isTrue();
+        assertThat(checker.visibleIn(snapshot(entries, fullTextRouter(0, 20, 2)))).isTrue();
     }
 
     @Test
@@ -385,20 +380,21 @@ class GlobalIndexVisibilityCheckerTest {
                         null));
     }
 
-    private static IndexManifestEntry emptyFullTextIndex(long start, long end, int field) {
-        ResultEntry file =
-                CentroidIndexMeta.fullTextIndex(
-                        new ResultEntry("text", 0, null), field, 0, end - start + 1);
+    private static IndexManifestEntry fullTextRouter(long start, long end, int field) {
+        ResultEntry file = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 0);
+        byte[] source =
+                new DataEvolutionIndexSourceMeta(1, 0, Collections.singletonMap(field, "full-text"))
+                        .serialize();
         return new IndexManifestEntry(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,
                 0,
                 new IndexFileMeta(
                         "ivf-flat",
-                        "text",
+                        "router",
                         0,
                         0,
-                        new GlobalIndexMeta(start, end, 1, new int[] {field}, file.meta()),
+                        new GlobalIndexMeta(start, end, 1, new int[] {field}, file.meta(), source),
                         null));
     }
 
