@@ -92,7 +92,7 @@ def _validate_group(entries):
     if (file.row_count != 0 or (file.file_size == 0) != (nlist == 0)
             or metric not in (b'l2', b'inner_product', b'cosine')
             or meta.index_field_id in extra_ids or len(extra_ids) != len(extra)
-            or meta.row_range_start < 0 or range_length <= 0 or bool(batches) != (nlist > 0)
+            or meta.row_range_start < 0 or range_length <= 0 or (batches and nlist == 0)
             or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)):
         raise invalid
     router_source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)

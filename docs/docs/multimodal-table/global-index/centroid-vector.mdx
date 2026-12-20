@@ -78,14 +78,14 @@ Within each contiguous range, one task trains a router on those vectors in the o
 training order. Spark broadcasts that router and shuffles the range's vectors by centroid.
 Independent ranges can build concurrently within the global build parallelism budget.
 One call atomically replaces the selected partitions' prior routers, vector shards,
-and Bitmap files for the vector column and index type.
+and scalar index files for the vector column and index type.
 
 Use Spark's [`sys.add_global_index_shards`](../../spark/procedures/indexes#add_global_index_shards)
 after inserting rows into a partition with a centroid index. For adjacent rows, the procedure
-reuses the router and existing index files, writes the new vector and Bitmap files, and commits
+reuses the router and existing index files, writes the new vector and scalar index files, and commits
 the expanded manifest range together. A source range separated by a row-ID gap is indexed as its
 own group. An all-null batch still contributes coverage. The first populated batch trains a router
-when the existing range has only null vectors. For an array column, pass the dimension in `options`
+when the existing range has no trained model. For an array column, pass the dimension in `options`
 if the table has no dimension configured and the reused router is empty.
 Reused files retain their source snapshots. With the `IGNORE` update policy, a range index refresh
 checks each populated batch against its original scan and replaces the whole centroid group when
@@ -190,9 +190,10 @@ results.
 
 ### Router and Vector Shard Files
 
-An all-null vector range has one vector router entry with outer `nlist=0` and a zero-byte
-router file. In other ranges, the vector router defines centroid IDs from `0` through
-`nlist - 1`. Each populated centroid has one vector shard file per batch that assigns it rows.
+An all-null vector range has one vector router entry. It reuses a trained model when one is
+available and otherwise has outer `nlist=0` and a zero-byte router file. A trained router defines
+centroid IDs from `0` through `nlist - 1`. Each populated centroid has one vector shard file per
+batch that assigns it rows.
 Each of these files has a manifest entry with a positive row count. A centroid ID absent from the manifest represents
 an empty shard. Empty centroids still count toward the requested probe width.
 
@@ -218,7 +219,7 @@ column data type. The vector router's manifest entry can also record explicit in
 the extra fields in `_SOURCE_META`. An optional big-endian `int32` length after the
 source snapshot and schema metadata prefixes a UTF-8 JSON object mapping field IDs to
 index types. Fields without an explicit type use Bitmap.
-An all-null vector range has just the empty vector router. Its manifest entry carries the
+An all-null vector range has just the vector router. Its manifest entry carries the
 field definitions used when the first populated batch is appended.
 Full Text files index non-null strings of rows with indexed vectors.
 
@@ -243,8 +244,9 @@ CALL sys.create_global_index(
 );
 ```
 
-Bitmap fields support `=`, `<>`, `IN`, `NOT IN`, `IS NULL`, and `IS NOT NULL`. In Spark SQL,
-use `MATCH_ANY` or `MATCH_ALL` in the `WHERE` clause of a `vector_search` query. In Java, build
+Bitmap fields support `=`, `<>`, `IN`, `NOT IN`, `IS NULL`, and `IS NOT NULL`. Spark 3.3 and
+later can push `MATCH_ANY` or `MATCH_ALL` on a direct text column with a literal query in
+`vector_search` with a constant vector and a positive top-k limit. In Java, build
 these predicates with `PredicateBuilder.matchAny` or `matchAll` and pass them to
 `VectorSearchBuilder.withFilter`. Both APIs can combine term and Bitmap predicates using `AND`
 or `OR`. The reader applies exact matches before ranking and skips opening the ANN file when
@@ -284,8 +286,9 @@ ranges can proceed. When a row-ID reassignment moves a whole range by a constant
 offset, the router and shards can be reused with the updated manifest range.
 
 Spark builds and vector searches require the vector plugin and a matching native
-library with centroid model APIs. PyPaimon delegates builds and searches to
-`pypaimon-rust`. See the [PyPaimon guide](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters).
+library with centroid model APIs. Use Spark or Java vector search for ranges configured with
+Full Text fields. The [PyPaimon native reader](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters)
+supports centroid indexes configured with Bitmap fields.
 Centroid readers and writers use the 30-byte descriptor header described above.
 Tables that used an earlier centroid development format need a drop and rebuild.
 Measure model-loading cost and total index size alongside recall, latency, and file reads.

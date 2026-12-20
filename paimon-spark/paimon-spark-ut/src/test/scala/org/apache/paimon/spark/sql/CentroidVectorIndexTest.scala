@@ -507,12 +507,22 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       assert(nearest("tag = 'old'") == Seq(2))
 
       runSql("INSERT INTO T (id, v, tag, p, tier) VALUES (6, array(105.0f, 0.0f), 'other', 0, 9)")
+      runSql("INSERT INTO T (id, v, tag, p, tier) VALUES (7, NULL, 'separate', 1, 9)")
+      append()
+      val separate = files.filter(_.globalIndexMeta().rowRangeStart() == 7L)
+      assert(separate.size == 1)
+      val separateRouter = separate.head
+      assert(CentroidIndexMeta.isRoutingModel(separateRouter))
+      assert(!CentroidIndexMeta.isEmptyRouter(separateRouter))
+      assert(nearest("tag = 'old'") == Seq(2))
+
       runSql(
-        "INSERT INTO T (id, v, tag, p, tier) VALUES (7, array(105.0f, 0.0f), 'separate', 1, 9)")
+        "INSERT INTO T (id, v, tag, p, tier) VALUES (8, array(105.0f, 0.0f), 'separate', 1, 9)")
       append()
       val ranges = files.map(_.globalIndexMeta().rowRange()).map(r => r.from -> r.to).toSet
-      assert(ranges == Set(1L -> 5L, 7L -> 7L))
-      assert(nearest("tag = 'separate' AND tier = 9") == Seq(7))
+      assert(ranges == Set(1L -> 5L, 7L -> 8L))
+      assert(files.exists(_.fileName() == separateRouter.fileName()))
+      assert(nearest("tag = 'separate' AND tier = 9") == Seq(8))
     }
   }
 

@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.predicate.And;
@@ -41,12 +42,16 @@ import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
+import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors;
+
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.function.BiFunction;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -97,7 +102,7 @@ public final class CentroidScalarIndex {
             long rowRangeSize,
             int nlist,
             @Nullable GlobalIndexCache cache,
-            @Nullable IOFunction<LeafPredicate, RoaringNavigableMap64> textMatch) {
+            @Nullable BiFunction<Integer, ExecutorService, GlobalIndexReader> openTextReader) {
         checkArgument(rowRangeSize > 0 && nlist > 0, "Invalid centroid batch range.");
         return new IOFunction<Integer, RoaringNavigableMap64>() {
             private RoaringNavigableMap64 matches;
@@ -115,7 +120,14 @@ public final class CentroidScalarIndex {
             private synchronized RoaringNavigableMap64 matches() throws IOException {
                 if (matches == null) {
                     RoaringNavigableMap64 rows =
-                            match(files, bitmaps, rowType, buildType, predicate, cache, textMatch);
+                            match(
+                                    files,
+                                    bitmaps,
+                                    rowType,
+                                    buildType,
+                                    predicate,
+                                    cache,
+                                    openTextReader);
                     // Populate the rank cache before probe tasks share the encoded matches.
                     if (rows.getLongCardinality() > 0) {
                         long last = rows.last();
@@ -138,9 +150,13 @@ public final class CentroidScalarIndex {
             RowType buildType,
             Predicate predicate,
             @Nullable GlobalIndexCache cache,
-            @Nullable IOFunction<LeafPredicate, RoaringNavigableMap64> textMatch)
+            @Nullable BiFunction<Integer, ExecutorService, GlobalIndexReader> openTextReader)
             throws IOException {
         Map<Integer, BitmapIndexReader> readers = new HashMap<>();
+        Map<Integer, GlobalIndexReader> textReaders = new HashMap<>();
+        // Probes can run on the vector reader's executor while waiting for these matches.
+        ExecutorService executor =
+                openTextReader == null ? null : MoreExecutors.newDirectExecutorService();
         try {
             return evaluate(
                     predicate,
@@ -160,9 +176,28 @@ public final class CentroidScalarIndex {
                         }
                         return reader;
                     },
-                    textMatch);
+                    openTextReader == null
+                            ? null
+                            : leaf -> {
+                                int fieldId =
+                                        rowType.getField(leaf.fieldRefOptional().get().name()).id();
+                                GlobalIndexReader reader =
+                                        textReaders.computeIfAbsent(
+                                                fieldId, id -> openTextReader.apply(id, executor));
+                                return leaf.visit(reader)
+                                        .join()
+                                        .orElseThrow(
+                                                () ->
+                                                        new IllegalStateException(
+                                                                "Centroid full-text match was declined."))
+                                        .results();
+                            });
         } finally {
+            IOUtils.closeAllQuietly(textReaders.values());
             IOUtils.closeAllQuietly(readers.values());
+            if (executor != null) {
+                executor.shutdown();
+            }
         }
     }
 

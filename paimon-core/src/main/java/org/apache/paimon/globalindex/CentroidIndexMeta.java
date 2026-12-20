@@ -68,7 +68,7 @@ public final class CentroidIndexMeta {
         return isWrapped(meta) && role(meta) == ROUTER;
     }
 
-    /** Whether the router covers a range with no non-null vectors. */
+    /** Whether the router has no trained vector model. */
     public static boolean isEmptyRouter(IndexFileMeta file) {
         GlobalIndexMeta meta = file.globalIndexMeta();
         byte[] descriptor = meta == null ? null : meta.indexMeta();

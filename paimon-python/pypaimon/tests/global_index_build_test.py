@@ -244,14 +244,14 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
-        self._check_centroid_scalar_index_definition(b'B')
+        self._check_centroid_scalar_index_definition(b'B', populated=True, trained=True)
 
     def test_centroid_full_text_shares_the_primary_vector_index_definition(self):
-        for populated in (True, False):
-            with self.subTest(populated=populated):
-                self._check_centroid_scalar_index_definition(b'T', populated)
+        for populated, trained in ((True, True), (False, False), (False, True)):
+            with self.subTest(populated=populated, trained=trained):
+                self._check_centroid_scalar_index_definition(b'T', populated, trained)
 
-    def _check_centroid_scalar_index_definition(self, scalar_role, populated=True):
+    def _check_centroid_scalar_index_definition(self, scalar_role, populated, trained):
         schema = pa.schema([('embedding', pa.list_(pa.float32())), ('status', pa.string())])
         table = self._create_table(pa_schema=schema, options={
             **self.table_options,
@@ -280,8 +280,8 @@ class GlobalIndexBuildTest(
         def descriptor(role, number, offset, size):
             return struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, size)
 
-        router = descriptor(b'R', 2 if populated else 0, 0, 0) + b'l2'
-        centroid_files = [entry('router', 0, router, [status_id], 100 if populated else 0, router_source)]
+        router = descriptor(b'R', 2 if trained else 0, 0, 0) + b'l2'
+        centroid_files = [entry('router', 0, router, [status_id], 100 if trained else 0, router_source)]
         if populated:
             scalar_payload = (b'{}' if scalar_role == b'T'
                               else SortedIndexFileMeta(b'ready', b'ready', False).serialize())
@@ -299,6 +299,16 @@ class GlobalIndexBuildTest(
 
         self.assertEqual(0, table.create_global_index('embedding', 'ivf-flat'))
         self.assertEqual(len(centroid_files), table.drop_global_index('embedding', 'ivf-flat', dry_run=True))
+
+        ignore = table.copy({'global-index.column-update-action': 'IGNORE'})
+        builder = ignore.new_batch_write_builder()
+        commit = builder.new_commit()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "active centroid index with scalar fields"):
+                commit.commit(builder.new_update().update_by_arrow_with_row_id(
+                    pa.table({'_ROW_ID': [0], 'status': ['changed']})))
+        finally:
+            commit.close()
 
         commit = table.new_batch_write_builder().new_commit()
         try:

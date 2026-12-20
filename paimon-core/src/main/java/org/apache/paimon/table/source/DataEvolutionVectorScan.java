@@ -169,8 +169,8 @@ public class DataEvolutionVectorScan implements VectorScan {
             if (!hasExtraFields(meta) || CentroidIndexMeta.hasScalarFields(meta)) {
                 vectorCoverage.add(meta.rowRange());
             }
-            // An all-null range still supplies coverage, but has no vectors to search or score.
-            if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
+            // Router-only ranges supply coverage and may carry a reusable model.
+            if (files.size() == 1 && CentroidIndexMeta.isRoutingModel(files.get(0))) {
                 continue;
             }
             String type = entry.getKey().getRight();

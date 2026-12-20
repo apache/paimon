@@ -21,7 +21,6 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
-import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
@@ -51,11 +50,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
-import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors;
-
 import javax.annotation.Nullable;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -65,7 +61,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
 
 import static org.apache.paimon.utils.Preconditions.checkState;
 
@@ -134,6 +129,7 @@ final class CentroidScalarFilter {
         if (batches.isEmpty()) {
             return null;
         }
+        checkState(nlist > 0, "Missing centroid routing model for populated batches.");
         for (LeafPredicate leaf : leaves) {
             int fieldId = rowType.getField(leaf.fieldRefOptional().get().name()).id();
             if (fullTextFields.contains(fieldId) != (leaf.function() instanceof TextMatch)) {
@@ -145,7 +141,6 @@ final class CentroidScalarFilter {
                         ? GlobalIndexerFactoryUtils.load(TextMatch.INDEX_TYPE)
                         : null;
         Map<Long, IOFunction<Integer, RoaringNavigableMap64>> filters = new HashMap<>();
-        int centroidCount = nlist;
         GlobalIndexFileReader indexFiles = file -> table.fileIO().newInputStream(file.filePath());
         for (Map.Entry<Long, Batch> entry : batches.entrySet()) {
             Batch batch = entry.getValue();
@@ -184,6 +179,8 @@ final class CentroidScalarFilter {
                     return null;
                 }
             }
+            long encodedRangeSize =
+                    batch.size > Long.MAX_VALUE / nlist ? Long.MAX_VALUE : batch.size * nlist;
             filters.put(
                     entry.getKey(),
                     CentroidScalarIndex.filter(
@@ -197,58 +194,21 @@ final class CentroidScalarFilter {
                             table.globalIndexCache(),
                             textFactory == null
                                     ? null
-                                    : leaf ->
-                                            textMatches(
-                                                    table,
-                                                    indexFiles,
-                                                    batch,
-                                                    buildType,
-                                                    centroidCount,
-                                                    leaf,
-                                                    textFactory)));
+                                    : (fieldId, executor) ->
+                                            textFactory
+                                                    .createForRead(
+                                                            Collections.singletonList(
+                                                                    buildType.getField(fieldId)),
+                                                            table.coreOptions().toConfiguration())
+                                                    .createReader(
+                                                            indexFiles,
+                                                            Collections.singletonList(
+                                                                    batch.indexes.get(fieldId)),
+                                                            encodedRangeSize,
+                                                            null,
+                                                            executor)));
         }
         return shard -> filters.get(shard.rowIdOffset()).apply(shard.centroid());
-    }
-
-    private static RoaringNavigableMap64 textMatches(
-            FileStoreTable table,
-            GlobalIndexFileReader files,
-            Batch batch,
-            RowType buildType,
-            int centroidCount,
-            LeafPredicate leaf,
-            GlobalIndexerFactory factory)
-            throws IOException {
-        DataField field =
-                buildType.getField(
-                        table.rowType().getField(leaf.fieldRefOptional().get().name()).id());
-        CentroidIndexFile index = batch.indexes.get(field.id());
-        long encodedRangeSize =
-                batch.size > Long.MAX_VALUE / centroidCount
-                        ? Long.MAX_VALUE
-                        : batch.size * centroidCount;
-        // Probe tasks can already be running on the vector reader's executor.
-        ExecutorService executor = MoreExecutors.newDirectExecutorService();
-        try (GlobalIndexReader reader =
-                factory.createForRead(
-                                Collections.singletonList(field),
-                                table.coreOptions().toConfiguration())
-                        .createReader(
-                                files,
-                                Collections.singletonList(index),
-                                encodedRangeSize,
-                                null,
-                                executor)) {
-            return leaf.visit(reader)
-                    .join()
-                    .orElseThrow(
-                            () ->
-                                    new IllegalStateException(
-                                            "Centroid full-text match was declined."))
-                    .results();
-        } finally {
-            executor.shutdown();
-        }
     }
 
     private static class Batch {

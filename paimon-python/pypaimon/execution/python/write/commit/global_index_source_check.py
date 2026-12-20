@@ -88,10 +88,10 @@ def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, i
     sources = [(snapshot.id, entry) for entry in IndexFileHandler(detection.table).scan(snapshot, retained)]
     if deletes and sources and _check_column_changes(detection, sources, deletes) is not None:
         raise RuntimeError("Delete affects an active centroid index. Prepare the delete again or drop the index.")
-    bitmap_sources = [(source_id, entry) for source_id, entry in sources
+    scalar_sources = [(source_id, entry) for source_id, entry in sources
                       if entry.index_file.global_index_meta.has_centroid_scalar_fields()]
-    if updates and bitmap_sources and _check_column_changes(detection, bitmap_sources, updates) is not None:
-        raise RuntimeError("Update affects an active centroid index with Bitmap fields. "
+    if updates and scalar_sources and _check_column_changes(detection, scalar_sources, updates) is not None:
+        raise RuntimeError("Update affects an active centroid index with scalar fields. "
                            "Drop the index or use DROP_PARTITION_INDEX before updating.")
 
 

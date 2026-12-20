@@ -26,12 +26,18 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -49,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -213,6 +220,36 @@ public class NativeFullTextGlobalIndexTest {
             assertThat(reader.visitTextMatch(content, "orchard apple", true, "{}").join())
                     .isEmpty();
         }
+
+        RowType rowType = RowType.of(new DataField(0, "content", DataTypes.STRING()));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate terms =
+                PredicateBuilder.and(
+                        builder.textMatch(0, "apple lime", false, analysis),
+                        builder.textMatch(0, "orchard apple", true, analysis));
+        GlobalIndexFileReader fileReader = createFileReader();
+        AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader countingReader =
+                file -> {
+                    opens.incrementAndGet();
+                    return fileReader.getInputStream(file);
+                };
+        IOFunction<Integer, RoaringNavigableMap64> filter =
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        Collections.emptyMap(),
+                        rowType,
+                        rowType,
+                        terms,
+                        sparseId,
+                        2,
+                        null,
+                        (fieldId, executor) ->
+                                new NativeFullTextGlobalIndexReader(
+                                        countingReader, files, executor));
+        assertThat(filter.apply(0)).containsExactly(3L);
+        assertThat(filter.apply(1)).isEmpty();
+        assertThat(opens).hasValue(1);
     }
 
     @Test

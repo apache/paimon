@@ -572,11 +572,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                             .collect();
             messages.addAll(CommitMessageSerializer.deserializeAll(results));
             if (!reuseRouter) {
-                if (results.isEmpty()) {
-                    messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta));
-                } else {
-                    messages.add(writeRouter(context, indexer, payload, nlist, routerSourceMeta));
-                }
+                messages.add(writeRouter(context, indexer, payload, nlist, routerSourceMeta));
             }
             return messages;
         } finally {

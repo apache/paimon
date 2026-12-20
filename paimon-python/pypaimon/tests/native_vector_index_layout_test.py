@@ -327,7 +327,7 @@ def test_centroid_bitmap_commit_checks_source_and_retained_index(catalog):
 
     ignore = table.copy({'global-index.column-update-action': 'IGNORE'})
     update(ignore, 'tenant', [3])
-    with pytest.raises(RuntimeError, match='active centroid index with Bitmap fields'):
+    with pytest.raises(RuntimeError, match='active centroid index with scalar fields'):
         update(ignore, 'status', ['drop'])
     predicate = table.new_read_builder().new_predicate_builder().equal('status', 'keep')
     result = _single(table, [0, 0], 1).with_filter(predicate).with_option('centroid.nprobe', 2).execute_local()
