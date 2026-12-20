@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="464" viewBox="0 0 900 464" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="544" viewBox="0 0 900 544" role="img" aria-labelledby="title desc">
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements. See the NOTICE file
@@ -17,53 +17,65 @@ KIND, either express or implied. See the License for the
 specific language governing permissions and limitations
 under the License.
 -->
-<title id="title">Three overlapping windows share one recording</title>
-<desc id="desc">A 16 kHz recording lasts two seconds. Rows 0, 1 and 2 select one-second windows starting at 0, 0.5 and 1 second. One span describes all three rows. The .audio file stores the encoded recording once.</desc>
-<rect width="900" height="464" rx="12" fill="#f7f9fc"/>
+<title id="title">Four windows, two spans, one recording</title>
+<desc id="desc">Rows 0–2 select overlapping one-second windows from a 16 kHz recording. Row 3 selects the last half second, starting a new span because its window is shorter. Both spans reference the same recording.</desc>
+<rect width="900" height="544" rx="12" fill="#f7f9fc"/>
 <g font-family="Arial, sans-serif" fill="#182e48" font-size="17">
-  <text x="32" y="42" font-size="25" font-weight="bold">Three overlapping windows share one recording</text>
-  <text x="32" y="72" fill="#475d75">At 16 kHz, each row selects 1 second of audio. Consecutive windows overlap by 0.5 seconds.</text>
+  <text x="32" y="42" font-size="25" font-weight="bold">Four windows, two spans, one recording</text>
+  <text x="32" y="72" fill="#475d75">Rows 0–2 use overlapping 1-second windows. The shorter window in row 3 starts a new span.</text>
 
   <g fill="#475d75" font-size="16">
     <text x="32" y="116">Time (s)</text>
     <text x="32" y="141">Sample frame</text>
     <g text-anchor="middle">
       <text x="180" y="116">0</text>
-      <text x="345" y="116">0.5</text>
-      <text x="510" y="116">1</text>
-      <text x="675" y="116">1.5</text>
-      <text x="840" y="116">2</text>
+      <text x="312" y="116">0.5</text>
+      <text x="444" y="116">1</text>
+      <text x="576" y="116">1.5</text>
+      <text x="708" y="116">2</text>
+      <text x="840" y="116">2.5</text>
       <text x="180" y="141">0</text>
-      <text x="345" y="141">8000</text>
-      <text x="510" y="141">16000</text>
-      <text x="675" y="141">24000</text>
-      <text x="840" y="141">32000</text>
+      <text x="312" y="141">8000</text>
+      <text x="444" y="141">16000</text>
+      <text x="576" y="141">24000</text>
+      <text x="708" y="141">32000</text>
+      <text x="840" y="141">40000</text>
     </g>
   </g>
   <path d="M180 151H840" stroke="#97a9c0"/>
-  <path d="M180 151V320 M345 151V320 M510 151V320 M675 151V320 M840 151V320" stroke="#a7b8cb" stroke-dasharray="4 4"/>
+  <path d="M180 151V375 M312 151V375 M444 151V375 M576 151V375 M708 151V375 M840 151V375" stroke="#a7b8cb" stroke-dasharray="4 4"/>
   <g font-weight="bold">
-    <text x="32" y="192">Row 0</text>
-    <text x="32" y="248">Row 1</text>
-    <text x="32" y="304">Row 2</text>
+    <text x="20" y="248" fill="#235da4">Span 0</text>
+    <text x="20" y="360" fill="#087769">Span 1</text>
+    <text x="108" y="192">Row 0</text>
+    <text x="108" y="248">Row 1</text>
+    <text x="108" y="304">Row 2</text>
+    <text x="108" y="360">Row 3</text>
   </g>
+  <path d="M96 165V319" stroke="#235da4" stroke-width="3"/>
+  <path d="M96 333V375" stroke="#087769" stroke-width="3"/>
   <g fill="#235da4">
-    <rect x="180" y="165" width="330" height="42" rx="6"/>
-    <rect x="345" y="221" width="330" height="42" rx="6"/>
-    <rect x="510" y="277" width="330" height="42" rx="6"/>
+    <rect x="180" y="165" width="264" height="42" rx="6"/>
+    <rect x="312" y="221" width="264" height="42" rx="6"/>
+    <rect x="444" y="277" width="264" height="42" rx="6"/>
+    <rect x="708" y="333" width="132" height="42" rx="6" fill="#087769"/>
   </g>
-  <g text-anchor="middle" fill="white" font-family="monospace" font-size="18">
-    <text x="345" y="192">[0, 16000)</text>
-    <text x="510" y="248">[8000, 24000)</text>
-    <text x="675" y="304">[16000, 32000)</text>
+  <g text-anchor="middle" fill="white" font-family="monospace" font-size="15">
+    <text x="312" y="191">[0, 16000)</text>
+    <text x="444" y="247">[8000, 24000)</text>
+    <text x="576" y="303">[16000, 32000)</text>
+    <text x="774" y="359">[32000, 40000)</text>
   </g>
 
-  <rect x="24" y="344" width="852" height="96" rx="9" fill="#e0f3ef" stroke="#9bcfc5"/>
-  <g fill="#115e56" font-weight="bold">
-    <text x="44" y="377">One .audio file</text>
-    <text x="44" y="412">One span</text>
+  <rect x="24" y="396" width="852" height="128" rx="9" fill="#fff" stroke="#c9d5e4"/>
+  <g font-weight="bold">
+    <text x="44" y="428">Both spans share one 2.5-second recording stored at 16 kHz.</text>
+    <text x="44" y="466" fill="#235da4">Span 0</text>
+    <text x="44" y="501" fill="#087769">Span 1</text>
   </g>
-  <text x="205" y="377">The complete 2-second recording is stored once.</text>
-  <text x="205" y="412" font-family="monospace" font-size="16">row_count=3, first_sample=0, sample_count=16000, stride=8000</text>
+  <g font-family="monospace" font-size="16">
+    <text x="135" y="466">row_count=3, first_sample=0, sample_count=16000, stride=8000</text>
+    <text x="135" y="501">row_count=1, first_sample=32000, sample_count=8000, stride=8000</text>
+  </g>
 </g>
 </svg>

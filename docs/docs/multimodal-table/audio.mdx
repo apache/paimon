@@ -26,7 +26,7 @@ under the License.
 Each row selects a range of audio sample frames. A frame contains one sample per channel.
 Store timestamps in ordinary columns.
 
-![Overlapping windows share one recording.](/img/multimodal-audio-pack.svg)
+![Two spans share one recording. Rows 0–2 select one-second windows and row 3 selects half a second.](/img/multimodal-audio-pack.svg)
 
 ```sql
 CREATE TABLE audio_samples (
