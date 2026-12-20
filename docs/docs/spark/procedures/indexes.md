@@ -57,7 +57,8 @@ Create global index files for a given column. The table must have `row-tracking.
 - `options` (`STRING`, optional): additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
 - `extra_fields` (`STRING`, optional) maps scalar columns to `bitmap` or `full-text` in a JSON object.
   It requires [centroid sharding](../../multimodal-table/global-index/centroid-vector#scalar-filters-in-centroid-shards)
-  and one vector column in `index_column`.
+  and one vector column in `index_column`. For both Bitmap and Full Text, each independent
+  row-ID range must contain at least one non-null vector. The scalar values may all be null.
 
 ```sql
 CALL sys.create_global_index(table => 'default.T', index_column => 'name', index_type => 'btree');
@@ -109,8 +110,10 @@ At least one selected partition must already have the centroid index.
 
 The procedure uses the existing routing model and builds vector shards and any configured scalar
 index files for the uncovered rows. An adjacent batch extends the existing index's manifest range in
-one commit. A disconnected batch gets its own range and router entry. The procedure returns `true`
-when all rows in the selected indexed partitions are already covered.
+one commit, even if all the new vectors are null. A disconnected batch gets its own range and
+router entry. With Bitmap or Full Text fields, the procedure rejects a new range containing
+only null vectors. The procedure returns `true` when all rows in the selected indexed
+partitions are already covered.
 
 ```sql
 CALL sys.add_global_index_shards(
@@ -128,9 +131,10 @@ on a Data Evolution table. The procedure recovers vector positions from an exist
 For ranges with only Full Text fields, it reads the vector column and uses the existing vector
 router. It writes one index file per new field in each batch with vectors and reuses the
 existing scalar index, router, and vector shard files.
-For an all-null vector range, the procedure records the new fields in the manifest so the first
-batch with vectors can build them.
-It returns `true` on success, including when all requested fields already have compatible indexes.
+Adding a Bitmap or Full Text field requires at least one non-null vector in every affected range
+because each [scalar index file](../../multimodal-table/global-index/centroid-vector#scalar-index-files)
+records its own index type.
+The procedure returns `true` on success, including when all requested fields already have compatible indexes.
 Rebuild the centroid index to change an existing field's data type or index type.
 
 Pass the table identifier in `table`, the vector column in `index_column`, and the

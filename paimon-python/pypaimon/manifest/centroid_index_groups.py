@@ -77,13 +77,7 @@ def centroid_routers(entries, retained):
 
 
 def _scalar_roles(meta, full_text):
-    extra = meta.extra_field_ids or []
-    _, separator, roles = meta.index_meta[_HEADER.size:].partition(b'\0')
-    if separator:
-        if len(roles) != len(extra) or any(role not in b'BT' for role in roles):
-            raise RuntimeError("Invalid centroid scalar field definition.")
-        return {field: roles[i:i + 1] for i, field in enumerate(extra)}
-    return {field: b'T' if field in full_text else b'B' for field in extra}
+    return {field: b'T' if field in full_text else b'B' for field in meta.extra_field_ids or []}
 
 
 def _check_scalar_fields(key, definitions, roles):
@@ -124,19 +118,21 @@ def _validate_group(entries):
     router, nlist = routers[0]
     file = router.index_file
     meta = file.global_index_meta
-    metric, separator, _ = meta.index_meta[_HEADER.size:].partition(b'\0')
+    metric = meta.index_meta[_HEADER.size:]
     extra = meta.extra_field_ids or []
     extra_ids = set(extra)
     range_length = meta.row_range_end - meta.row_range_start + 1
     if (file.row_count != 0 or (file.file_size == 0) != (nlist == 0)
-            or (separator and batches) or metric not in (b'l2', b'inner_product', b'cosine')
+            or metric not in (b'l2', b'inner_product', b'cosine')
             or meta.index_field_id in extra_ids or len(extra_ids) != len(extra)
             or meta.row_range_start < 0 or range_length <= 0 or (batches and nlist == 0)
             or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)):
         raise invalid
+    if extra and not batches:
+        raise RuntimeError("Centroid scalar fields require at least one non-null vector in each row-ID range.")
     router_source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)
     first_batch = next(iter(batches.values()))[1] if batches else {}
-    roles = _scalar_roles(meta, {field for field, (_, role) in first_batch.items() if role == b'T'})
+    roles = {field: role for field, (_, role) in first_batch.items()}
     for entry in entries:
         part = entry.index_file.global_index_meta
         if (part.extra_field_ids != meta.extra_field_ids

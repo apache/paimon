@@ -244,14 +244,18 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
-        self._check_centroid_scalar_index_definition(b'B', populated=True, trained=True)
+        self._check_centroid_scalar_index_definition(b'B')
 
     def test_centroid_full_text_shares_the_primary_vector_index_definition(self):
-        for populated, trained in ((True, True), (False, False), (False, True)):
-            with self.subTest(populated=populated, trained=trained):
-                self._check_centroid_scalar_index_definition(b'T', populated, trained)
+        self._check_centroid_scalar_index_definition(b'T')
 
-    def _check_centroid_scalar_index_definition(self, scalar_role, populated, trained):
+    def test_centroid_scalar_fields_require_vectors(self):
+        for trained in (False, True):
+            with self.subTest(trained=trained):
+                with self.assertRaisesRegex(RuntimeError, 'at least one non-null vector'):
+                    self._check_centroid_scalar_index_definition(None, trained)
+
+    def _check_centroid_scalar_index_definition(self, scalar_role, trained=True):
         schema = pa.schema([('embedding', pa.list_(pa.float32())), ('status', pa.string())])
         table = self._create_table(pa_schema=schema, options={
             **self.table_options,
@@ -260,7 +264,7 @@ class GlobalIndexBuildTest(
             'read.native.enabled': 'false',
             'scan.native-plan.enabled': 'false',
         })
-        vectors = [[1.0, 2.0], [1.0, 2.0]] if populated else [None, None]
+        vectors = [[1.0, 2.0], [1.0, 2.0]] if scalar_role else [None, None]
         self._write_arrow(table, pa.table({'embedding': vectors,
                                            'status': ['ready', 'ready']},
                                           schema=schema))
@@ -279,10 +283,8 @@ class GlobalIndexBuildTest(
             return struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, size)
 
         router = descriptor(b'R', 2 if trained else 0, 0, 0) + b'l2'
-        if not populated and scalar_role == b'T':
-            router += b'\0T'
         centroid_files = [entry('router', 0, router, [status_id], 100 if trained else 0)]
-        if populated:
+        if scalar_role:
             scalar_payload = (b'{}' if scalar_role == b'T'
                               else SortedIndexFileMeta(b'ready', b'ready', False).serialize())
             for offset in range(2):

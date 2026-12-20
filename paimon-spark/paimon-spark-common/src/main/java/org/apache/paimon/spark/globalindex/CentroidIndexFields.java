@@ -84,6 +84,14 @@ public final class CentroidIndexFields {
                 () -> group.stream().map(IndexManifestEntry::indexFile).iterator());
     }
 
+    // Scalar file roles are the only record of the index type for each extra field.
+    static void checkHasVectors(boolean hasVectors, Range range) {
+        checkArgument(
+                hasVectors,
+                "Centroid scalar fields require at least one non-null vector in row-ID range %s.",
+                range);
+    }
+
     static void checkExistingTypes(
             int[] existingFields,
             Map<Integer, String> extraFieldIndexTypes,
@@ -159,8 +167,6 @@ public final class CentroidIndexFields {
 
             List<IndexFileMeta> removed = new ArrayList<>(group.size());
             List<IndexFileMeta> retained = new ArrayList<>(group.size());
-            Map<Integer, String> remainingTypes = new HashMap<>(types);
-            remainingTypes.keySet().removeAll(requestedIds);
             for (IndexManifestEntry entry : group) {
                 IndexFileMeta file = entry.indexFile();
                 checkState(
@@ -177,12 +183,7 @@ public final class CentroidIndexFields {
                 long schemaId = DataEvolutionIndexSourceMeta.fromIndexFile(file).sourceSchemaId();
                 byte[] sourceMeta =
                         new DataEvolutionIndexSourceMeta(snapshotId, schemaId).serialize();
-                retained.add(
-                        withExtraFields(
-                                file,
-                                remainingIds,
-                                sourceMeta,
-                                group.size() == 1 ? remainingTypes : Collections.emptyMap()));
+                retained.add(withExtraFields(file, remainingIds, sourceMeta));
             }
             messages.add(
                     commitMessage(
@@ -230,11 +231,7 @@ public final class CentroidIndexFields {
         return groups.values();
     }
 
-    static IndexFileMeta withExtraFields(
-            IndexFileMeta file,
-            int[] fieldIds,
-            byte[] sourceMeta,
-            Map<Integer, String> emptyRangeTypes) {
+    static IndexFileMeta withExtraFields(IndexFileMeta file, int[] fieldIds, byte[] sourceMeta) {
         GlobalIndexMeta current = file.globalIndexMeta();
         return new IndexFileMeta(
                 file.indexType(),
@@ -246,10 +243,7 @@ public final class CentroidIndexFields {
                         current.rowRangeEnd(),
                         current.indexFieldId(),
                         fieldIds,
-                        CentroidIndexMeta.isRoutingModel(file)
-                                ? CentroidIndexMeta.withEmptyRangeTypes(
-                                        current.indexMeta(), fieldIds, emptyRangeTypes)
-                                : current.indexMeta(),
+                        current.indexMeta(),
                         sourceMeta),
                 file.externalPath());
     }

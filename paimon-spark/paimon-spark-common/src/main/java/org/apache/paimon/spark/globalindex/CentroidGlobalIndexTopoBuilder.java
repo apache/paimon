@@ -506,13 +506,23 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         boolean reuseRouter =
                 !build.replaced.isEmpty() && (existingPayload != null || payload == null);
         List<CommitMessage> messages = new ArrayList<>();
+        if (!build.replaced.isEmpty()) {
+            List<IndexFileMeta> retained = new ArrayList<>();
+            for (IndexFileMeta file : build.replaced) {
+                if (reuseRouter || !CentroidIndexMeta.isRoutingModel(file)) {
+                    retained.add(CentroidIndexMeta.extendRange(file, context.indexRange.to));
+                }
+            }
+            messages.add(
+                    CentroidIndexFields.commitMessage(
+                            context.partition, 0, retained, build.replaced, context.snapshotId));
+        }
         // Replacing an empty router must also carry the scan that established the old null range.
         byte[] routerSourceMeta =
                 build.replaced.isEmpty()
                         ? context.sourceMeta()
                         : build.router.globalIndexMeta().sourceMeta();
         if (payload == null) {
-            extendRange(build, messages, reuseRouter, false);
             // Record coverage so an all-null interval also satisfies index visibility checks.
             if (!reuseRouter) {
                 messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta, true));
@@ -556,7 +566,6 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                                     broadcast.value(),
                                                     routingMetadata))
                             .collect();
-            extendRange(build, messages, reuseRouter, !results.isEmpty());
             messages.addAll(CommitMessageSerializer.deserializeAll(results));
             if (!reuseRouter) {
                 messages.add(
@@ -574,41 +583,6 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         }
     }
 
-    private static void extendRange(
-            RangeBuild build,
-            List<CommitMessage> messages,
-            boolean reuseRouter,
-            boolean populated) {
-        if (build.replaced.isEmpty()) {
-            return;
-        }
-        BuildContext context = build.context;
-        List<IndexFileMeta> retained = new ArrayList<>();
-        for (IndexFileMeta file : build.replaced) {
-            if (CentroidIndexMeta.isRoutingModel(file)) {
-                if (!reuseRouter) {
-                    continue;
-                }
-                // The first scalar files now describe the fields of a previously empty range.
-                if (populated
-                        && build.replaced.size() == 1
-                        && !context.extraFieldIndexTypes.isEmpty()) {
-                    GlobalIndexMeta meta = file.globalIndexMeta();
-                    file =
-                            CentroidIndexFields.withExtraFields(
-                                    file,
-                                    meta.extraFieldIds(),
-                                    meta.sourceMeta(),
-                                    Collections.emptyMap());
-                }
-            }
-            retained.add(CentroidIndexMeta.extendRange(file, context.indexRange.to));
-        }
-        messages.add(
-                CentroidIndexFields.commitMessage(
-                        context.partition, 0, retained, build.replaced, context.snapshotId));
-    }
-
     private static CommitMessage writeRouter(
             BuildContext context,
             CentroidVectorGlobalIndexer indexer,
@@ -617,6 +591,9 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             @Nullable byte[] sourceMeta,
             boolean emptyRange)
             throws IOException {
+        if (context.hasScalarFields()) {
+            CentroidIndexFields.checkHasVectors(!emptyRange, context.indexRange);
+        }
         GlobalIndexFileReadWrite io = context.io();
         String modelFileName =
                 "vector-"
@@ -645,14 +622,6 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                                 nlist)),
                                 sourceMeta)
                         .get(0);
-        if (emptyRange && !context.extraFieldIndexTypes.isEmpty()) {
-            modelMeta =
-                    CentroidIndexFields.withExtraFields(
-                            modelMeta,
-                            modelMeta.globalIndexMeta().extraFieldIds(),
-                            sourceMeta,
-                            context.extraFieldIndexTypes);
-        }
         return context.message(Collections.singletonList(modelMeta));
     }
 

@@ -68,9 +68,14 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       spark
         .sql(
           s"""CALL sys.create_global_index(table=>'$dbName0.$bitmapTable', index_column=>'v',
-             |index_type=>'ivf-flat', extra_fields=>'{"id":"bitmap","status":"bitmap"}',
+             |index_type=>'ivf-flat', partitions=>'p=0', extra_fields=>'{"id":"bitmap","status":"bitmap"}',
              |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=$paddedL2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1,ivf-flat.train.sample-ratio=1')""".stripMargin)
         .collect()
+
+      runSql(
+        s"""CALL sys.create_global_index(table=>'$dbName0.$bitmapTable', index_column=>'v',
+           |index_type=>'ivf-flat', partitions=>'p=1',
+           |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=$paddedL2')""".stripMargin)
 
       spark.sql(s"""CREATE TABLE $metricsTable
                    |(id INT, pq ARRAY<FLOAT>, cos ARRAY<FLOAT>, ip ARRAY<FLOAT>)
@@ -162,6 +167,52 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           .exists(
             e => Option(e.getMessage).exists(_.contains("Unsupported distance metric: cosne"))))
       assert(loadTable("T").snapshotManager().latestSnapshot().id() == snapshotId)
+    }
+  }
+
+  private def assertMissingVectors(build: => Unit): Unit = {
+    val error = intercept[Exception](build)
+    assert(
+      Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(e => Option(e.getMessage).exists(_.contains("at least one non-null vector"))))
+  }
+
+  test("centroid scalar fields require a non-null vector in each new range") {
+    withTable("T") {
+      runSql(
+        """CREATE TABLE T (id INT, v ARRAY<FLOAT>, content STRING) TBLPROPERTIES (
+          |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true')""".stripMargin)
+      runSql("INSERT INTO T VALUES (0, NULL, 'unused')")
+      val table = loadTable("T")
+      val snapshot = table.snapshotManager().latestSnapshotId()
+      def build(indexType: String): Unit = {
+        runSql(
+          s"""CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+             |extra_fields=>'{"content":"$indexType"}',
+             |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.centroid.nlist=1')""".stripMargin)
+      }
+      for (indexType <- Seq("bitmap", "full-text")) {
+        assertMissingVectors(build(indexType))
+        assert(table.snapshotManager().latestSnapshotId() == snapshot)
+      }
+
+      // A null scalar value is valid when its vector is present.
+      runSql("INSERT INTO T VALUES (1, array(1.0f, 0.0f), NULL)")
+      for (indexType <- Seq("bitmap", "full-text")) {
+        build(indexType)
+        val files = table
+          .store()
+          .newIndexFileHandler()
+          .scan(table.snapshotManager().latestSnapshot(), "ivf-flat")
+          .asScala
+          .map(_.indexFile())
+        assert(files.size == 3)
+        val scalar = files.filter(CentroidIndexMeta.isScalarIndex)
+        assert(scalar.size == 1 && scalar.head.rowCount() == 1L && scalar.head.fileSize() > 0L)
+        assert(CentroidIndexMeta.isFullTextIndex(scalar.head) == (indexType == "full-text"))
+      }
     }
   }
 
@@ -305,7 +356,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                |(1, array(1.0f, 0.0f), 'orchard lime', 0, 'near', 1),
                |(2, array(5.0f, 0.0f), 'orchard apple', 0, 'target', 1),
                |(3, array(4.0f, 0.0f), 'apple orchard', 1, 'other', 1)""".stripMargin)
-      runSql("INSERT INTO T VALUES (4, NULL, 'orchard apple', 0, 'target', 0)")
+      runSql("INSERT INTO T VALUES (4, array(12.0f, 0.0f), 'orchard apple', 0, 'target', 0)")
       def build(partition: Int, extraFields: String): Unit = {
         runSql(
           s"""CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
@@ -367,10 +418,8 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       val header = "PAIMCENT".getBytes(StandardCharsets.US_ASCII).toSeq ++ Seq(1.toByte, 'R'.toByte)
       val metric = "l2".getBytes(StandardCharsets.UTF_8).toSeq
       assert(originalRouter.take(10) == header && originalRouter.drop(30) == metric)
-      assert(routerMeta(0).take(10) == header && routerMeta(0).drop(30).startsWith(metric))
-      assert(routerMeta(0).size == 30 + metric.size + 3)
-      val emptyRouter = routerFile(0)
-      assert(files(0) == Seq(emptyRouter) && CentroidIndexMeta.isEmptyRouter(emptyRouter))
+      val textRouter = routerMeta(0)
+      assert(textRouter.take(10) == header && textRouter.drop(30) == metric)
       assert(indexTypes(0) == Map(contentId -> "full-text"))
       assert(indexTypes(1).isEmpty)
       val bitmapGeneration = files(1).map(_.fileName()).toSet
@@ -382,8 +431,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       assert(indexTypes(0) == Map(contentId -> "full-text", noteId -> "full-text"))
       assert(indexTypes(1) == indexTypes(0))
       assert(routerMeta(1) == originalRouter)
-      assert(routerMeta(0).size == 30 + metric.size + 4)
-      assert(files(0).map(_.fileName()) == Seq(emptyRouter.fileName()))
+      assert(routerMeta(0) == textRouter)
       assert(bitmapGeneration.subsetOf(files(1).map(_.fileName()).toSet))
       assert(nearest(predicates.matchAny(content, "plum lime")) == Set(1))
       assert(nearest(all) == Set(3))
@@ -397,11 +445,12 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           |WHERE MATCH_ALL(content, 'orchard apple') AND MATCH_ANY(note, 'target')""".stripMargin
       assert(runSql(sql) == Seq(Row(2)))
 
+      val originalFiles = files(0).map(_.fileName()).toSet
       runSql("INSERT INTO T VALUES (5, NULL, 'orchard apple', 0, 'new', 0)")
       append()
-      assert(routerMeta(1) == originalRouter)
-      assert(routerMeta(0).size == 30 + metric.size + 4)
-      assert(files(0).map(_.fileName()) == Seq(emptyRouter.fileName()))
+      assert(routerMeta(0) == textRouter)
+      assert(files(0).map(_.fileName()).toSet == originalFiles)
+      assert(files(0).forall(_.globalIndexMeta().rowRangeEnd() == 5L))
       assert(nearest(all) == Set(3))
 
       runSql("INSERT INTO T VALUES (6, array(0.5f, 0.0f), 'orchard apple', 0, 'avocado', 0)")
@@ -418,20 +467,17 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       assert(indexTypes(1) == indexTypes(0))
       assert(nearest(all) == Set(6))
 
-      // A gap creates a router-only range with the existing trained vector model.
+      // A gap starts a new range, even when the previous routing model can be reused.
       runSql("INSERT INTO T VALUES (7, NULL, NULL, 0, NULL, 1)")
       runSql("INSERT INTO T VALUES (8, NULL, NULL, 0, NULL, 0)")
-      append()
-      def lastRange = files(0).filter(_.globalIndexMeta().rowRangeStart() == 8L)
-      assert(lastRange.size == 1)
-      val trained = lastRange.head
-      assert(CentroidIndexMeta.isRoutingModel(trained) && trained.fileSize() > 0)
-      assert(CentroidIndexMeta.extraFieldIndexTypes(lastRange.asJava).get(contentId) == "full-text")
+      val before = files(0).toSet
+      assertMissingVectors(append())
+      assert(files(0).toSet == before)
       runSql("INSERT INTO T VALUES (9, array(0.1f, 0.0f), 'orchard apple', 0, NULL, 0)")
       append()
-      val reused = lastRange.find(CentroidIndexMeta.isRoutingModel).get
-      assert(reused.fileName() == trained.fileName())
-      assert(reused.globalIndexMeta().indexMeta().drop(30).toSeq == metric)
+      val lastRange = files(0).filter(_.globalIndexMeta().rowRangeStart() == 8L)
+      val router = lastRange.find(CentroidIndexMeta.isRoutingModel).get
+      assert(router.globalIndexMeta().indexMeta().drop(30).toSeq == metric)
       assert(lastRange.count(CentroidIndexMeta.isFullTextIndex) == 1)
       assert(nearest(all) == Set(9))
     }
@@ -628,12 +674,9 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
 
       runSql("INSERT INTO T (id, v, tag, p, tier) VALUES (6, array(105.0f, 0.0f), 'other', 0, 9)")
       runSql("INSERT INTO T (id, v, tag, p, tier) VALUES (7, NULL, 'separate', 1, 9)")
-      append()
-      val separate = files.filter(_.globalIndexMeta().rowRangeStart() == 7L)
-      assert(separate.size == 1)
-      val separateRouter = separate.head
-      assert(CentroidIndexMeta.isRoutingModel(separateRouter))
-      assert(!CentroidIndexMeta.isEmptyRouter(separateRouter))
+      val beforeGap = files.toSet
+      assertMissingVectors(append())
+      assert(files.toSet == beforeGap)
       assert(nearest("tag = 'old'") == Seq(2))
 
       runSql(
@@ -641,7 +684,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       append()
       val ranges = files.map(_.globalIndexMeta().rowRange()).map(r => r.from -> r.to).toSet
       assert(ranges == Set(1L -> 5L, 7L -> 8L))
-      assert(files.exists(_.fileName() == separateRouter.fileName()))
+      assert(files.count(CentroidIndexMeta.isRoutingModel) == 2)
       assert(nearest("tag = 'separate' AND tier = 9") == Seq(8))
     }
   }
@@ -783,7 +826,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                   |(14, array(1.0f, 0.0f), 'bulk', 0, 1),
                   |(15, array(200.0f, 0.0f), 'bulk', 0, 1)""".stripMargin)
       spark.sql("INSERT INTO T VALUES (2, array(1.0f, 0.0f), 'bulk', 0, 0)")
-      spark.sql("INSERT INTO T VALUES (16, NULL, 'legacy', 7, 1)")
+      spark.sql("INSERT INTO T VALUES (16, array(500.0f, 0.0f), 'legacy', 7, 1)")
       runSql(
         """CALL sys.create_global_index(table=>'test.T', index_column=>'v',
           |index_type=>'ivf-flat', extra_fields=>'{"tenant":"bitmap","priority":"bitmap"}',
@@ -821,10 +864,10 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       val beforeFiles = before(1).map(f => (paths.toPath(f), f.fileSize()))
       val afterFiles = after(1).map(f => (paths.toPath(f), f.fileSize()))
       assert(beforeFiles.subsetOf(afterFiles))
-      assert(before(1).count(CentroidIndexMeta.isScalarIndex) == 2)
+      assert(before(1).count(CentroidIndexMeta.isScalarIndex) == 4)
       val fields = Seq("tenant", "priority", "region", "tier").map(table.rowType().getField(_).id())
       val newFiles = after(1).filterNot(f => beforeFiles.contains((paths.toPath(f), f.fileSize())))
-      assert(newFiles.size == 2)
+      assert(newFiles.size == 4)
       assert(newFiles.forall(CentroidIndexMeta.isScalarIndex))
       val newFieldIds = newFiles.map(
         f => CentroidIndexMeta.file(f, paths).asInstanceOf[CentroidIndexFile].fieldId())
@@ -894,7 +937,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
                |(10, array(0.0f, 0.0f), 'bulk', 'us', 1),
                |(11, array(10.0f, 0.0f), 'rare', 'apac', 1)""".stripMargin)
       runSql("INSERT INTO T VALUES (1, array(0.0f, 0.0f), 'rare', 'apac', 0)")
-      runSql("INSERT INTO T VALUES (12, NULL, 'rare', 'apac', 1)")
+      runSql("INSERT INTO T VALUES (12, array(20.0f, 0.0f), 'bulk', 'us', 1)")
       runSql(
         """CALL sys.create_global_index(table=>'test.T', index_column=>'v',
           |index_type=>'ivf-flat', extra_fields=>'{"tenant":"bitmap","region":"bitmap"}',
@@ -931,8 +974,8 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           CentroidIndexMeta.isScalarIndex(file) &&
           CentroidIndexMeta.file(file, paths).asInstanceOf[CentroidIndexFile].fieldId() == regionId
       }
-      assert(removed.size == 1)
-      assert(before(1).exists(CentroidIndexMeta.isEmptyRouter))
+      assert(removed.size == 2)
+      assert(before(1).count(CentroidIndexMeta.isRoutingModel) == 2)
       val originalSource = DataEvolutionIndexSourceMeta.fromIndexFile(removed.head)
       assert(!snapshots.snapshotExists(originalSource.scanSnapshotId() + 1))
       assert(originalSource.sourceSchemaId() != table.schema().id())
@@ -950,7 +993,7 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
       assert(after(0) == before(0))
       assert(after(1).map(paths.toPath) == (before(1) -- removed).map(paths.toPath))
       assert(after(1).forall(_.globalIndexMeta().extraFieldIds().toSeq == Seq(tenantId)))
-      assert(after(1).exists(CentroidIndexMeta.isEmptyRouter))
+      assert(after(1).count(CentroidIndexMeta.isRoutingModel) == 2)
       assert(after(1).forall {
         file =>
           val source = DataEvolutionIndexSourceMeta.fromIndexFile(file)

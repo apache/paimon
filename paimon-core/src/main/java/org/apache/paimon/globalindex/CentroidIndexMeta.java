@@ -33,7 +33,6 @@ import org.apache.paimon.utils.Triple;
 import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -110,8 +109,6 @@ public final class CentroidIndexMeta {
         for (IndexFileMeta file : files) {
             if (isFullTextIndex(file)) {
                 types.put(fieldId(file), TextMatch.INDEX_TYPE);
-            } else if (isRoutingModel(file)) {
-                readEmptyRangeTypes(file.globalIndexMeta(), types);
             }
         }
         return types;
@@ -119,54 +116,6 @@ public final class CentroidIndexMeta {
 
     private static int fieldId(IndexFileMeta file) {
         return ByteBuffer.wrap(file.globalIndexMeta().indexMeta()).getInt(MAGIC.length + 2);
-    }
-
-    // An all-null range has no scalar files to identify the field types. Only in this case,
-    // append a zero separator and one role per extra field to the router's metric in the manifest.
-    public static byte[] withEmptyRangeTypes(
-            byte[] descriptor, int[] fields, Map<Integer, String> types) {
-        checkArgument(role(descriptor) == ROUTER, "Expected a centroid router.");
-        int end = metricEnd(descriptor);
-        if (types.isEmpty()) {
-            return end == descriptor.length ? descriptor : Arrays.copyOf(descriptor, end);
-        }
-        byte[] result = Arrays.copyOf(descriptor, end + 1 + fields.length);
-        result[end] = 0;
-        for (int i = 0; i < fields.length; i++) {
-            result[end + 1 + i] =
-                    TextMatch.INDEX_TYPE.equals(types.get(fields[i])) ? FULL_TEXT : BITMAP;
-        }
-        return result;
-    }
-
-    private static int metricEnd(byte[] descriptor) {
-        for (int i = HEADER_SIZE; i < descriptor.length; i++) {
-            if (descriptor[i] == 0
-                    && i + 1 < descriptor.length
-                    && (descriptor[i + 1] == BITMAP || descriptor[i + 1] == FULL_TEXT)) {
-                return i;
-            }
-        }
-        return descriptor.length;
-    }
-
-    private static void readEmptyRangeTypes(GlobalIndexMeta router, Map<Integer, String> types) {
-        byte[] descriptor = router.indexMeta();
-        int end = metricEnd(descriptor);
-        if (end == descriptor.length) {
-            return;
-        }
-        int[] fields = router.extraFieldIds();
-        checkArgument(
-                fields != null && descriptor.length - end - 1 == fields.length,
-                "Invalid centroid scalar field count.");
-        for (int i = 0; i < fields.length; i++) {
-            byte type = descriptor[end + 1 + i];
-            checkArgument(type == BITMAP || type == FULL_TEXT, "Invalid centroid scalar type.");
-            if (type == FULL_TEXT) {
-                types.put(fields[i], TextMatch.INDEX_TYPE);
-            }
-        }
     }
 
     /** Resolve router definitions without relying on manifest entry order. */
@@ -194,7 +143,6 @@ public final class CentroidIndexMeta {
             if (!byRange.isEmpty()) {
                 fields.putAll(byRange.getOrDefault(centroidGroup(router), Collections.emptyMap()));
             }
-            readEmptyRangeTypes(meta, fields);
             for (int field : meta.extraFieldIds()) {
                 fields.putIfAbsent(field, BitmapGlobalIndexerFactory.IDENTIFIER);
             }
@@ -345,9 +293,6 @@ public final class CentroidIndexMeta {
         long rowIdOffset = in.getLong();
         long rowRangeSize = in.getLong();
         checkFileRange(role, rowIdOffset, rowRangeSize);
-        if (role == ROUTER) {
-            in.limit(metricEnd(meta));
-        }
         byte[] payload = null;
         if (in.hasRemaining()) {
             payload = new byte[in.remaining()];

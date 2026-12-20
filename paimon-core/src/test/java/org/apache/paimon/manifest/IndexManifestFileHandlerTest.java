@@ -412,12 +412,11 @@ public class IndexManifestFileHandlerTest {
                 new IndexManifestFileHandler.GlobalIndexCombiner();
         int bitmap = changeType ? 2 : 3;
         int[] fields = changeType ? new int[] {2} : new int[] {3, 2};
-        IndexManifestEntry original = centroidRouter("old", 0, false, bitmap);
-        IndexManifestEntry appended = centroidRouter("appended", 2, false, bitmap);
-        IndexManifestEntry rebuilt = centroidRouter("rebuilt", 0, true, fields);
-        List<IndexManifestEntry> before = Collections.singletonList(original);
-        List<IndexManifestEntry> rebuild = Arrays.asList(original.toDeleteEntry(), rebuilt);
-        List<IndexManifestEntry> append = Collections.singletonList(appended);
+        List<IndexManifestEntry> before = centroidFiles("old", 0, false, bitmap);
+        List<IndexManifestEntry> append = centroidFiles("appended", 2, false, bitmap);
+        List<IndexManifestEntry> rebuilt = centroidFiles("rebuilt", 0, true, fields);
+        List<IndexManifestEntry> rebuild = new ArrayList<>(rebuilt);
+        before.forEach(entry -> rebuild.add(entry.toDeleteEntry()));
 
         // A disconnected append can commit on either side of a field addition or type change.
         List<IndexManifestEntry> extended = combiner.combine(before, append);
@@ -426,34 +425,44 @@ public class IndexManifestFileHandlerTest {
         List<IndexManifestEntry> replaced = combiner.combine(before, rebuild);
         assertThatThrownBy(() -> combiner.combine(replaced, append))
                 .hasMessageContaining("Conflicting centroid scalar fields");
-        IndexManifestEntry tail = centroidRouter("tail", 2, true, fields);
-        assertThat(combiner.combine(replaced, Collections.singletonList(tail)))
-                .containsExactlyInAnyOrder(rebuilt, tail);
+        List<IndexManifestEntry> tail = centroidFiles("tail", 2, true, fields);
+        List<IndexManifestEntry> expected = new ArrayList<>(rebuilt);
+        expected.addAll(tail);
+        assertThat(combiner.combine(replaced, tail)).containsExactlyInAnyOrderElementsOf(expected);
     }
 
-    private static IndexManifestEntry centroidRouter(
+    private static List<IndexManifestEntry> centroidFiles(
             String name, long rowId, boolean fullText, int... fields) {
-        byte[] source = new DataEvolutionIndexSourceMeta(1, 0).serialize();
-        byte[] descriptor =
+        List<ResultEntry> files = new ArrayList<>();
+        files.add(
                 CentroidIndexMeta.router(
-                                new ResultEntry(name, 0, "l2".getBytes(StandardCharsets.UTF_8)), 0)
-                        .meta();
-        if (fullText) {
-            descriptor =
-                    CentroidIndexMeta.withEmptyRangeTypes(
-                            descriptor, fields, Collections.singletonMap(2, "full-text"));
+                        new ResultEntry(name, 0, "l2".getBytes(StandardCharsets.UTF_8)), 1));
+        files.add(CentroidIndexMeta.shard(new ResultEntry(name + "-shard", 1, null), 0, 0, 1));
+        for (int field : fields) {
+            ResultEntry scalar = new ResultEntry(name + "-" + field, 1, null);
+            files.add(
+                    fullText && field == 2
+                            ? CentroidIndexMeta.fullTextIndex(scalar, field, 0, 1)
+                            : CentroidIndexMeta.scalarIndex(scalar, field, 0, 1));
         }
-        return new IndexManifestEntry(
-                FileKind.ADD,
-                BinaryRow.EMPTY_ROW,
-                0,
-                new IndexFileMeta(
-                        "ivf-flat",
-                        name,
-                        0,
-                        0,
-                        new GlobalIndexMeta(rowId, rowId, 1, fields, descriptor, source),
-                        null));
+        byte[] source = new DataEvolutionIndexSourceMeta(1, 0).serialize();
+        List<IndexManifestEntry> entries = new ArrayList<>();
+        for (ResultEntry file : files) {
+            entries.add(
+                    new IndexManifestEntry(
+                            FileKind.ADD,
+                            BinaryRow.EMPTY_ROW,
+                            0,
+                            new IndexFileMeta(
+                                    "ivf-flat",
+                                    file.filePath(),
+                                    100,
+                                    file.rowCount(),
+                                    new GlobalIndexMeta(
+                                            rowId, rowId, 1, fields, file.meta(), source),
+                                    null)));
+        }
+        return entries;
     }
 
     @Test

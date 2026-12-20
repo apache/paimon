@@ -25,7 +25,6 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.ResultEntry;
-import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -101,40 +100,23 @@ class GlobalIndexVisibilityCheckerTest {
     void centroidFieldIndexTypesArePartOfTheCoverageDefinition() {
         Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
         FileStoreTable table = mockTable(entries);
-        Snapshot before = snapshot(entries, typedRouter(0, 9, 2, "full-text"));
+        Snapshot before = snapshot(entries, index(0, 9, true, 2), textIndex(9));
         GlobalIndexVisibilityChecker checker =
                 GlobalIndexVisibilityChecker.create(
                         table, before, Collections.singletonList(appendedRows()));
-        assertThat(checker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isFalse();
-        assertThat(checker.visibleIn(snapshot(entries, typedRouter(0, 20, 2, "full-text"))))
-                .isTrue();
+        Snapshot bitmap = snapshot(entries, index(0, 20, true, 2));
+        assertThat(checker.visibleIn(bitmap)).isFalse();
+        // Resolve the type from the scalar file in either manifest order.
+        Snapshot text = snapshot(entries, textIndex(20), index(0, 20, true, 2));
+        assertThat(checker.visibleIn(text)).isTrue();
 
-        Snapshot bitmap = snapshot(entries, typedRouter(0, 9, 2, "bitmap"));
         GlobalIndexVisibilityChecker bitmapChecker =
                 GlobalIndexVisibilityChecker.create(
-                        table, bitmap, Collections.singletonList(appendedRows()));
-        assertThat(bitmapChecker.visibleIn(snapshot(entries, index(0, 20, true, 2)))).isTrue();
-        assertThat(bitmapChecker.visibleIn(snapshot(entries, typedRouter(0, 20, 2, "full-text"))))
-                .isFalse();
-
-        // A populated range gets the type from its scalar file, in either manifest order.
-        byte[] text =
-                CentroidIndexMeta.fullTextIndex(new ResultEntry("text", 1, null), 2, 0, 21).meta();
-        IndexManifestEntry scalar =
-                new IndexManifestEntry(
-                        FileKind.ADD,
-                        BinaryRow.EMPTY_ROW,
-                        0,
-                        new IndexFileMeta(
-                                "ivf-flat",
-                                "text",
-                                100,
-                                1,
-                                new GlobalIndexMeta(0, 20, 1, new int[] {2}, text),
-                                null));
-        assertThat(checker.visibleIn(snapshot(entries, scalar, index(0, 20, true, 2)))).isTrue();
-        assertThat(bitmapChecker.visibleIn(snapshot(entries, index(0, 20, true, 2), scalar)))
-                .isFalse();
+                        table,
+                        snapshot(entries, index(0, 9, true, 2)),
+                        Collections.singletonList(appendedRows()));
+        assertThat(bitmapChecker.visibleIn(bitmap)).isTrue();
+        assertThat(bitmapChecker.visibleIn(text)).isFalse();
     }
 
     @Test
@@ -408,22 +390,20 @@ class GlobalIndexVisibilityCheckerTest {
                         null));
     }
 
-    private static IndexManifestEntry typedRouter(long start, long end, int field, String type) {
-        ResultEntry file = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 0);
-        byte[] source = new DataEvolutionIndexSourceMeta(1, 0).serialize();
+    private static IndexManifestEntry textIndex(long end) {
         byte[] descriptor =
-                CentroidIndexMeta.withEmptyRangeTypes(
-                        file.meta(), new int[] {field}, Collections.singletonMap(field, type));
+                CentroidIndexMeta.fullTextIndex(new ResultEntry("text", 1, null), 2, 0, end + 1)
+                        .meta();
         return new IndexManifestEntry(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,
                 0,
                 new IndexFileMeta(
                         "ivf-flat",
-                        "router",
-                        0,
-                        0,
-                        new GlobalIndexMeta(start, end, 1, new int[] {field}, descriptor, source),
+                        "text",
+                        100,
+                        1,
+                        new GlobalIndexMeta(0, end, 1, new int[] {2}, descriptor),
                         null));
     }
 

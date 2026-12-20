@@ -241,15 +241,11 @@ public final class CentroidIndexFieldAppender {
                         batch.vectorCount = Math.addExact(batch.vectorCount, file.rowCount());
                     }
                 }
-                retained.add(
-                        withExtraFields(
-                                file,
-                                extraFieldIds,
-                                sourceMeta,
-                                group.size() == 1 ? extraFieldIndexTypes : Collections.emptyMap()));
+                retained.add(withExtraFields(file, extraFieldIds, sourceMeta));
             }
             IndexManifestEntry first = group.get(0);
             checkState(router != null, "Missing centroid routing model.");
+            CentroidIndexFields.checkHasVectors(!batches.isEmpty(), meta.rowRange());
             for (ScalarBatch batch : batches.values()) {
                 checkState(
                         batch.vectorCount > 0

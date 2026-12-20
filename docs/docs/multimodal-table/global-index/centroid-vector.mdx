@@ -84,8 +84,8 @@ Use Spark's [`sys.add_global_index_shards`](../../spark/procedures/indexes#add_g
 after inserting rows into a partition with a centroid index. For adjacent rows, the procedure
 reuses the router and existing index files, writes the new vector and scalar index files, and commits
 the expanded manifest range together. A source range separated by a row-ID gap is indexed as its
-own group. An all-null batch still contributes coverage. The first populated batch trains a router
-when the existing range has no trained model. For an array column, pass the dimension in `options`
+own group. An adjacent all-null batch still contributes coverage. The first populated batch
+trains a router when the existing range has no trained model. For an array column, pass the dimension in `options`
 if the table has no dimension configured and the reused router is empty.
 Reused files retain their source snapshots. With the `IGNORE` update policy, a range index refresh
 checks each populated batch against its original scan and replaces the whole centroid group when
@@ -177,7 +177,7 @@ The role determines the payload starting at byte 30.
 
 | Role | Payload |
 | --- | --- |
-| `R` (vector router) | Build-time vector distance metric in UTF-8. An all-null range with Full Text fields also records the scalar roles as described [below](#scalar-index-files). |
+| `R` (vector router) | Build-time vector distance metric in UTF-8. |
 | `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards end at the header. |
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
 | `T` (Full Text) | Full Text build options as a UTF-8 JSON object for a populated batch. |
@@ -190,8 +190,8 @@ results.
 
 ### Router and Vector Shard Files
 
-An all-null vector range has one vector router entry. It reuses a trained model when one is
-available and otherwise has outer `nlist=0` and a zero-byte router file. A trained router defines
+With no scalar fields, an all-null vector range has one vector router entry. It reuses a trained
+model when available and otherwise has outer `nlist=0` and a zero-byte router file. A trained router defines
 centroid IDs from `0` through `nlist - 1`. Each populated centroid has one vector shard file per
 batch that assigns it rows.
 Each of these files has a manifest entry with a positive row count. A centroid ID absent from the manifest represents
@@ -213,16 +213,20 @@ loaded model's centroid count matches the manifest.
 
 ### Scalar Index Files
 
-Each batch with indexed vectors has one [Bitmap](./bitmap#file-format) or [Full Text](./full-text)
-file per field in `_EXTRA_FIELD_IDS`. The file role identifies its index type, and the build
-schema ID in `_SOURCE_META` identifies the column data type. Full Text files index non-null
-strings of rows with indexed vectors.
+**Each scalar index file declares its own type.** Each batch with indexed vectors has one
+file per field in `_EXTRA_FIELD_IDS`. The file's `_INDEX_META` role identifies
+[Bitmap](./bitmap#file-format) (`B`) or [Full Text](./full-text) (`T`). The build schema ID
+in `_SOURCE_META` identifies the column data type. The router's `_INDEX_META` payload
+contains only the vector distance metric.
 
-An all-null vector range has just the vector router. If any field uses Full Text, the
-router's `_INDEX_META` stores a zero byte after the metric followed by one role byte
-(`B` or `T`) per field in `_EXTRA_FIELD_IDS` order. Without this suffix, all fields in an
-empty range use Bitmap. The first batch with vectors replaces the suffix with the actual
-scalar file descriptors. The routing model file keeps its original format.
+This design requires **at least one non-null vector per independent row-ID range** for
+both Bitmap and Full Text. If every vector in a range is null, creating the index or
+adding scalar fields fails before commit. Paimon never writes placeholder scalar files.
+An adjacent batch of null vectors can extend a populated range using its existing files.
+A row-ID gap starts a new range, so the same requirement applies again.
+
+The scalar values themselves may all be null. Full Text indexes only non-null strings
+from rows with indexed vectors.
 
 For a vector assigned to centroid `c`, the scalar index stores the position
 `c * batch_size + (row_id - batch_start)`. Paimon evaluates a scalar predicate per batch
