@@ -193,10 +193,9 @@ Use `LIKE` for substring patterns.
 For a direct Paimon column, Spark reads the table's `full-text.*` settings and
 any `fields.<column>.index-options` overrides. For example, set
 `'fields.content.index-options' = '{"tokenizer":"jieba"}'` on the table to
-use Jieba for both index builds and row evaluation. Tokenizer option names
-are case-insensitive. Column settings override table defaults, and conflicting
-values for the same option at one level cause an error. Options passed only
-to `create_global_index` apply to that build.
+use Jieba for both index builds and row evaluation. Use the documented option
+names. Column settings override table defaults. Options passed only to
+`create_global_index` apply to that build.
 
 Spark keeps the source column's analyzer through aliases, pass-through views,
 CTE references, correlated subqueries, and read-side padding of `CHAR` columns.

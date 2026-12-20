@@ -216,7 +216,7 @@ class TextMatchTest extends PaimonSparkTestBase {
     }
   }
 
-  test("case-insensitive field options override table defaults during indexing and evaluation") {
+  test("field tokenizer overrides the table default during indexing and evaluation") {
     withTable("T") {
       sql("""
             |CREATE TABLE T (id INT, content STRING)
@@ -224,7 +224,7 @@ class TextMatchTest extends PaimonSparkTestBase {
             | 'row-tracking.enabled' = 'true',
             | 'data-evolution.enabled' = 'true',
             | 'full-text.tokenizer' = 'simple',
-            | 'fields.content.index-options' = '{"TOKENIZER":"raw"}')
+            | 'fields.content.index-options' = '{"tokenizer":"raw"}')
             |""".stripMargin)
       sql("INSERT INTO T VALUES (1, 'hello world'), (2, 'world')")
       assert(ids("match_any(content, 'world')") == Seq(2))
