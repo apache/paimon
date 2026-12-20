@@ -81,6 +81,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -104,10 +105,10 @@ public class LazyFilteredBitmapIndexReaderTest {
         DataField state = new DataField(5, "state", DataTypes.INT());
         RowType fields = RowType.of(dataField, state);
         long rangeSize = 1L << 32;
-        long first = CentroidBitmapIndex.encodeRowId(0, rangeSize, 90);
-        long firstEnd = CentroidBitmapIndex.encodeRowId(0, rangeSize, rangeSize - 1);
-        long lastStart = CentroidBitmapIndex.encodeRowId(2, rangeSize, 0);
-        long last = CentroidBitmapIndex.encodeRowId(2, rangeSize, 90_000);
+        long first = CentroidScalarIndex.encodeRowId(0, rangeSize, 90);
+        long firstEnd = CentroidScalarIndex.encodeRowId(0, rangeSize, rangeSize - 1);
+        long lastStart = CentroidScalarIndex.encodeRowId(2, rangeSize, 0);
+        long last = CentroidScalarIndex.encodeRowId(2, rangeSize, 90_000);
         Map<Integer, GlobalIndexIOMeta> bitmaps = new HashMap<>();
         bitmaps.put(
                 dataField.id(),
@@ -143,8 +144,16 @@ public class LazyFilteredBitmapIndexReaderTest {
                 };
         GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
         IOFunction<Integer, RoaringNavigableMap64> filter =
-                CentroidBitmapIndex.filter(
-                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3,
+                        cache,
+                        null);
         assertThat(opens).hasValue(0);
         RoaringNavigableMap64 matched = filter.apply(2);
         assertThat(matched).containsExactly(0L, 90_000L);
@@ -155,8 +164,16 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(opens).hasValue(2);
 
         IOFunction<Integer, RoaringNavigableMap64> nextScan =
-                CentroidBitmapIndex.filter(
-                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3,
+                        cache,
+                        null);
         assertThat(nextScan.apply(2)).containsExactly(0L, 90_000L);
         assertThat(opens).hasValue(2);
     }
@@ -757,7 +774,7 @@ public class LazyFilteredBitmapIndexReaderTest {
         if (withOtherIndex) {
             // An independent index can still provide a partial result for the lower bound.
             FieldRef field = new FieldRef(0, dataField.name(), dataType);
-            GlobalIndexReader other = mock(GlobalIndexReader.class);
+            GlobalIndexReader other = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
             when(other.visitRange(field, str("A"), str("D"), false, false))
                     .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
             when(other.visitGreaterThan(field, str("A")))
@@ -1057,6 +1074,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         2,
                         executor,
+                        dataType,
                         null)) {
             assertRows(
                     reader.visitArrayContainsAll(
@@ -1088,6 +1106,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         2,
                         newDirectExecutorService(),
+                        dataType,
                         new GlobalIndexCache(4096, 0))) {
             assertRows(
                     reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
@@ -1139,6 +1158,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         KeySerializer.create(dataType),
                         3,
                         newDirectExecutorService(),
+                        dataType,
                         cache)) {
             assertRows(reader.visitArraysOverlap(fieldRef, keys).join(), 0L, 1L, 2L);
             assertThat(reads.getAndSet(0)).isEqualTo(4);

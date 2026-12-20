@@ -323,7 +323,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             List<DataFileMeta> partitionUpdates = updates.get(index.partition());
             if (partitionUpdates == null
                     || meta == null
-                    || !CentroidIndexMeta.hasBitmapFields(meta)
+                    || !CentroidIndexMeta.hasScalarFields(meta)
                     || !CentroidIndexMeta.isRoutingModel(file)
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
@@ -338,7 +338,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                 if (!Collections.disjoint(
                         meta.getIndexedFieldIds(), fileFieldIds(schema, update))) {
                     throw new IllegalStateException(
-                            "Update affects an active centroid index with Bitmap fields. "
+                            "Update affects an active centroid index with scalar fields. "
                                     + "Drop the index or use DROP_PARTITION_INDEX before updating.");
                 }
             }

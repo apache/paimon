@@ -97,6 +97,29 @@ class GlobalIndexVisibilityCheckerTest {
     }
 
     @Test
+    void centroidFieldIndexTypesArePartOfTheCoverageDefinition() {
+        Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
+        FileStoreTable table = mockTable(entries);
+        Snapshot before = snapshot(entries, index(0, 9, true, 2), textIndex(9));
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(
+                        table, before, Collections.singletonList(appendedRows()));
+        Snapshot bitmap = snapshot(entries, index(0, 20, true, 2));
+        assertThat(checker.visibleIn(bitmap)).isFalse();
+        // Resolve the type from the scalar file in either manifest order.
+        Snapshot text = snapshot(entries, textIndex(20), index(0, 20, true, 2));
+        assertThat(checker.visibleIn(text)).isTrue();
+
+        GlobalIndexVisibilityChecker bitmapChecker =
+                GlobalIndexVisibilityChecker.create(
+                        table,
+                        snapshot(entries, index(0, 9, true, 2)),
+                        Collections.singletonList(appendedRows()));
+        assertThat(bitmapChecker.visibleIn(bitmap)).isTrue();
+        assertThat(bitmapChecker.visibleIn(text)).isFalse();
+    }
+
+    @Test
     void rechecksSnapshotNumberReusedAfterRollback() {
         Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
         Snapshot beforeCoverage = snapshot(entries, index(0, 9, false, 2));
@@ -364,6 +387,23 @@ class GlobalIndexVisibilityCheckerTest {
                         0,
                         0,
                         new GlobalIndexMeta(start, end, 1, extraFields, meta),
+                        null));
+    }
+
+    private static IndexManifestEntry textIndex(long end) {
+        byte[] descriptor =
+                CentroidIndexMeta.fullTextIndex(new ResultEntry("text", 1, null), 2, 0, end + 1)
+                        .meta();
+        return new IndexManifestEntry(
+                FileKind.ADD,
+                BinaryRow.EMPTY_ROW,
+                0,
+                new IndexFileMeta(
+                        "ivf-flat",
+                        "text",
+                        100,
+                        1,
+                        new GlobalIndexMeta(0, end, 1, new int[] {2}, descriptor),
                         null));
     }
 

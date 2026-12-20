@@ -55,7 +55,7 @@ import static org.assertj.core.api.Fail.fail;
 /**
  * This test verifies that all {@link ConfigOption ConfigOptions} in the configured {@link
  * ConfigOptionsDocGenerator#LOCATIONS locations} are documented and well-defined (i.e. no 2 options
- * exist for the same key with different descriptions/default values), and that the documentation
+ * exist for the same key with different data types or default values), and that the documentation
  * does not refer to non-existent options.
  */
 public class ConfigOptionsDocsCompletenessITCase {
@@ -77,24 +77,33 @@ public class ConfigOptionsDocsCompletenessITCase {
                             if (existingOptions.stream()
                                     .allMatch(option -> option.isSuffixOption)) {
                                 consolidated = existingOptions;
+                            } else if (existingOptions.stream()
+                                    .allMatch(existingOptions.get(0)::sameTypeAndDefault)) {
+                                // Keep each distinct description for the documentation check.
+                                consolidated =
+                                        existingOptions.stream()
+                                                .distinct()
+                                                .collect(Collectors.toList());
                             } else {
                                 consolidated =
                                         Collections.singletonList(
                                                 existingOptions.stream()
                                                         .reduce(
                                                                 (option1, option2) -> {
-                                                                    if (option1.equals(option2)) {
+                                                                    if (option1.sameTypeAndDefault(
+                                                                            option2)) {
                                                                         // we allow multiple
                                                                         // instances of
                                                                         // ConfigOptions with the
                                                                         // same key
-                                                                        // if they are identical
+                                                                        // if their types and
+                                                                        // default values match
                                                                         return option1;
                                                                     } else {
                                                                         // found a ConfigOption pair
                                                                         // with
                                                                         // the same key that aren't
-                                                                        // equal
+                                                                        // compatible
                                                                         // we fail here outright as
                                                                         // this is
                                                                         // not a
@@ -119,7 +128,7 @@ public class ConfigOptionsDocsCompletenessITCase {
                                                                         } else {
                                                                             errorMessage =
                                                                                     String.format(
-                                                                                            "Ambiguous option %s due to distinct descriptions (%s vs %s).",
+                                                                                            "Ambiguous option %s due to distinct types (%s vs %s).",
                                                                                             option1.key,
                                                                                             option1
                                                                                                     .containingClass
@@ -311,6 +320,10 @@ public class ConfigOptionsDocsCompletenessITCase {
             super(key, defaultValue, typeValue, description);
             this.containingClass = containingClass;
             this.isSuffixOption = isSuffixOption;
+        }
+
+        private boolean sameTypeAndDefault(ExistingOption other) {
+            return typeValue.equals(other.typeValue) && defaultValue.equals(other.defaultValue);
         }
     }
 

@@ -21,7 +21,12 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.ReadonlyTable;
@@ -29,12 +34,14 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.InnerTableScan;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -114,5 +121,29 @@ public class AllTablesTableTest extends TableTestBase {
             assertThat(row.getFieldCount()).isEqualTo(3);
             assertThat(row.isNullAt(2) || row.getString(2) != null).isTrue();
         }
+    }
+
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(TABLE_TYPE);
+        int databaseName = builder.indexOf("database_name");
+        int tableName = builder.indexOf("table_name");
+        Predicate filter = builder.equal(databaseName, BinaryString.fromString(database));
+        Predicate missing = builder.contains(databaseName, BinaryString.fromString("ZZZ_MISSING"));
+
+        assertThat(readWithFilter(filter, tableName))
+                .containsExactly(GenericRow.of(BinaryString.fromString("T")));
+        assertThat(readWithFilter(missing, tableName)).isEmpty();
+    }
+
+    private List<InternalRow> readWithFilter(Predicate filter, int... projection) throws Exception {
+        ReadBuilder readBuilder =
+                allTablesTable.newReadBuilder().withFilter(filter).withProjection(projection);
+        RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(readBuilder.newScan().plan());
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
+        List<InternalRow> rows = new ArrayList<>();
+        reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 }

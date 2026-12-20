@@ -21,6 +21,8 @@ package org.apache.paimon.fulltext.index;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Preconditions;
 
+import javax.annotation.Nullable;
+
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -49,5 +51,14 @@ public class NativeFullTextIndexOptions {
 
     public byte[] serialize() {
         return JsonSerdeUtil.toFlatJson(options).getBytes(StandardCharsets.UTF_8);
+    }
+
+    static boolean matches(@Nullable byte[] metadata, String queryOptions) {
+        // Compare the recorded build options before using the index to exclude rows.
+        return metadata != null
+                && metadata.length > 0
+                && JsonSerdeUtil.parseJsonMap(
+                                new String(metadata, StandardCharsets.UTF_8), String.class)
+                        .equals(JsonSerdeUtil.parseJsonMap(queryOptions, String.class));
     }
 }
