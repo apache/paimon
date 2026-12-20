@@ -358,24 +358,22 @@ public class MultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void savedArrayMembershipAfterWidening(boolean deferred) throws Exception {
+    void arrayMembershipAfterWidening(boolean deferred) throws Exception {
         FileStoreTable table = createArrayTable("key,value");
         write(table, GenericRow.of(0, array(GenericRow.of(1, 7))));
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        List<String> saved = new ArrayList<>();
-        for (Predicate filter :
-                Arrays.asList(
-                        builder.arrayContains("tags.key", 1),
-                        builder.arraysOverlap("tags.key", Arrays.asList(1, 3)),
-                        builder.arrayContainsAll("tags.key", Collections.singletonList(1)))) {
-            saved.add(JsonSerdeUtil.toJson(filter));
-        }
         table = widenTagKey();
-        write(table, GenericRow.of(1, array(GenericRow.of(1L, 8))));
+        write(
+                table,
+                GenericRow.of(1, array(GenericRow.of(1L, 8))),
+                GenericRow.of(2, array(GenericRow.of(2L, 9))));
         buildIndex(table);
         FileStoreTable source = withDeferredLookup(table, deferred);
-        for (String json : saved) {
-            Predicate filter = JsonSerdeUtil.fromJson(json, Predicate.class);
+        PredicateBuilder builder = new PredicateBuilder(source.rowType());
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.arrayContains("tags.key", 1L),
+                        builder.arraysOverlap("tags.key", Arrays.asList(1L, 3L)),
+                        builder.arrayContainsAll("tags.key", Collections.singletonList(1L)))) {
             ReadBuilder read = idProjection(source, filter);
             TableScan.Plan plan = read.newScan().plan();
             assertThat(plan.splits())

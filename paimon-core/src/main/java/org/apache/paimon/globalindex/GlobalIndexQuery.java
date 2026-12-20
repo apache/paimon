@@ -148,8 +148,7 @@ class GlobalIndexQuery {
             Map<Integer, List<IndexGroup>> groups,
             Options options) {
         if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf =
-                    GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate, rowType);
+            LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
             Optional<FieldRef> field = GlobalIndexEvaluator.indexField(leaf);
             if (!field.isPresent()) {
                 return null;

@@ -46,7 +46,6 @@ import org.apache.paimon.predicate.NotEqual;
 import org.apache.paimon.predicate.NotIn;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.predicate.PredicateRemapper;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
@@ -192,7 +191,7 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
-        LeafPredicate lookup = indexLookup(predicate, rowType);
+        LeafPredicate lookup = indexLookup(predicate);
         Optional<FieldRef> fieldRefOptional = indexField(lookup);
         if (!fieldRefOptional.isPresent()) {
             return CompletableFuture.completedFuture(Optional.empty());
@@ -213,17 +212,6 @@ public class GlobalIndexEvaluator implements Closeable {
         return leaf.transform() instanceof ArrayFieldTransform
                 ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
                 : leaf.fieldRefOptional();
-    }
-
-    static LeafPredicate indexLookup(LeafPredicate leaf, RowType rowType) {
-        if (leaf.transform() instanceof ArrayFieldTransform) {
-            FieldRef parent = ((ArrayFieldTransform) leaf.transform()).fieldRef();
-            // Saved literals must use the current child type before index key encoding.
-            if (!parent.type().equals(rowType.getField(parent.name()).type())) {
-                return (LeafPredicate) PredicateRemapper.remap(leaf, rowType);
-            }
-        }
-        return indexLookup(leaf);
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf) {
