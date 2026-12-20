@@ -190,6 +190,12 @@ abstract class PaimonSparkTableBase(val table: Table)
         PaimonMetadataColumn.PARTITION(partitionType),
         PaimonMetadataColumn.BUCKET
       ))
+    table match {
+      case storeTable: FileStoreTable
+          if PaimonMetadataColumn.parquetCharPrimaryKeys(storeTable).nonEmpty =>
+        _metadataColumns.append(PaimonMetadataColumn.charKeyBucketColumn(storeTable))
+      case _ =>
+    }
 
     _metadataColumns.toArray
   }
