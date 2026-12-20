@@ -147,7 +147,10 @@ public class SparkRow implements InternalRow, Serializable {
 
     @Override
     public BinaryString getString(int i) {
-        return BinaryString.fromString(row.getString(i));
+        Object value = row.get(i);
+        return value instanceof byte[]
+                ? BinaryString.fromBytes((byte[]) value)
+                : BinaryString.fromString((String) value);
     }
 
     @Override
