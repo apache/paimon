@@ -772,7 +772,74 @@ class GCSFileIOPathTest(unittest.TestCase):
             )
 
 
+@patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='64')
 class RangeReadSessionTest(unittest.TestCase):
+    @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='1')
+    def test_lower_idle_limit_is_shared_across_sessions(self):
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        first, second = RangeReadSession(2), RangeReadSession(2)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        a, b = BytesIO(), BytesIO()
+        first.release('a', a)
+        second.release('b', b)
+        self.assertFalse(a.closed)
+        self.assertTrue(b.closed)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires RLIMIT_NOFILE')
+    def test_low_fd_limit_leaves_room_for_active_reads(self):
+        import resource
+        from io import BytesIO
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        for limit, retained in ((64, 0), (128, 0), (130, 2)):
+            with self.subTest(limit=limit), patch.object(resource, 'getrlimit', return_value=(limit, limit)):
+                session = RangeReadSession(64)
+                self.addCleanup(session.close)
+                streams = [BytesIO(b'x') for _ in range(3)]
+                for stream in streams:
+                    session.release('a', stream)
+                self.assertEqual(retained, sum(not stream.closed for stream in streams))
+                self.assertEqual(1, session.executor.submit(int, '1').result())
+                session.close()
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork')
+    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    def test_fork_drops_idle_files_from_other_sessions(self):
+        import multiprocessing
+        from pypaimon.common import range_read_session
+
+        parent = range_read_session.RangeReadSession(64)
+        self.addCleanup(parent.close)
+        stream = tempfile.TemporaryFile()
+        parent.release('a', stream)
+        self.assertFalse(stream.closed)
+
+        def read_in_child():
+            # The worker reads another dataset, so the parent session is never replaced.
+            self.assertTrue(stream.closed)
+            with range_read_session.SESSION_INIT_LOCK:
+                child = range_read_session.RangeReadSession(64)
+            fresh = tempfile.TemporaryFile()
+            child.release('b', fresh)
+            self.assertFalse(fresh.closed)
+            child.close()
+
+        worker = multiprocessing.get_context('fork').Process(target=read_in_child)
+        with range_read_session.SESSION_INIT_LOCK:
+            worker.start()
+        worker.join(10)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+            self.fail('forked range reader did not finish')
+        self.assertEqual(0, worker.exitcode)
+        fresh = tempfile.TemporaryFile()
+        parent.release('b', fresh)
+        self.assertFalse(fresh.closed)
+
     def test_exclusive_checkout_eviction_and_close(self):
         from io import BytesIO
         from pypaimon.common.range_read_session import RangeReadSession

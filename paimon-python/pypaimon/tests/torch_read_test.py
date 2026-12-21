@@ -39,6 +39,7 @@ from pypaimon.multimodal.table import MultimodalTable
 
 from pypaimon.read.datasource.torch_dataset import (
     SplitRangeIndex,
+    TorchDataset,
     TorchIterDataset,
     TorchBatchIterDataset,
     TorchShuffledBatchIterDataset,
@@ -55,6 +56,10 @@ def _collect_spawned_worker_splits(dataset, output):
     os.environ.pop("RANK", None)
     os.environ.pop("WORLD_SIZE", None)
     output.put(dataset._worker_splits(None))
+
+
+class _LabeledDataset(TorchDataset):
+    __slots__ = ('label',)
 
 
 class _EmptyTableRead:
@@ -718,6 +723,7 @@ class TorchReadTest(unittest.TestCase):
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
     @parameterized.expand([(True,), (False,)])
+    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
     def test_concurrent_first_range_reads(self, shared):
         from concurrent.futures import ThreadPoolExecutor
         from io import BytesIO
@@ -725,7 +731,6 @@ class TorchReadTest(unittest.TestCase):
 
         from pypaimon.common.options import Options
         from pypaimon.filesystem.local_file_io import LocalFileIO
-        from pypaimon.read.datasource.torch_dataset import TorchDataset
 
         # Simulate a legacy pickle. Both readers must observe the missing
         # session before either is allowed to finish its first lookup.
@@ -766,6 +771,18 @@ class TorchReadTest(unittest.TestCase):
         for i, stream in enumerate(fresh):
             session.release(str(i), stream)
         self.assertTrue(all(not stream.closed for stream in fresh))
+
+    def test_pickle_preserves_subclass_slots_without_range_session(self):
+        from copy import copy
+
+        dataset = _LabeledDataset.__new__(_LabeledDataset)
+        self.addCleanup(dataset.close)
+        dataset.label = 'train'
+        session = dataset._range_session()
+        for restored in (pickle.loads(pickle.dumps(dataset)), copy(dataset)):
+            self.assertEqual('train', restored.label)
+            self.assertIsNone(restored._io_session)
+        self.assertIs(session, dataset._range_session())
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread

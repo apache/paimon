@@ -299,8 +299,13 @@ class TorchDataset(Dataset):
             return session
 
     def __getstate__(self):
-        # Locks, streams and executors belong to the process reading the batch.
-        return dict(self.__dict__, _io_session=None)
+        # Keep pickle's (dict, slots) layout for subclasses, including inherited
+        # and name-mangled slots. object.__getstate__ requires Python 3.11.
+        from copyreg import _slotnames
+        state = dict(self.__dict__, _io_session=None)
+        slots = {name: getattr(self, name) for name in _slotnames(type(self))
+                 if name != '_io_session' and hasattr(self, name)}
+        return (state, slots) if slots else state
 
     def close(self):
         """Release reusable range readers after the last batch in this process."""

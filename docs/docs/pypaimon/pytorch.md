@@ -88,11 +88,17 @@ When the dataset materializes at construction, the setting applies then.
 
 For aligned Python Data Evolution batches, each Dataset can reuse range
 workers and BLOB input streams across requests. Concurrent first reads of
-the same Dataset share one session. All such datasets in one process
-share a limit of 64 idle streams. Active reads do not count toward
-this limit. Each Dataset keeps its own streams and never waits for an idle
-slot. Call `dataset.close()` after the last batch to release its resources.
-A subsequent batch can reopen them. Each worker process has its own budget.
+the same Dataset share one session. Call `dataset.close()` after the last
+batch to release its resources. A subsequent batch can reopen them.
+
+Each process retains at most 64 idle streams across all datasets. Where
+the file descriptor soft limit is available, the reader reserves 128
+descriptors for active BLOB and scalar reads, reducing the idle limit
+to zero on processes with a soft limit of 128 or less. To lower the limit
+further, set `PYPAIMON_TORCH_MAX_IDLE_STREAMS` before the first read.
+Set it to `0` to disable stream reuse while keeping the range workers.
+Each Dataset keeps its own streams and never waits for an idle slot.
+Idle streams are drained before a fork where Python supports fork hooks.
 
 ### Named nested projections
 
