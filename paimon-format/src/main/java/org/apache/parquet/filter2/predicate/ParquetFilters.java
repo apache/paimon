@@ -60,6 +60,7 @@ import org.apache.paimon.types.VectorType;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.Operators.DoubleColumn;
 import org.apache.parquet.filter2.predicate.Operators.FloatColumn;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -301,9 +302,13 @@ public class ParquetFilters {
             if (!(column instanceof Operators.BinaryColumn)) {
                 throw new UnsupportedOperationException();
             }
+            // keep the literal's bytes: a String round trip replaces malformed UTF-8
+            BinaryString pattern =
+                    literal instanceof BinaryString
+                            ? ((BinaryString) literal).copy()
+                            : BinaryString.fromString((String) literal);
             StringMatchPredicate predicate =
-                    new StringMatchPredicate(
-                            function, fieldRef.type(), BinaryString.fromString(literal.toString()));
+                    new StringMatchPredicate(function, fieldRef.type(), pattern);
             try {
                 // A pattern the function rejects, such as a malformed LIKE escape, is left to the
                 // engine instead of failing the read.
@@ -741,10 +746,10 @@ public class ParquetFilters {
     /** A column the file actually holds: its own spelling of the path, and its physical type. */
     private static class FileColumn {
 
-        private final String path;
+        private final ColumnPath path;
         private final PrimitiveType type;
 
-        private FileColumn(String path, PrimitiveType type) {
+        private FileColumn(ColumnPath path, PrimitiveType type) {
             this.path = path;
             this.type = type;
         }
@@ -773,7 +778,8 @@ public class ParquetFilters {
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
         Type matched = findChild(fileSchema, fieldRef.name(), caseSensitive);
         if (matched != null) {
-            return toFileColumn(matched.getName(), matched);
+            // a dotted top-level name is one component, never split into a nested path
+            return toFileColumn(ColumnPath.get(matched.getName()), matched);
         }
 
         String[] parts = fieldRef.name().split("\\.");
@@ -795,7 +801,7 @@ public class ParquetFilters {
     @Nullable
     private static FileColumn walkGroups(
             MessageType fileSchema, String[] parts, boolean caseSensitive) {
-        StringBuilder resolved = new StringBuilder();
+        String[] resolved = new String[parts.length];
         GroupType parent = fileSchema;
         for (int i = 0; i < parts.length; i++) {
             Type child = findChild(parent, parts[i], caseSensitive);
@@ -807,13 +813,10 @@ public class ParquetFilters {
                 // predicate on it outright.
                 throw new UnsupportedOperationException();
             }
-            if (i > 0) {
-                resolved.append('.');
-            }
-            resolved.append(child.getName());
+            resolved[i] = child.getName();
 
             if (i == parts.length - 1) {
-                return toFileColumn(resolved.toString(), child);
+                return toFileColumn(ColumnPath.get(resolved), child);
             }
             if (child.isPrimitive()) {
                 return null;
@@ -823,7 +826,7 @@ public class ParquetFilters {
         return null;
     }
 
-    private static FileColumn toFileColumn(String path, Type field) {
+    private static FileColumn toFileColumn(ColumnPath path, Type field) {
         if (!field.isPrimitive()) {
             throw new UnsupportedOperationException();
         }
@@ -861,7 +864,7 @@ public class ParquetFilters {
         PrimitiveType.PrimitiveTypeName[] acceptable = acceptableTypes(fieldRef.type());
         FileColumn fileColumn = findFileColumn(fieldRef, fileSchema, caseSensitive);
         if (fileColumn == null) {
-            return new PushdownTarget(fieldRef.name(), acceptable[0]);
+            return new PushdownTarget(ColumnPath.fromDotString(fieldRef.name()), acceptable[0]);
         }
         PrimitiveType fileType = fileColumn.type;
 
@@ -926,10 +929,10 @@ public class ParquetFilters {
      */
     private static class PushdownTarget {
 
-        private final String name;
+        private final ColumnPath name;
         private final PrimitiveType.PrimitiveTypeName type;
 
-        private PushdownTarget(String name, PrimitiveType.PrimitiveTypeName type) {
+        private PushdownTarget(ColumnPath name, PrimitiveType.PrimitiveTypeName type) {
             this.name = name;
             this.type = type;
         }
@@ -1019,18 +1022,18 @@ public class ParquetFilters {
             PushdownTarget target = pushdownTarget(fieldRef, fileSchema, caseSensitive);
             switch (target.type) {
                 case BOOLEAN:
-                    return FilterApi.booleanColumn(target.name);
+                    return new Operators.BooleanColumn(target.name);
                 case INT32:
-                    return FilterApi.intColumn(target.name);
+                    return new Operators.IntColumn(target.name);
                 case INT64:
-                    return FilterApi.longColumn(target.name);
+                    return new Operators.LongColumn(target.name);
                 case FLOAT:
-                    return FilterApi.floatColumn(target.name);
+                    return new Operators.FloatColumn(target.name);
                 case DOUBLE:
-                    return FilterApi.doubleColumn(target.name);
+                    return new Operators.DoubleColumn(target.name);
                 case BINARY:
                 case FIXED_LEN_BYTE_ARRAY:
-                    return FilterApi.binaryColumn(target.name);
+                    return new Operators.BinaryColumn(target.name);
                 default:
                     throw new UnsupportedOperationException();
             }
@@ -1107,12 +1110,12 @@ public class ParquetFilters {
             PrimitiveType primitiveType = column.type;
             switch (primitiveType.getPrimitiveTypeName()) {
                 case INT32:
-                    return FilterApi.intColumn(column.path);
+                    return new Operators.IntColumn(column.path);
                 case INT64:
-                    return FilterApi.longColumn(column.path);
+                    return new Operators.LongColumn(column.path);
                 case BINARY:
                 case FIXED_LEN_BYTE_ARRAY:
-                    return FilterApi.binaryColumn(column.path);
+                    return new Operators.BinaryColumn(column.path);
                 default:
                     throw new UnsupportedOperationException();
             }
@@ -1122,7 +1125,7 @@ public class ParquetFilters {
         public Operators.Column<?> visit(TimestampType timestampType) {
             int precision = timestampType.getPrecision();
             if (precision <= 6) {
-                return FilterApi.longColumn(
+                return new Operators.LongColumn(
                         timestampColumn(fieldRef, fileSchema, caseSensitive).path);
             }
             // precision > 6 uses INT96, not supported for filter pushdown
@@ -1133,7 +1136,7 @@ public class ParquetFilters {
         public Operators.Column<?> visit(LocalZonedTimestampType localZonedTimestampType) {
             int precision = localZonedTimestampType.getPrecision();
             if (precision <= 6) {
-                return FilterApi.longColumn(
+                return new Operators.LongColumn(
                         timestampColumn(fieldRef, fileSchema, caseSensitive).path);
             }
             // precision > 6 uses INT96, not supported for filter pushdown
