@@ -60,6 +60,8 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -961,12 +963,14 @@ public class SchemaEvolutionTest {
         assertThat(newSchema.options().get(CoreOptions.BUCKET_KEY.key())).isEqualTo("f1,f0_");
     }
 
-    @Test
-    public void testRenameArrayPreservesAggregationOptions() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"sku, items", "items, history"})
+    public void testRenameArrayPreservesAggregationOptions(String nestedKey, String sequenceField)
+            throws Exception {
         RowType item =
                 DataTypes.ROW(
-                        DataTypes.FIELD(0, "sku", DataTypes.INT()),
-                        DataTypes.FIELD(1, "items", DataTypes.INT()));
+                        DataTypes.FIELD(0, nestedKey, DataTypes.INT()),
+                        DataTypes.FIELD(1, sequenceField, DataTypes.INT()));
         schemaManager.createTable(
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -975,9 +979,9 @@ public class SchemaEvolutionTest {
                         .option("bucket", "1")
                         .option("merge-engine", "aggregation")
                         .option("fields.items.aggregate-function", "nested_update")
-                        .option("fields.items.nested-key", "sku")
+                        .option("fields.items.nested-key", nestedKey)
                         .option("fields.items.count-limit", "10")
-                        .option("fields.items.nested-sequence-field", "items")
+                        .option("fields.items.nested-sequence-field", sequenceField)
                         .option("fields.items.nested-key-null-strategy", "ignore")
                         .build());
 
@@ -991,9 +995,9 @@ public class SchemaEvolutionTest {
                         "fields.items.nested-sequence-field",
                         "fields.items.nested-key-null-strategy")
                 .containsEntry("fields.history.aggregate-function", "nested_update")
-                .containsEntry("fields.history.nested-key", "sku")
+                .containsEntry("fields.history.nested-key", nestedKey)
                 .containsEntry("fields.history.count-limit", "10")
-                .containsEntry("fields.history.nested-sequence-field", "items")
+                .containsEntry("fields.history.nested-sequence-field", sequenceField)
                 .containsEntry("fields.history.nested-key-null-strategy", "ignore");
     }
 
