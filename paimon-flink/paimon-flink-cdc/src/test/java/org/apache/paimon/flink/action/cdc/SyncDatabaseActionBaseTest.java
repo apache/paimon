@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.action.cdc;
 
 import org.apache.paimon.flink.action.cdc.kafka.KafkaSyncDatabaseAction;
+import org.apache.paimon.flink.action.cdc.mongodb.MongoDBSyncDatabaseAction;
 import org.apache.paimon.flink.action.cdc.pulsar.PulsarSyncDatabaseAction;
 import org.apache.paimon.flink.sink.cdc.CdcRecord;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
@@ -176,6 +177,38 @@ public class SyncDatabaseActionBaseTest {
     }
 
     @Test
+    public void testComputedColumnOnSourceFieldAllowedForRecordDrivenSource() {
+        // The fields of the synchronized tables are known only when their records arrive.
+        kafkaSyncDbAction.withComputedColumnArgs(
+                Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"));
+
+        RichCdcMultiplexRecordEventParser parser = newParser();
+        parser.setRawEvent(sourceFieldRecord());
+
+        Schema schema = parser.parseNewTable().get();
+        assertEquals(
+                Arrays.asList("id", "create_time", "dt"),
+                schema.fields().stream().map(DataField::name).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testComputedColumnOnSourceFieldRejectedForMongoDBDatabaseSync() {
+        // MongoDB records don't carry a reliable table schema, so the reference must keep failing
+        // while the action is built.
+        MongoDBSyncDatabaseAction action =
+                new MongoDBSyncDatabaseAction(
+                        "default",
+                        Collections.singletonMap("warehouse", tmp.toString()),
+                        new HashMap<>());
+        action.withComputedColumnArgs(
+                Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"));
+
+        assertThatThrownBy(action::buildEventParserFactory)
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("Referenced field 'create_time'");
+    }
+
+    @Test
     public void testMetadataComputedColumnRejectedForDiscoveredPrimaryKeyTable() {
         kafkaSyncDbAction.withMetadataColumnPrefix("__kafka_");
         kafkaSyncDbAction.withMetadataColumns(Collections.singletonList("timestamp"));
@@ -327,5 +360,19 @@ public class SyncDatabaseActionBaseTest {
 
     private RichCdcMultiplexRecord metadataRecord() {
         return metadataRecord(false);
+    }
+
+    private RichCdcMultiplexRecord sourceFieldRecord() {
+        CdcSchema cdcSchema =
+                CdcSchema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("create_time", DataTypes.STRING())
+                        .column("dt", DataTypes.STRING())
+                        .build();
+        Map<String, String> data = new HashMap<>();
+        data.put("id", "1");
+        data.put("create_time", "2024-12-30 10:00:00.000");
+        data.put("dt", "2024-12-30");
+        return new RichCdcMultiplexRecord(ANY_DB, WHITE_TBL, cdcSchema, record(data));
     }
 }

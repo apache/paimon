@@ -220,10 +220,17 @@ Command syntax (square brackets indicate optional arguments):
     [--type_mapping to-string] \
     [--partition_keys <partition_keys>] \
     [--primary_keys <primary-keys>] \
+    [--computed_column <'column-name=expr-name(args[, ...])'> [--computed_column ...]] \
     [--pulsar_conf <pulsar-source-conf> [--pulsar_conf <pulsar-source-conf> ...]] \
     [--catalog_conf <paimon-catalog-conf> [--catalog_conf <paimon-catalog-conf> ...]] \
     [--table_conf <paimon-table-sink-conf> [--table_conf <paimon-table-sink-conf> ...]]
 ```
+
+A computed column can reference a field of the synchronized table. The fields of a table are
+known when its first record arrives, so the expression is resolved per table. A definition applies
+to every synchronized table: the job fails when the record that discovers a table lacks the
+referenced field, while records arriving later may omit it and produce a null value. See the
+[Kafka source field example](./kafka-cdc#compute-columns-from-source-fields) for details.
 
 `--type_mapping` accepts a comma-separated list of
 [mapping options](./schema-evolution#mapping-options). `date-to-string` and `timestamp-to-string` are

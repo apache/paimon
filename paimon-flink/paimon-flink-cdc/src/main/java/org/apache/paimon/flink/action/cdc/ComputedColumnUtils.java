@@ -28,8 +28,10 @@ import org.apache.flink.api.java.tuple.Tuple2;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -38,6 +40,13 @@ import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
 
 /** Utility methods for {@link ComputedColumn}, such as build. */
 public class ComputedColumnUtils {
+
+    /** Expressions whose first argument is a literal value rather than a referenced field. */
+    private static final Set<String> LITERAL_ARGUMENT_EXPRESSIONS =
+            new HashSet<>(
+                    Arrays.asList(
+                            Expression.ExpressionFunction.CAST.name().toLowerCase(Locale.ROOT),
+                            Expression.ExpressionFunction.NOW.name().toLowerCase(Locale.ROOT)));
 
     public static List<ComputedColumn> buildComputedColumns(
             List<String> computedColumnArgs, List<DataField> physicFields) {
@@ -62,6 +71,24 @@ public class ComputedColumnUtils {
             List<DataField> physicFields,
             CdcMetadataConverter[] metadataConverters,
             boolean caseSensitive) {
+        return buildComputedColumns(
+                computedColumnArgs, physicFields, metadataConverters, caseSensitive, false);
+    }
+
+    /**
+     * Builds computed columns from physical fields and configured metadata columns.
+     *
+     * @param allowUnresolved whether a reference to a field that isn't known yet is accepted. When
+     *     true, such a column - and every column depending on it - is returned unresolved, carrying
+     *     only the referenced field name. This is used by database synchronization of record-driven
+     *     sources, where the fields of a table are only known when its first record arrives.
+     */
+    public static List<ComputedColumn> buildComputedColumns(
+            List<String> computedColumnArgs,
+            List<DataField> physicFields,
+            CdcMetadataConverter[] metadataConverters,
+            boolean caseSensitive,
+            boolean allowUnresolved) {
         Map<String, DataType> typeMapping =
                 physicFields.stream()
                         .collect(
@@ -85,6 +112,15 @@ public class ComputedColumnUtils {
             String exprName = columnArg.getValue().f0.trim();
             String[] args = columnArg.getValue().f1;
 
+            if (allowUnresolved
+                    && referencesUnknownField(typeMapping, caseSensitive, exprName, args)) {
+                // The type of this column is unknown: columns depending on it stay unresolved too,
+                // as their referenced field is still absent from the type mapping.
+                computedColumns.add(
+                        ComputedColumn.unresolved(columnName, args[0].trim(), caseSensitive));
+                continue;
+            }
+
             Expression expr = Expression.create(typeMapping, caseSensitive, exprName, args);
             ComputedColumn cmpColumn = new ComputedColumn(columnName, expr, caseSensitive);
             computedColumns.add(cmpColumn);
@@ -95,6 +131,23 @@ public class ComputedColumnUtils {
         }
 
         return computedColumns;
+    }
+
+    /**
+     * Whether the expression reads a field that is neither a physical field, a metadata column nor
+     * a computed column defined before it. Unknown expressions are reported by {@link
+     * Expression#create} instead, so they are not treated as unresolved here.
+     */
+    private static boolean referencesUnknownField(
+            Map<String, DataType> typeMapping,
+            boolean caseSensitive,
+            String exprName,
+            String[] args) {
+        if (Expression.ExpressionFunction.creator(exprName) == null
+                || LITERAL_ARGUMENT_EXPRESSIONS.contains(exprName.toLowerCase(Locale.ROOT))) {
+            return false;
+        }
+        return !typeMapping.containsKey(toLowerCaseIfNeed(args[0].trim(), caseSensitive));
     }
 
     /**

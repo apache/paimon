@@ -21,6 +21,7 @@ package org.apache.paimon.flink.action.cdc.format;
 import org.apache.paimon.flink.action.cdc.CdcMetadataConverter;
 import org.apache.paimon.flink.action.cdc.CdcSourceRecord;
 import org.apache.paimon.flink.action.cdc.ComputedColumn;
+import org.apache.paimon.flink.action.cdc.ComputedColumnResolver;
 import org.apache.paimon.flink.action.cdc.TypeMapping;
 import org.apache.paimon.flink.sink.cdc.CdcRecord;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
@@ -59,9 +60,10 @@ public abstract class AbstractRecordParser
     protected static final String FIELD_TABLE = "table";
     protected static final String FIELD_DATABASE = "database";
     protected final TypeMapping typeMapping;
-    protected final List<ComputedColumn> computedColumns;
+    protected List<ComputedColumn> computedColumns;
     protected CdcMetadataConverter[] metadataConverters;
     protected CdcSourceRecord currentRecord; // Store current record for metadata access
+    @Nullable private ComputedColumnResolver computedColumnResolver;
 
     public AbstractRecordParser(TypeMapping typeMapping, List<ComputedColumn> computedColumns) {
         this.typeMapping = typeMapping;
@@ -73,6 +75,17 @@ public abstract class AbstractRecordParser
     public AbstractRecordParser withMetadataConverters(CdcMetadataConverter[] metadataConverters) {
         this.metadataConverters =
                 metadataConverters != null ? metadataConverters : new CdcMetadataConverter[0];
+        return this;
+    }
+
+    /**
+     * Resolves the computed columns against the fields of each table's record, so that a computed
+     * column of a database synchronization can reference a field of the source table. The fields of
+     * a table are only known once its first record arrives.
+     */
+    public AbstractRecordParser withComputedColumnResolver(
+            ComputedColumnResolver computedColumnResolver) {
+        this.computedColumnResolver = computedColumnResolver;
         return this;
     }
 
@@ -137,6 +150,10 @@ public abstract class AbstractRecordParser
             Map<String, String> rowData,
             CdcSchema.Builder schemaBuilder,
             Map<String, String> metadataValues) {
+        if (computedColumnResolver != null) {
+            computedColumns =
+                    computedColumnResolver.resolve(getTableName(), schemaBuilder.dataFields());
+        }
         Set<String> base64EncodedFields =
                 computedColumns.isEmpty()
                         ? Collections.emptySet()

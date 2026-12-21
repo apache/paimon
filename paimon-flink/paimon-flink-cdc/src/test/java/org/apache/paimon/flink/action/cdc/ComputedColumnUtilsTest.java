@@ -34,9 +34,12 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.cdc.ComputedColumnUtils.buildComputedColumns;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Test for ComputedColumnUtils. */
 public class ComputedColumnUtilsTest {
@@ -228,6 +231,49 @@ public class ComputedColumnUtilsTest {
         assertEquals(
                 "wire-topic",
                 column.evalFromRecord(source, Collections.singleton("topic"), metadata));
+    }
+
+    @Test
+    public void testUnresolvedComputedColumnsAreAllowed() {
+        List<ComputedColumn> columns =
+                buildComputedColumns(
+                        Arrays.asList(
+                                "yr=substring(dt,0,4)",
+                                "dt=date_format(CREATE_TIME,yyyy-MM-dd)",
+                                "tag=cast(hello, STRING)"),
+                        Collections.emptyList(),
+                        new CdcMetadataConverter[0],
+                        false,
+                        true);
+
+        assertEquals(
+                Arrays.asList("dt", "tag", "yr"),
+                columns.stream().map(ComputedColumn::columnName).collect(Collectors.toList()));
+        // the reference keeps the case given by the user; it is matched when it's resolved
+        assertEquals("CREATE_TIME", columns.get(0).fieldReference());
+        assertFalse(columns.get(0).isResolved());
+        // a column without a referenced field does not need the source fields
+        assertTrue(columns.get(1).isResolved());
+        assertEquals("hello", columns.get(1).eval(null));
+        // a column depending on an unresolved column cannot be resolved either
+        assertFalse(columns.get(2).isResolved());
+        assertThatThrownBy(columns.get(0)::columnType)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt' is not resolved");
+    }
+
+    @Test
+    public void testUnknownReferencedFieldRejectedWhenNotDeferred() {
+        assertThatThrownBy(
+                        () ->
+                                buildComputedColumns(
+                                        Collections.singletonList("dt=date_format(a,yyyy-MM-dd)"),
+                                        Collections.emptyList(),
+                                        new CdcMetadataConverter[0],
+                                        true,
+                                        false))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("Referenced field 'a'");
     }
 
     @Test
