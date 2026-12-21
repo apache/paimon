@@ -45,11 +45,24 @@ public class OffsetGlobalIndexReader
     private final GlobalIndexReader wrapped;
     private final long offset;
     private final long to;
+    private final boolean forUnion;
 
     public OffsetGlobalIndexReader(GlobalIndexReader wrapped, long offset, long to) {
+        this(wrapped, offset, to, false);
+    }
+
+    private OffsetGlobalIndexReader(
+            GlobalIndexReader wrapped, long offset, long to, boolean forUnion) {
         this.wrapped = wrapped;
         this.offset = offset;
         this.to = to;
+        this.forUnion = forUnion;
+    }
+
+    // Keep candidate translation and range planning local to the shard. Only the union may
+    // consume a pending offset, so never change a reader shared with another lookup.
+    OffsetGlobalIndexReader forUnion() {
+        return offset == 0 ? this : new OffsetGlobalIndexReader(wrapped, offset, to, true);
     }
 
     @Override
@@ -275,7 +288,11 @@ public class OffsetGlobalIndexReader
     }
 
     private Optional<GlobalIndexResult> applyOffset(Optional<GlobalIndexResult> result) {
-        return result.map(r -> r.offset(offset));
+        return result.map(
+                r ->
+                        forUnion && r instanceof BitmapGlobalIndexResult
+                                ? ((BitmapGlobalIndexResult) r).offsetForUnion(offset)
+                                : r.offset(offset));
     }
 
     @Override
