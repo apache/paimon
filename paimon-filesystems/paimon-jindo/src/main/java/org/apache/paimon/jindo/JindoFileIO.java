@@ -31,6 +31,7 @@ import org.apache.paimon.plugin.PluginLoader;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SensitiveConfigUtils;
+import org.apache.paimon.utils.StringUtils;
 
 import com.aliyun.jindodata.common.JindoHadoopSystem;
 import com.aliyun.jindodata.dls.JindoDlsFileSystem;
@@ -48,8 +49,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -84,10 +88,12 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
         "hadoop.security.credstore."
     };
 
+    private static final String OSS_ENDPOINT = "fs.oss.endpoint";
     private static final String OSS_ACCESS_KEY_ID = "fs.oss.accessKeyId";
     private static final String OSS_ACCESS_KEY_SECRET = "fs.oss.accessKeySecret";
     private static final String OSS_SECURITY_TOKEN = "fs.oss.securityToken";
     private static final String OSS_SHOW_DIR_TIMESTAMP = "fs.oss.show-dir-timestamp";
+    private static final String OSS_BATCH_DELETE_ENABLED = "fs.oss.batch-delete.enabled";
 
     private static final ConfigOption<Duration> IO_STATS_INTERVAL =
             ConfigOptions.key("jindo.io-stats.interval")
@@ -120,13 +126,19 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
     private Options hadoopOptions;
     private Options hadoopOptionsWithCache;
     private boolean allowCache = true;
+    private boolean batchDeleteEnabled = true;
     private Duration ioStatsInterval = IO_STATS_INTERVAL.defaultValue();
     private transient BlobPresigner blobPresigner;
+    private transient volatile BatchDeleter batchDeleter;
 
     public JindoFileIO() {}
 
     JindoFileIO(BlobPresigner blobPresigner) {
         this.blobPresigner = blobPresigner;
+    }
+
+    JindoFileIO(BatchDeleter batchDeleter) {
+        this.batchDeleter = batchDeleter;
     }
 
     @Override
@@ -194,6 +206,7 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
         }
 
         JindoUserAgent.apply(context.options(), hadoopOptions);
+        batchDeleteEnabled = hadoopOptions.getBoolean(OSS_BATCH_DELETE_ENABLED, true);
 
         // another config when enable cache
         hadoopOptionsWithCache = new Options(hadoopOptions.toMap());
@@ -253,6 +266,158 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
                 hadoopPath,
                 path,
                 ioStatsInterval());
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        if (!batchDeleteEnabled) {
+            return false;
+        }
+        Pair<String, String> bucketAndKey = extractOssBucketAndKey(path);
+        if (bucketAndKey == null) {
+            return false;
+        }
+        return batchDeleter != null || hasBatchDeleteCredentials(bucketAndKey.getLeft());
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        if (!batchDeleteEnabled || files == null || files.isEmpty()) {
+            super.deleteFilesQuietly(files);
+            return;
+        }
+
+        Map<String, Pair<List<Path>, List<String>>> grouped = new LinkedHashMap<>();
+        List<Path> fallback = new ArrayList<>();
+        for (Path file : files) {
+            Pair<String, String> bucketAndKey = extractOssBucketAndKey(file);
+            if (bucketAndKey == null) {
+                fallback.add(file);
+                continue;
+            }
+            Pair<List<Path>, List<String>> bucketGroup =
+                    grouped.computeIfAbsent(
+                            bucketAndKey.getLeft(),
+                            k -> Pair.of(new ArrayList<>(), new ArrayList<>()));
+            bucketGroup.getLeft().add(file);
+            bucketGroup.getRight().add(bucketAndKey.getRight());
+        }
+
+        for (Map.Entry<String, Pair<List<Path>, List<String>>> entry : grouped.entrySet()) {
+            String bucket = entry.getKey();
+            List<Path> bucketPaths = entry.getValue().getLeft();
+            List<String> bucketKeys = entry.getValue().getRight();
+            if ((batchDeleter == null && !hasBatchDeleteCredentials(bucket))
+                    || !isStandardOssObjectStore(bucketPaths.get(0))) {
+                fallback.addAll(bucketPaths);
+                continue;
+            }
+            try {
+                BatchDeleter deleter = batchDeleter();
+                Thread thread = Thread.currentThread();
+                ClassLoader previous = thread.getContextClassLoader();
+                try {
+                    thread.setContextClassLoader(deleter.getClass().getClassLoader());
+                    fallback.addAll(deleter.deleteObjects(bucket, bucketPaths, bucketKeys));
+                } finally {
+                    thread.setContextClassLoader(previous);
+                }
+            } catch (Exception e) {
+                LOG.warn(
+                        "Failed to batch delete {} files in bucket {}, falling back to single delete.",
+                        bucketPaths.size(),
+                        bucket,
+                        e);
+                fallback.addAll(bucketPaths);
+            }
+        }
+
+        for (Path path : fallback) {
+            deleteQuietly(path);
+        }
+    }
+
+    boolean isStandardOssObjectStore(Path path) {
+        try {
+            Pair<JindoHadoopSystem, String> pair = getFileSystemPair(path(path), false);
+            return "jobj".equalsIgnoreCase(pair.getValue());
+        } catch (Exception e) {
+            LOG.debug(
+                    "Failed to determine Jindo sysType for {}, falling back to single delete.",
+                    path,
+                    e);
+            return false;
+        }
+    }
+
+    private boolean hasBatchDeleteCredentials(String bucket) {
+        if (hadoopOptions == null) {
+            return false;
+        }
+        String accessKeyId = hadoopOptions.get(OSS_ACCESS_KEY_ID);
+        String accessKeySecret = hadoopOptions.get(OSS_ACCESS_KEY_SECRET);
+        if (StringUtils.isNullOrWhitespaceOnly(accessKeyId)
+                || StringUtils.isNullOrWhitespaceOnly(accessKeySecret)) {
+            return false;
+        }
+        String bucketEndpoint = hadoopOptions.get("fs.oss.bucket." + bucket + ".endpoint");
+        String endpoint =
+                !StringUtils.isNullOrWhitespaceOnly(bucketEndpoint)
+                        ? bucketEndpoint
+                        : hadoopOptions.get(OSS_ENDPOINT);
+        return !StringUtils.isNullOrWhitespaceOnly(endpoint);
+    }
+
+    @Nullable
+    static Pair<String, String> extractOssBucketAndKey(@Nullable Path path) {
+        if (path == null) {
+            return null;
+        }
+        URI uri = path.toUri();
+        if (!"oss".equalsIgnoreCase(uri.getScheme())) {
+            return null;
+        }
+        String bucket = uri.getHost();
+        if (StringUtils.isNullOrWhitespaceOnly(bucket)) {
+            String authority = uri.getAuthority();
+            if (StringUtils.isNullOrWhitespaceOnly(authority)) {
+                return null;
+            }
+            int at = authority.lastIndexOf('@');
+            String hostPort = at >= 0 ? authority.substring(at + 1) : authority;
+            int colon = hostPort.indexOf(':');
+            bucket = colon >= 0 ? hostPort.substring(0, colon) : hostPort;
+        }
+        if (StringUtils.isNullOrWhitespaceOnly(bucket)) {
+            return null;
+        }
+        String rawPath = uri.getPath();
+        if (rawPath == null || rawPath.isEmpty()) {
+            return null;
+        }
+        String key = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
+        if (key.isEmpty() || key.endsWith("/")) {
+            return null;
+        }
+        return Pair.of(bucket, key);
+    }
+
+    private synchronized BatchDeleter batchDeleter() {
+        if (batchDeleter == null) {
+            PluginLoader loader = BlobPlugin.getLoader();
+            Thread thread = Thread.currentThread();
+            ClassLoader previous = thread.getContextClassLoader();
+            try {
+                thread.setContextClassLoader(loader.submoduleClassLoader());
+                BatchDeleter deleter =
+                        loader.newInstance("org.apache.paimon.jindo.JindoBatchDeleter");
+                deleter.configure(hadoopOptions);
+                batchDeleter = deleter;
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        }
+        return batchDeleter;
     }
 
     @Override
@@ -370,7 +535,18 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
                 thread.setContextClassLoader(previous);
             }
         }
-        if (!allowCache) {
+        if (batchDeleter != null) {
+            Thread thread = Thread.currentThread();
+            ClassLoader previous = thread.getContextClassLoader();
+            try {
+                thread.setContextClassLoader(batchDeleter.getClass().getClassLoader());
+                batchDeleter.close();
+                batchDeleter = null;
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        }
+        if (!allowCache && fsMap != null) {
             fsMap.values().stream().map(Pair::getKey).forEach(IOUtils::closeQuietly);
             fsMap.clear();
         }
@@ -383,6 +559,17 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
 
         String create(Path tableRoot, BlobDescriptor descriptor, Duration validity)
                 throws IOException;
+
+        @Override
+        void close();
+    }
+
+    /** Contract shared with the isolated OSS batch-delete implementation. */
+    public interface BatchDeleter extends AutoCloseable {
+
+        void configure(Options options);
+
+        List<Path> deleteObjects(String bucket, List<Path> paths, List<String> keys);
 
         @Override
         void close();

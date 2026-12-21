@@ -189,6 +189,7 @@
                 <configuration>
                     <excludes>
                         <exclude>org/apache/paimon/jindo/JindoBlobPresigner*.class</exclude>
+                        <exclude>org/apache/paimon/jindo/JindoBatchDeleter*.class</exclude>
                     </excludes>
                     <archive>
                         <manifestEntries>
@@ -215,6 +216,7 @@
                                     <directory>${project.build.outputDirectory}</directory>
                                     <includes>
                                         <include>org/apache/paimon/jindo/JindoBlobPresigner*.class</include>
+                                        <include>org/apache/paimon/jindo/JindoBatchDeleter*.class</include>
                                     </includes>
                                 </resource>
                             </resources>
@@ -254,7 +256,7 @@
                                     <version>${project.version}</version>
                                     <overWrite>true</overWrite>
                                     <outputDirectory>${project.build.outputDirectory}/${oss.plugin.directory}</outputDirectory>
-                                    <includes>org/apache/paimon/oss/OSSBlobPresigner*.class</includes>
+                                    <includes>org/apache/paimon/oss/OSSBlobPresigner*.class,org/apache/paimon/oss/OSSBatchDeleter*.class,org/apache/paimon/oss/OSSRetryStrategy*.class</includes>
                                 </artifactItem>
                             </artifactItems>
                         </configuration>

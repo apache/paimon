@@ -26,10 +26,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -143,6 +146,40 @@ class PluginFileIOTest {
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
         assertThatThrownBy(actual::hasNext).isSameAs(failure);
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+    }
+
+    @Test
+    void testBatchDeleteUsesPluginClassLoader() {
+        FileIO delegate = mock(FileIO.class);
+        ClassLoader pluginClassLoader = new ClassLoader() {};
+        PluginFileIO fileIO = new TestPluginFileIO(delegate, pluginClassLoader);
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        List<Path> files =
+                Arrays.asList(
+                        new Path("oss://bucket/table/bucket-0/data-1.parquet"),
+                        new Path("oss://bucket/table/bucket-0/data-2.parquet"));
+        when(delegate.supportsBatchDelete(files.get(0)))
+                .thenAnswer(
+                        ignored -> {
+                            assertThat(Thread.currentThread().getContextClassLoader())
+                                    .isSameAs(pluginClassLoader);
+                            return true;
+                        });
+        doAnswer(
+                        ignored -> {
+                            assertThat(Thread.currentThread().getContextClassLoader())
+                                    .isSameAs(pluginClassLoader);
+                            return null;
+                        })
+                .when(delegate)
+                .deleteFilesQuietly(files);
+
+        assertThat(fileIO.supportsBatchDelete(files.get(0))).isTrue();
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        fileIO.deleteFilesQuietly(files);
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        verify(delegate).deleteFilesQuietly(files);
+        verify(delegate, never()).deleteQuietly(any());
     }
 
     private static class TestPluginFileIO extends PluginFileIO {

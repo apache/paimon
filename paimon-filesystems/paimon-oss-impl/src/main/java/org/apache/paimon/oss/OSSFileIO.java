@@ -26,6 +26,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.utils.IOUtils;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ReflectionUtils;
 import org.apache.paimon.utils.SensitiveConfigUtils;
 import org.apache.paimon.utils.StringUtils;
@@ -57,11 +58,15 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
 import static org.apache.paimon.options.CatalogOptions.FILE_IO_ALLOW_CACHE;
@@ -137,6 +142,10 @@ public class OSSFileIO extends HadoopCompliantFileIO implements HadoopOptionsPro
 
     private Options hadoopOptions;
     private boolean allowCache = true;
+    private boolean batchDeleteEnabled = true;
+    private int batchDeleteSize = OSSBatchDeleter.MAX_KEYS_PER_REQUEST;
+    private int batchDeleteMaxConcurrency = OSSBatchDeleter.DEFAULT_MAX_CONCURRENCY;
+    private transient volatile Semaphore batchDeleteLimiter;
 
     @Override
     public boolean isObjectStore() {
@@ -168,6 +177,10 @@ public class OSSFileIO extends HadoopCompliantFileIO implements HadoopOptionsPro
         if (!hadoopOptions.containsKey(OSSUserAgent.PREFIX)) {
             hadoopOptions.set(OSSUserAgent.PREFIX, OSSUserAgent.prefix(context.options()));
         }
+        batchDeleteEnabled = OSSBatchDeleter.isBatchDeleteEnabled(hadoopOptions);
+        batchDeleteSize = OSSBatchDeleter.resolveBatchSize(hadoopOptions);
+        batchDeleteMaxConcurrency = OSSBatchDeleter.resolveMaxConcurrency(hadoopOptions);
+        batchDeleteLimiter = null;
     }
 
     @Override
@@ -292,6 +305,83 @@ public class OSSFileIO extends HadoopCompliantFileIO implements HadoopOptionsPro
         } catch (Exception e) {
             throw new IOException("Failed to create blob presigned URL.", e);
         }
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        return batchDeleteEnabled && OSSBatchDeleter.extractBucketAndKey(path) != null;
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        if (!batchDeleteEnabled || files == null || files.isEmpty()) {
+            super.deleteFilesQuietly(files);
+            return;
+        }
+        Map<String, Pair<List<Path>, List<String>>> grouped = new LinkedHashMap<>();
+        List<Path> fallback = new ArrayList<>();
+        for (Path file : files) {
+            Pair<String, String> bucketAndKey = OSSBatchDeleter.extractBucketAndKey(file);
+            if (bucketAndKey == null) {
+                fallback.add(file);
+                continue;
+            }
+            Pair<List<Path>, List<String>> bucketGroup =
+                    grouped.computeIfAbsent(
+                            bucketAndKey.getLeft(),
+                            k -> Pair.of(new ArrayList<>(), new ArrayList<>()));
+            bucketGroup.getLeft().add(file);
+            bucketGroup.getRight().add(bucketAndKey.getRight());
+        }
+
+        int effectiveBatchSize =
+                batchDeleteSize > 0 ? batchDeleteSize : OSSBatchDeleter.MAX_KEYS_PER_REQUEST;
+        Semaphore limiter = batchDeleteLimiter();
+        for (Map.Entry<String, Pair<List<Path>, List<String>>> entry : grouped.entrySet()) {
+            String bucket = entry.getKey();
+            List<Path> bucketPaths = entry.getValue().getLeft();
+            List<String> bucketKeys = entry.getValue().getRight();
+            try {
+                OSSClient client = ossClient(bucketPaths.get(0));
+                fallback.addAll(
+                        OSSBatchDeleter.deleteObjects(
+                                client,
+                                bucket,
+                                bucketPaths,
+                                bucketKeys,
+                                effectiveBatchSize,
+                                limiter));
+            } catch (Exception e) {
+                LOG.warn(
+                        "Failed to obtain OSSClient for batch deleting {} files in bucket {}, falling back to single delete.",
+                        bucketPaths.size(),
+                        bucket,
+                        e);
+                fallback.addAll(bucketPaths);
+            }
+        }
+
+        for (Path path : fallback) {
+            deleteQuietly(path);
+        }
+    }
+
+    private Semaphore batchDeleteLimiter() {
+        Semaphore limiter = batchDeleteLimiter;
+        if (limiter == null) {
+            synchronized (this) {
+                limiter = batchDeleteLimiter;
+                if (limiter == null) {
+                    int permits =
+                            batchDeleteMaxConcurrency > 0
+                                    ? batchDeleteMaxConcurrency
+                                    : OSSBatchDeleter.DEFAULT_MAX_CONCURRENCY;
+                    limiter = new Semaphore(permits);
+                    batchDeleteLimiter = limiter;
+                }
+            }
+        }
+        return limiter;
     }
 
     OSSClient ossClient(Path path) throws Exception {

@@ -33,7 +33,7 @@ import java.util.concurrent.ThreadLocalRandom;
  * Retry strategy for every OSS request of {@link OSSFileIO}, so closing a data file or deleting
  * files survives throttling (QpsLimitExceeded), 5xx and network errors instead of failing the job.
  */
-class OSSRetryStrategy extends RetryStrategy {
+public class OSSRetryStrategy extends RetryStrategy {
 
     private static final long BASE_DELAY_MILLIS = 300;
     private static final long MAX_DELAY_MILLIS = 10_000;

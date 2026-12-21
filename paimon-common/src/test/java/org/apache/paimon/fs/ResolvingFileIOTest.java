@@ -29,6 +29,8 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -241,5 +243,36 @@ public class ResolvingFileIOTest {
         verify(delegate).overwriteFileUtf8(target, "content");
         verify(delegate).overwriteHintFile(target, "hint");
         verify(delegate, never()).newOutputStream(any(), anyBoolean());
+    }
+
+    @Test
+    public void testBatchDeleteReachesResolvedOverridesGroupedByAuthority() throws IOException {
+        FileIO delegateA = mock(FileIO.class);
+        FileIO delegateB = mock(FileIO.class);
+        FileIOLoader loader = mock(FileIOLoader.class);
+        when(loader.getScheme()).thenReturn("oss");
+        when(loader.load(any()))
+                .thenAnswer(
+                        inv -> {
+                            Path p = inv.getArgument(0);
+                            return "bucket-a".equals(p.toUri().getAuthority())
+                                    ? delegateA
+                                    : delegateB;
+                        });
+        resolvingFileIO.configure(CatalogContext.create(new Options(), loader, null));
+
+        Path a1 = new Path("oss://bucket-a/table/data-1.parquet");
+        Path b1 = new Path("oss://bucket-b/table/data-1.parquet");
+        Path a2 = new Path("oss://bucket-a/table/data-2.parquet");
+        when(delegateA.supportsBatchDelete(a1)).thenReturn(true);
+
+        assertTrue(resolvingFileIO.supportsBatchDelete(a1));
+        List<Path> files = Arrays.asList(a1, b1, a2);
+        resolvingFileIO.deleteFilesQuietly(files);
+
+        verify(delegateA).deleteFilesQuietly(Arrays.asList(a1, a2));
+        verify(delegateB).deleteFilesQuietly(Arrays.asList(b1));
+        verify(delegateA, never()).deleteQuietly(any());
+        verify(delegateB, never()).deleteQuietly(any());
     }
 }

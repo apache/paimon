@@ -297,8 +297,34 @@ public abstract class FileDeletionBase<T extends Snapshot> {
                 manifestReadParallelism);
     }
 
+    private static final int BATCH_DELETE_SIZE = 1000;
+
     public void cleanDataFiles(Collection<Path> dataFiles) {
-        executeAll(new LinkedHashSet<>(dataFiles), fileIO::deleteQuietly);
+        if (dataFiles.isEmpty()) {
+            return;
+        }
+        Set<Path> uniqueFiles = new LinkedHashSet<>(dataFiles);
+        if (uniqueFiles.size() > 1 && fileIO.supportsBatchDelete(uniqueFiles.iterator().next())) {
+            executeAll(partitionPaths(uniqueFiles, BATCH_DELETE_SIZE), fileIO::deleteFilesQuietly);
+        } else {
+            executeAll(uniqueFiles, fileIO::deleteQuietly);
+        }
+    }
+
+    private static List<List<Path>> partitionPaths(Collection<Path> paths, int batchSize) {
+        List<List<Path>> batches = new ArrayList<>((paths.size() + batchSize - 1) / batchSize);
+        List<Path> current = new ArrayList<>(Math.min(paths.size(), batchSize));
+        for (Path path : paths) {
+            current.add(path);
+            if (current.size() >= batchSize) {
+                batches.add(current);
+                current = new ArrayList<>(batchSize);
+            }
+        }
+        if (!current.isEmpty()) {
+            batches.add(current);
+        }
+        return batches;
     }
 
     private void collectUnusedStatisticsManifests(
@@ -402,8 +428,14 @@ public abstract class FileDeletionBase<T extends Snapshot> {
         for (String manifest : manifests) {
             tasks.add(() -> manifestFile.delete(manifest));
         }
-        for (Path indexFile : indexFiles) {
-            tasks.add(() -> fileIO.deleteQuietly(indexFile));
+        if (indexFiles.size() > 1 && fileIO.supportsBatchDelete(indexFiles.iterator().next())) {
+            for (List<Path> batch : partitionPaths(indexFiles, BATCH_DELETE_SIZE)) {
+                tasks.add(() -> fileIO.deleteFilesQuietly(batch));
+            }
+        } else {
+            for (Path indexFile : indexFiles) {
+                tasks.add(() -> fileIO.deleteQuietly(indexFile));
+            }
         }
         for (String indexManifest : indexManifests) {
             tasks.add(() -> indexFileHandler.deleteManifest(indexManifest));

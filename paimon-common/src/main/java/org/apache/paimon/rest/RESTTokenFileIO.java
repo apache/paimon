@@ -46,6 +46,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -171,6 +172,32 @@ public class RESTTokenFileIO implements FileIO {
     @Override
     public boolean delete(Path path, boolean recursive) throws IOException {
         return fileIO().delete(path, recursive);
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        try {
+            return fileIO().supportsBatchDelete(path);
+        } catch (IOException e) {
+            LOG.debug("Failed to check batch delete support for {}", path, e);
+            return false;
+        }
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        try {
+            fileIO().deleteFilesQuietly(files);
+        } catch (IOException e) {
+            LOG.warn(
+                    "Exception occurs when batch deleting {} files, falling back to single delete.",
+                    files.size(),
+                    e);
+            FileIO.super.deleteFilesQuietly(files);
+        }
     }
 
     @Override

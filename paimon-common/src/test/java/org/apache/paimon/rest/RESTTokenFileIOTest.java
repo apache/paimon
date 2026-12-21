@@ -339,4 +339,38 @@ class RESTTokenFileIOTest {
         // the interface default would construct its own iterator backed by listStatus
         verify(delegate, never()).listStatus(any());
     }
+
+    @Test
+    void testBatchDeleteReachesInnerOverride() throws IOException {
+        Path tableRoot = new Path("oss://bucket/table");
+        FileIO delegate = mock(FileIO.class);
+        FileIOLoader loader = mock(FileIOLoader.class);
+        when(loader.load(any())).thenReturn(delegate);
+        when(loader.getScheme()).thenReturn("oss");
+        RESTApi api = mock(RESTApi.class);
+        Identifier identifier = Identifier.create("db", "table");
+        when(api.loadTableToken(identifier))
+                .thenReturn(
+                        new GetTableTokenResponse(
+                                Collections.singletonMap("token", UUID.randomUUID().toString()),
+                                Long.MAX_VALUE));
+        RESTTokenFileIO fileIO =
+                new RESTTokenFileIO(
+                        CatalogContext.create(new Options(), loader, null),
+                        api,
+                        identifier,
+                        tableRoot);
+
+        java.util.List<Path> files =
+                java.util.Arrays.asList(
+                        new Path("oss://bucket/table/bucket-0/data-1.parquet"),
+                        new Path("oss://bucket/table/bucket-0/data-2.parquet"));
+        when(delegate.supportsBatchDelete(files.get(0))).thenReturn(true);
+
+        assertThat(fileIO.supportsBatchDelete(files.get(0))).isTrue();
+        fileIO.deleteFilesQuietly(files);
+
+        verify(delegate).deleteFilesQuietly(files);
+        verify(delegate, never()).deleteQuietly(any());
+    }
 }

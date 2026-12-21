@@ -214,6 +214,28 @@ class CachingFileIOTest {
         verify(delegate, never()).listStatus(any());
     }
 
+    @Test
+    void testBatchDeleteReachesDelegateOverride() {
+        FileIO delegate = mock(FileIO.class);
+        CachingFileIO cachingIO =
+                newCachingFileIO(
+                        delegate,
+                        new LocalMemoryCacheManager(1024, 64),
+                        EnumSet.of(FileType.DATA),
+                        64);
+        java.util.List<Path> files =
+                java.util.Arrays.asList(
+                        new Path("oss://bucket/table/data-1.parquet"),
+                        new Path("oss://bucket/table/data-2.parquet"));
+        when(delegate.supportsBatchDelete(files.get(0))).thenReturn(true);
+
+        assertThat(cachingIO.supportsBatchDelete(files.get(0))).isTrue();
+        cachingIO.deleteFilesQuietly(files);
+
+        verify(delegate).deleteFilesQuietly(files);
+        verify(delegate, never()).deleteQuietly(any());
+    }
+
     private CachingFileIO newCachingFileIO(
             FileIO delegate, LocalCacheManager cache, EnumSet<FileType> whitelist, int blockSize) {
         return new CachingFileIO(delegate, cache, whitelist);

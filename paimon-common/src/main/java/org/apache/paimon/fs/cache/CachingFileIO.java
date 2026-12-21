@@ -39,6 +39,7 @@ import java.io.Serializable;
 import java.time.Duration;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -179,6 +180,16 @@ public class CachingFileIO implements FileIO {
     @Override
     public boolean delete(Path path, boolean recursive) throws IOException {
         return delegate.delete(path, recursive);
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        return delegate.supportsBatchDelete(path);
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        delegate.deleteFilesQuietly(files);
     }
 
     @Override

@@ -321,6 +321,15 @@ public interface FileIO extends Serializable, Closeable {
         }
     }
 
+    /**
+     * Whether this {@link FileIO} supports native batch file deletion via {@link
+     * #deleteFilesQuietly(List)} for the given path. When {@code true}, callers such as snapshot
+     * expiration can group paths into batches instead of dispatching one delete task per file.
+     */
+    default boolean supportsBatchDelete(Path path) {
+        return false;
+    }
+
     default void deleteFilesQuietly(List<Path> files) {
         for (Path file : files) {
             deleteQuietly(file);
