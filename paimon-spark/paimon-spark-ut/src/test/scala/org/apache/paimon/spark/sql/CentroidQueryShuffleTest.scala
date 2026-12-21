@@ -220,6 +220,37 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
     }
   }
 
+  test("FULL centroid shuffle skips gaps left by dropped partitions but rejects raw rows") {
+    withTable("T", "Q") {
+      spark.sql("""CREATE TABLE T (v ARRAY<FLOAT>, p INT) PARTITIONED BY (p)
+                  |TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+                  |'data-evolution.enabled'='true')""".stripMargin)
+      spark.sql("INSERT INTO T VALUES (array(1.0f, 1.0f), 0)").collect()
+      spark.sql("INSERT INTO T VALUES (array(0.0f, 1.0f), 1), (array(5.0f, 1.0f), 1)").collect()
+      spark.sql("ALTER TABLE T DROP PARTITION (p=0)").collect()
+      spark
+        .sql("""CALL sys.create_global_index(table=>'test.T',index_column=>'v',
+               |index_type=>'ivf-flat',
+               |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')
+               |""".stripMargin)
+        .collect()
+      spark.sql("CREATE TABLE Q (qid BIGINT, v ARRAY<FLOAT>) TBLPROPERTIES ('bucket'='-1')")
+      spark.sql("INSERT INTO Q VALUES (0, array(0.0f, 1.0f))").collect()
+      val full = "map('centroid.nprobe','2','ivf.nprobe','1','vector-index.search-mode','full')"
+      val baseline = readLateralRows(false, full, expectShuffle = false)
+      assert(baseline.size == 2)
+      assert(readLateralRows(true, full, expectShuffle = true) == baseline)
+      assert(readLateralRows(true, full, expectShuffle = true, filter = "WHERE p = 1") == baseline)
+
+      // A real uncovered row and an empty gap can coexist in the same scan.
+      spark.sql("INSERT INTO T VALUES (array(2.0f, 1.0f), 1)").collect()
+      val error = intercept[IllegalArgumentException] {
+        readLateralRows(true, full, expectShuffle = true)
+      }
+      assert(error.getMessage.contains("requires index-only search"))
+    }
+  }
+
   test("centroid shuffle distinguishes an empty index from a missing index") {
     withTable("T", "Q") {
       spark.sql("""CREATE TABLE T (v ARRAY<FLOAT>, p INT) PARTITIONED BY (p)
@@ -252,7 +283,8 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       spark.sql("""CREATE TABLE T (id INT, v ARRAY<FLOAT>, p INT)
                   |PARTITIONED BY (p) TBLPROPERTIES (
                   |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
-                  |'deletion-vectors.enabled'='true', 'vector-index.search-mode'='fast')
+                  |'deletion-vectors.enabled'='true', 'vector-index.search-mode'='fast',
+                  |'vector-search.lateral-join.batch-size'='1')
                   |""".stripMargin)
       // Both the range start and the appended file's offset are non-zero.
       spark.sql("INSERT INTO T VALUES (0, array(0.0f, 0.0f), 0)").collect()
@@ -273,7 +305,7 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
                |""".stripMargin)
         .collect()
       spark.sql("CREATE TABLE Q (qid BIGINT, v ARRAY<FLOAT>) TBLPROPERTIES ('bucket'='-1')")
-      spark.sql("INSERT INTO Q VALUES (0, array(101.0f, 0.0f))").collect()
+      spark.sql("INSERT INTO Q VALUES (0, array(101.0f, 0.0f)), (1, array(101.0f, 0.0f))").collect()
 
       def checkHits(expectedIds: Seq[Int]): Unit = {
         def read(enabled: Boolean): Seq[Row] =
@@ -286,7 +318,8 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
             searchColumns = "id, _ROW_ID, __paimon_search_score"
           )
         val hits = read(enabled = true)
-        assert(hits.map(_.getInt(1)) == expectedIds)
+        val expected = Seq(0L, 1L).flatMap(qid => expectedIds.map(id => (qid, id)))
+        assert(hits.map(row => (row.getLong(0), row.getInt(1))) == expected)
         assert(hits == read(enabled = false))
       }
 

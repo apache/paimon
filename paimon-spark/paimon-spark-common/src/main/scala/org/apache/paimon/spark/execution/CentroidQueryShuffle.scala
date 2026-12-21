@@ -26,6 +26,7 @@ import org.apache.spark.{HashPartitioner, Partitioner, TaskContext}
 import org.apache.spark.rdd.{RDD, ShuffledRDD}
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
+import org.apache.spark.sql.paimon.PaimonQueryOrdering
 
 import java.util.Arrays
 
@@ -193,7 +194,7 @@ private[execution] object CentroidQueryShuffle {
         broadcast.value,
         Thread.currentThread().getContextClassLoader)
     }
-    val routed = queries.zipWithUniqueId().mapPartitions {
+    val routed = PaimonQueryOrdering.zipWithStableIds(queries).mapPartitions {
       input =>
         val plan = taskPlan()
         val worker = plan.newRoutingWorker()

@@ -25,7 +25,6 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexer;
-import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorGlobalIndexer;
 import org.apache.paimon.globalindex.VectorIndexUtils;
@@ -98,10 +97,9 @@ public final class CentroidVectorSearchPlan implements Serializable {
         List<IndexVectorSearchSplit> splits = new ArrayList<>();
         String indexType = null;
         for (VectorSearchSplit source : plan.splits()) {
-            // FULL computes gaps over the table-wide row-ID space. A gap can be entirely
-            // outside the selected partitions. Never discard raw rows in a selected partition.
-            if (partitionFilter != null
-                    && source instanceof RawVectorSearchSplit
+            // FULL covers the allocated row-ID space, including dropped or pruned partitions.
+            // Skip a gap only if the selected snapshot has no data splits in it.
+            if (source instanceof RawVectorSearchSplit
                     && table.newSnapshotReader()
                             .withSnapshot(snapshot)
                             .withMode(ScanMode.ALL)
@@ -173,9 +171,11 @@ public final class CentroidVectorSearchPlan implements Serializable {
                                 table, snapshot, partitionFilter, ranges);
         List<RoaringNavigableMap64> includeRows = new ArrayList<>(ranges.size());
         for (Range range : ranges) {
-            RoaringNavigableMap64 include =
-                    GlobalIndexLiveRowFilter.forRange(liveRows, range.from, range.to);
-            if (include != null && !include.isEmpty()) {
+            // All batches sharing this range use the same read-only, range-relative bitmap.
+            RoaringNavigableMap64 include = liveRows == null ? null : liveRows.relativeRange(range);
+            if (include != null && include.getLongCardinality() == range.count()) {
+                include = null;
+            } else if (include != null && !include.isEmpty()) {
                 include.runOptimize();
             }
             includeRows.add(include);
@@ -337,12 +337,11 @@ public final class CentroidVectorSearchPlan implements Serializable {
         }
 
         public GlobalIndexReader openShard(int rangeId, int centroidId) {
-            IndexVectorSearchSplit split = splits.get(rangeId);
             GlobalIndexReader shard = reader(rangeId).openCentroidShard(centroidId);
             if (shard == null) {
                 throw new IllegalStateException("Missing routed centroid shard " + centroidId);
             }
-            return new OffsetGlobalIndexReader(shard, split.rowRangeStart(), split.rowRangeEnd());
+            return shard;
         }
 
         public List<Optional<ScoredGlobalIndexResult>> search(
@@ -350,7 +349,18 @@ public final class CentroidVectorSearchPlan implements Serializable {
             BatchVectorSearch batch =
                     new BatchVectorSearch(vectors, limit, columnName, options)
                             .withIncludeRowIds(includeRowIds.get(rangeId));
-            return shard.visitBatchVectorSearch(batch).join();
+            List<Optional<ScoredGlobalIndexResult>> results =
+                    shard.visitBatchVectorSearch(batch).join();
+            long offset = splits.get(rangeId).rowRangeStart();
+            if (offset == 0) {
+                return results;
+            }
+            // Only hits cross back into table row-ID space. The filter stays range-relative.
+            List<Optional<ScoredGlobalIndexResult>> shifted = new ArrayList<>(results.size());
+            for (Optional<ScoredGlobalIndexResult> result : results) {
+                shifted.add(result.map(hit -> hit.offset(offset)));
+            }
+            return shifted;
         }
 
         @Override

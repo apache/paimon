@@ -33,7 +33,9 @@ public interface CentroidBatchIndexReader extends GlobalIndexReader {
 
     /**
      * Opens one logical centroid, including any appended files, without repeating the coarse
-     * search. The caller closes the reader.
+     * search. The caller owns the returned reader and closes it after the last batch, before
+     * closing this reader. Batches may reuse the same include-row bitmap. Treat it as read-only for
+     * the lifetime of the shard reader, since it can cache the serialized file-local filters.
      */
     @Nullable
     GlobalIndexReader openCentroidShard(int centroidId);
