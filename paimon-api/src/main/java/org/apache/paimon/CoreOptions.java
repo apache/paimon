@@ -2229,7 +2229,8 @@ public class CoreOptions implements Serializable {
                                     + " The default value is 'UTC', which means the watermark is defined on TIMESTAMP column or not defined."
                                     + " If the watermark is defined on TIMESTAMP_LTZ column, the time zone of watermark is user configured time zone,"
                                     + " the value should be the user configured local time zone. The option value is either a full name"
-                                    + " such as 'America/Los_Angeles', or a custom timezone id such as 'GMT-08:00'.");
+                                    + " such as 'America/Los_Angeles', or a custom timezone id such as 'GMT-08:00'."
+                                    + " This option is also used for partition mark done in watermark mode.");
 
     public static final ConfigOption<String> SINK_PROCESS_TIME_ZONE =
             key("sink.process-time-zone")
@@ -2239,7 +2240,7 @@ public class CoreOptions implements Serializable {
                             "The time zone to parse the long process time to TIMESTAMP value. The default value is JVM's "
                                     + "default time zone. If you want to specify a time zone, you should either set a "
                                     + "full name such as 'America/Los_Angeles' or a custom zone id such as 'GMT-08:00'. "
-                                    + "This option currently is used for extract tag name.");
+                                    + "This option is used for tag name extraction and partition mark done in processing-time mode.");
 
     public static final ConfigOption<MemorySize> LOCAL_MERGE_BUFFER_SIZE =
             key("local-merge-buffer-size")
