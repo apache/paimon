@@ -87,6 +87,34 @@ class UnionGlobalIndexReaderTest {
     }
 
     @Test
+    void testDeferredRangeIsIndependentOfShardBitmap() {
+        RoaringNavigableMap64 local = RoaringNavigableMap64.bitmapOf(2, 3, 4);
+        BitmapGlobalIndexResult bitmap = () -> local;
+        long boundary = 1L << 32;
+        GlobalIndexResult shifted = bitmap.offsetForUnion(boundary - 3);
+
+        // The shard bitmap is no longer needed while the union waits for other shards.
+        local.clear();
+        RoaringNavigableMap64 union = new RoaringNavigableMap64();
+        ((BitmapGlobalIndexResult) shifted).addTo(union);
+        assertThat(union).containsExactly(boundary - 1, boundary, boundary + 1);
+
+        // A mixed union may request the shifted bitmap more than once.
+        RoaringNavigableMap64 materialized = shifted.results();
+        assertThat(materialized).isEqualTo(union);
+        assertThat(shifted.results()).isSameAs(materialized);
+    }
+
+    @Test
+    void testDeferredShiftPreservesOffsetBoundaries() {
+        BitmapGlobalIndexResult bitmap = () -> RoaringNavigableMap64.bitmapOf(0, 1);
+        for (long offset : new long[] {-1, Long.MAX_VALUE - 1, Long.MAX_VALUE}) {
+            assertThat(bitmap.offsetForUnion(offset).results())
+                    .isEqualTo(bitmap.offset(offset).results());
+        }
+    }
+
+    @Test
     void testFragmentedShiftDoesNotWaitForOtherShards() {
         AtomicInteger shifts = new AtomicInteger();
         RoaringNavigableMap64 local = RoaringNavigableMap64.bitmapOf(1, 3, 5);
@@ -163,27 +191,13 @@ class UnionGlobalIndexReaderTest {
     }
 
     @Test
-    void testMixedUnionMaterializesShiftedBitmapOnce() {
-        AtomicInteger shifts = new AtomicInteger();
-        BitmapGlobalIndexResult bitmap =
-                new BitmapGlobalIndexResult() {
-                    @Override
-                    public RoaringNavigableMap64 results() {
-                        return RoaringNavigableMap64.bitmapOf(2, 3);
-                    }
-
-                    @Override
-                    public GlobalIndexResult offset(long offset) {
-                        shifts.incrementAndGet();
-                        return BitmapGlobalIndexResult.super.offset(offset);
-                    }
-                };
+    void testMixedUnionIncludesShiftedRange() {
+        GlobalIndexResult bitmap = GlobalIndexResult.fromRange(new Range(2, 3));
         GlobalIndexReader union =
                 new UnionGlobalIndexReader(
                         Arrays.asList(topNShard(10, 2), topNShard(20, 5), topNShard(30, bitmap)));
         TopN topN = new TopN(FIELD, DESCENDING, NULLS_LAST, 1);
         assertThat(union.visitTopN(topN).join().get().results()).containsExactly(21L, 32L, 33L);
-        assertThat(shifts).hasValue(1);
     }
 
     private static GlobalIndexReader topNShard(long start, int key) {

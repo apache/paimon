@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
@@ -38,22 +39,35 @@ interface BitmapGlobalIndexResult extends GlobalIndexResult {
         }
         // Keep fragmented shifts on the shard workers. Moving them to the final union would
         // serialize the work of visiting individual hits.
-        if (!rows.isContiguous()) {
+        if (!rows.isContiguous() || offset < 0) {
             return offset(offset);
         }
+        long last = rows.last();
+        // addRange needs a representable exclusive upper bound.
+        if (last >= Long.MAX_VALUE - offset) {
+            return offset(offset);
+        }
+        long end = last + offset;
+        return deferredRange(new Range(end - rows.getLongCardinality() + 1, end));
+    }
+
+    // A contiguous result can still occupy dense bitmap containers. Capture only the range
+    // so the shard bitmap can be reclaimed while other lookups are still running.
+    static BitmapGlobalIndexResult deferredRange(Range range) {
         return new BitmapGlobalIndexResult() {
             @Nullable private RoaringNavigableMap64 shifted;
 
             @Override
             public void addTo(RoaringNavigableMap64 union) {
-                union.orWithOffset(rows, offset);
+                union.addRange(range);
             }
 
             @Override
             public synchronized RoaringNavigableMap64 results() {
                 // A custom merge (e.g. TopN) may read the same bitmap more than once.
                 if (shifted == null) {
-                    shifted = BitmapGlobalIndexResult.this.offset(offset).results();
+                    shifted = new RoaringNavigableMap64();
+                    addTo(shifted);
                 }
                 return shifted;
             }
