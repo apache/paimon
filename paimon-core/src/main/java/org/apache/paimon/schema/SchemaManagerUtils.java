@@ -37,6 +37,7 @@ import org.apache.paimon.schema.SchemaChange.UpdateColumnNullability;
 import org.apache.paimon.schema.SchemaChange.UpdateColumnPosition;
 import org.apache.paimon.schema.SchemaChange.UpdateColumnType;
 import org.apache.paimon.schema.SchemaChange.UpdateComment;
+import org.apache.paimon.stats.StatisticsSchemaCompatibility;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -482,6 +483,10 @@ final class SchemaManagerUtils {
                 oldOptions.get(strategy), newTableSchema.options().get(strategy));
         SchemaValidation.validateGeneratedColumnEvolution(oldTableSchema, newTableSchema);
         SchemaValidation.validateTableSchema(newTableSchema);
+        if (StatisticsSchemaCompatibility.isCompatible(oldTableSchema, newTableSchema)) {
+            return newTableSchema.withStatsCompatibleFromSchemaId(
+                    oldTableSchema.statsCompatibleFromSchemaId());
+        }
         return newTableSchema;
     }
 

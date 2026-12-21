@@ -92,6 +92,48 @@ class TableSchemaTest {
         assertThat(bucketKeySchema(options).bucketKeys()).containsExactly("id", "name");
     }
 
+    @Test
+    void testStatsCompatibleFromSchemaIdSerialization() {
+        TableSchema base = bucketKeySchema(Collections.emptyMap());
+        assertThat(base.statsCompatibleFromSchemaId()).isEqualTo(1L);
+        assertThat(base.toString()).doesNotContain("statsCompatibleFromSchemaId");
+        assertThat(TableSchema.fromJson(base.toString())).isEqualTo(base);
+
+        TableSchema compatible = base.withStatsCompatibleFromSchemaId(0L);
+        assertThat(compatible.statsCompatibleFromSchemaId()).isEqualTo(0L);
+        String json = compatible.toString();
+        assertThat(json).contains("\"statsCompatibleFromSchemaId\" : 0");
+        TableSchema restored = TableSchema.fromJson(json);
+        assertThat(restored).isEqualTo(compatible);
+        assertThat(restored.statsCompatibleFromSchemaId()).isEqualTo(0L);
+
+        // Out-of-range values normalize to self ID and are omitted from JSON
+        assertThat(base.withStatsCompatibleFromSchemaId(1L).statsCompatibleFromSchemaId())
+                .isEqualTo(1L);
+        assertThat(base.withStatsCompatibleFromSchemaId(5L).statsCompatibleFromSchemaId())
+                .isEqualTo(1L);
+        assertThat(base.withStatsCompatibleFromSchemaId(-1L).statsCompatibleFromSchemaId())
+                .isEqualTo(1L);
+        assertThat(base.withStatsCompatibleFromSchemaId(1L).toString())
+                .doesNotContain("statsCompatibleFromSchemaId");
+
+        // Overflowing JSON integers (e.g. 2^64) must not wrap to 0 and widen compatibility
+        String overflowJson =
+                json.replace(
+                        "\"statsCompatibleFromSchemaId\" : 0",
+                        "\"statsCompatibleFromSchemaId\" : 18446744073709551616");
+        assertThat(TableSchema.fromJson(overflowJson).statsCompatibleFromSchemaId()).isEqualTo(1L);
+
+        // copy preserves boundary only when options are unchanged
+        assertThat(compatible.copy(Collections.emptyMap()).statsCompatibleFromSchemaId())
+                .isEqualTo(0L);
+        assertThat(
+                        compatible
+                                .copy(Collections.singletonMap("k", "v"))
+                                .statsCompatibleFromSchemaId())
+                .isEqualTo(1L);
+    }
+
     private static TableSchema bucketKeySchema(Map<String, String> options) {
         return new TableSchema(
                 1L,
