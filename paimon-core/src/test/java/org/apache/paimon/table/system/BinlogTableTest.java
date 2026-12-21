@@ -49,6 +49,7 @@ import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 
 import org.junit.jupiter.api.Test;
 
@@ -117,6 +118,21 @@ public class BinlogTableTest extends TableTestBase {
         List<InternalRow> result = read(binlogTable);
         List<InternalRow> expectRow = getExpectedResult();
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectRow);
+    }
+
+    @Test
+    public void testReadIncrementalDiff() throws Exception {
+        BinlogTable table = createBinlogTable("binlog_diff", false);
+        List<InternalRow> rows =
+                read(
+                        table,
+                        new int[] {0, 3},
+                        Pair.of(CoreOptions.INCREMENTAL_BETWEEN, "2,3"),
+                        Pair.of(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE, "diff"));
+        assertThat(rows)
+                .containsExactly(
+                        GenericRow.of(
+                                BinaryString.fromString("+I"), new GenericArray(new Object[] {5})));
     }
 
     @Test
