@@ -27,12 +27,14 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
+import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
@@ -56,13 +58,16 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -72,11 +77,18 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.globalindex.TextMatchTestUtils.RAW;
+import static org.apache.paimon.globalindex.TextMatchTestUtils.SIMPLE;
+import static org.apache.paimon.globalindex.TextMatchTestUtils.mockTextIndex;
+import static org.apache.paimon.globalindex.TextMatchTestUtils.textFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /**
  * Vector search with a row filter must rank an exact match set: candidate-only scalar index answers
@@ -84,6 +96,169 @@ import static org.mockito.Mockito.spy;
  * slot, and the engine-side filter cannot recover the matching row afterwards.
  */
 public class VectorSearchRowFilterExactnessTest extends TableTestBase {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testTextGapsBehindCompleteFieldCoverage(String mode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "text_gaps_" + mode,
+                        schemaBuilder(false)
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        mode));
+        String[] names = {"lake", "other", "lake shore", "other"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitNameBTreeIndex(table, names);
+        buildAndCommitIdBTreeIndex(table, names.length);
+        commitIndex(table, Collections.singletonList(textFile("simple", 1, 0, 1, SIMPLE)));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate term = builder.textMatch(1, "lake", false, SIMPLE);
+        Predicate id = builder.lessThan(0, 3);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            mockTextIndex(factories, GlobalIndexResult.fromRange(new Range(0, 0)));
+            for (Predicate filter :
+                    Arrays.asList(
+                            term, PredicateBuilder.and(id, term), PredicateBuilder.or(term, id))) {
+                VectorScan.Plan plan =
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn("vec")
+                                .withFilter(filter)
+                                .newVectorScan()
+                                .scan();
+                assertThat(rawRanges(plan)).containsExactly(new Range(2, 3));
+            }
+            VectorSearchBuilder search =
+                    table.newVectorSearchBuilder()
+                            .withVectorColumn("vec")
+                            .withVector(vectors[0])
+                            .withLimit(2)
+                            .withFilter(term);
+            // A raw vector split can span both the indexed prefix and the text gap.
+            IndexVectorSearchSplit indexed =
+                    (IndexVectorSearchSplit) search.newVectorScan().scan().splits().get(0);
+            RawVectorSearchSplit raw =
+                    new RawVectorSearchSplit(
+                            Collections.singletonList(new Range(0, 3)),
+                            indexed.scalarIndexFiles(),
+                            null);
+            assertThat(
+                            ((DataEvolutionVectorRead) search.newVectorRead())
+                                    .rawPreFilter(Collections.singletonList(raw)))
+                    .containsExactly(0L, 2L, 3L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testBTreeGapBehindCompleteTextCoverage(String mode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "btree_gap_" + mode,
+                        schemaBuilder(false)
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        mode));
+        String[] names = {"a lake", "brook", "lake", "river"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        commitIndex(table, Collections.singletonList(textFile("terms", 1, 0, 3, SIMPLE)));
+        buildAndCommitNameBTreeIndex(table, names, new Range(0, 1));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate lake = builder.textMatch(1, "lake", false, SIMPLE);
+        Predicate and =
+                PredicateBuilder.and(lake, builder.greaterOrEqual(1, BinaryString.fromString("a")));
+        Predicate or =
+                PredicateBuilder.or(
+                        builder.textMatch(1, "nomatch", false, SIMPLE),
+                        builder.equal(1, BinaryString.fromString("lake")));
+        for (boolean complete : new boolean[] {false, true}) {
+            if (complete) {
+                buildAndCommitNameBTreeIndex(table, names, new Range(2, 3));
+            }
+            try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                    mockStatic(GlobalIndexerFactoryUtils.class)) {
+                GlobalIndexer text =
+                        mockTextIndex(factories, GlobalIndexResult.fromRange(new Range(0, 0)));
+                VectorScan.Plan guarded =
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn("vec")
+                                .withFilter(PredicateBuilder.and(lake, builder.isNotNull(1)))
+                                .newVectorScan()
+                                .scan();
+                assertThat(rawRanges(guarded)).isEmpty();
+                verifyNoInteractions(text);
+                factories.verify(never(), () -> GlobalIndexerFactoryUtils.load("btree"));
+                for (Predicate filter : Arrays.asList(and, or)) {
+                    VectorScan.Plan plan =
+                            table.newVectorSearchBuilder()
+                                    .withVectorColumn("vec")
+                                    .withFilter(filter)
+                                    .newVectorScan()
+                                    .scan();
+                    assertThat(rawRanges(plan))
+                            .isEqualTo(
+                                    complete
+                                            ? Collections.emptyList()
+                                            : Collections.singletonList(new Range(2, 3)));
+                }
+                if (complete) {
+                    verifyNoInteractions(text);
+                    factories.verify(never(), () -> GlobalIndexerFactoryUtils.load("btree"));
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testTextPlanningSkipsReadersForCompleteCoverage(boolean mixed) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "text_planning",
+                        schemaBuilder(false)
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        "detail"));
+        float[][] vectors = linearVectors(4);
+        write(table, new String[] {"lake", "other", "lake", "other"}, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        commitIndex(table, Collections.singletonList(textFile("simple", 1, 0, 1, SIMPLE)));
+        Predicate term = new PredicateBuilder(table.rowType()).textMatch(1, "lake", false, SIMPLE);
+        VectorSearchBuilder search =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("vec")
+                        .withVector(vectors[0])
+                        .withLimit(2)
+                        .withFilter(term);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            GlobalIndexer indexer =
+                    mockTextIndex(factories, GlobalIndexResult.fromRange(new Range(0, 0)));
+            try (MockedStatic<CentroidScalarFilter> centroid =
+                    mockStatic(CentroidScalarFilter.class)) {
+                IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter = shard -> null;
+                centroid.when(() -> CentroidScalarFilter.create(any(), any(), any(), any()))
+                        .thenReturn(shardFilter);
+                assertThat(rawRanges(search.newVectorScan().scan())).isEmpty();
+                verifyNoInteractions(indexer);
+            }
+            commitIndex(
+                    table,
+                    Collections.singletonList(textFile("tail", 1, 2, 3, mixed ? RAW : SIMPLE)));
+            List<Range> gaps = rawRanges(search.newVectorScan().scan());
+            if (mixed) {
+                assertThat(gaps).containsExactly(new Range(2, 3));
+            } else {
+                assertThat(gaps).isEmpty();
+                verifyNoInteractions(indexer);
+            }
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({

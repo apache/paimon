@@ -48,6 +48,7 @@ import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -196,8 +197,7 @@ class FilteredRowIdReader {
         }
         CompoundPredicate compound = (CompoundPredicate) predicate;
         boolean union = compound.function() instanceof Or;
-        List<Predicate> children =
-                union ? PredicateBuilder.splitOr(predicate) : PredicateBuilder.splitAnd(predicate);
+        List<Predicate> children = DataEvolutionGlobalIndexScanner.normalizedChildren(compound);
         Map<Predicate, RoaringNavigableMap64> bounds = new HashMap<>();
         if (!union) {
             // Keep range bounds and composite keys together, but consume array guards
@@ -346,6 +346,10 @@ class FilteredRowIdReader {
         RoaringNavigableMap64 matches = evaluation.result().results();
         Map<Integer, Set<String>> indexTypes = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
+            // Full-text indexes never serve candidate-only string or spatial predicates.
+            if (TextMatch.INDEX_TYPE.equals(file.indexType())) {
+                continue;
+            }
             GlobalIndexMeta meta = file.globalIndexMeta();
             // Only single-column indexes covering surviving rows can contribute candidates.
             if ((meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)

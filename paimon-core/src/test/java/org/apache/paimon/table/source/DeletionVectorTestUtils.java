@@ -44,9 +44,9 @@ import java.util.Map;
 import static org.apache.paimon.table.BucketMode.UNAWARE_BUCKET;
 
 /** Test utilities for committing deletion vectors. */
-class DeletionVectorTestUtils {
+public class DeletionVectorTestUtils {
 
-    static void commitDeletionVectors(FileStoreTable table, long... deletedRowIds)
+    public static void commitDeletionVectors(FileStoreTable table, long... deletedRowIds)
             throws Exception {
         Map<String, DeletionVector> deletionVectors = new HashMap<>();
         List<DataFileMeta> dataFiles = dataFiles(table);

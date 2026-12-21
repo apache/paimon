@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
@@ -37,6 +38,7 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
@@ -64,13 +66,18 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -83,6 +90,7 @@ import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_ENABLED;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.ROW_TRACKING_ENABLED;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
+import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
@@ -103,6 +111,458 @@ public class NativeFullTextRowFilterTest {
     };
 
     @TempDir java.nio.file.Path tempDir;
+
+    @ParameterizedTest
+    @CsvSource({"detail,true", "full,true", "fast,true", "detail,false", "full,false"})
+    void testTextFilterBeforeRanking(String mode, boolean mixedTokenizers) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, mode);
+        List<IndexFileMeta> files = new ArrayList<>();
+        files.addAll(buildIndex(table, "title", "full-text", null, 0, TITLES));
+        files.addAll(
+                buildIndex(
+                        table,
+                        "content",
+                        "full-text",
+                        "simple",
+                        2,
+                        Arrays.copyOfRange(CONTENT, 2, 4)));
+        if (mixedTokenizers) {
+            files.addAll(
+                    buildIndex(
+                            table,
+                            "content",
+                            "full-text",
+                            "raw",
+                            0,
+                            Arrays.copyOfRange(CONTENT, 0, 2)));
+        } else {
+            files.addAll(buildIndex(table, "content", "btree", null, 0, CONTENT));
+        }
+        commitIndexes(table, files);
+        Predicate term =
+                new PredicateBuilder(table.rowType())
+                        .textMatch(1, "lake", false, "{\"tokenizer\":\"simple\"}");
+        String query = matchQuery("paimon");
+        ScoredGlobalIndexResult all =
+                (ScoredGlobalIndexResult)
+                        table.newFullTextSearchBuilder()
+                                .withQuery("title", query)
+                                .withLimit(4)
+                                .executeLocal();
+        // A fallback over the entire corpus would mask a declined compatible shard in FULL/DETAIL.
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.create(table, null, term).get()) {
+            GlobalIndexEvaluator.Evaluation evaluation =
+                    scanner.scanWithCoverage(term, all.results()).get();
+            assertThat(evaluation.coveredRanges()).containsExactly(new Range(2, 3));
+            assertThat(evaluation.result().results()).containsExactly(2L);
+        }
+        ScoredGlobalIndexResult filtered =
+                (ScoredGlobalIndexResult)
+                        table.newFullTextSearchBuilder()
+                                .withQuery("title", query)
+                                .withLimit(2)
+                                .withFilter(term)
+                                .executeLocal();
+        assertThat(filtered.results())
+                .containsExactlyElementsOf(
+                        mode.equals("fast")
+                                ? Collections.singletonList(2L)
+                                : Arrays.asList(0L, 2L));
+        for (long row : filtered.results()) {
+            assertThat(filtered.scoreGetter().score(row)).isEqualTo(all.scoreGetter().score(row));
+        }
+    }
+
+    @Test
+    void testTextAndBTreeVectorPrefilterWithoutRefinement() throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, "fast");
+        assertThat(table.coreOptions().globalIndexFilterRefineFromData()).isFalse();
+        List<IndexFileMeta> files = vectorIndex(table, VECTORS);
+        files.addAll(buildIndex(table, "content", "full-text", null, 0, CONTENT));
+        files.addAll(buildIndex(table, "content", "btree", null, 0, CONTENT));
+        commitIndexes(table, files);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate term = builder.matchAny(1, "lake");
+        Predicate bound = builder.greaterOrEqual(1, BinaryString.fromString("lake"));
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.and(term, bound), PredicateBuilder.and(bound, term))) {
+            assertThat(vectorHits(table, filter, VECTORS[0], 2)).containsExactly(2L);
+        }
+        Predicate or = PredicateBuilder.or(builder.matchAny(1, "nomatch"), bound);
+        assertThat(vectorHits(table, or, VECTORS[0], 2)).containsExactly(2L, 3L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"full,6", "detail,6", "full,1", "detail,1"})
+    void testVectorRankingAcrossTextGap(String mode, int vectorRows) throws Exception {
+        String[] content = {"a lake", "b lake", "brook", "lake", "lake view", "river"};
+        float[][] vectors = linearVectors(content.length);
+        FileStoreTable table = writeSearchTable(content, vectors, mode);
+        List<IndexFileMeta> files = buildIndex(table, "content", "btree", null, 0, content);
+        files.addAll(buildIndex(table, "content", "full-text", null, 0, Arrays.copyOf(content, 3)));
+        // The partial vector index leaves a raw split spanning both sides of the text gap.
+        files.addAll(vectorIndex(table, Arrays.copyOf(vectors, vectorRows)));
+        commitIndexes(table, files);
+        Predicate term = new PredicateBuilder(table.rowType()).matchAny(1, "lake");
+        assertThat(vectorHits(table, term, vectors[4], 1)).containsExactly(4L);
+        assertThat(vectorHits(table, term, vectors[4], 3)).containsExactly(1L, 3L, 4L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testVectorRankingAcrossTokenizerChange(String mode) throws Exception {
+        String[] content = new String[14];
+        Arrays.fill(content, "river");
+        // Both hits lie beyond the default ten post-filter candidates for top-1.
+        content[11] = "a lake";
+        content[13] = "lake";
+        float[][] vectors = linearVectors(content.length);
+        FileStoreTable table = writeSearchTable(content, vectors, mode);
+        commitIndexes(
+                table,
+                buildIndex(table, "content", "full-text", "raw", 0, Arrays.copyOf(content, 12)));
+        List<IndexFileMeta> files = vectorIndex(table, vectors);
+        files.addAll(
+                buildIndex(
+                        table,
+                        "content",
+                        "full-text",
+                        "simple",
+                        12,
+                        Arrays.copyOfRange(content, 12, 14)));
+        commitIndexes(table, files);
+        Predicate term =
+                new PredicateBuilder(table.rowType())
+                        .textMatch(1, "lake", false, "{\"tokenizer\":\"simple\"}");
+        assertThat(vectorHits(table, term, vectors[0], 1))
+                .containsExactly(mode.equals("fast") ? 13L : 11L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testVectorRankingAcrossBTreeGap(String mode) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, mode);
+        List<IndexFileMeta> files = vectorIndex(table, VECTORS);
+        files.addAll(buildIndex(table, "content", "full-text", null, 0, CONTENT));
+        files.addAll(buildIndex(table, "content", "btree", null, 0, Arrays.copyOf(CONTENT, 2)));
+        commitIndexes(table, files);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate bound = builder.greaterOrEqual(1, BinaryString.fromString("a"));
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.create(table, null, bound).get()) {
+            assertThat(scanner.scan(bound).get().results()).containsExactly(0L, 1L);
+            assertThat(scanner.unindexedRows(bound).results()).containsExactly(2L, 3L);
+        }
+        assertThat(vectorHits(table, bound, VECTORS[2], 4)).containsExactly(0L, 1L, 2L, 3L);
+        Predicate and = PredicateBuilder.and(builder.matchAny(1, "lake"), bound);
+        Predicate or =
+                PredicateBuilder.or(
+                        builder.matchAny(1, "nomatch"),
+                        builder.equal(1, BinaryString.fromString("lake")));
+        FileStoreTable refined =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "true"));
+        for (FileStoreTable readTable : Arrays.asList(table, refined)) {
+            assertThat(vectorHits(readTable, and, VECTORS[2], 1)).containsExactly(2L);
+            assertThat(vectorHits(readTable, and, VECTORS[2], 4)).containsExactly(0L, 2L);
+            assertThat(vectorHits(readTable, or, VECTORS[2], 4)).containsExactly(2L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testMixedOrKeepsExactBTreeHits(String mode) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, mode);
+        assertThat(table.coreOptions().globalIndexFilterRefineFromData()).isFalse();
+        List<IndexFileMeta> files = vectorIndex(table, VECTORS);
+        files.addAll(buildIndex(table, "title", "full-text", null, 0, TITLES));
+        files.addAll(buildIndex(table, "content", "full-text", null, 0, CONTENT));
+        files.addAll(buildIndex(table, "content", "btree", null, 0, CONTENT));
+        commitIndexes(table, files);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate brook = builder.matchAny(1, "brook");
+        Predicate lake = builder.equal(1, BinaryString.fromString("lake"));
+        Predicate absent = builder.contains(1, BinaryString.fromString("absent"));
+        Predicate mixed = PredicateBuilder.or(brook, lake, absent);
+        assertThat(vectorHits(table, mixed, VECTORS[2], 1)).containsExactly(2L);
+        assertThat(vectorHits(table, mixed, VECTORS[2], 4)).containsExactly(1L, 2L);
+        assertThat(titleHits(table, mixed)).containsExactly(1L, 2L);
+
+        Predicate nested = PredicateBuilder.or(lake, PredicateBuilder.and(brook, absent));
+        assertThat(vectorHits(table, nested, VECTORS[2], 4)).containsExactly(2L);
+        assertThat(titleHits(table, nested)).containsExactly(2L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,0", "fast,2", "fast,4",
+        "full,0", "full,2", "full,4",
+        "detail,0", "detail,2", "detail,4"
+    })
+    void testRedundantNotNullKeepsTextOrHits(String mode, int btreeRows) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, mode);
+        assertThat(table.coreOptions().globalIndexFilterRefineFromData()).isFalse();
+        List<IndexFileMeta> files = vectorIndex(table, VECTORS);
+        files.addAll(buildIndex(table, "title", "full-text", null, 0, TITLES));
+        files.addAll(buildIndex(table, "content", "full-text", "simple", 0, CONTENT));
+        if (btreeRows > 0) {
+            files.addAll(
+                    buildIndex(
+                            table, "content", "btree", null, 0, Arrays.copyOf(CONTENT, btreeRows)));
+        }
+        commitIndexes(table, files);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate or =
+                PredicateBuilder.or(
+                        builder.textMatch(1, "lake", false, "{\"tokenizer\":\"simple\"}"),
+                        builder.contains(1, BinaryString.fromString("absent")));
+        Predicate guarded = PredicateBuilder.and(builder.isNotNull(1), or);
+        for (Predicate filter : Arrays.asList(or, guarded)) {
+            assertThat(titleHits(table, filter)).as("%s", filter).containsExactly(0L, 2L);
+            assertThat(vectorHits(table, filter, VECTORS[2], 4))
+                    .as("%s", filter)
+                    .containsExactly(0L, 2L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testExactBitmapWithTextOnSameColumn(String mode) throws Exception {
+        String[] content = {"a lake", "brook", "lake", "snake"};
+        FileStoreTable table = writeSearchTable(content, VECTORS, mode);
+        List<IndexFileMeta> files = vectorIndex(table, VECTORS);
+        files.addAll(buildIndex(table, "title", "full-text", null, 0, TITLES));
+        files.addAll(buildIndex(table, "content", "full-text", null, 0, content));
+        files.addAll(buildIndex(table, "content", "bitmap", null, 0, content));
+        commitIndexes(table, files);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate contains = builder.contains(1, BinaryString.fromString("ake"));
+        Predicate and = PredicateBuilder.and(builder.matchAny(1, "lake"), contains);
+        Predicate or = PredicateBuilder.or(builder.matchAny(1, "nomatch"), contains);
+        assertThat(vectorHits(table, and, VECTORS[3], 4)).containsExactly(0L, 2L);
+        assertThat(titleHits(table, and)).containsExactly(0L, 2L);
+        assertThat(vectorHits(table, or, VECTORS[3], 4)).containsExactly(0L, 2L, 3L);
+        assertThat(titleHits(table, or)).containsExactly(0L, 2L, 3L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 4})
+    void testTitleRankingKeepsProvenTextOrHits(int textRows) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, "detail");
+        List<IndexFileMeta> files = buildIndex(table, "title", "full-text", null, 0, TITLES);
+        files.addAll(
+                buildIndex(
+                        table, "content", "full-text", null, 0, Arrays.copyOf(CONTENT, textRows)));
+        files.addAll(buildIndex(table, "content", "btree", null, 0, CONTENT));
+        commitIndexes(table, files);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.or(
+                        builder.matchAny(1, "lake"),
+                        builder.contains(1, BinaryString.fromString("absent")));
+        assertThat(titleHits(table, filter)).containsExactly(0L, 2L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,raw",
+        "full,raw",
+        "detail,raw",
+        "fast,simple",
+        "full,simple",
+        "detail,simple"
+    })
+    void testTitleRankingWithUnsupportedFilterLeaf(String mode, String tokenizer) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, mode);
+        List<IndexFileMeta> files = buildIndex(table, "title", "full-text", null, 0, TITLES);
+        files.addAll(buildIndex(table, "content", "full-text", tokenizer, 0, CONTENT));
+        files.addAll(buildIndex(table, "content", "btree", null, 0, CONTENT));
+        commitIndexes(table, files);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        String simple = "{\"tokenizer\":\"simple\"}";
+        if ("raw".equals(tokenizer)) {
+            Predicate filter =
+                    PredicateBuilder.or(
+                            builder.textMatch(1, "nomatch", false, simple),
+                            builder.equal(1, BinaryString.fromString("lake")));
+            assertThat(titleHits(table, filter)).containsExactly(2L);
+            if (!"fast".equals(mode)) {
+                Predicate and =
+                        PredicateBuilder.and(
+                                builder.textMatch(1, "lake", false, simple),
+                                builder.greaterOrEqual(1, BinaryString.fromString("lake")));
+                assertThat(titleHits(table, and)).containsExactly(2L);
+            }
+        } else {
+            Predicate filter =
+                    PredicateBuilder.or(
+                            builder.textMatch(1, "lake", false, simple),
+                            builder.contains(1, BinaryString.fromString("x")).negate().get());
+            assertThat(titleHits(table, filter))
+                    .containsExactlyElementsOf(
+                            "fast".equals(mode)
+                                    ? Arrays.asList(0L, 2L)
+                                    : Arrays.asList(0L, 1L, 2L, 3L));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"full,btree", "detail,btree", "full,bitmap", "detail,bitmap"})
+    void testTitleRankingAfterDeletingCompatibleTextShard(String mode, String indexType)
+            throws Exception {
+        String[] content = {"lake blue", "other", "lake", "blue lake", "lake green", "blue"};
+        String[] titles = new String[content.length];
+        Arrays.fill(titles, "paimon");
+        FileStoreTable table =
+                writeSearchTable(titles, content, linearVectors(content.length), mode, true);
+        List<IndexFileMeta> files = buildIndex(table, "title", "full-text", null, 0, titles);
+        files.addAll(
+                buildIndex(table, "content", "full-text", "raw", 0, Arrays.copyOf(content, 3)));
+        files.addAll(
+                buildIndex(
+                        table,
+                        "content",
+                        "full-text",
+                        "simple",
+                        3,
+                        Arrays.copyOfRange(content, 3, 6)));
+        files.addAll(buildIndex(table, "content", indexType, null, 0, content));
+        commitIndexes(table, files);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        builder.textMatch(1, "lake", false, "{\"tokenizer\":\"simple\"}"),
+                        builder.greaterOrEqual(1, BinaryString.fromString("lake")));
+        assertThat(titleHits(table, filter)).containsExactly(0L, 2L, 4L);
+        commitDeletionVectors(table, 3L, 4L, 5L);
+        assertThat(titleHits(table, filter)).containsExactly(0L, 2L);
+    }
+
+    private static RoaringNavigableMap64 titleHits(FileStoreTable table, Predicate filter) {
+        return table.newFullTextSearchBuilder()
+                .withQuery("title", matchQuery("paimon"))
+                .withFilter(filter)
+                .withLimit(4)
+                .executeLocal()
+                .results();
+    }
+
+    private static RoaringNavigableMap64 vectorHits(
+            FileStoreTable table, Predicate filter, float[] vector, int limit) {
+        return table.newVectorSearchBuilder()
+                .withVectorColumn("vec")
+                .withVector(vector)
+                .withLimit(limit)
+                .withFilter(filter)
+                .executeLocal()
+                .results();
+    }
+
+    private static List<IndexFileMeta> vectorIndex(FileStoreTable table, float[][] vectors)
+            throws Exception {
+        return buildIndex(
+                table, "vec", TestVectorGlobalIndexerFactory.IDENTIFIER, null, 0, vectors);
+    }
+
+    private static float[][] linearVectors(int count) {
+        float[][] vectors = new float[count][2];
+        for (int i = 0; i < count; i++) {
+            vectors[i][0] = i;
+        }
+        return vectors;
+    }
+
+    private static final String[] TITLES = {
+        "paimon table", "paimon paimon", "paimon lake", "paimon"
+    };
+    private static final String[] CONTENT = {"a lake", "brook", "lake", "river"};
+    private static final float[][] VECTORS = linearVectors(CONTENT.length);
+
+    private FileStoreTable writeSearchTable(String[] content, float[][] vectors, String mode)
+            throws Exception {
+        return writeSearchTable(TITLES, content, vectors, mode, false);
+    }
+
+    private FileStoreTable writeSearchTable(
+            String[] titles,
+            String[] content,
+            float[][] vectors,
+            String mode,
+            boolean deletionVectors)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("test.vector.dimension", "2");
+        options.put(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), mode);
+        FileStoreTable table =
+                createTable(
+                                "search",
+                                RowType.of(
+                                        new DataField(0, "title", DataTypes.STRING()),
+                                        new DataField(1, "content", DataTypes.STRING()),
+                                        new DataField(
+                                                2, "vec", DataTypes.ARRAY(DataTypes.FLOAT()))),
+                                deletionVectors)
+                        .copy(options);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < content.length; i++) {
+                write.write(
+                        GenericRow.of(
+                                BinaryString.fromString(titles[i % titles.length]),
+                                BinaryString.fromString(content[i]),
+                                new GenericArray(vectors[i])));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        return table;
+    }
+
+    private static List<IndexFileMeta> buildIndex(
+            FileStoreTable table,
+            String column,
+            String type,
+            String tokenizer,
+            int start,
+            Object[] values)
+            throws Exception {
+        DataField field = table.rowType().getField(column);
+        Options options = Options.fromMap(table.options());
+        if (tokenizer != null) {
+            options.set("full-text.tokenizer", tokenizer);
+        }
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, type, Collections.singletonList(field), options);
+        List<Integer> rowIds = new ArrayList<>();
+        for (int i = 0; i < values.length; i++) {
+            rowIds.add(i);
+        }
+        // Both writers require sorted keys while postings must retain the original row IDs.
+        if ("btree".equals(type) || "bitmap".equals(type)) {
+            rowIds.sort((a, b) -> ((String) values[a]).compareTo((String) values[b]));
+        }
+        for (int i : rowIds) {
+            Object value = values[i];
+            writer.write(
+                    value instanceof String ? BinaryString.fromString((String) value) : value, i);
+        }
+        return GlobalIndexBuilderUtils.toIndexFileMetas(
+                table.fileIO(),
+                table.coreOptions(),
+                new Range(start, start + values.length - 1),
+                field.id(),
+                type,
+                writer.finish());
+    }
 
     @Test
     public void testTermFilterPrunesCoveredRowsAndReadsGaps() throws Exception {
@@ -559,23 +1019,16 @@ public class NativeFullTextRowFilterTest {
         return writeDataset(tableName, rowCount, categories, seed, rowCount);
     }
 
-    private Dataset writeDataset(
-            String tableName, int rowCount, int categories, long seed, int fullTextIndexedRows)
+    private FileStoreTable createTable(String tableName, RowType rowType, boolean deletionVectors)
             throws Exception {
         Path tablePath = new Path(tempDir.resolve(tableName).toUri());
         LocalFileIO fileIO = LocalFileIO.create();
-
-        RowType rowType =
-                RowType.of(
-                        new DataType[] {
-                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.STRING()
-                        },
-                        new String[] {"id", "category", "other", "content"});
         Options options = new Options();
         options.set(PATH, tablePath.toString());
         options.set(ROW_TRACKING_ENABLED, true);
         options.set(DATA_EVOLUTION_ENABLED, true);
         options.set(GLOBAL_INDEX_ENABLED, true);
+        options.set(CoreOptions.DELETION_VECTORS_ENABLED, deletionVectors);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
                         new FileSystemSchemaManager(fileIO, tablePath),
@@ -585,13 +1038,20 @@ public class NativeFullTextRowFilterTest {
                                 Collections.emptyList(),
                                 options.toMap(),
                                 ""));
-        FileStoreTable table =
-                new AppendOnlyFileStoreTable(
-                        FileIOFinder.find(tablePath),
-                        tablePath,
-                        tableSchema,
-                        CatalogEnvironment.empty());
+        return new AppendOnlyFileStoreTable(
+                FileIOFinder.find(tablePath), tablePath, tableSchema, CatalogEnvironment.empty());
+    }
 
+    private Dataset writeDataset(
+            String tableName, int rowCount, int categories, long seed, int fullTextIndexedRows)
+            throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.STRING()
+                        },
+                        new String[] {"id", "category", "other", "content"});
+        FileStoreTable table = createTable(tableName, rowType, false);
         Random random = new Random(seed);
         Map<Long, Integer> categoryOf = new HashMap<>();
         List<String> contents = new ArrayList<>(rowCount);
@@ -672,6 +1132,12 @@ public class NativeFullTextRowFilterTest {
                         BTreeGlobalIndexerFactory.IDENTIFIER,
                         categoryEntries));
 
+        commitIndexes(table, indexFiles);
+        return new Dataset(table, categoryOf, contents);
+    }
+
+    private static void commitIndexes(FileStoreTable table, List<IndexFileMeta> indexFiles)
+            throws Exception {
         CommitMessage message =
                 new CommitMessageImpl(
                         BinaryRow.EMPTY_ROW,
@@ -682,7 +1148,6 @@ public class NativeFullTextRowFilterTest {
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(Collections.singletonList(message));
         }
-        return new Dataset(table, categoryOf, contents);
     }
 
     private static String matchQuery(String terms) {
