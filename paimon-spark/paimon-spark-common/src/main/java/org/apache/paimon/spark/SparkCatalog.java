@@ -122,6 +122,7 @@ import static org.apache.paimon.spark.util.OptionUtils.withBranch;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNamespace;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNoDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.isUpdateColumnDefaultValue;
+import static org.apache.paimon.spark.utils.CatalogUtils.normalizeDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.removeCatalogName;
 import static org.apache.paimon.spark.utils.CatalogUtils.toIdentifier;
 import static org.apache.paimon.spark.utils.CatalogUtils.toUpdateColumnDefaultValue;
@@ -801,7 +802,8 @@ public class SparkCatalog extends SparkBaseCatalog
                     type,
                     comment,
                     field.metadata().contains(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
-                            ? field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
+                            ? normalizeDefaultValue(
+                                    field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY))
                             : null,
                     generationExpression);
         }

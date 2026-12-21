@@ -92,6 +92,32 @@ class DefaultValueTest extends PaimonSparkTestBase {
     }
   }
 
+  test("Default Value: complex types with NULL") {
+    withTable("t") {
+      sql("""CREATE TABLE t (
+            |  id INT,
+            |  a ARRAY<INT> DEFAULT ARRAY(1, NULL),
+            |  m MAP<INT, INT> DEFAULT MAP(1, NULL),
+            |  s STRUCT<x: INT, y: INT> DEFAULT STRUCT(1, NULL),
+            |  str ARRAY<STRING> DEFAULT ARRAY(NULL),
+            |  na ARRAY<INT> DEFAULT NULL,
+            |  ns STRUCT<x: INT> DEFAULT NULL
+            |)
+            |""".stripMargin)
+      sql("INSERT INTO t (id) VALUES (1)")
+      // an explicit null is replaced by the default on write
+      sql("INSERT INTO t VALUES (2, null, null, null, null, null, null)")
+      val expected = Seq(Seq(1, null), Map(1 -> null), Row(1, null), Seq(null), null, null)
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY id"),
+        Seq(Row(1 +: expected: _*), Row(2 +: expected: _*)))
+
+      sql("ALTER TABLE t ALTER COLUMN a SET DEFAULT ARRAY(NULL, 2)")
+      sql("INSERT INTO t (id, a) VALUES (3, null)")
+      checkAnswer(sql("SELECT a FROM t WHERE id = 3"), Seq(Row(Seq(null, 2))))
+    }
+  }
+
   test("Default Value: update a row-tracking table") {
     withTable("t") {
       sql("""CREATE TABLE t (id INT, data INT, c INT DEFAULT 5)
