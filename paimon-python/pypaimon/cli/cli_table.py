@@ -1048,7 +1048,7 @@ def cmd_table_import(args):
             sys.exit(1)
         
         if df.empty:
-            print("Warning: No data found in file '{input_file}'.", file=sys.stderr)
+            print(f"Warning: No data found in file '{input_file}'.", file=sys.stderr)
             return
         
     except FileNotFoundError:
