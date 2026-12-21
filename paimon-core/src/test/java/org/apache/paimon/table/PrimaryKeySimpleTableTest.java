@@ -72,6 +72,7 @@ import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.sink.WriteSelector;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -1316,6 +1317,63 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                                 "1|2|400|binary|varbinary|mapKey:mapVal|multiset",
                                 "1|3|200|binary|varbinary|mapKey:mapVal|multiset",
                                 "1|4|500|binary|varbinary|mapKey:mapVal|multiset"));
+    }
+
+    @Test
+    public void testDeletionVectorsSkipFullyDeletedFile() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        conf -> {
+                            conf.set(BUCKET, 1);
+                            conf.set(DELETION_VECTORS_ENABLED, true);
+                            // roll a new file every 1000 rows
+                            conf.set(TARGET_FILE_SIZE, MemorySize.ofBytes(1));
+                        });
+
+        StreamTableWrite write =
+                table.newWrite(commitUser).withIOManager(new IOManagerImpl(tempDir.toString()));
+        StreamTableCommit commit = table.newCommit(commitUser);
+        for (int i = 0; i < 3000; i++) {
+            write.write(rowData(1, i, i * 100L));
+        }
+        commit.commit(0, write.prepareCommit(true, 0));
+        // updating keys 0 to 999 deletes every row of the first file
+        for (int i = 0; i < 1000; i++) {
+            write.write(rowData(1, i, i * 100L + 1));
+        }
+        commit.commit(1, write.prepareCommit(true, 1));
+        write.close();
+        commit.close();
+
+        List<DataSplit> dataSplits = table.newSnapshotReader().read().dataSplits();
+        assertThat(dataSplits).hasSize(1);
+        DataSplit split = dataSplits.get(0);
+        DataFileMeta fullyDeleted = null;
+        for (int i = 0; i < split.dataFiles().size(); i++) {
+            DataFileMeta file = split.dataFiles().get(i);
+            DeletionFile deletionFile = split.deletionFiles().get().get(i);
+            if (deletionFile != null
+                    && Objects.equals(deletionFile.cardinality(), file.rowCount())) {
+                fullyDeleted = file;
+            }
+        }
+        assertThat(fullyDeleted).isNotNull();
+
+        // the fully deleted file is not opened, so reading does not need it
+        table.fileIO()
+                .delete(
+                        table.store()
+                                .pathFactory()
+                                .createDataFilePathFactory(split.partition(), split.bucket())
+                                .toPath(fullyDeleted),
+                        false);
+        List<String> result = getResult(table.newRead(), toSplits(dataSplits), BATCH_ROW_TO_STRING);
+        assertThat(result).hasSize(3000);
+        assertThat(result)
+                .contains(
+                        "1|0|1|binary|varbinary|mapKey:mapVal|multiset",
+                        "1|999|99901|binary|varbinary|mapKey:mapVal|multiset",
+                        "1|1000|100000|binary|varbinary|mapKey:mapVal|multiset");
     }
 
     @Test
