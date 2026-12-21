@@ -409,6 +409,53 @@ class CatalogEnvironmentTest(unittest.TestCase):
             dependency_context.options.contains_key(self._READ_VIA_OPTION))
         self.assertIs(result, dependency_table)
 
+    def test_filesystem_catalog_does_not_load_remote_catalogs(self):
+        import subprocess
+        import sys
+
+        subprocess.run([sys.executable, '-c', """
+import sys
+import tempfile
+from pypaimon import CatalogFactory
+with tempfile.TemporaryDirectory() as path:
+    catalog = CatalogFactory.create({'warehouse': path})
+    catalog.list_databases()
+assert 'rest' in CatalogFactory.CATALOG_REGISTRY
+assert 'jdbc' in CatalogFactory.CATALOG_REGISTRY
+for module in ('api.api_response', 'catalog.rest.rest_catalog', 'catalog.jdbc_catalog', 'api.rest_api'):
+    assert 'pypaimon.' + module not in sys.modules, module
+"""], check=True)
+
+    def test_catalog_registry_exposes_classes_and_respects_overrides(self):
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.catalog.jdbc_catalog import JdbcCatalog
+        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+
+        registry = CatalogFactory.CATALOG_REGISTRY
+        self.assertIs(registry["filesystem"], FileSystemCatalog)
+        self.assertIs(registry.get("rest"), RESTCatalog)
+        self.assertIs(registry.copy()["jdbc"], JdbcCatalog)
+        self.assertIs(dict(registry)["jdbc"], JdbcCatalog)
+        replacement = mock.Mock()
+        with mock.patch.dict(registry, {"filesystem": replacement}):
+            self.assertIs(CatalogFactory.create({}), replacement.return_value)
+        self.assertIs(registry["filesystem"], FileSystemCatalog)
+
+    def test_catalog_response_type_hints(self):
+        from typing import get_type_hints
+
+        from pypaimon.api.api_response import GetTagResponse, PagedList, Partition
+        from pypaimon.catalog.catalog import Catalog
+        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+        for cls in (Catalog, FileSystemCatalog):
+            self.assertIs(get_type_hints(cls.get_tag)["return"], GetTagResponse)
+            self.assertEqual(get_type_hints(cls.list_partitions_paged)["return"], PagedList[Partition])
+        self.assertEqual(get_type_hints(list_partitions_from_file_system)["return"], PagedList[Partition])
+        self.assertEqual(get_type_hints(Catalog.list_tags_paged)["return"], PagedList[str])
+        self.assertIs(get_type_hints(FileSystemCatalog.list_tags_paged)["return"], PagedList)
+
 
 if __name__ == "__main__":
     unittest.main()
