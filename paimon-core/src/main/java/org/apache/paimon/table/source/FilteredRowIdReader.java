@@ -82,6 +82,9 @@ import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
  */
 class FilteredRowIdReader {
 
+    // Keep each temporary exclusion mask bounded to at most 256 Roaring containers (~16 KB).
+    private static final long MAX_EXCLUSION_WINDOW = 1L << 24;
+
     private final FileStoreTable table;
     @Nullable private final Snapshot planSnapshot;
     @Nullable private final PartitionPredicate partitionFilter;
@@ -110,6 +113,11 @@ class FilteredRowIdReader {
         if (containsOr(filter)) {
             return exactOrMatches(scanner, rowType, filter, indexFiles, eligibleRows, schema);
         }
+        Set<Integer> esFields = esIndexedFields(indexFiles, schema);
+        if (!esFields.isEmpty()
+                && !Collections.disjoint(esFields, collectFieldIds(rowType, filter))) {
+            return new RoaringNavigableMap64();
+        }
         return RoaringNavigableMap64.and(
                 exactResultRows(rowType, filter, evaluation, indexFiles, schema), eligibleRows);
     }
@@ -125,16 +133,7 @@ class FilteredRowIdReader {
         if (!containsOr(filter)) {
             return new RoaringNavigableMap64();
         }
-        // ES can return a whole shard for unsupported predicates. Leave those branches
-        // to the normal post-filter instead of treating candidates as confirmed matches.
-        Set<Integer> esFields = new HashSet<>();
-        for (IndexFileMeta file : indexFiles) {
-            if ("es-index".equals(file.indexType())
-                    && file.globalIndexMeta().getIndexedFieldIds().size() == 1
-                    && schema.isCompatible(file)) {
-                esFields.add(file.globalIndexMeta().indexFieldId());
-            }
-        }
+        Set<Integer> esFields = esIndexedFields(indexFiles, schema);
         Function<Predicate, RoaringNavigableMap64> lookup =
                 term -> {
                     if (!esFields.isEmpty()
@@ -172,6 +171,21 @@ class FilteredRowIdReader {
                         });
         matches.and(eligibleRows);
         return matches;
+    }
+
+    // ES can return a whole shard for unsupported predicates. Leave those branches
+    // to the normal post-filter instead of treating candidates as confirmed matches.
+    private static Set<Integer> esIndexedFields(
+            Set<IndexFileMeta> indexFiles, DataEvolutionIndexSchema schema) {
+        Set<Integer> esFields = new HashSet<>();
+        for (IndexFileMeta file : indexFiles) {
+            if ("es-index".equals(file.indexType())
+                    && file.globalIndexMeta().getIndexedFieldIds().size() == 1
+                    && schema.isCompatible(file)) {
+                esFields.add(file.globalIndexMeta().indexFieldId());
+            }
+        }
+        return esFields;
     }
 
     private static void collectArrayPredicates(
@@ -384,35 +398,51 @@ class FilteredRowIdReader {
         if (excluded == null) {
             return new RoaringNavigableMap64();
         }
-        RoaringNavigableMap64 toExclude = null;
+        RoaringNavigableMap64 exact = null;
         for (Range range : excluded) {
             if (!intersects(matches, range)) {
                 continue;
             }
-            if (toExclude == null) {
-                toExclude = new RoaringNavigableMap64();
+            if (exact == null) {
+                exact = RoaringNavigableMap64.or(new RoaringNavigableMap64(), matches);
             }
-            if (range.to == Long.MAX_VALUE) {
+            excludeRange(exact, range.from, range.to);
+            if (exact.isEmpty()) {
+                return exact;
+            }
+        }
+        return exact == null ? matches : exact;
+    }
+
+    private static void excludeRange(RoaringNavigableMap64 rows, long from, long to) {
+        if (!intersects(rows, from, to)) {
+            return;
+        }
+        if (to - from < MAX_EXCLUSION_WINDOW) {
+            RoaringNavigableMap64 mask = new RoaringNavigableMap64();
+            if (to == Long.MAX_VALUE) {
                 // addRange converts the inclusive end to an exclusive bound.
-                toExclude.add(Long.MAX_VALUE);
-                if (range.from < Long.MAX_VALUE) {
-                    toExclude.addRange(new Range(range.from, Long.MAX_VALUE - 1));
+                mask.add(Long.MAX_VALUE);
+                if (from < Long.MAX_VALUE) {
+                    mask.addRange(new Range(from, Long.MAX_VALUE - 1));
                 }
             } else {
-                toExclude.addRange(range);
+                mask.addRange(new Range(from, to));
             }
+            rows.andNot(mask);
+            return;
         }
-        if (toExclude == null) {
-            return matches;
-        }
-        RoaringNavigableMap64 exact =
-                RoaringNavigableMap64.or(new RoaringNavigableMap64(), matches);
-        exact.andNot(toExclude);
-        return exact;
+        long mid = from + ((to - from) >>> 1);
+        excludeRange(rows, from, mid);
+        excludeRange(rows, mid + 1, to);
     }
 
     private static boolean intersects(RoaringNavigableMap64 matches, Range range) {
-        return matches.contains(range.to) || matches.intersects(range.from, range.to);
+        return intersects(matches, range.from, range.to);
+    }
+
+    private static boolean intersects(RoaringNavigableMap64 matches, long from, long to) {
+        return matches.contains(to) || matches.intersects(from, to);
     }
 
     /** Metadata ranges with unverified candidates, or null if no hit can be proven. */

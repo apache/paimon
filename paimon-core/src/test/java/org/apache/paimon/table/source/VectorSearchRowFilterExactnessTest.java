@@ -1482,13 +1482,139 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         assertThat(matches.contains(end)).isTrue();
     }
 
+    @Test
+    void testExactMatchesExcludesEsIndexFields() {
+        RowType type = RowType.of(DataTypes.STRING(), DataTypes.STRING());
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate contains = builder.contains(0, BinaryString.fromString("iver"));
+        Predicate titleRange = builder.greaterThan(1, BinaryString.fromString("zzz"));
+        Predicate compound = PredicateBuilder.and(contains, titleRange);
+        Predicate withTextMatch =
+                PredicateBuilder.and(builder.matchAny(0, "brook river"), contains, titleRange);
+
+        RoaringNavigableMap64 matches = RoaringNavigableMap64.bitmapOf(0L, 1L, 3L);
+        RoaringNavigableMap64 eligible = RoaringNavigableMap64.bitmapOf(0L, 1L, 2L, 3L);
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", 0, 0, 3));
+        files.add(scalarFile("btree", 0, 0, 1));
+        files.add(textFile("text", 0, 0, 3, SIMPLE));
+        files.add(scalarFile("es-index", 1, 0, 3));
+
+        for (Predicate filter : Arrays.asList(compound, withTextMatch)) {
+            GlobalIndexEvaluator.Evaluation evaluation =
+                    mock(GlobalIndexEvaluator.Evaluation.class);
+            when(evaluation.allPredicatesEvaluated()).thenReturn(true);
+            when(evaluation.result()).thenReturn(GlobalIndexResult.create(matches));
+            when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+
+            assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema))
+                    .isFalse();
+            assertThat(
+                            FilteredRowIdReader.exactMatches(
+                                    mock(DataEvolutionGlobalIndexScanner.class),
+                                    type,
+                                    filter,
+                                    evaluation,
+                                    files,
+                                    eligible,
+                                    schema))
+                    .isEmpty();
+        }
+
+        // A filter that does not touch the ES-indexed field still keeps Bitmap-proven rows.
+        GlobalIndexEvaluator.Evaluation contentOnly = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(contentOnly.allPredicatesEvaluated()).thenReturn(true);
+        when(contentOnly.result()).thenReturn(GlobalIndexResult.create(matches));
+        when(contentOnly.evaluatedPredicates()).thenReturn(Collections.singletonList(contains));
+        assertThat(
+                        FilteredRowIdReader.exactMatches(
+                                mock(DataEvolutionGlobalIndexScanner.class),
+                                type,
+                                contains,
+                                contentOnly,
+                                files,
+                                eligible,
+                                schema))
+                .containsExactly(3L);
+    }
+
+    @Test
+    void testExactMatchesWithSparseWideGap() {
+        long far = 1L << 38;
+        RowType type = RowType.of(DataTypes.STRING());
+        Predicate filter = new PredicateBuilder(type).contains(0, BinaryString.fromString("iver"));
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+
+        // Two distant shards separated by a 274B-row empty gap.
+        RoaringNavigableMap64 sparse = RoaringNavigableMap64.bitmapOf(0L, far + 1);
+        GlobalIndexEvaluator.Evaluation sparseEval = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(sparseEval.allPredicatesEvaluated()).thenReturn(true);
+        when(sparseEval.result()).thenReturn(GlobalIndexResult.create(sparse));
+        when(sparseEval.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+        Set<IndexFileMeta> sparseFiles = new HashSet<>();
+        sparseFiles.add(scalarFile("btree", 0, 1));
+        sparseFiles.add(scalarFile("bitmap", far, far + 1));
+
+        assertThat(FilteredRowIdReader.isExact(type, filter, sparseEval, sparseFiles, schema))
+                .isFalse();
+        assertThat(
+                        FilteredRowIdReader.exactResultRows(
+                                type, filter, sparseEval, sparseFiles, schema))
+                .containsExactly(far + 1);
+        assertThat(sparse.contains(0L)).isTrue();
+
+        // Dense cluster + distant sparse hit in the same excluded span.
+        int denseRows = 10_000_000;
+        RoaringNavigableMap64 denseWithGap = new RoaringNavigableMap64();
+        for (int i = 0; i < denseRows; i += 2) {
+            denseWithGap.add(i);
+        }
+        denseWithGap.add(far - 2);
+        denseWithGap.add(far + 1);
+        GlobalIndexEvaluator.Evaluation denseEval = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(denseEval.allPredicatesEvaluated()).thenReturn(true);
+        when(denseEval.result()).thenReturn(GlobalIndexResult.create(denseWithGap));
+        when(denseEval.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+        Set<IndexFileMeta> denseFiles = new HashSet<>();
+        denseFiles.add(scalarFile("btree", 0, denseRows));
+        denseFiles.add(scalarFile("bitmap", far, far + 1));
+
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, denseEval, denseFiles, schema))
+                .containsExactly(far + 1);
+        assertThat(denseWithGap.getLongCardinality()).isEqualTo(denseRows / 2 + 2);
+
+        // Wide gap reaching Long.MAX_VALUE.
+        long end = Long.MAX_VALUE;
+        RoaringNavigableMap64 maxSpan = RoaringNavigableMap64.bitmapOf(0L, end - 2, end);
+        GlobalIndexEvaluator.Evaluation maxEval = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(maxEval.allPredicatesEvaluated()).thenReturn(true);
+        when(maxEval.result()).thenReturn(GlobalIndexResult.create(maxSpan));
+        when(maxEval.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+        Set<IndexFileMeta> maxFiles = new HashSet<>();
+        maxFiles.add(scalarFile("btree", 0, 1));
+        maxFiles.add(scalarFile("bitmap", end - 2, end));
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, maxEval, maxFiles, schema))
+                .containsExactly(end - 2, end);
+        maxFiles.add(scalarFile("btree", end - 1, end));
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, maxEval, maxFiles, schema))
+                .containsExactly(end - 2);
+    }
+
     private static IndexFileMeta scalarFile(String type, long from, long to) {
+        return scalarFile(type, 0, from, to);
+    }
+
+    private static IndexFileMeta scalarFile(String type, int fieldId, long from, long to) {
         return new IndexFileMeta(
                 type,
-                type + from,
+                type + "_" + fieldId + "_" + from,
                 1,
                 to - from + 1,
-                new GlobalIndexMeta(from, to, 0, null, null),
+                new GlobalIndexMeta(from, to, fieldId, null, null),
                 null);
     }
 
