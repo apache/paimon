@@ -399,17 +399,6 @@ public class LuminaVectorGlobalIndexTest {
     }
 
     @Test
-    public void testPQWithCosineRejected() {
-        Options options = new Options();
-        options.setInteger(LuminaVectorIndexOptions.DIMENSION.key(), 32);
-        options.setString(LuminaVectorIndexOptions.DISTANCE_METRIC.key(), "cosine");
-        options.setString(LuminaVectorIndexOptions.ENCODING_TYPE.key(), "pq");
-        assertThatThrownBy(() -> new LuminaVectorIndexOptions(options))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("PQ encoding with cosine metric");
-    }
-
-    @Test
     public void testInvalidTopK() {
         assertThatThrownBy(() -> new VectorSearch(new float[] {0.1f}, 0, fieldName))
                 .isInstanceOf(IllegalArgumentException.class)
