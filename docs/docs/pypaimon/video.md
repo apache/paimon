@@ -51,8 +51,9 @@ frames = conn.create_table(
 )
 frames.add_video("/data/example.mp4")
 frames.add_video("oss://source-bucket/episode-42.mp4", metadata={"episode_id": 42})
-# Raw HEVC: explicitly supply a fixed frame rate.
+# Raw H.264 / H.265: explicitly supply a fixed frame rate.
 frames.add_video("oss://source-bucket/episode-42.h265", source_fps=30)
+frames.add_video("oss://source-bucket/episode-43.h264", source_fps=30)
 ```
 
 Generates zero-based `frame_index` and `timestamp` in seconds from the first
@@ -60,9 +61,10 @@ frame. `metadata` supplies per-video constants. Containerized videos retain
 original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
-Set `source_fps` only for raw HEVC to generate fixed-rate timestamps.
-PyPaimon remuxes the stream to a temporary MP4 without re-encoding.
-Some frame rates also require a temporary local copy of the input.
+Set `source_fps` only for raw H.264/H.265 to generate fixed-rate timestamps.
+PyPaimon remuxes raw H.264/H.265 streams to a temporary MP4 without re-encoding
+to build `moov`. Some frame rates also require a temporary local copy of the
+input.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.
