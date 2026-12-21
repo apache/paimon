@@ -47,6 +47,7 @@ from pypaimon.multimodal.lerobot.dataset import (
     _PaimonTableDatasetReader,
     _CONTROL_FEATURES,
     _EPISODE_CONTROL_COLUMNS,
+    _TEMPORAL_READER,
     _collate_lerobot_batch,
     _load_source_group,
     _read_arrow,
@@ -201,9 +202,17 @@ class PaimonLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _SingleDataset):
 
     def _ensure_reader(self):
         reader = super()._ensure_reader()
-        if self._padding_key_format == reader._padding_key_format or not reader.delta_timestamps:
+        if self._padding_key_format == reader._padding_key_format or not getattr(reader, "delta_timestamps", None):
             return reader
         return _TemporalReader(reader, self._padding_key_format)
+
+    def get_item(self, index):
+        """Read one frame with the dataset's temporal padding keys."""
+        return self._ensure_reader().get_item(index)
+
+    def get_items(self, indices):
+        """Read a batch with the dataset's temporal padding keys."""
+        return self._ensure_reader().get_items(indices)
 
 
 class _TemporalReader:
@@ -216,12 +225,19 @@ class _TemporalReader:
     def __getattr__(self, name):
         return getattr(self._reader, name)
 
+    def _read(self, method, arg):
+        # Keep the public reader hooks and their signatures, even when a reader is shared.
+        token = _TEMPORAL_READER.set((self._reader, self._padding_key_format))
+        try:
+            return method(arg)
+        finally:
+            _TEMPORAL_READER.reset(token)
+
     def get_item(self, index):
-        return self.get_items([index])[0]
+        return self._read(self._reader.get_item, index)
 
     def get_items(self, indices):
-        return self._reader._get_items(
-            indices, return_batch=False, share_memory=False, padding_key_format=self._padding_key_format)
+        return self._read(self._reader.get_items, indices)
 
 
 class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):

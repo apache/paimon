@@ -713,9 +713,13 @@ at 10 FPS has the mask `[False, True, True]`.
 The mask key follows the installed LeRobot API. Versions exposing
 `lerobot.utils.constants.PAD_TIME` use `pad.time.action` for this example.
 Older versions, including 0.7.1, use `action_is_pad`. Only one key is emitted.
-This convention applies to single samples, batches and `to_dataloader()`.
+This convention applies to indexing, `dataset.get_item()`, `dataset.get_items()`
+and `dataset.to_dataloader()`.
 If you pass an existing `PaimonDatasetReader` to `PaimonLeRobotDataset`,
 direct calls to the reader still return `action_is_pad`.
+For custom readers, put batch transformations such as action unit conversion
+in `get_items()`. Both PyTorch's `DataLoader` and `dataset.to_dataloader()`
+use this method for batched reads. The default `get_item()` also calls it.
 If a requested mask key matches an existing feature, the LeRobot 0.7 adapter
 raises `ValueError` at dataset construction to avoid overwriting that feature.
 

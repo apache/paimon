@@ -405,14 +405,53 @@ def test_adapter_keeps_supplied_reader_padding_keys(tmp_path, padding_format):
     assert reader.get_item(3)[legacy].tolist() == expected
     with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
         assert reader.get_item(3)[legacy].tolist() == expected
-        for sample in (dataset[3], dataset[3:4][0], *dataset.__getitems__([3, 3])):
+        for sample in (dataset[3], dataset[3:4][0], *dataset.__getitems__([3, 3]),
+                       dataset.get_item(3), *dataset.get_items([3, 3])):
             assert sample[key].tolist() == expected
             assert {k for k in sample if k in {legacy, "pad.time.action"}} == {key}
         batch = next(iter(dataset.to_dataloader(batch_size=4, num_workers=0)))
         assert batch[key][3].tolist() == expected
+        with pytest.raises(IndexError):
+            dataset.get_item(len(dataset))
         for sample in reader.get_items([3, 3]):
             assert sample[legacy].tolist() == expected
             assert "pad.time.action" not in sample
+
+
+def test_temporal_padding_preserves_custom_reader_methods(tmp_path, padding_format):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+
+    class MeterReader(_PaimonTableDatasetReader):
+        def get_item(self, index):
+            sample = super().get_item(index)
+            sample["single"] = True
+            return sample
+
+        def get_items(self, indices):
+            samples = super().get_items(indices)
+            for sample in samples:
+                sample["action"] = sample["action"] / 1000
+            return samples
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", frames=8))
+    reader = MeterReader(conn.get_table("robot_frames"), delta_timestamps={"action": [0, .1]})
+    key = padding_format.format("action")
+    expected = torch.tensor([.001, .002])
+    with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        for sample in (dataset[1], dataset.get_item(1), dataset[1:2][0]):
+            assert sample["single"]
+            torch.testing.assert_close(sample["action"][:, 0], expected)
+            assert sample[key].tolist() == [False, False]
+        for samples in (dataset.__getitems__([1, 3, 1]), dataset.get_items([1, 3, 1])):
+            for sample in (samples[0], samples[2]):
+                torch.testing.assert_close(sample["action"][:, 0], expected)
+            assert samples[1][key].tolist() == [False, True]
+        for loader in (DataLoader(dataset, batch_size=4), dataset.to_dataloader(batch_size=4)):
+            batch = next(iter(loader))
+            torch.testing.assert_close(batch["action"][1, :, 0], expected)
+            assert batch[key][3].tolist() == [False, True]
+        assert reader.get_item(3)["action_is_pad"].tolist() == [False, True]
 
 
 def test_temporal_padding_key_conflict(tmp_path, padding_format):

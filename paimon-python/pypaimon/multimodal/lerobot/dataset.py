@@ -38,6 +38,11 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.compute as pc
 
+if sys.version_info >= (3, 7):
+    from contextvars import ContextVar
+
+    _TEMPORAL_READER = ContextVar("paimon_temporal_reader", default=(None, None))
+
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
@@ -448,7 +453,10 @@ class PaimonDatasetReader(ABC):
 
     def get_items(self, indices):
         """Return fully assembled frames for one batch."""
-        return self._get_items(indices, return_batch=False, share_memory=False)
+        reader, padding_format = _TEMPORAL_READER.get()
+        return self._get_items(
+            indices, return_batch=False, share_memory=False,
+            padding_key_format=padding_format if reader is self else self._padding_key_format)
 
     def _get_batch(self, indices, share_memory, *, padding_key_format=_padding_key_format):
         return self._get_items(
@@ -1132,6 +1140,9 @@ class _LeRobotDataLoaderAdapter:
         return self.dataset[index]
 
     def __getitems__(self, indices):
+        # The fused batch path would skip a custom reader's per-sample processing.
+        if type(self.dataset.reader).get_items is not PaimonDatasetReader.get_items:
+            return _collate_lerobot_batch(self.dataset.__getitems__(indices), video_windows={})
         return self.dataset.reader._get_batch(
             indices, self.share_memory, padding_key_format=self.dataset._padding_key_format)
 
