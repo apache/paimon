@@ -31,6 +31,8 @@ import org.apache.flink.configuration.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -116,7 +118,14 @@ public class CdcActionCommonUtils {
 
     public static void assertSchemaCompatible(
             TableSchema paimonSchema, List<DataField> sourceTableFields) {
-        if (!schemaCompatible(paimonSchema, sourceTableFields)) {
+        assertSchemaCompatible(paimonSchema, sourceTableFields, TypeMapping.defaultMapping());
+    }
+
+    public static void assertSchemaCompatible(
+            TableSchema paimonSchema,
+            List<DataField> sourceTableFields,
+            @Nullable TypeMapping typeMapping) {
+        if (!schemaCompatible(paimonSchema, sourceTableFields, typeMapping)) {
             throw new IllegalArgumentException(
                     "Paimon schema and source table schema are not compatible.\n"
                             + "Paimon fields are: "
@@ -128,6 +137,15 @@ public class CdcActionCommonUtils {
 
     public static boolean schemaCompatible(
             TableSchema paimonSchema, List<DataField> sourceTableFields) {
+        return schemaCompatible(paimonSchema, sourceTableFields, TypeMapping.defaultMapping());
+    }
+
+    public static boolean schemaCompatible(
+            TableSchema paimonSchema,
+            List<DataField> sourceTableFields,
+            @Nullable TypeMapping typeMapping) {
+        TypeMapping effectiveTypeMapping =
+                typeMapping == null ? TypeMapping.defaultMapping() : typeMapping;
         for (DataField field : sourceTableFields) {
             int idx = paimonSchema.fieldNames().indexOf(field.name());
             if (idx < 0) {
@@ -137,10 +155,10 @@ public class CdcActionCommonUtils {
             DataType type = paimonSchema.fields().get(idx).type();
             UpdatedDataFieldsProcessFunction.ConvertAction sourceToPaimon =
                     UpdatedDataFieldsProcessFunction.canConvert(
-                            field.type(), type, TypeMapping.defaultMapping());
+                            field.type(), type, effectiveTypeMapping);
             UpdatedDataFieldsProcessFunction.ConvertAction paimonToSource =
                     UpdatedDataFieldsProcessFunction.canConvert(
-                            type, field.type(), TypeMapping.defaultMapping());
+                            type, field.type(), effectiveTypeMapping);
             if (sourceToPaimon != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT
                     && paimonToSource != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT) {
                 LOG.info(

@@ -234,6 +234,36 @@ class SyncTableActionBaseTest {
         }
     }
 
+    @Test
+    void testAllowNonStringToStringSchemaCompatibilityOnStartup() throws Exception {
+        try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("s", DataTypes.STRING())
+                            .column("i", DataTypes.INT())
+                            .build();
+            action.beforeBuildingSourceSink();
+
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("s", DataTypes.INT())
+                            .column("i", DataTypes.STRING())
+                            .build();
+            assertThatThrownBy(action::beforeBuildingSourceSink)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+
+            action.withTypeMapping(
+                    new TypeMapping(
+                            Collections.singleton(
+                                    TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)));
+            action.beforeBuildingSourceSink();
+        }
+    }
+
     private static class TestingKafkaSyncTableAction extends KafkaSyncTableAction
             implements AutoCloseable {
 
