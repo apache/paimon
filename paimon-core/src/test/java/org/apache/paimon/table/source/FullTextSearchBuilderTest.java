@@ -37,6 +37,7 @@ import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexOptions;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexReader;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
@@ -1453,9 +1454,9 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         writeDocuments(table, documents);
         buildAndCommitIndex(table, documents);
         buildAndCommitTextColumnIndex(table, documents, BitmapGlobalIndexerFactory.IDENTIFIER);
-        // A BTree whose schema is unavailable cannot participate in the union.
+        // A legacy BTree whose schema is unavailable cannot participate in the union.
         buildAndCommitTextColumnIndex(
-                table,
+                SortedGlobalIndexTestUtils.legacyIndexWriter(table),
                 documents,
                 BTreeGlobalIndexerFactory.IDENTIFIER,
                 new DataEvolutionIndexSourceMeta(1, Long.MAX_VALUE).serialize());
@@ -1683,7 +1684,8 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                             type,
                             writer.finish()));
         }
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+        FileStoreTable legacy = SortedGlobalIndexTestUtils.legacyIndexWriter(table);
+        try (BatchTableCommit commit = legacy.newBatchWriteBuilder().newCommit()) {
             commit.commit(
                     Collections.singletonList(
                             new CommitMessageImpl(

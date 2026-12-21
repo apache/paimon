@@ -167,6 +167,32 @@ public class GlobalIndexBuilderUtils {
         return Range.sortAndMergeOverlap(ranges, true);
     }
 
+    /** Validate the whole column before narrowing the build to the requested partitions. */
+    private static List<IndexManifestEntry> scanIndexEntriesForBuild(
+            FileStoreTable table,
+            Snapshot snapshot,
+            String indexType,
+            int fieldId,
+            boolean composite) {
+        if (!table.coreOptions().dataEvolutionEnabled()
+                || !DataEvolutionIndexTypes.restricted(indexType, composite)) {
+            return table.store().newIndexFileHandler().scan(snapshot, indexType);
+        }
+        List<IndexManifestEntry> entries =
+                table.store()
+                        .newIndexFileHandler()
+                        .scan(
+                                snapshot,
+                                entry -> {
+                                    GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+                                    return meta != null && meta.indexFieldId() == fieldId;
+                                });
+        DataEvolutionIndexTypes.validateBuild(entries, fieldId, indexType);
+        return entries.stream()
+                .filter(entry -> entry.indexFile().indexType().equals(indexType))
+                .collect(Collectors.toList());
+    }
+
     public static List<IndexManifestEntry> currentIndexEntries(
             FileStoreTable table,
             Snapshot snapshot,
@@ -181,7 +207,8 @@ public class GlobalIndexBuilderUtils {
         int[] extraFieldIds = extraFieldIds(fields);
         List<IndexManifestEntry> entries = new ArrayList<>();
         for (IndexManifestEntry entry :
-                table.store().newIndexFileHandler().scan(snapshot, indexType)) {
+                scanIndexEntriesForBuild(
+                        table, snapshot, indexType, indexFieldId, extraFieldIds != null)) {
             if (partitionPredicate != null && !partitionPredicate.test(entry.partition())) {
                 continue;
             }

@@ -37,7 +37,7 @@ from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.read.plan import native_plan
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.execution.native.runtime import native_de_index_conflict_check_supported, native_runtime_available
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import native_plan_rest_test
@@ -385,22 +385,53 @@ def test_native_binding_can_build_and_execute_separate_indexes(rest_catalog):
     assert all(message.serialize() for message in prepared)
     _commit(table, from_native_commit_messages(table, prepared))
     assert builder.execute() == 0
-    builder.with_index_type('bitmap').with_options({'sorted-index.records-per-range': '100'})
+    builder.with_index_column('id').with_index_type('bitmap').with_options({'sorted-index.records-per-range': '100'})
     assert builder.execute() == 1
     assert {file.index_type for file in _files(table)} == {'btree', 'bitmap'}
     assert table.snapshot_manager().get_latest_snapshot().id == 3
 
 
-def test_both_index_types_can_share_one_explicit_commit(rest_catalog):
+def test_both_index_types_can_share_one_commit_only_on_different_columns(rest_catalog):
     catalog, _ = rest_catalog
     table = _create(catalog)
     _append(table, ROWS)
-    messages = _build(table, 'btree') + _build(table, 'bitmap')
+    with pytest.raises(RuntimeError, match='Conflicting Data Evolution global indexes'):
+        _commit(table, _build(table, 'btree') + _build(table, 'bitmap'))
     assert table.snapshot_manager().get_latest_snapshot().id == 1
+    assert _files(table) == []
+    messages = _build(table, 'btree') + _build(table, 'bitmap', 'id')
     _commit(table, messages)
     assert table.snapshot_manager().get_latest_snapshot().id == 2
     assert {file.index_type for file in _files(table)} == {'btree', 'bitmap'}
     assert _ids(table, table.new_read_builder().new_predicate_builder().equal('name', 'a')) == [1, 5]
+
+
+@pytest.mark.parametrize('native_commit', [False, True])
+def test_retry_rejects_competing_index_type(rest_catalog, native_commit):
+    catalog, server = rest_catalog
+    table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower(),
+                                      'commit.min-retry-wait': '0 ms', 'commit.max-retry-wait': '0 ms'})
+    _append(table, ROWS)
+    winner, loser = _build(table, 'btree'), _build(table, 'bitmap')
+    publish = server._table_commit_handle
+    commit = table.new_batch_write_builder().new_commit()
+
+    def publish_competitor(method, data, identifier, branch=None):
+        # Use the server's storage table so the competing commit wins the first CAS.
+        storage = server._get_file_table(identifier, branch)
+        _commit(storage, winner)
+        return publish(method, data, identifier, branch)
+
+    try:
+        with patch.object(server, '_table_commit_handle', side_effect=publish_competitor) as attempts:
+            with pytest.raises((RuntimeError, ValueError), match='Conflicting Data Evolution global indexes'):
+                commit.commit(loser)
+            assert attempts.call_count == 1
+        assert (commit._native_commit is not None) == (native_commit and native_de_index_conflict_check_supported())
+        assert table.snapshot_manager().get_latest_snapshot().id == 2
+        assert {file.index_type for file in _files(table)} == {'btree'}
+    finally:
+        commit.close()
 
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])

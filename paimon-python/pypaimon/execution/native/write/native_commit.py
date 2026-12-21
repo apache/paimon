@@ -21,7 +21,7 @@ import json
 
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.execution.native.runtime import native_de_index_conflict_check_supported, native_runtime_available
 from pypaimon.execution.native.table import (
     _catalog_metastore, _catalog_options, _native_write_options, _option_value_to_string, _options_to_native,
     _resolved_schema_file_io_options)
@@ -32,6 +32,8 @@ from pypaimon.write.commit_message_serializer import (
 
 
 def native_messages_supported(table, messages, *, for_commit=False) -> bool:
+    from pypaimon.globalindex.index_types import exclusive_family
+
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
@@ -42,6 +44,13 @@ def native_messages_supported(table, messages, *, for_commit=False) -> bool:
         if (for_commit and table.options.data_evolution_enabled()
                 and any(file.first_row_id is not None for file in message.new_files + message.deleted_files)):
             return False
+        # Older extensions cannot enforce column exclusivity on a snapshot retry.
+        if (for_commit and message.index_adds and table.options.data_evolution_enabled()
+                and not native_de_index_conflict_check_supported()):
+            for entry in message.index_adds:
+                meta = entry.index_file.global_index_meta
+                if meta is not None and exclusive_family(entry.index_file.index_type.lower(), meta.extra_field_ids):
+                    return False
         if for_commit and any(entry.index_file.global_index_meta is not None
                               and entry.index_file.global_index_meta.is_centroid_index()
                               for entry in message.index_adds + message.index_deletes):
@@ -119,6 +128,12 @@ def _rest_source_uuid(table):
         return None
 
 
+def _native_rest_uuid(native_table):
+    # The binding that checks DE index conflicts exposes the registration ID via Table.uuid().
+    registered = getattr(native_table, 'rest_table_uuid', None)
+    return registered() if registered is not None else native_table.uuid()
+
+
 def _native_rest_table(table, schema_json):
     from pypaimon_rust.datafusion import PaimonCatalog as NativeCatalog
     from pypaimon.execution.native.table import _native_table, _validate_native_fuse_binding
@@ -128,7 +143,7 @@ def _native_rest_table(table, schema_json):
     native_table = NativeCatalog(catalog_options, config_required=False).get_table((
         identifier.get_database_name(), identifier.get_object_name()))
     if (native_table.location() != table.table_path
-            or native_table.rest_table_uuid() != _rest_source_uuid(table)):
+            or _native_rest_uuid(native_table) != _rest_source_uuid(table)):
         return None
     if identifier != table.identifier:
         native_table = native_table.copy({'branch': table.current_branch()})
@@ -142,7 +157,7 @@ def _native_rest_table(table, schema_json):
         # The fresh lookup above still refuses a replaced table or FileIO route.
         native_table = _native_table(table, for_write=True)
         if (native_table.location() != table.table_path
-                or native_table.rest_table_uuid() != _rest_source_uuid(table)
+                or _native_rest_uuid(native_table) != _rest_source_uuid(table)
                 or native_table.branch() != table.current_branch()):
             return None
     return native_table.copy_with_resolved_schema(schema_json)

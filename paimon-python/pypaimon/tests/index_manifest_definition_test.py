@@ -79,6 +79,27 @@ class IndexManifestDefinitionTest(unittest.TestCase):
             self.assertEqual(entry.index_file.global_index_meta,
                              restored.index_file.global_index_meta)
 
+    def test_de_validates_only_new_conflicting_types_across_all_ranges(self):
+        table = self.table.copy({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+        manifest = IndexManifestFile(table)
+        tree = self._entry('tree', [self.a], empty_extra=True)
+        bitmap = self._entry('bitmap', [self.a], 100, 199, 'bitmap')
+        with self.assertRaisesRegex(ValueError, 'Conflicting Data Evolution global indexes'):
+            manifest.combine_changes(None, [tree, bitmap], [])
+        flat = self._entry('flat', [self.b, self.a], index_type='ivf-flat')
+        disk = self._entry('disk', [self.b], 100, 199, 'diskann')
+        previous = manifest.combine_changes(None, [
+            bitmap, flat, self._entry('pair', [self.a, self.b]),
+            self._entry('fm', [self.a], index_type='fm'),
+            self._entry('text', [self.a], index_type='full-text')], [])
+        with self.assertRaisesRegex(ValueError, 'Conflicting Data Evolution global indexes'):
+            manifest.combine_changes(previous, [disk], [])
+        legacy = manifest.write([flat, disk])
+        tail = self._entry('tail', [self.b], 200, 299, 'diskann')
+        self._assert_entries(manifest.combine_changes(legacy, [tail], []), [flat, disk, tail])
+        with self.assertRaisesRegex(ValueError, 'Conflicting Data Evolution global indexes'):
+            manifest.combine_changes(legacy, [self._entry('sq', [self.b], index_type='ivf-sq')], [])
+
     def test_different_ordered_definitions_coexist(self):
         definitions = [
             ((self.a,), (self.a, self.b)),

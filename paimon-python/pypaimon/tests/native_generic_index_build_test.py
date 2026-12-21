@@ -17,13 +17,13 @@
 
 """The common Rust index builder prepares full-text and vector indexes over REST."""
 
-import struct
 from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
+from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
@@ -119,11 +119,17 @@ def test_prepare_partition_then_commit_and_query(rest_catalog, kind, native_comm
     assert {message.partition for message in messages} == {(1,)}
     assert {file.index_type for file in files} == {kind}
     assert sum(file.row_count for file in files) == 16
-    assert all(struct.unpack('>iiq', file.global_index_meta.source_meta)
-               == (0x44454958, 1, before) for file in files)
+    for file in files:
+        source = DataEvolutionIndexSourceMeta.deserialize(file.global_index_meta.source_meta)
+        assert source.scan_snapshot_id == before
+        assert source.source_schema_id in (None, table.table_schema.id)
     index_tests._commit(table, messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1
     assert _build(table, builder) == []
+    if kind != 'full-text':
+        other = 'ivf-sq' if kind == 'ivf-flat' else 'ivf-flat'
+        with pytest.raises(ValueError, match='Conflicting Data Evolution global indexes'):
+            table.create_global_index('embedding', other, partitions={'pt': 0}, options=_options(other))
     classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     if kind == 'full-text':
         result = (classic.new_full_text_search_builder().with_query('name', '{"match":{"query":"paimon"}}')

@@ -35,6 +35,16 @@ Index-specific build and query examples are listed in [Global Index](../global-i
 
 ## Build an Index
 
+On a Data Evolution table, choose one vector index type per column and either
+BTree or Bitmap for a single-column sorted index. These choices apply across
+all partitions, even when the row-ID ranges do not overlap. A composite BTree
+index and the extra filter columns of a centroid index are independent of
+these choices. Full-text and FM indexes can still coexist with a sorted index.
+
+You can continue to refresh or drop existing combinations. To switch types,
+drop the old type in all partitions before building the replacement. Concurrent
+builds are checked again at commit against the latest snapshot.
+
 Create a global index on an existing table. The examples assume a populated
 `db.my_table`; partition-scoped examples additionally require a partition column
 named `dt`. See [Global Index](../global-index#prerequisites) for table setup.

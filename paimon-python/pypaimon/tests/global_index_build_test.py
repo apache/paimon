@@ -1035,6 +1035,8 @@ class GlobalIndexBuildTest(
         self.assertEqual(1, len(entries))
         entry = entries[0]
         self.assertEqual('ivf-flat', entry.index_file.index_type)
+        with self.assertRaisesRegex(ValueError, "Conflicting Data Evolution global indexes.*ivf-sq.*ivf-flat"):
+            table.create_global_index('embedding', index_type='ivf-sq')
         self.assertEqual(3, entry.index_file.row_count)
         self.assertEqual(b'{}', bytes(entry.index_file.global_index_meta.index_meta))
         self.assertTrue(table.file_io.exists(

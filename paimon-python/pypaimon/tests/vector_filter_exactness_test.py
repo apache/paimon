@@ -114,9 +114,10 @@ def test_bitmap_string_filters_obey_search_refinement(table, method, literal, ba
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
-def test_mixed_btree_and_bitmap_obey_search_refinement(table, batch, mode, refine):
+def test_legacy_mixed_btree_and_bitmap_obey_search_refinement(table, batch, mode, refine):
     scalar_index(table, "btree")
-    scalar_index(table, "bitmap")
+    legacy = table.raw_table.copy({"data-evolution.enabled": "false", "deletion-vectors.enabled": "false"})
+    legacy.create_global_index("name", "bitmap")
     table.raw_table = table.raw_table.copy({
         "vector-index.search-mode": mode, "global-index.filter.refine-from-data": str(refine).lower()})
     verify = AbstractVectorSearchReadImpl._matching_candidate_rows

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.sorted;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
@@ -57,6 +58,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class SortedGlobalIndexTestUtils {
 
     private SortedGlobalIndexTestUtils() {}
+
+    /** Seed a legacy combination through the unrestricted row-tracking append writer. */
+    public static FileStoreTable legacyIndexWriter(FileStoreTable table) {
+        Map<String, String> options = new LinkedHashMap<>(table.options());
+        options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "false");
+        return table.copy(table.schema().copy(options));
+    }
 
     /** Delete physical index files without changing manifests, and restore them on close. */
     public static Closeable deleteIndexFiles(FileStoreTable table, int fieldCount)

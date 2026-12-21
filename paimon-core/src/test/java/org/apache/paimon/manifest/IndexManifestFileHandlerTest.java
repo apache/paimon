@@ -600,6 +600,51 @@ public class IndexManifestFileHandlerTest {
                 .hasMessageContaining("overlapping row range");
     }
 
+    @Test
+    void testDataEvolutionIndexTypeChanges() throws Exception {
+        IndexManifestFile manifest =
+                createIndexManifestFile(
+                        TestAppendFileStore.createAppendStore(tempDir, new HashMap<>()));
+        IndexManifestFileHandler handler =
+                new IndexManifestFileHandler(manifest, BucketMode.BUCKET_UNAWARE);
+        IndexManifestEntry bitmap = indexEntry("bitmap", "bitmap", 0, 9, 1);
+        IndexManifestEntry tree = indexEntry("btree", "tree", 10, 19, 1);
+        IndexManifestEntry vector = indexEntry("ivf-flat", "vector", 0, 9, 2, 1);
+        IndexManifestEntry disk = indexEntry("diskann", "disk", 10, 19, 2);
+        assertThatThrownBy(() -> handler.write(null, Arrays.asList(bitmap, tree), true))
+                .hasMessageContaining("Conflicting Data Evolution global indexes");
+        String first =
+                handler.write(
+                        null,
+                        Arrays.asList(
+                                bitmap,
+                                vector,
+                                indexEntry("btree", "pair", 0, 9, 1, 2),
+                                indexEntry("fm", "fm", 0, 9, 1),
+                                indexEntry("full-text", "text", 0, 9, 1)),
+                        true);
+        assertThatThrownBy(() -> handler.write(first, Collections.singletonList(disk), true))
+                .hasMessageContaining("ivf-flat")
+                .hasMessageContaining("diskann");
+        String replaced = handler.write(first, Arrays.asList(bitmap.toDeleteEntry(), tree), true);
+        assertThat(manifest.read(replaced)).contains(tree).doesNotContain(bitmap);
+
+        String legacy = manifest.writeWithoutRolling(Arrays.asList(vector, disk));
+        IndexManifestEntry tail = indexEntry("ivf-flat", "tail", 20, 29, 2);
+        String extended = handler.write(legacy, Collections.singletonList(tail), true);
+        assertThatThrownBy(
+                        () ->
+                                handler.write(
+                                        extended,
+                                        Collections.singletonList(
+                                                indexEntry("ivf-pq", "pq", 30, 39, 2)),
+                                        true))
+                .hasMessageContaining("ivf-pq");
+        String cleaned =
+                handler.write(extended, Collections.singletonList(disk.toDeleteEntry()), true);
+        assertThat(manifest.read(cleaned)).containsExactlyInAnyOrder(vector, tail);
+    }
+
     private IndexManifestEntry indexEntry(
             String indexType, String fileName, long start, long end, int... fieldIds) {
         return new IndexManifestEntry(

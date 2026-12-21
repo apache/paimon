@@ -19,6 +19,7 @@
 
 from typing import List, Optional, Sequence
 
+from pypaimon.globalindex.index_types import exclusive_family, validate_index_build
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.utils.range import Range
@@ -67,8 +68,11 @@ def indexed_row_ranges(
 ) -> List[Range]:
     from pypaimon.index.index_file_handler import IndexFileHandler
 
+    entries = IndexFileHandler(table).scan(snapshot)
+    if table.options.data_evolution_enabled() and exclusive_family(index_type):
+        validate_index_build(entries, index_field_id, index_type)
     ranges = []
-    for entry in IndexFileHandler(table).scan(snapshot):
+    for entry in entries:
         if getattr(entry, "kind", 0) != 0:
             continue
         if (partition_filter is not None

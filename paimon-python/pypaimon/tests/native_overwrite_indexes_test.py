@@ -29,7 +29,7 @@ from pypaimon import Schema
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.execution.native.runtime import native_de_index_conflict_check_supported, native_runtime_available
 from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_commit_semantics_test import _publication
 
@@ -234,7 +234,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
         # Prepared index files are legitimate outputs of the existing builder;
         # an otherwise empty dynamic overwrite must leave them uncommitted.
         index_messages = GlobalIndexBuilder(
-            table, 'id', index_type='bitmap', partitions={'pt': 'b'}).build()
+            table, 'region', index_type='bitmap', partitions={'pt': 'b'}).build()
     assert index_messages and all(not message.new_files for message in index_messages)
     index_paths = _index_paths(
         table, [entry for message in index_messages for entry in message.index_adds + message.index_deletes])
@@ -250,7 +250,8 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
             writer.write_arrow(pa.Table.from_pylist([dict(id=10, pt='a', region='us')], schema=_SCHEMA))
             messages.extend(writer.prepare_commit())
         messages.extend(index_messages)
-        with _native_only(commit, use_native):
+        supported = index_change == 'delete' or native_de_index_conflict_check_supported()
+        with _native_only(commit, use_native and supported):
             commit.commit(messages)
         latest = table.snapshot_manager().get_latest_snapshot()
         if with_data:

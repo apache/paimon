@@ -260,7 +260,11 @@ def test_raw_native_plans_use_java_configured_indexer_default(rest_catalog, fami
 
 
 def test_native_scan_and_execute_reject_mixed_persisted_vector_formats(table):
-    table.create_global_index('embedding', index_type='ivf-sq', options={
+    with pytest.raises(ValueError, match='Conflicting Data Evolution global indexes'):
+        table.create_global_index('embedding', index_type='ivf-sq')
+    # Model an existing mixed manifest and keep the original reader checks.
+    legacy = table.copy({'data-evolution.enabled': 'false'})
+    legacy.create_global_index('embedding', index_type='ivf-sq', options={
         'ivf-sq.dimension': '2', 'ivf-sq.nlist': '1', 'ivf-sq.distance.metric': 'l2'})
     classic = _builder(table, 'vector')
     with pytest.raises(ValueError, match='multiple index types'):

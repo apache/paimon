@@ -159,11 +159,20 @@ public class IndexManifestFile extends ObjectsFile<IndexManifestEntry> {
             @Nullable String previousIndexManifest,
             List<IndexManifestEntry> newIndexFiles,
             BucketMode bucketMode) {
+        return writeIndexFiles(previousIndexManifest, newIndexFiles, bucketMode, false);
+    }
+
+    @Nullable
+    public String writeIndexFiles(
+            @Nullable String previousIndexManifest,
+            List<IndexManifestEntry> newIndexFiles,
+            BucketMode bucketMode,
+            boolean dataEvolution) {
         if (newIndexFiles.isEmpty()) {
             return previousIndexManifest;
         }
         IndexManifestFileHandler handler = new IndexManifestFileHandler(this, bucketMode);
-        return handler.write(previousIndexManifest, newIndexFiles);
+        return handler.write(previousIndexManifest, newIndexFiles, dataEvolution);
     }
 
     /** Creator of {@link IndexManifestFile}. */

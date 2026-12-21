@@ -188,6 +188,8 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         if (snapshot == null) {
             return Collections.emptyList();
         }
+        Map<BinaryRow, List<IndexFileMeta>> existing =
+                scanIndexes(table, snapshot, indexType, indexField, partitionPredicate);
         Map<BinaryRow, Map<Range, List<IndexedSplit>>> groups =
                 groupSplits(table, scanData(table, snapshot, partitionPredicate), options, null);
         List<RangeBuild> ranges = new ArrayList<>();
@@ -212,9 +214,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             }
         }
         List<CommitMessage> messages = buildRanges(spark, ranges, indexer, options);
-        for (Map.Entry<BinaryRow, List<IndexFileMeta>> entry :
-                scanIndexes(table, snapshot, indexType, indexField, partitionPredicate)
-                        .entrySet()) {
+        for (Map.Entry<BinaryRow, List<IndexFileMeta>> entry : existing.entrySet()) {
             messages.add(
                     CentroidIndexFields.commitMessage(
                             entry.getKey(),
@@ -441,16 +441,13 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             String indexType,
             DataField indexField,
             @Nullable PartitionPredicate partitionPredicate) {
-        return table.store().newIndexFileHandler().scan(snapshot, indexType).stream()
-                .filter(
-                        entry ->
-                                partitionPredicate == null
-                                        || partitionPredicate.test(entry.partition()))
-                .filter(
-                        entry ->
-                                entry.indexFile().globalIndexMeta() != null
-                                        && entry.indexFile().globalIndexMeta().indexFieldId()
-                                                == indexField.id())
+        return GlobalIndexBuilderUtils.currentIndexEntries(
+                        table,
+                        snapshot,
+                        indexType,
+                        Collections.singletonList(indexField),
+                        partitionPredicate)
+                .stream()
                 .collect(
                         Collectors.groupingBy(
                                 IndexManifestEntry::partition,

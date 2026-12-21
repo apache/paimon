@@ -20,6 +20,7 @@ package org.apache.paimon.manifest;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.DataEvolutionIndexTypes;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -63,6 +64,13 @@ public class IndexManifestFileHandler {
     }
 
     String write(@Nullable String previousIndexManifest, List<IndexManifestEntry> newIndexFiles) {
+        return write(previousIndexManifest, newIndexFiles, false);
+    }
+
+    String write(
+            @Nullable String previousIndexManifest,
+            List<IndexManifestEntry> newIndexFiles,
+            boolean dataEvolution) {
         List<IndexManifestEntry> entries =
                 previousIndexManifest == null
                         ? new ArrayList<>()
@@ -86,6 +94,14 @@ public class IndexManifestFileHandler {
                                     current.getOrDefault(indexName, Collections.emptyList())));
         }
 
+        if (dataEvolution
+                && newIndexFiles.stream()
+                        .anyMatch(
+                                e ->
+                                        e.kind() == FileKind.ADD
+                                                && e.indexFile().globalIndexMeta() != null)) {
+            DataEvolutionIndexTypes.validateCommit(entries, indexEntries);
+        }
         return indexManifestFile.writeWithoutRolling(indexEntries);
     }
 

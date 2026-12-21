@@ -38,6 +38,14 @@ def native_runtime_available() -> bool:
     return True
 
 
+def native_de_index_conflict_check_supported() -> bool:
+    """Whether native commits check DE column index types on each snapshot retry."""
+    try:
+        return getattr(import_module('pypaimon_rust'), 'DE_INDEX_CONFLICT_CHECK_SUPPORTED', False) is True
+    except ImportError:
+        return False
+
+
 def native_http_blob_retry_supported() -> bool:
     """Whether native default BLOB concurrency can tolerate HTTP throttling."""
     try:

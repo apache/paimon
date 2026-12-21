@@ -23,6 +23,7 @@ from typing import List, Optional
 import fastavro
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+from pypaimon.globalindex.index_types import validate_index_change
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.centroid_index_groups import centroid_routers, check_centroid_deletes
@@ -270,6 +271,9 @@ class IndexManifestFile:
                         _raise_global_index_overlap(retained, added)
         _validate_retained_global_index_files(survivors, adds)
         combined = _combine_hash_indexes(survivors, adds, deletes)
+        if (self.table.options.data_evolution_enabled()
+                and any(entry.index_file.global_index_meta is not None for entry in adds)):
+            validate_index_change(previous, combined)
         if not combined:
             return None
         return self.write(combined)

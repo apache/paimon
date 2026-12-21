@@ -88,6 +88,7 @@ import static org.apache.paimon.predicate.SortValue.NullOrdering.NULLS_LAST;
 import static org.apache.paimon.predicate.SortValue.SortDirection.ASCENDING;
 import static org.apache.paimon.predicate.SortValue.SortDirection.DESCENDING;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /** Test for BTree indexed batch scan. */
@@ -1182,10 +1183,33 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testConflictingBuildsFromSameSnapshot() throws Exception {
+        write(8);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        List<CommitMessage> staged = buildIndex(table, "f0", null, "bitmap");
+        createIndex("f0");
+        long snapshot = table.latestSnapshot().get().id();
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            assertThatThrownBy(() -> commit.commit(staged))
+                    .hasStackTraceContaining("Conflicting Data Evolution global indexes");
+        }
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(snapshot);
+        assertThatThrownBy(() -> createIndexIncremental("f0", "bitmap"))
+                .hasMessageContaining("bitmap")
+                .hasMessageContaining("btree");
+    }
+
+    @Test
     public void testRebuildAcrossSchemaChangeWithMultipleGlobalIndexTypes() throws Exception {
         write(8);
         createIndex("f0");
-        createIndex("f0", null, "bitmap");
+        // Seed both types as an older writer could, then maintain them through the DE table.
+        FileStoreTable legacy =
+                SortedGlobalIndexTestUtils.legacyIndexWriter(
+                        (FileStoreTable) catalog.getTable(identifier()));
+        try (BatchTableCommit commit = legacy.newBatchWriteBuilder().newCommit()) {
+            commit.commit(buildIndex(legacy, "f0", null, "bitmap"));
+        }
         createIndex("f1", null, "bitmap");
         FileStoreTable original = (FileStoreTable) catalog.getTable(identifier());
         long originalSnapshotId = original.latestSnapshot().get().id();
@@ -1458,6 +1482,14 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
     private void createIndex(String fieldName, List<Range> rowRanges, String indexType)
             throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(buildIndex(table, fieldName, rowRanges, indexType));
+        }
+    }
+
+    private List<CommitMessage> buildIndex(
+            FileStoreTable table, String fieldName, List<Range> rowRanges, String indexType)
+            throws Exception {
         SortedGlobalIndexScanner builder =
                 new SortedGlobalIndexScanner(table, indexType)
                         .withIndexFields(Collections.singletonList(fieldName));
@@ -1473,9 +1505,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                     SortedGlobalIndexTestUtils.buildIndex(
                             table, indexType, fieldName, dataSplit, scanResult.scanSnapshotId()));
         }
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.commit(commitMessages);
-        }
+        return commitMessages;
     }
 
     private List<DataSplit> indexSplits(

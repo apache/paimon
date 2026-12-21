@@ -125,7 +125,7 @@ def test_centroid_shards_and_bitmap_filter(catalog):
 def test_all_null_centroid_range_has_a_zero_byte_router(catalog):
     table = _table(catalog)
     indexes._append(table, [dict(ROWS[-1], id=0)], SCHEMA)
-    with pytest.raises(RuntimeError, match='at least one non-null vector'):
+    with pytest.raises((RuntimeError, ValueError), match='at least one non-null vector'):
         table.create_global_index('embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
     assert indexes._files(table) == []
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID) == 1

@@ -22,6 +22,7 @@ import unittest
 import pyarrow as pa
 
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
+from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 from pypaimon.utils.range import Range
@@ -59,7 +60,27 @@ class GlobalIndexFamilyParityTest(BatchModeMixin, DataEvolutionTestBase, unittes
         actual = [] if rows is None else sorted(rows.column('id').to_pylist())
         self.assertEqual(expected_ids, actual)
 
-    def test_families_union_matches_across_unequal_coverage(self):
+    def test_conflicting_builds_from_the_same_snapshot(self):
+        for first, second in [('btree', 'bitmap'), ('bitmap', 'btree')]:
+            with self.subTest(first=first):
+                table = self._create_table()
+                self._append(table, [1, 2], ['match', 'other'])
+                staged = GlobalIndexBuilder(table, 'name', second).build()
+                table.create_global_index('name', index_type=first)
+                snapshot = table.snapshot_manager().get_latest_snapshot()
+                with self.assertRaisesRegex(ValueError, 'Conflicting Data Evolution global indexes'):
+                    table.create_global_index('name', index_type=second)
+                commit = table.new_batch_write_builder().new_commit()
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'Conflicting Data Evolution global indexes'):
+                        commit.commit(staged)
+                finally:
+                    commit.close()
+                self.assertEqual(snapshot.id, table.snapshot_manager().get_latest_snapshot().id)
+                self.assertGreater(table.drop_global_index('name', index_type=first), 0)
+                self.assertGreater(table.create_global_index('name', index_type=second), 0)
+
+    def test_legacy_families_union_matches_across_unequal_coverage(self):
         for first, second in [('btree', 'bitmap'), ('bitmap', 'btree')]:
             for mode in ['fast', 'full', 'detail']:
                 with self.subTest(first=first, second=second, mode=mode):
@@ -68,7 +89,9 @@ class GlobalIndexFamilyParityTest(BatchModeMixin, DataEvolutionTestBase, unittes
                     self._append(table, [1, 2], ['old', 'other'])
                     self.assertGreater(table.create_global_index('name', index_type=first), 0)
                     self._append(table, [3, 4], ['match', 'other'])
-                    self.assertGreater(table.create_global_index('name', index_type=second), 0)
+                    # Seed the legacy state using an unrestricted row-tracking append writer.
+                    legacy = table.copy({'data-evolution.enabled': 'false'})
+                    self.assertGreater(legacy.create_global_index('name', index_type=second), 0)
                     # A third append is outside both families. Only FULL/DETAIL
                     # extend the indexed selection with these unindexed rows.
                     self._append(table, [5], ['match'])
@@ -83,6 +106,10 @@ class GlobalIndexFamilyParityTest(BatchModeMixin, DataEvolutionTestBase, unittes
                     # The later family owns the only indexed match. Intersecting
                     # it with the earlier family's empty result loses that row.
                     self._assert_scan(table, [Range(2, 2)], [3] if mode == 'fast' else [3, 5])
+                    self.assertGreater(table.create_global_index('name', index_type=first), 0)
+                    self.assertGreater(table.drop_global_index('name', index_type=first), 0)
+                    with self.assertRaisesRegex(ValueError, 'Conflicting Data Evolution global indexes'):
+                        table.create_global_index('name', index_type=first)
 
     def test_one_family_retains_matches_and_unindexed_fallback(self):
         for family in ['btree', 'bitmap']:
