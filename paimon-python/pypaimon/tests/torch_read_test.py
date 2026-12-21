@@ -792,6 +792,21 @@ class TorchReadTest(unittest.TestCase):
             other = read.to_torch(splits[::-1], blob_parallelism=workers)
             self.assertEqual(expected[5:] + expected[:5], other[:])
 
+        # Row IDs stay bound to the original snapshot even after another
+        # append. Reversing the splits changes positions but not row IDs.
+        reversed_view = read.to_torch(splits[::-1])
+        by_id = {row['id']: row for row in expected}
+        self.assertEqual([by_id[i] for i in [7, 1, 7]], reversed_view.get_by_row_ids([7, 1, 7]))
+        self.assertEqual([by_id[7], by_id[1]], reversed_view.get_by_row_ids(pa.array([7, 1])))
+        self.assertEqual([], reversed_view.get_by_row_ids([]))
+        with patch.object(reversed_view, '_select_splits', side_effect=AssertionError('unexpected read')):
+            for ids in ([0, 10], [-1]):
+                with self.assertRaises(KeyError):
+                    reversed_view.get_by_row_ids(ids)
+            for ids in ([True], [1.5], ['2'], b'1', pa.array([True]), pa.array([None])):
+                with self.assertRaises(TypeError):
+                    reversed_view.get_by_row_ids(ids)
+
         # Each image fits in one read, but their merged byte range does not.
         def short_pread(stream, length, offset):
             return pread(stream, min(length, 8), offset)
@@ -807,6 +822,11 @@ class TorchReadTest(unittest.TestCase):
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
             self.assertIn('image', [field.name for field in arrow.call_args.args[0].read_type])
+        with self.assertRaises(ValueError):
+            alt.get_by_row_ids([1])
+        auth_read = table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()
+        with self.assertRaisesRegex(ValueError, 'Row ID lookup'):
+            auth_read.to_torch(splits).get_by_row_ids([1])
         serial = table.copy({'read.parallelism': '1'}).new_read_builder().with_projection(['image', 'id'])
         with patch('pypaimon.execution.python.read.torch_blob_batch._payloads',
                    side_effect=AssertionError('explicit serial read')):
@@ -815,9 +835,12 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(descriptors.to_arrow(splits).to_pylist(),
                          descriptors.to_torch(splits, blob_parallelism=64)[:])
 
-        restricted = [IndexedSplit(splits[0], [Range(1, 2)])]
+        restricted = [IndexedSplit(splits[0], [Range(1, 2), Range(4, 4)])]
         partial = read.to_torch(restricted)
         self.assertEqual([expected[i] for i in [2, 1, 2]], partial.__getitems__([1, 0, 1]))
+        self.assertEqual([by_id[4], by_id[1]], partial.get_by_row_ids(iter([4, 1])))
+        with self.assertRaises(KeyError):
+            partial.get_by_row_ids([1, 3])
 
     @parameterized.expand([("materialized", False), ("lazy", True)])
     def test_map_blob_parallelism(self, name, lazy):
@@ -942,6 +965,8 @@ class TorchReadTest(unittest.TestCase):
         row_id_dataset = row_id_read.to_torch(
             row_id_splits, streaming=False)
         self.assertEqual(expected_row_id, row_id_dataset[0])
+        self.assertEqual([expected_row_id], row_id_dataset.get_by_row_ids([expected_row_id['_ROW_ID']]))
+        self.assertEqual([expected[0]], restored.get_by_row_ids([expected_row_id['_ROW_ID']]))
 
         loader = DataLoader(
             dataset,
@@ -1020,6 +1045,8 @@ class TorchReadTest(unittest.TestCase):
 
         self.assertIsInstance(dataset._data, pa.Table)
         self.assertEqual(expected, dataset[:])
+        with self.assertRaises(ValueError):
+            dataset.get_by_row_ids([1])
 
     def test_non_streaming_dataset_with_cache_is_pickleable(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -1080,6 +1107,11 @@ class TorchReadTest(unittest.TestCase):
             ['user_id', 'behavior'])
         predicate = read_builder.new_predicate_builder().greater_than(
             'user_id', 2)
+        limited = table.new_read_builder().with_limit(1)
+        limited_dataset = limited.new_read().to_torch(limited.new_scan().plan().splits())
+        with self.assertRaises(ValueError):
+            limited_dataset.get_by_row_ids([0])
+
         read_builder.with_filter(predicate).with_limit(3)
         splits = read_builder.new_scan().plan().splits()
         table_read = read_builder.new_read()
@@ -1089,6 +1121,8 @@ class TorchReadTest(unittest.TestCase):
 
         self.assertIsNone(dataset._data)
         self.assertEqual(3, len(dataset))
+        with self.assertRaises(ValueError):
+            dataset.get_by_row_ids([0])
         self.assertEqual(
             expected,
             dataset.__getitems__(range(len(dataset))),
@@ -1124,6 +1158,8 @@ class TorchReadTest(unittest.TestCase):
         self.assertIsNone(dataset._data)
         self.assertIsInstance(dataset._row_ids, pa.Array)
         self.assertEqual(expected, dataset[:])
+        with self.assertRaises(ValueError):
+            dataset.get_by_row_ids([2])
 
     def test_torch_streaming_prefetch_concurrency(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['user_id'])

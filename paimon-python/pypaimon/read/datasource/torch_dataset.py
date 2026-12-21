@@ -318,10 +318,12 @@ class TorchDataset(Dataset):
         if self.table_read.predicate is not None:
             return None
         ranges = []
+        self._has_auth_splits = False
         for original, split_ranges in zip(
                 self.splits, self._split_ranges):
             split = original
             if isinstance(split, QueryAuthSplit):
+                self._has_auth_splits = True
                 if getattr(split.auth_result, "filter", None):
                     return None
                 split = split.split
@@ -394,6 +396,41 @@ class TorchDataset(Dataset):
         else:
             row_ids = self._row_ids.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
+        return self._read_row_ids(row_ids)
+
+    def get_by_row_ids(self, row_ids) -> List[dict]:
+        """Return rows by Paimon ``_ROW_ID``, preserving order and repeats.
+
+        Supply IDs from the same snapshot as the Dataset. Only unrestricted,
+        lazy range-indexed views are supported. IDs outside the selected
+        ranges raise KeyError before any batch data is read. For Dataset
+        positions use ``__getitems__`` instead.
+        """
+        if (not isinstance(self._row_ids, _RowIdRangeIndex)
+                or self.table_read.limit is not None
+                or self.table_read.table.options.query_auth_enabled
+                or getattr(self, '_has_auth_splits', True)):
+            raise ValueError("Row ID lookup requires an unrestricted range-indexed Dataset")
+        if isinstance(row_ids, (str, bytes, bytearray)):
+            raise TypeError("Expected an iterable of integer row IDs")
+
+        # The compact view guarantees disjoint ranges. The split index is
+        # sorted by ID even when the Dataset visits splits in another order.
+        index = self._split_range_index
+        requested = []
+        for value in row_ids:
+            if isinstance(value, pa.Scalar):
+                value = value.as_py()
+            if isinstance(value, bool):
+                raise TypeError("Expected an integer row ID, got bool")
+            row_id = operator.index(value)
+            pos = bisect.bisect_right(index.starts, row_id) - 1
+            if pos < 0 or row_id > index.intervals[pos][1]:
+                raise KeyError("Row ID outside Dataset: %s" % row_id)
+            requested.append(row_id)
+        return self._read_row_ids(requested) if requested else []
+
+    def _read_row_ids(self, row_ids):
         ranges = Range.sort_and_merge_overlap(
             [Range(row_id, row_id) for row_id in set(row_ids)], True)
         splits = self._select_splits(ranges)
