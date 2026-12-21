@@ -770,6 +770,27 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         table = (FileStoreTable) catalog.getTable(identifier);
         assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
         assertThat(readIds(table)).containsExactly(7);
+
+        Schema invalidPartialUpdateStoreTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("ignore-delete", "true")
+                        .option("partial-update.remove-record-on-delete", "true")
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.replaceTable(
+                                        identifier, invalidPartialUpdateStoreTarget, false))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("conflicting behavior");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
     }
 
     private List<Integer> readIds(FileStoreTable table) throws Exception {

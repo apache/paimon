@@ -442,12 +442,7 @@ public class SparkCatalog extends SparkBaseCatalog
             Transform[] partitions,
             Map<String, String> properties)
             throws TableAlreadyExistsException, NoSuchNamespaceException {
-        if (disableCreateTableInDefaultDatabase
-                && ident.namespace().length == 1
-                && ident.namespace()[0].equals(defaultDatabase)) {
-            throw new UnsupportedOperationException(
-                    "Creating table in default database is disabled, please specify a database name.");
-        }
+        checkCreateTableInDefaultDatabase(ident);
         try {
             catalog.createTable(
                     toIdentifier(ident, catalogName),
@@ -593,23 +588,47 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public void validateTargetSchemaForDropAndCreate(
             Identifier ident,
+            Column[] columns,
+            Transform[] partitions,
+            Map<String, String> properties) {
+        validateTargetSchemaForDropAndCreate(
+                ident, generatedColumnSchema(columns), partitions, properties);
+    }
+
+    @Override
+    public void validateTargetSchemaForDropAndCreate(
+            Identifier ident,
             StructType schema,
             Transform[] partitions,
             Map<String, String> properties) {
         validateTargetSchemaForDropAndCreate(
-                toIdentifier(ident, catalogName), toInitialSchema(schema, partitions, properties));
+                ident,
+                toIdentifier(ident, catalogName),
+                toInitialSchema(schema, partitions, properties));
     }
 
     private void validateTargetSchemaForDropAndCreate(
-            org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema) {
+            Identifier ident,
+            org.apache.paimon.catalog.Identifier tableIdent,
+            Schema targetSchema) {
+        checkCreateTableInDefaultDatabase(ident);
         org.apache.paimon.catalog.CatalogUtils.validateCreateTableTarget(
                 catalog, tableIdent, targetSchema);
+    }
+
+    private void checkCreateTableInDefaultDatabase(Identifier ident) {
+        if (disableCreateTableInDefaultDatabase
+                && ident.namespace().length == 1
+                && ident.namespace()[0].equals(defaultDatabase)) {
+            throw new UnsupportedOperationException(
+                    "Creating table in default database is disabled, please specify a database name.");
+        }
     }
 
     private StagedTable stageReplaceByDropAndCreate(
             Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
             throws NoSuchTableException, NoSuchNamespaceException {
-        validateTargetSchemaForDropAndCreate(tableIdent, targetSchema);
+        validateTargetSchemaForDropAndCreate(ident, tableIdent, targetSchema);
         try {
             catalog.dropTable(tableIdent, false);
         } catch (Catalog.TableNotExistException e) {

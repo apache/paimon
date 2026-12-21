@@ -158,7 +158,7 @@ case class PaimonReplaceTableStrategy(spark: SparkSession)
         if (catalog.tableExists(ident)) {
           catalog.validateTargetSchemaForDropAndCreate(
             ident,
-            replace.tableSchema,
+            columns,
             parts.toArray,
             CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
         }

@@ -497,6 +497,40 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
         Assertions.assertTrue(materializedError.getMessage.contains("changelog-producer"))
         assertOriginalTableIntact()
 
+        if (gteqSpark3_5) {
+          val generatedColError = intercept[IllegalArgumentException] {
+            sql("""
+                  |REPLACE TABLE t (
+                  |  id INT,
+                  |  event_time TIMESTAMP_NTZ,
+                  |  dt DATE GENERATED ALWAYS AS (CAST(event_time AS DATE))
+                  |)
+                  |PARTITIONED BY (dt)
+                  |TBLPROPERTIES ('type' = 'materialized-table')
+                  |""".stripMargin)
+          }
+          Assertions.assertTrue(
+            generatedColError.getMessage.contains(
+              "Generated columns are only supported for native Paimon tables."))
+          assertOriginalTableIntact()
+        }
+
+        val partialUpdateStoreError = intercept[IllegalStateException] {
+          sql("""
+                |REPLACE TABLE t (id INT, v INT, pt STRING)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id,pt',
+                |  'bucket' = '1',
+                |  'merge-engine' = 'partial-update',
+                |  'ignore-delete' = 'true',
+                |  'partial-update.remove-record-on-delete' = 'true'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(partialUpdateStoreError.getMessage.contains("conflicting behavior"))
+        assertOriginalTableIntact()
+
         // Also cover direct stageReplace fallback (used when catalog.replaceTable throws
         // UnsupportedOperationException).
         val stagingCatalog = spark.sessionState.catalogManager

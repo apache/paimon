@@ -60,6 +60,7 @@ import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.GeneratedColumn;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SetUtils;
@@ -208,6 +209,25 @@ public class SchemaValidation {
                     String.format(
                             "Cannot set '%s' = '%s' because the branch '%s' does not exist.",
                             CoreOptions.SCAN_PRIMARY_BRANCH.key(), primaryBranch, primaryBranch));
+        }
+
+        if (ChainTableUtils.isChainTable(schema.options())) {
+            String snapshotBranch =
+                    schema.options().get(CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH.key());
+            String deltaBranch = schema.options().get(CoreOptions.SCAN_FALLBACK_DELTA_BRANCH.key());
+            String currentBranch = schema.options().get(CoreOptions.BRANCH.key());
+            if (snapshotBranch != null
+                    && deltaBranch != null
+                    && !snapshotBranch.equalsIgnoreCase(currentBranch)
+                    && !deltaBranch.equalsIgnoreCase(currentBranch)) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Cannot set '%s' = '%s' and '%s' = '%s' because the branches do not exist.",
+                                CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH.key(),
+                                snapshotBranch,
+                                CoreOptions.SCAN_FALLBACK_DELTA_BRANCH.key(),
+                                deltaBranch));
+            }
         }
     }
 

@@ -65,6 +65,7 @@ import org.apache.paimon.rest.responses.GetFunctionResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
 import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.rest.responses.GetViewResponse;
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -652,15 +653,7 @@ public class RESTCatalog implements Catalog {
     public void createTable(Identifier identifier, Schema schema, boolean ignoreIfExists)
             throws TableAlreadyExistException, DatabaseNotExistException {
         try {
-            checkNotBranch(identifier, "createTable");
-            checkNotSystemTable(identifier, "createTable");
-            validateCreateTable(schema, dataTokenEnabled);
-            tableDefaultOptions.forEach(schema.options()::putIfAbsent);
-            validateCreateTable(schema, dataTokenEnabled);
-            // Defaults participate in the catalog-managed partition combination, so validate
-            // the effective options rather than only the explicit ones.
-            validateCatalogManagedFormatTablePartitions(
-                    identifier, schema.options(), schema.options().containsKey(PATH.key()));
+            validateAndApplyCreateTableDefaults(identifier, schema);
             createExternalTablePathIfNotExist(schema);
             Schema newSchema = inferSchemaIfExternalPaimonTable(schema);
             api.createTable(identifier, newSchema);
@@ -679,6 +672,40 @@ public class RESTCatalog implements Catalog {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Validate that this catalog can create a table with the given target {@link Schema}, without
+     * mutating catalog state or the caller's schema options.
+     */
+    public void validateCreateTableTarget(Identifier identifier, Schema schema) {
+        Schema candidate =
+                new Schema(
+                        schema.fields(),
+                        schema.partitionKeys(),
+                        schema.primaryKeys(),
+                        new HashMap<>(schema.options()),
+                        schema.comment());
+        validateAndApplyCreateTableDefaults(identifier, candidate);
+        TableType targetType = Options.fromMap(candidate.options()).get(TYPE);
+        if (targetType == TableType.TABLE || targetType == TableType.MATERIALIZED_TABLE) {
+            CatalogUtils.validateCreateFileStoreSchema(
+                    null,
+                    CatalogUtils.syntheticTablePath(identifier),
+                    TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(candidate)));
+        }
+    }
+
+    private void validateAndApplyCreateTableDefaults(Identifier identifier, Schema schema) {
+        checkNotBranch(identifier, "createTable");
+        checkNotSystemTable(identifier, "createTable");
+        validateCreateTable(schema, dataTokenEnabled);
+        tableDefaultOptions.forEach(schema.options()::putIfAbsent);
+        validateCreateTable(schema, dataTokenEnabled);
+        // Defaults participate in the catalog-managed partition combination, so validate
+        // the effective options rather than only the explicit ones.
+        validateCatalogManagedFormatTablePartitions(
+                identifier, schema.options(), schema.options().containsKey(PATH.key()));
     }
 
     @Override

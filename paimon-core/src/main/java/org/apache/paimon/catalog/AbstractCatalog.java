@@ -575,9 +575,10 @@ public abstract class AbstractCatalog implements Catalog {
                 existing.options().get(strategy), newSchema.options().get(strategy));
         FileStoreTable existingTable = (FileStoreTable) existing;
         TableSchema latest = existingTable.schema();
-        existingTable
-                .schemaManager()
-                .validateSchema(TableSchema.create(latest.id() + 1, newSchema));
+        TableSchema stagedSchema = TableSchema.create(latest.id() + 1, newSchema);
+        existingTable.schemaManager().validateSchema(stagedSchema);
+        CatalogUtils.validateFileStoreRuntimeSchema(
+                existingTable.fileIO(), existingTable.location(), stagedSchema);
         replaceTableImpl(identifier, existingTable, newSchema);
     }
 
@@ -586,6 +587,8 @@ public abstract class AbstractCatalog implements Catalog {
      * mutating catalog state or the caller's schema options.
      */
     public void validateCreateTableTarget(Identifier identifier, Schema schema) {
+        checkNotBranch(identifier, "createTable");
+        checkNotSystemTable(identifier, "createTable");
         Schema candidate =
                 new Schema(
                         schema.fields(),
@@ -602,7 +605,9 @@ public abstract class AbstractCatalog implements Catalog {
         switch (targetType) {
             case TABLE:
             case MATERIALIZED_TABLE:
-                SchemaValidation.validateCreateTableSchema(
+                CatalogUtils.validateCreateFileStoreSchema(
+                        fileIO,
+                        CatalogUtils.syntheticTablePath(identifier),
                         TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(candidate)));
                 break;
             case FORMAT_TABLE:

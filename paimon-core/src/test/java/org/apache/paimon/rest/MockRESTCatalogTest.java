@@ -25,6 +25,7 @@ import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.Model;
 import org.apache.paimon.catalog.ModelField;
@@ -154,6 +155,131 @@ class MockRESTCatalogTest extends RESTCatalogTest {
     public void tearDown() throws Exception {
         if (restCatalogServer != null) {
             restCatalogServer.shutdown();
+        }
+    }
+
+    @Test
+    void testValidateCreateTableTargetChecksRestCreateRulesAndDefaults() throws Exception {
+        Identifier identifier = Identifier.create("validate_rest_db", "t");
+
+        Schema autoCreateTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .option("auto-create", "true")
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                CatalogUtils.validateCreateTableTarget(
+                                        restCatalog, identifier, autoCreateTarget))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("auto-create");
+
+        Schema partialUpdateConflict =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("ignore-delete", "true")
+                        .option("partial-update.remove-record-on-delete", "true")
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                CatalogUtils.validateCreateTableTarget(
+                                        restCatalog, identifier, partialUpdateConflict))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("conflicting behavior");
+
+        Schema validTarget = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        assertThatThrownBy(
+                        () ->
+                                CatalogUtils.validateCreateTableTarget(
+                                        restCatalog,
+                                        new Identifier("validate_rest_db", "t", "b"),
+                                        validTarget))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot 'createTable' for branch table");
+
+        RESTCatalogServer originalServer = this.restCatalogServer;
+        try {
+            RESTCatalog catalogWithDefaultAutoCreate =
+                    initCatalogWithDefaultTableOption("auto-create", "true");
+            try {
+                Map<String, String> callerOptions = new HashMap<>();
+                Schema schemaWithoutExplicitDefault =
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .options(callerOptions)
+                                .build();
+                assertThatThrownBy(
+                                () ->
+                                        CatalogUtils.validateCreateTableTarget(
+                                                catalogWithDefaultAutoCreate,
+                                                identifier,
+                                                schemaWithoutExplicitDefault))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("auto-create");
+                assertThat(schemaWithoutExplicitDefault.options()).isEmpty();
+            } finally {
+                catalogWithDefaultAutoCreate.close();
+                if (this.restCatalogServer != null && this.restCatalogServer != originalServer) {
+                    this.restCatalogServer.shutdown();
+                }
+            }
+
+            RESTCatalog catalogWithDefaultEngineFormat =
+                    initCatalogWithDefaultTableOption("format-table.implementation", "engine");
+            try {
+                Schema catalogManagedFormatTarget =
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("pt", DataTypes.STRING())
+                                .partitionKeys("pt")
+                                .option("type", "format-table")
+                                .option("file.format", "parquet")
+                                .option("metastore.partitioned-table", "true")
+                                .build();
+                assertThatThrownBy(
+                                () ->
+                                        CatalogUtils.validateCreateTableTarget(
+                                                catalogWithDefaultEngineFormat,
+                                                identifier,
+                                                catalogManagedFormatTarget))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("format-table.implementation=engine");
+            } finally {
+                catalogWithDefaultEngineFormat.close();
+                if (this.restCatalogServer != null && this.restCatalogServer != originalServer) {
+                    this.restCatalogServer.shutdown();
+                }
+            }
+
+            RESTCatalog dataTokenCatalog = initCatalog(true);
+            try {
+                Schema engineFormatTarget =
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .option("type", "format-table")
+                                .option("file.format", "parquet")
+                                .option("format-table.implementation", "engine")
+                                .build();
+                assertThatThrownBy(
+                                () ->
+                                        CatalogUtils.validateCreateTableTarget(
+                                                dataTokenCatalog, identifier, engineFormatTarget))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("format-table.implementation");
+            } finally {
+                dataTokenCatalog.close();
+                if (this.restCatalogServer != null && this.restCatalogServer != originalServer) {
+                    this.restCatalogServer.shutdown();
+                }
+            }
+        } finally {
+            this.restCatalogServer = originalServer;
         }
     }
 
