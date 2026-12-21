@@ -227,15 +227,9 @@ public class ManifestEntryCache extends ObjectsCache<Path, ManifestEntry, Manife
             @Nullable PartitionPredicate partitionFilter,
             Consumer<ManifestEntry> consumer)
             throws IOException {
-        ManifestEntrySegments segments = (ManifestEntrySegments) cache.getIfPresents(path);
+        ManifestEntrySegments segments = getCachedSegments(path);
         if (segments == null) {
-            if (cacheMetrics != null) {
-                cacheMetrics.increaseMissedObject();
-            }
-            segments = createSegments(path, fileSize);
-            cache.put(path, segments);
-        } else if (cacheMetrics != null) {
-            cacheMetrics.increaseHitObject();
+            segments = loadSegments(path, fileSize);
         }
         ProjectedManifestEntry entry = ProjectedManifestEntry.fullProjection().createEntry();
         try {

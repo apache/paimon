@@ -117,6 +117,6 @@ public class CanalFieldParser {
 
     private static String[] extractEnumValueByIndex(String mysqlType) {
         // enum('x','y')
-        return mysqlType.substring(6, mysqlType.length() - 2).split("'\\s*,\\s*'");
+        return mysqlType.substring(6, mysqlType.length() - 2).split("'\\s*,\\s*'", -1);
     }
 }

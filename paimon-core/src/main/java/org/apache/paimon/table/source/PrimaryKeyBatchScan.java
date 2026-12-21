@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -178,6 +179,7 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
         }
 
         Function<DataSplit, Predicate> predicateForSplit;
+        Set<Pair<BinaryRow, Integer>> buckets = new HashSet<>();
         List<DataSplit> indexSplits = dataSplits;
         List<Split> unindexedSplits = new ArrayList<>();
         if (routableBucketKeyType == null) {
@@ -186,6 +188,9 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                 return dataPlan;
             }
             predicateForSplit = ignored -> indexFilter;
+            for (DataSplit split : dataSplits) {
+                buckets.add(Pair.of(split.partition(), split.bucket()));
+            }
         } else {
             PrimaryKeySortedIndexBucketRouter bucketRouter =
                     new PrimaryKeySortedIndexBucketRouter(
@@ -193,42 +198,6 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
             Predicate unroutedIndexFilter =
                     indexCandidate.visit(indexPredicateExtractor).orElse(null);
             Map<Pair<Integer, Integer>, Optional<Predicate>> bucketPredicates = new HashMap<>();
-            boolean hasIndexedPredicate = false;
-            boolean hasAlwaysFalse = false;
-            for (DataSplit split : dataSplits) {
-                Predicate splitPredicate =
-                        resolveBucketPredicate(
-                                split,
-                                indexCandidate,
-                                unroutedIndexFilter,
-                                bucketRouter,
-                                bucketPredicates);
-                if (PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(splitPredicate)) {
-                    hasAlwaysFalse = true;
-                } else if (splitPredicate != null) {
-                    hasIndexedPredicate = true;
-                }
-            }
-            if (!hasIndexedPredicate) {
-                if (!hasAlwaysFalse) {
-                    return dataPlan;
-                }
-                List<Split> surviving = new ArrayList<>();
-                for (DataSplit split : dataSplits) {
-                    Predicate splitPredicate =
-                            resolveBucketPredicate(
-                                    split,
-                                    indexCandidate,
-                                    unroutedIndexFilter,
-                                    bucketRouter,
-                                    bucketPredicates);
-                    if (!split.rawConvertible()
-                            || !PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(splitPredicate)) {
-                        surviving.add(split);
-                    }
-                }
-                return new PlanImpl(snapshotPlan.watermark(), snapshot.id(), snapshot, surviving);
-            }
             predicateForSplit =
                     split ->
                             resolveBucketPredicate(
@@ -241,11 +210,27 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
             // keeps its file packing and raw read path instead of becoming single-file splits
             indexSplits = new ArrayList<>();
             for (DataSplit split : dataSplits) {
-                if (predicateForSplit.apply(split) == null) {
+                Predicate splitPredicate = predicateForSplit.apply(split);
+                if (splitPredicate == null) {
                     unindexedSplits.add(split);
                 } else {
                     indexSplits.add(split);
+                    if (!PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(splitPredicate)) {
+                        buckets.add(Pair.of(split.partition(), split.bucket()));
+                    }
                 }
+            }
+            if (buckets.isEmpty()) {
+                if (indexSplits.isEmpty()) {
+                    return dataPlan;
+                }
+                List<Split> surviving = new ArrayList<>();
+                for (DataSplit split : dataSplits) {
+                    if (!split.rawConvertible() || predicateForSplit.apply(split) == null) {
+                        surviving.add(split);
+                    }
+                }
+                return new PlanImpl(snapshotPlan.watermark(), snapshot.id(), snapshot, surviving);
             }
         }
 
@@ -254,8 +239,9 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
             return dataPlan;
         }
         List<IndexManifestEntry> indexEntries =
-                indexFileHandler.scan(
+                indexFileHandler.scanBucketEntries(
                         snapshot,
+                        buckets,
                         entry -> {
                             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
                             return entry.kind() == FileKind.ADD

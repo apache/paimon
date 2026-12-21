@@ -527,6 +527,28 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
 class VectorReaderFactoryTest(unittest.TestCase):
     """Vector reader factory compatibility."""
 
+    def test_empty_row_id_filter_skips_vector_index_load(self):
+        from pypaimon.execution.native.read.vindex_reader import NativeVindexVectorGlobalIndexReader
+        from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
+            LuminaVectorGlobalIndexReader,
+        )
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader,
+        )
+        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+
+        args = (mock.Mock(), "/indexes", [GlobalIndexIOMeta("vec.index", 1)])
+        batch = BatchVectorSearch([[1., 0.], [0., 1.]], 1, "embedding", include_row_ids=RoaringBitmap64())
+        for reader in (VindexVectorGlobalIndexReader(*args),
+                       PythonVindexVectorGlobalIndexReader(*args),
+                       NativeVindexVectorGlobalIndexReader(*args, None, mock.Mock()),
+                       LuminaVectorGlobalIndexReader(*args)):
+            with self.subTest(reader=type(reader).__name__), reader, mock.patch.object(
+                    reader, "_ensure_loaded", side_effect=AssertionError("Unexpected index load")):
+                self.assertIsNone(reader.visit_vector_search(batch.for_index(0)).result())
+                self.assertEqual([None, None], reader.visit_batch_vector_search(batch).result())
+
     def test_lumina_reader_accepts_new_and_legacy_identifiers(self):
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
             LUMINA_IDENTIFIERS,
@@ -1493,7 +1515,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
         class _FakeLazyReader:
             def __init__(self_inner, key_serializer, file_io, index_path,
-                         io_metas, executor=None, fallback_scan_max_size=None):
+                         io_metas, executor=None, fallback_scan_max_size=None, total_row_count=None):
                 captured_io_metas.append(list(io_metas))
 
             def close(self_inner):
@@ -2006,7 +2028,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2070,7 +2092,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             observed_types.append(index_type)
             return [_StubReader()]
 
@@ -2137,7 +2159,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2202,7 +2224,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2251,7 +2273,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader() for _ in io_metas]
 
         with mock.patch(
@@ -2303,7 +2325,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             observed_types.append(index_type)
             return [_StubReader()]
 

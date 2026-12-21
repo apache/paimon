@@ -57,6 +57,7 @@ import static org.apache.paimon.table.system.FilesTable.FILES;
 import static org.apache.paimon.table.system.ManifestsTable.MANIFESTS;
 import static org.apache.paimon.table.system.OptionsTable.OPTIONS;
 import static org.apache.paimon.table.system.PartitionsTable.PARTITIONS;
+import static org.apache.paimon.table.system.PhysicalFilesSizeTable.PHYSICAL_FILES_SIZE;
 import static org.apache.paimon.table.system.ReadOptimizedTable.READ_OPTIMIZED;
 import static org.apache.paimon.table.system.RowRangesTable.ROW_RANGES;
 import static org.apache.paimon.table.system.RowTrackingTable.ROW_TRACKING;
@@ -91,6 +92,7 @@ public class SystemTableLoader {
                     .put(TABLE_INDEXES, TableIndexesTable::new)
                     .put(ROW_RANGES, RowRangesTable::new)
                     .put(ROW_TRACKING, RowTrackingTable::new)
+                    .put(PHYSICAL_FILES_SIZE, PhysicalFilesSizeTable::new)
                     .build();
 
     public static final List<String> SYSTEM_TABLES = new ArrayList<>(SYSTEM_TABLE_LOADERS.keySet());
@@ -103,7 +105,8 @@ public class SystemTableLoader {
      * distinct/null counts -- none of which a column mask covers.
      */
     private static final List<String> PHYSICAL_METADATA_TABLES =
-            Arrays.asList(FILES, FILE_KEY_RANGES, ROW_RANGES, BINLOG, STATISTICS);
+            Arrays.asList(
+                    FILES, FILE_KEY_RANGES, ROW_RANGES, BINLOG, STATISTICS, PHYSICAL_FILES_SIZE);
 
     static Identifier systemTableIdentifier(FileStoreTable dataTable, String type) {
         Identifier origin = dataTable.identifier();

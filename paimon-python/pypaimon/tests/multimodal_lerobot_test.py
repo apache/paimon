@@ -112,6 +112,14 @@ except ImportError:
     av = None
 
 
+def _padding_key(feature):
+    try:
+        from lerobot.utils.constants import PAD_TIME
+    except ImportError:
+        return feature + "_is_pad"
+    return PAD_TIME + "." + feature
+
+
 class _ManualDatasetReader(pmm.PaimonDatasetReader):
 
     def read_indices(self, indices, columns):
@@ -1574,7 +1582,7 @@ class LeRobotValidationTest(unittest.TestCase):
         torch.testing.assert_close(
             sample["action"], torch.tensor([0.0, 1.0, 2.0]))
         self.assertEqual([False, False, False],
-                         sample["action_is_pad"].tolist())
+                         sample[_padding_key("action")].tolist())
         batch = next(iter(dataset.to_dataloader(
             batch_size=2, shuffle=False, num_workers=0)))
         self.assertEqual([0, 1], batch["index"].tolist())
@@ -3869,7 +3877,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     atol=1e-4,
                 )
                 self.assertEqual(
-                    [False, False], middle["camera_is_pad"].tolist())
+                    [False, False], middle[_padding_key("camera")].tolist())
                 self.assertEqual(
                     1, len(dataset._video_collators[0]._decoders))
                 self.assertGreater(sum(transferred), 0)
@@ -4639,7 +4647,7 @@ class LeRobotImportTest(unittest.TestCase):
             delta_timestamps={"subtask_index": [-0.1, 0.0, 0.2]})
         samples = padded.__getitems__([2, 2])
         self.assertEqual([True, False, False],
-                         samples[0]["subtask_index_is_pad"].tolist())
+                         samples[0][_padding_key("subtask_index")].tolist())
         for sample in samples:
             self.assertEqual([0, 0, None], [
                 None if value is None else int(value)
@@ -4880,9 +4888,9 @@ class LeRobotImportTest(unittest.TestCase):
             last["action"].tolist(),
         )
         self.assertEqual([False, False, True],
-                         last["action_is_pad"].tolist())
+                         last[_padding_key("action")].tolist())
         self.assertEqual([True, False, False],
-                         first["action_is_pad"].tolist())
+                         first[_padding_key("action")].tolist())
 
         restored_reader = pickle.loads(pickle.dumps(dataset.reader))
         try:

@@ -137,4 +137,27 @@ class PaimonSystemTableTest extends PaimonSparkTestBase {
     sql("CALL paimon.sys.expire_snapshots(table => 'test.T', retain_max => 1, retain_min => 1)")
     checkAnswer(sql("SELECT snapshot_id FROM `T$snapshots` WHERE snapshot_id < 2"), Nil)
   }
+
+  test("system table: physical files size table") {
+    sql("CREATE TABLE T (id INT)")
+
+    val empty = sql("SELECT * FROM `T$physical_files_size`")
+    assert(
+      empty.schema.fieldNames.toSeq == Seq(
+        "manifest_file_count",
+        "manifest_file_size",
+        "data_file_count",
+        "data_file_size",
+        "index_file_count",
+        "index_file_size"))
+    checkAnswer(empty, Seq(Row(0L, 0L, 0L, 0L, 0L, 0L)))
+
+    sql("INSERT INTO T VALUES (1)")
+    val written = sql("SELECT * FROM `T$physical_files_size`").head()
+    assert(written.getLong(0) > 0 && written.getLong(2) > 0)
+
+    sql("CALL paimon.sys.create_tag(table => 'test.T', tag => 'base')")
+    sql("CALL paimon.sys.create_branch(table => 'test.T', branch => 'feature', tag => 'base')")
+    checkAnswer(sql("SELECT * FROM `T$branch_feature$physical_files_size`"), Seq(written))
+  }
 }

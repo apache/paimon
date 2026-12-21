@@ -36,9 +36,21 @@ public final class PrimaryKeySearchPosition
     private final String dataFileName;
     private final long rowPosition;
     private final float score;
+    // Distinct vector distances can round to the same score. Keep the original for Top-K merges.
+    final float vectorDistance;
 
     public PrimaryKeySearchPosition(
             BinaryRow partition, int bucket, String dataFileName, long rowPosition, float score) {
+        this(partition, bucket, dataFileName, rowPosition, score, Float.NaN);
+    }
+
+    PrimaryKeySearchPosition(
+            BinaryRow partition,
+            int bucket,
+            String dataFileName,
+            long rowPosition,
+            float score,
+            float vectorDistance) {
         checkArgument(rowPosition >= 0, "Row position must not be negative: %s.", rowPosition);
         checkArgument(
                 !Float.isNaN(score) && !Float.isInfinite(score),
@@ -49,6 +61,7 @@ public final class PrimaryKeySearchPosition
         this.dataFileName = Objects.requireNonNull(dataFileName, "dataFileName");
         this.rowPosition = rowPosition;
         this.score = score;
+        this.vectorDistance = vectorDistance;
     }
 
     public BinaryRow partition() {

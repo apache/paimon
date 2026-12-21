@@ -46,6 +46,12 @@ def _create_mock_snapshot_with_time(snapshot_id: int, time_millis: int):
     return snapshot
 
 
+def _create_mock_snapshot_with_watermark(snapshot_id: int, watermark):
+    snapshot = _create_mock_snapshot(snapshot_id)
+    snapshot.watermark = watermark
+    return snapshot
+
+
 def _build_manager(file_io):
     from pypaimon.snapshot.snapshot_manager import SnapshotManager
     return SnapshotManager(file_io, "/tmp/test_table")
@@ -233,6 +239,117 @@ class SnapshotManagerEarlierThanTest(unittest.TestCase):
 
         self.assertIsNone(manager.earlier_than_time_mills(1999))
         self.assertIsNone(manager.earlier_than_time_mills(0))
+
+
+class SnapshotManagerWatermarkTest(unittest.TestCase):
+    """Java SnapshotManager.laterOrEqualWatermark semantics."""
+
+    def _manager(self, snapshots):
+        manager = _build_manager(Mock())
+        manager.list_snapshot_ids = Mock(return_value=sorted(snapshots))
+        manager.get_snapshot_by_id = lambda snapshot_id: snapshots.get(snapshot_id)
+        manager.get_latest_snapshot = lambda: snapshots[max(snapshots)]
+        manager.try_get_earliest_snapshot = lambda *args: snapshots[min(snapshots)]
+        return manager
+
+    def test_missing_watermarks_inherit_nearest_earlier_value(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+            4: _create_mock_snapshot_with_watermark(4, None),
+            5: _create_mock_snapshot_with_watermark(5, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_no_snapshot_returns_none(self):
+        manager = _build_manager(Mock())
+        manager.get_latest_snapshot = lambda: None
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
+
+    def test_catalog_latest_snapshot_bounds_the_search(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap2 = _create_mock_snapshot_with_watermark(2, 20)
+        manager = self._manager({1: snap1, 2: snap2})
+        # The loader has published only snapshot 1; snapshot 2 is already
+        # visible in storage but must not be selected.
+        manager.get_latest_snapshot = lambda: snap1
+        manager.try_get_earliest_snapshot = lambda *args: snap1
+
+        self.assertIsNone(manager.later_or_equal_watermark(15))
+        self.assertEqual(manager.later_or_equal_watermark(5).id, 1)
+        manager.list_snapshot_ids.assert_not_called()
+
+    def test_min_value_is_a_missing_watermark(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, -(1 << 63)),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_repeated_watermarks_return_the_earliest(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, 20),
+            4: _create_mock_snapshot_with_watermark(4, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+
+    def test_snapshot_id_gaps_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            4: _create_mock_snapshot_with_watermark(4, 20),
+            8: _create_mock_snapshot_with_watermark(8, None),
+        })
+
+        # The contiguous fast path hits the missing IDs 2/3 and must fall
+        # back to the retained ID list.
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 4)
+        self.assertEqual(manager.later_or_equal_watermark(0).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
+    def test_gap_fallback_respects_the_earliest_bound(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap3 = _create_mock_snapshot_with_watermark(3, None)
+        snap5 = _create_mock_snapshot_with_watermark(5, 20)
+        manager = self._manager({1: snap1, 3: snap3, 5: snap5})
+        # EARLIEST points at snapshot 3; snapshot 1 is a stale file below it.
+        # The fast path hits the missing ID 4 and must not fall back to 1.
+        manager.try_get_earliest_snapshot = lambda *args: snap3
+        manager.get_latest_snapshot = lambda: snap5
+
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 5)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
+    def test_leading_missing_watermarks_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+            3: _create_mock_snapshot_with_watermark(3, 30),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 3)
+        self.assertIsNone(manager.later_or_equal_watermark(40))
+
+    def test_all_missing_watermarks_return_none(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+        })
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
 
 
 def _file_info(path):

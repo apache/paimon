@@ -32,6 +32,7 @@ import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMetaSerializer;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
@@ -57,6 +58,8 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -174,6 +177,8 @@ public class TableIndexesTable implements ReadonlyTable {
     private static class IndexesRead implements InnerTableRead {
 
         private RowType readType;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
 
         private final FileStoreTable dataTable;
 
@@ -183,12 +188,19 @@ public class TableIndexesTable implements ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.predicate = predicate;
             return this;
         }
 
         @Override
         public InnerTableRead withReadType(RowType readType) {
             this.readType = readType;
+            return this;
+        }
+
+        @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
             return this;
         }
 
@@ -220,6 +232,13 @@ public class TableIndexesTable implements ReadonlyTable {
                                             indexManifestEntry,
                                             partitionCastExecutor,
                                             logicalRowType));
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            if (rowFilter != null) {
+                rows = Iterators.filter(rows, rowFilter::test);
+            }
             if (readType != null) {
                 rows =
                         Iterators.transform(

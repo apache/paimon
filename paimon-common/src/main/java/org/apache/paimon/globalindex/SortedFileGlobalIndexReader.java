@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.Equal;
@@ -212,13 +213,30 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return visitRange(fieldRef, from, to, reader -> visitBetween(reader, from, to));
     }
 
-    /** Prune files using enclosing inclusive bounds, then apply the exact range in the reader. */
+    /** Select files for an inclusive range. */
     protected CompletableFuture<Optional<GlobalIndexResult>> visitRange(
             FieldRef fieldRef,
             Object from,
             Object to,
             Function<R, Optional<GlobalIndexResult>> visitor) {
         return visitParallel(() -> fileSelector.visitBetween(fieldRef, from, to), visitor);
+    }
+
+    /** Select files once, deferring all reads until the entire range can be scanned. */
+    protected Optional<RangeScan> planRangeFiles(
+            Object from,
+            Object to,
+            boolean fromInclusive,
+            boolean toInclusive,
+            Function<R, Optional<GlobalIndexResult>> visitor) {
+        Optional<List<GlobalIndexIOMeta>> selected =
+                fileSelector.selectRange(from, to, fromInclusive, toInclusive);
+        // Either bound alone selects a superset of these files. If the range is over budget,
+        // only a reader that can evaluate a bound without scanning files can still use it.
+        if (!selected.isPresent()) {
+            return Optional.empty();
+        }
+        return Optional.of(() -> visitSelectedFiles(selected, visitor));
     }
 
     @Override

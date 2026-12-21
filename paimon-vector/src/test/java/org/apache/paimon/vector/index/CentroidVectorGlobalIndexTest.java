@@ -36,7 +36,7 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorGlobalModelTrainer;
 import org.apache.paimon.globalindex.VectorTrainingModel;
-import org.apache.paimon.globalindex.bitmap.CentroidBitmapIndex;
+import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
@@ -1086,7 +1086,7 @@ class CentroidVectorGlobalIndexTest {
         try (GlobalIndexReader reader = indexer.createReader(input, files, 5, null, executor)) {
             ((CentroidShardFilterReader) reader)
                     .withShardFilter(
-                            CentroidBitmapIndex.filter(
+                            CentroidScalarIndex.filter(
                                     input, bitmaps, fields, fields, filter, 5, router.nlist()));
             OffsetGlobalIndexReader offset = new OffsetGlobalIndexReader(reader, BASE, BASE + 4);
             ScoredGlobalIndexResult result =

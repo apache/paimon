@@ -270,7 +270,7 @@ public class CdcRecordStoreMultiWriteOperator
         // operator. Do not mask the original failure with a NullPointerException.
         if (writes != null) {
             for (StoreSinkWrite write : writes.values()) {
-                write.close();
+                closeWrite(write);
             }
         }
         if (compactExecutor != null) {

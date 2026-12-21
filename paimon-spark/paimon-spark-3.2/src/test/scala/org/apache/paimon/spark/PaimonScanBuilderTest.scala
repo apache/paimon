@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
+
 /** Tests for [[PaimonScanBuilder]] in spark-3.2 module. */
 class PaimonScanBuilderTest extends PaimonSparkTestBase {
 
@@ -43,6 +45,29 @@ class PaimonScanBuilderTest extends PaimonSparkTestBase {
         "select id, embs from vector_search(" +
           "'T', 'embs', array(1.0f, 2.0f, 3.0f), 5, map('ivf.nprobe', '16'))")
       assert(rows.isEmpty)
+    }
+  }
+
+  test("lateral vector_search converts search filters on Spark 3.2") {
+    withTable("T") {
+      spark.sql("CREATE TABLE T (id INT, embs ARRAY<FLOAT>, category INT) USING paimon")
+      val plan = spark
+        .sql("""
+               |SELECT q.id, r.result_id
+               |FROM T AS q,
+               |LATERAL (
+               |  SELECT id AS result_id
+               |  FROM vector_search('T', 'embs', q.embs, 5)
+               |  WHERE category = 1
+               |) AS r
+               |WHERE r.result_id > 0
+               |""".stripMargin)
+        .queryExecution
+        .optimizedPlan
+
+      val search = plan.collectFirst { case lvs: LateralVectorSearch => lvs }.get
+      val columns = search.searchFilters.flatMap(_.references.map(_.name)).toSet
+      assert(columns == Set("category", "result_id"), plan.toString)
     }
   }
 }

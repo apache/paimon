@@ -141,6 +141,31 @@ class PythonTableScan:
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
         has_incremental = startup_mode == StartupMode.INCREMENTAL
 
+        if startup_mode == StartupMode.LATEST_DELTA:
+            # Java's IncrementalDeltaStartingScanner does not search backwards
+            # for an APPEND snapshot: a latest COMPACT or OVERWRITE commit is
+            # an empty delta.
+            latest_snapshot = snapshot_manager.get_latest_snapshot()
+            if latest_snapshot is None or latest_snapshot.commit_kind != "APPEND":
+                return FileScanner(
+                    scan.table,
+                    lambda: ([], latest_snapshot),
+                    partition_predicate=scan.partition_predicate,
+                )
+
+            def latest_delta_manifests():
+                return manifest_list_manager.read_delta(latest_snapshot), latest_snapshot
+
+            return FileScanner(
+                scan.table,
+                latest_delta_manifests,
+                scan.predicate,
+                scan.limit,
+                partition_predicate=scan.partition_predicate,
+                skip_level0=False,
+                is_streaming=True,
+            )
+
         if has_incremental:
             snapshot_range = _resolve_incremental_snapshot_range(scan.table)
             if snapshot_range is None:

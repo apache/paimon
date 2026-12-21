@@ -25,6 +25,16 @@ import static org.apache.paimon.options.ConfigOptions.key;
 /** Options for spark connector. */
 public class SparkConnectorOptions {
 
+    public static final ConfigOption<Integer> SCAN_PARALLELISM =
+            key("scan.parallelism")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "For regular batch scans, a positive value sets the target number of input partitions. "
+                                    + "If the option is unset, Paimon uses size-based split packing. "
+                                    + "Zero and negative values are invalid. The actual partition count cannot exceed the "
+                                    + "number of independently readable files or whole splits.");
+
     public static final ConfigOption<Boolean> SCAN_PRESERVE_DATA_GROUPING =
             key("scan.preserve-data-grouping")
                     .booleanType()
@@ -211,6 +221,22 @@ public class SparkConnectorOptions {
                     .defaultValue(true)
                     .withDescription(
                             "Whether to allow full scan when reading a partitioned table.");
+
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH =
+            key("read.parquet.prefetch")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "Number of subsequent Parquet files to prefetch per task for append tables. Values "
+                                    + "above three are capped at three. Zero disables prefetching.");
+
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH_THREADS =
+            key("read.parquet.prefetch-threads")
+                    .intType()
+                    .defaultValue(32)
+                    .withDescription(
+                            "Maximum number of prefetch threads shared by tasks in each executor. Set a "
+                                    + "positive value in the Spark application configuration before startup.");
 
     public static final ConfigOption<Boolean> READ_REPARTITION_LARGE_BLOB_SCAN_ENABLED =
             key("read.repartition-large-blob-scan.enabled")

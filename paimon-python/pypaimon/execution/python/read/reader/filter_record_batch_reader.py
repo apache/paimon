@@ -24,7 +24,6 @@ import pandas
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
-import polars
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
@@ -194,7 +193,7 @@ class FilterRecordBatchReader(RecordBatchReader):
         view = batch if self._filter_view is None else self._filter_view(batch)
         filter_batch = self._coerce_comparison_types(view, batch)
         if self._has_array_predicate:
-            return batch.filter(self._membership_mask(self.predicate, filter_batch))
+            return batch.filter(self.predicate_mask(self.predicate, filter_batch))
         if not self._use_arrow_filter:
             return self._filter_batch_by_row(batch, filter_batch)
         expr = self.predicate.to_arrow(filter_batch.schema)
@@ -226,7 +225,9 @@ class FilterRecordBatchReader(RecordBatchReader):
             schema=result.schema,
         )
 
-    def _membership_mask(self, predicate, batch):
+    @classmethod
+    def predicate_mask(cls, predicate, batch):
+        """Evaluate supported subtrees in Arrow and combine them with per-value tests."""
         if predicate_supports_arrow_filter(predicate):
             # Preserve Arrow comparisons for scalar conditions combined with array membership.
             expr = predicate.to_arrow(batch.schema)
@@ -235,7 +236,7 @@ class FilterRecordBatchReader(RecordBatchReader):
                 return dataset.to_table(columns={'match': expr}).column(0).combine_chunks()
         if predicate.method in ('and', 'or'):
             combine = pc.and_kleene if predicate.method == 'and' else pc.or_kleene
-            return reduce(combine, (self._membership_mask(child, batch) for child in predicate.literals))
+            return reduce(combine, (cls.predicate_mask(child, batch) for child in predicate.literals))
         tester = Predicate.testers[predicate.method]
         column = batch.column(predicate.field)
         if (predicate.method in ARRAY_METHODS
@@ -282,6 +283,8 @@ class FilterRecordBatchReader(RecordBatchReader):
         for index in timestamp_indices:
             field = table.schema.field(index)
             table = table.set_column(index, field.with_type(pa.int64()), table.column(index).cast(pa.int64()))
+        import polars
+
         df = polars.from_arrow(table)
         iterator = InternalRowWrapperIterator(
             self._iter_df_rows(df),

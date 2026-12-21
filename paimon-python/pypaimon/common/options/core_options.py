@@ -79,6 +79,7 @@ class StartupMode(str, Enum):
     LATEST_FULL = "latest-full"
     FULL = "full"
     LATEST = "latest"
+    LATEST_DELTA = "latest-delta"
     COMPACTED_FULL = "compacted-full"
     FROM_TIMESTAMP = "from-timestamp"
     FROM_SNAPSHOT = "from-snapshot"
@@ -161,6 +162,7 @@ class CoreOptions:
     DISTINCT = "distinct"
     LIST_AGG_DELIMITER = "list-agg-delimiter"
     SUM_FAIL_ON_OVERFLOW = "sum.fail-on-overflow"
+    IGNORE_RETRACT = "ignore-retract"
     PRODUCT_FAIL_ON_OVERFLOW = "product.fail-on-overflow"
     NESTED_KEY = "nested-key"
     NESTED_KEY_NULL_STRATEGY = "nested-key-null-strategy"
@@ -580,6 +582,7 @@ class CoreOptions:
             "'default' resolves the actual mode from other scan options. "
             "'latest-full' reads the latest snapshot then streams changes. "
             "'latest' only streams changes without an initial snapshot. "
+            "'latest-delta' reads newly changed files from the latest snapshot. "
             "'from-timestamp' reads from a specific timestamp. "
             "'from-snapshot' reads from a specific snapshot. "
             "'incremental' reads incremental changes between two snapshots/tags."
@@ -2155,6 +2158,15 @@ class CoreOptions:
             ConfigOptions.key(
                 f'{CoreOptions.FIELDS_PREFIX}.{field_name}.'
                 f'{CoreOptions.SUM_FAIL_ON_OVERFLOW}'
+            )
+            .boolean_type()
+            .default_value(False)
+        )
+
+    def field_agg_ignore_retract(self, field_name: str) -> bool:
+        return self.options.get(
+            ConfigOptions.key(
+                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.IGNORE_RETRACT}'
             )
             .boolean_type()
             .default_value(False)

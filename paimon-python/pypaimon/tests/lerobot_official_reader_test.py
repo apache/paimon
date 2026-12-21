@@ -32,11 +32,13 @@ if sys.version_info < (3, 12):
     pytest.skip("Official Dataset reader integration requires LeRobot 0.7.", allow_module_level=True)
 
 pytest.importorskip("lerobot.datasets.dataset_reader")
+import torch
 from lerobot.datasets.dataset_reader import BaseDatasetReader
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.datasets.compute_stats import aggregate_stats
+from lerobot.utils import constants
 from torch.utils.data import DataLoader
 
 import pypaimon.multimodal as pm
@@ -359,6 +361,112 @@ def test_official_multi_common_features_and_metadata_reads(tmp_path):
                 np.testing.assert_allclose(dataset.stats[name][metric], values)
     finally:
         dataset.close()
+
+
+@pytest.fixture(params=["{}_is_pad", "pad.time.{}"])
+def padding_format(request, monkeypatch):
+    if request.param == "pad.time.{}":
+        monkeypatch.setattr(constants, "PAD_TIME", "pad.time", raising=False)
+    else:
+        monkeypatch.delattr(constants, "PAD_TIME", raising=False)
+    return request.param
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_temporal_padding_keys(tmp_path, combined, padding_format):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / "a", frames=8), source(tmp_path / "b", frames=8)])
+    dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
+    selection = {} if combined else {"dataset_index": 0}
+    windows = {"action": [0, .1, .2], "observation.state": [-.1, 0, .1]}
+    with closing(dataset_type(conn.get_table("robot_frames"), delta_timestamps=windows, **selection)) as dataset:
+        last, first = (7, 8) if combined else (3, 4)
+        samples = dataset.__getitems__([last, first, last])
+        action = padding_format.format("action")
+        state = padding_format.format("observation.state")
+        for sample in (dataset[last], samples[0], samples[2]):
+            assert sample[action].dtype == sample[state].dtype == torch.bool
+            assert sample[action].tolist() == [False, True, True]
+            assert sample[state].tolist() == [False, False, True]
+            assert {k for k in sample if k.endswith("_is_pad") or k.startswith("pad.time.")} == {action, state}
+        assert samples[1][state].tolist() == [True, False, False]
+
+
+def test_adapter_keeps_supplied_reader_padding_keys(tmp_path, padding_format):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", frames=8))
+    reader = _PaimonTableDatasetReader(
+        conn.get_table("robot_frames"), delta_timestamps={"action": [0, .1, .2]})
+    legacy = "action_is_pad"
+    key = padding_format.format("action")
+    expected = [False, True, True]
+    assert reader.get_item(3)[legacy].tolist() == expected
+    with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        assert reader.get_item(3)[legacy].tolist() == expected
+        for sample in (dataset[3], dataset[3:4][0], *dataset.__getitems__([3, 3]),
+                       dataset.get_item(3), *dataset.get_items([3, 3])):
+            assert sample[key].tolist() == expected
+            assert {k for k in sample if k in {legacy, "pad.time.action"}} == {key}
+        batch = next(iter(dataset.to_dataloader(batch_size=4, num_workers=0)))
+        assert batch[key][3].tolist() == expected
+        with pytest.raises(IndexError):
+            dataset.get_item(len(dataset))
+        for sample in reader.get_items([3, 3]):
+            assert sample[legacy].tolist() == expected
+            assert "pad.time.action" not in sample
+
+
+def test_temporal_padding_preserves_custom_reader_methods(tmp_path, padding_format):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+
+    class MeterReader(_PaimonTableDatasetReader):
+        def get_item(self, index):
+            sample = super().get_item(index)
+            sample["single"] = True
+            return sample
+
+        def get_items(self, indices):
+            samples = super().get_items(indices)
+            for sample in samples:
+                sample["action"] = sample["action"] / 1000
+            return samples
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", frames=8))
+    reader = MeterReader(conn.get_table("robot_frames"), delta_timestamps={"action": [0, .1]})
+    key = padding_format.format("action")
+    expected = torch.tensor([.001, .002])
+    with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        for sample in (dataset[1], dataset.get_item(1), dataset[1:2][0]):
+            assert sample["single"]
+            torch.testing.assert_close(sample["action"][:, 0], expected)
+            assert sample[key].tolist() == [False, False]
+        for samples in (dataset.__getitems__([1, 3, 1]), dataset.get_items([1, 3, 1])):
+            for sample in (samples[0], samples[2]):
+                torch.testing.assert_close(sample["action"][:, 0], expected)
+            assert samples[1][key].tolist() == [False, True]
+        for loader in (DataLoader(dataset, batch_size=4), dataset.to_dataloader(batch_size=4)):
+            batch = next(iter(loader))
+            torch.testing.assert_close(batch["action"][1, :, 0], expected)
+            assert batch[key][3].tolist() == [False, True]
+        assert reader.get_item(3)["action_is_pad"].tolist() == [False, True]
+
+
+def test_temporal_padding_key_conflict(tmp_path, padding_format):
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    mask = padding_format.format("action")
+    uri = source(tmp_path / "input")
+    add_frame_feature(uri, mask, "int64", [99] * 5)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonLeRobotDataset(table)) as dataset:
+        assert dataset[0][mask].item() == 99
+    with pytest.raises(ValueError, match=mask):
+        pm.PaimonLeRobotDataset(table, delta_timestamps={"action": [0]})
 
 
 def test_official_multi_selects_local_episodes_and_uses_source_fps(tmp_path):

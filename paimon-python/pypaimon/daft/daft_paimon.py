@@ -33,6 +33,8 @@ import datetime
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 from urllib.parse import urlparse
 
+from pypaimon.common.time_utils import local_datetime_to_millis, local_datetime_to_system_zone_millis
+
 if TYPE_CHECKING:
     import daft
 
@@ -96,7 +98,12 @@ def _timestamp_scan_option(timestamp: TimeTravelTimestamp) -> dict[str, str]:
     if isinstance(timestamp, bool):
         raise TypeError("timestamp must be int millis, datetime, or str, not bool")
     if isinstance(timestamp, datetime.datetime):
-        return {"scan.timestamp-millis": str(int(timestamp.timestamp() * 1000))}
+        if timestamp.utcoffset() is None:
+            millis = local_datetime_to_system_zone_millis(timestamp)
+        else:
+            utc = timestamp.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            millis = local_datetime_to_millis(utc)
+        return {"scan.timestamp-millis": str(millis)}
     if isinstance(timestamp, int):
         return {"scan.timestamp-millis": str(timestamp)}
     if isinstance(timestamp, str):
