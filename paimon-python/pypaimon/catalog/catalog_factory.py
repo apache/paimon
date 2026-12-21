@@ -15,24 +15,57 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from collections.abc import MutableMapping
 from typing import Dict
 
 from pypaimon.common.options import Options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-from pypaimon.catalog.jdbc_catalog import JdbcCatalog
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.common.options.config import CatalogOptions
+
+
+class _CatalogRegistry(MutableMapping):
+    """Resolve built-in backends on lookup while exposing actual catalog classes."""
+
+    def __init__(self):
+        self._lazy = object()
+        self._entries = {"filesystem": FileSystemCatalog, "jdbc": self._lazy, "rest": self._lazy}
+
+    def __getitem__(self, key):
+        entry = self._entries[key]
+        if entry is not self._lazy:
+            return entry
+        if key == "jdbc":
+            from pypaimon.catalog.jdbc_catalog import JdbcCatalog
+            return JdbcCatalog
+        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        return RESTCatalog
+
+    def __setitem__(self, key, value):
+        self._entries[key] = value
+
+    def __delitem__(self, key):
+        del self._entries[key]
+
+    def __contains__(self, key):
+        return key in self._entries
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def copy(self):
+        return dict(self)
+
+    __copy__ = copy
 
 
 class CatalogFactory:
 
-    CATALOG_REGISTRY = {
-        "filesystem": FileSystemCatalog,
-        "jdbc": JdbcCatalog,
-        "rest": RESTCatalog,
-    }
+    CATALOG_REGISTRY = _CatalogRegistry()
 
     @staticmethod
     def create(catalog_options: Dict) -> Catalog:
