@@ -600,6 +600,9 @@ class CachingFileIO(FileIO):
 
 
 def _open_input_stream_with_known_size(file_io, path, file_size):
-    if isinstance(file_io, CachingFileIO) and file_size is not None and file_size > 0:
-        return file_io._new_input_stream_with_known_size(path, file_size)
+    if file_size is not None and file_size > 0:
+        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        resolved = file_io._get_fileio(path) if isinstance(file_io, ResolvingFileIO) else file_io
+        if isinstance(resolved, CachingFileIO):
+            return resolved._new_input_stream_with_known_size(path, file_size)
     return file_io.new_input_stream(path)

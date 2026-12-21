@@ -21,6 +21,7 @@ from pypaimon.common.options import Options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+from pypaimon.catalog.hive_catalog import HiveCatalog
 from pypaimon.catalog.jdbc_catalog import JdbcCatalog
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.common.options.config import CatalogOptions
@@ -30,6 +31,7 @@ class CatalogFactory:
 
     CATALOG_REGISTRY = {
         "filesystem": FileSystemCatalog,
+        "hive": HiveCatalog,
         "jdbc": JdbcCatalog,
         "rest": RESTCatalog,
     }
@@ -56,7 +58,7 @@ class CatalogFactory:
             raise ValueError(
                 "Unknown catalog identifier: {}. Available types: {}".format(
                     identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
-        if identifier == "filesystem":
+        if identifier in ("filesystem", "hive"):
             return catalog_class(context.options, context)
         if identifier == "rest":
             return catalog_class(context, config_required=config_required)
