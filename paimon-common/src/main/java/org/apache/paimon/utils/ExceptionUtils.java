@@ -18,6 +18,8 @@
 
 package org.apache.paimon.utils;
 
+import org.apache.paimon.fs.ReadBufferIOException;
+
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
@@ -594,6 +596,11 @@ public final class ExceptionUtils {
         return Thread.currentThread().isInterrupted()
                 || anyCauseMatches(
                         throwable, cause -> isTimeoutCause(cause) || isCancellationCause(cause));
+    }
+
+    /** Returns true if any cause in the throwable chain indicates a read buffer failure. */
+    public static boolean isReadBufferException(@Nullable Throwable throwable) {
+        return anyCauseMatches(throwable, cause -> cause instanceof ReadBufferIOException);
     }
 
     /** Returns true if any cause in the throwable chain indicates a missing file. */

@@ -1235,7 +1235,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             return computeCandidateRanges(filters, files, dataFilePathFactory, metadataCache);
         } catch (Exception e) {
             if (Thread.currentThread().isInterrupted()
-                    || ExceptionUtils.isCancellationException(e)) {
+                    || ExceptionUtils.isCancellationException(e)
+                    || ExceptionUtils.isReadBufferException(e)) {
                 ExceptionUtils.rethrowIOException(e);
             }
             // Pruning is only an optimization, any failure reads the whole group. Opening the files

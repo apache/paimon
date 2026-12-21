@@ -24,6 +24,7 @@ import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.ReadBufferIOException;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.cache.CachingFileIO;
@@ -72,6 +73,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -899,9 +901,29 @@ class CachingCatalogTest extends CatalogTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    @CsvSource({
+        "false,interrupted-io",
+        "true,interrupted-io",
+        "false,plain-io",
+        "true,plain-io",
+        "false,read-buffer",
+        "true,read-buffer"
+    })
     void testCancelledSharedParquetMetadataLoadDoesNotAffectOtherReaders(
-            boolean ignoreCorrupt, boolean plainIOExceptionWithInterrupt) throws Exception {
+            boolean ignoreCorrupt, String failureType) throws Exception {
+        IOException failure;
+        switch (failureType) {
+            case "read-buffer":
+                failure =
+                        new ReadBufferIOException(
+                                "Read buffer failed", new IOException("Null IO stream"));
+                break;
+            case "plain-io":
+                failure = new IOException("Aborted stream");
+                break;
+            default:
+                failure = new InterruptedIOException("Cancelled Parquet read");
+        }
         AtomicReference<Path> targetPath = new AtomicReference<>();
         AtomicBoolean interceptFirstOpen = new AtomicBoolean(false);
         CountDownLatch started = new CountDownLatch(1);
@@ -916,11 +938,10 @@ class CachingCatalogTest extends CatalogTestBase {
                             try {
                                 assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
                             } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                if (plainIOExceptionWithInterrupt) {
-                                    throw new IOException("Aborted stream");
+                                if (!(failure instanceof ReadBufferIOException)) {
+                                    Thread.currentThread().interrupt();
                                 }
-                                throw new InterruptedIOException("Cancelled Parquet read");
+                                throw failure;
                             }
                         }
                         return super.newInputStream(path);
@@ -950,11 +971,7 @@ class CachingCatalogTest extends CatalogTestBase {
                     Duration.ofSeconds(10),
                     Duration.ofMillis(5));
             ownerThread.get().interrupt();
-            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(
-                            plainIOExceptionWithInterrupt
-                                    ? IOException.class
-                                    : InterruptedIOException.class);
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
             assertThat(waiter.get(10, TimeUnit.SECONDS))
                     .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
             assertThat(readKeyValueRows(table, split))
@@ -1301,15 +1318,18 @@ class CachingCatalogTest extends CatalogTestBase {
         }
     }
 
+    private static Throwable[] pruningFailures() {
+        return new Throwable[] {
+            new CancellationException("cancelled"),
+            new InterruptedIOException("interrupted"),
+            new AsynchronousCloseException(),
+            new ReadBufferIOException("Read buffer failed", new IOException("Null IO stream"))
+        };
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"cancellation", "interrupted-io", "async-close"})
-    void testDataEvolutionStatsPruningPropagatesCancellation(String failureType) throws Exception {
-        Throwable failure =
-                "cancellation".equals(failureType)
-                        ? new CancellationException("cancelled")
-                        : "interrupted-io".equals(failureType)
-                                ? new InterruptedIOException("interrupted")
-                                : new AsynchronousCloseException();
+    @MethodSource("pruningFailures")
+    void testDataEvolutionStatsPruningPropagatesReadFailure(Throwable failure) throws Exception {
         AtomicReference<Throwable> injected = new AtomicReference<>();
         LocalFileIO io =
                 new LocalFileIO() {

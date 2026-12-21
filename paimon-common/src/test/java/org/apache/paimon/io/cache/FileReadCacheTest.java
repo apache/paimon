@@ -19,6 +19,7 @@
 package org.apache.paimon.io.cache;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.ReadBufferIOException;
 import org.apache.paimon.io.cache.FileReadCache.Key;
 import org.apache.paimon.utils.SupplierWithIOException;
 
@@ -114,7 +115,16 @@ class FileReadCacheTest {
     }
 
     @Test
-    void waitersShareOneReplacementOnlyWhenTheLoaderWasCancelled() throws Exception {
+    void waitersRetryAfterReadBufferFailureWithoutInterrupt() throws Exception {
+        ReadBufferIOException failure =
+                new ReadBufferIOException("Read buffer failed", new IOException("Null IO stream"));
+        checkFailedLoad(failure, false, true);
+        checkFailedLoad(new IOException(failure), false, true);
+        checkFailedLoad(new IOException("Null IO stream"), false, false);
+    }
+
+    @Test
+    void waitersShareOneReplacementAfterCancellation() throws Exception {
         checkFailedLoad(new IOException(new InterruptedException()), false, true);
         checkFailedLoad(new ClosedByInterruptException(), false, true);
         checkFailedLoad(new AsynchronousCloseException(), false, true);

@@ -33,6 +33,7 @@ import org.apache.paimon.disk.ChannelWriterOutputView;
 import org.apache.paimon.disk.FileChannelUtil;
 import org.apache.paimon.disk.FileIOChannel;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.memory.CachelessSegmentPool;
 import org.apache.paimon.memory.MemorySegmentPool;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
@@ -53,7 +54,9 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -159,49 +162,61 @@ public class MergeSorter {
 
         List<ReaderSupplier<KeyValue>> readers =
                 new ArrayList<>(sortedReaders.subList(spillSize, sortedReaders.size()));
-        for (ReaderSupplier<KeyValue> supplier : sortedReaders.subList(0, spillSize)) {
-            readers.add(spill(supplier));
+        // A spill belongs to this call until its supplier hands it off to a reader.
+        Set<FileIOChannel.ID> pendingChannels = new LinkedHashSet<>();
+        try {
+            for (ReaderSupplier<KeyValue> supplier : sortedReaders.subList(0, spillSize)) {
+                readers.add(spill(supplier, pendingChannels));
+            }
+            return mergeSortNoSpill(
+                    readers, keyComparator, userDefinedSeqComparator, mergeFunction);
+        } finally {
+            for (FileIOChannel.ID channel : pendingChannels) {
+                IOManagerImpl.deleteChannel(channel);
+            }
         }
-
-        return mergeSortNoSpill(readers, keyComparator, userDefinedSeqComparator, mergeFunction);
     }
 
-    private ReaderSupplier<KeyValue> spill(ReaderSupplier<KeyValue> readerSupplier)
+    private ReaderSupplier<KeyValue> spill(
+            ReaderSupplier<KeyValue> readerSupplier, Set<FileIOChannel.ID> pendingChannels)
             throws IOException {
         checkArgument(ioManager != null);
 
         FileIOChannel.ID channel = ioManager.createChannel();
+        pendingChannels.add(channel);
         KeyValueWithLevelNoReusingSerializer serializer =
                 new KeyValueWithLevelNoReusingSerializer(keyType, valueType);
         BlockCompressionFactory compressFactory = BlockCompressionFactory.create(compression);
         int compressBlock = (int) MemorySize.parse("64 kb").getBytes();
 
-        ChannelWithMeta channelWithMeta;
         ChannelWriterOutputView out =
                 FileChannelUtil.createOutputView(
                         ioManager, channel, compressFactory, compressBlock);
-        try (RecordReader<KeyValue> reader = readerSupplier.get(); ) {
+        try (ChannelWriterOutputView output = out;
+                RecordReader<KeyValue> reader = readerSupplier.get()) {
             RecordIterator<KeyValue> batch;
-            KeyValue record;
             while ((batch = reader.readBatch()) != null) {
-                while ((record = batch.next()) != null) {
-                    serializer.serialize(record, out);
+                try {
+                    KeyValue record;
+                    while ((record = batch.next()) != null) {
+                        serializer.serialize(record, output);
+                    }
+                } finally {
+                    batch.releaseBatch();
                 }
-                batch.releaseBatch();
             }
-        } finally {
-            out.close();
-            channelWithMeta =
-                    new ChannelWithMeta(channel, out.getBlockCount(), out.getWriteBytes());
         }
 
+        ChannelWithMeta channelWithMeta =
+                new ChannelWithMeta(channel, out.getBlockCount(), out.getWriteBytes());
         return new SpilledReaderSupplier(
-                channelWithMeta, compressFactory, compressBlock, serializer);
+                channelWithMeta, compressFactory, compressBlock, serializer, pendingChannels);
     }
 
     private class SpilledReaderSupplier implements ReaderSupplier<KeyValue> {
 
         private final ChannelWithMeta channel;
+        private final Set<FileIOChannel.ID> pendingChannels;
         private final BlockCompressionFactory compressFactory;
         private final int compressBlock;
         private final KeyValueWithLevelNoReusingSerializer serializer;
@@ -210,8 +225,10 @@ public class MergeSorter {
                 ChannelWithMeta channel,
                 BlockCompressionFactory compressFactory,
                 int compressBlock,
-                KeyValueWithLevelNoReusingSerializer serializer) {
+                KeyValueWithLevelNoReusingSerializer serializer,
+                Set<FileIOChannel.ID> pendingChannels) {
             this.channel = channel;
+            this.pendingChannels = pendingChannels;
             this.compressFactory = compressFactory;
             this.compressBlock = compressBlock;
             this.serializer = serializer;
@@ -222,10 +239,17 @@ public class MergeSorter {
             ChannelReaderInputView view =
                     FileChannelUtil.createInputView(
                             ioManager, channel, new ArrayList<>(), compressFactory, compressBlock);
-            BinaryRowSerializer rowSerializer = new BinaryRowSerializer(serializer.numFields());
-            ChannelReaderInputViewIterator iterator =
-                    new ChannelReaderInputViewIterator(view, null, rowSerializer);
-            return new ChannelReaderReader(view, iterator, serializer);
+            try {
+                BinaryRowSerializer rowSerializer = new BinaryRowSerializer(serializer.numFields());
+                ChannelReaderInputViewIterator iterator =
+                        new ChannelReaderInputViewIterator(view, null, rowSerializer);
+                ChannelReaderReader reader = new ChannelReaderReader(view, iterator, serializer);
+                pendingChannels.remove(channel.getChannel());
+                return reader;
+            } catch (Throwable t) {
+                IOUtils.closeQuietly(view.getChannel()::close);
+                throw t;
+            }
         }
     }
 

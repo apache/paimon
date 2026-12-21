@@ -24,6 +24,7 @@ import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.ReadBufferIOException;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
@@ -55,6 +56,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DataFileRecordReaderTest {
 
     private static final RowType ROW_TYPE = RowType.builder().field("a", DataTypes.INT()).build();
+
+    @Test
+    void testCreateReaderDoesNotIgnoreReadBufferFailure(@TempDir java.nio.file.Path dir)
+            throws IOException {
+        Path path = new Path(Files.createFile(dir.resolve("data.parquet")).toUri());
+        IOException failure =
+                new ReadBufferIOException("Read buffer failed", new IOException("Null IO stream"));
+        FormatReaderFactory factory =
+                context -> {
+                    throw failure;
+                };
+        assertThatThrownBy(() -> newReader(LocalFileIO.create(), path, factory, true, false))
+                .isSameAs(failure);
+    }
 
     @Test
     void testCreateReaderDoesNotIgnoreInterruptionOrTimeout(@TempDir java.nio.file.Path dir)

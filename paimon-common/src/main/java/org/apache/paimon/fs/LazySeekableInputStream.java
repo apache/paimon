@@ -18,9 +18,11 @@
 
 package org.apache.paimon.fs;
 
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -58,7 +60,11 @@ public class LazySeekableInputStream extends SeekableInputStream implements Vect
             in = delegate.get();
             if (in == null) {
                 checkNotClosed();
-                in = opener.open();
+                try {
+                    in = opener.open();
+                } catch (IOException e) {
+                    throw translateIfClosed(e);
+                }
                 delegate.set(in);
                 opened = true;
             }
@@ -70,21 +76,37 @@ public class LazySeekableInputStream extends SeekableInputStream implements Vect
         return in;
     }
 
-    private void checkNotClosed() throws IOException {
+    private void checkNotClosed() throws ClosedChannelException {
         if (closed) {
-            throw new IOException("Stream is closed.");
+            throw new ClosedChannelException();
         }
+    }
+
+    private IOException translateIfClosed(IOException e) {
+        if (closed
+                && !ExceptionUtils.isTimeoutException(e)
+                && !ExceptionUtils.isFileNotFoundException(e)
+                && !ExceptionUtils.isCancellationException(e)) {
+            ClosedChannelException failure = new ClosedChannelException();
+            failure.initCause(e);
+            return failure;
+        }
+        return e;
     }
 
     @Override
     public int pread(long position, byte[] buffer, int offset, int length) throws IOException {
         SeekableInputStream in = delegate();
-        if (in instanceof VectoredReadable) {
-            return ((VectoredReadable) in).pread(position, buffer, offset, length);
-        }
-        synchronized (in) {
-            in.seek(position);
-            return in.read(buffer, offset, length);
+        try {
+            if (in instanceof VectoredReadable) {
+                return ((VectoredReadable) in).pread(position, buffer, offset, length);
+            }
+            synchronized (in) {
+                in.seek(position);
+                return in.read(buffer, offset, length);
+            }
+        } catch (IOException e) {
+            throw translateIfClosed(e);
         }
     }
 
@@ -92,34 +114,54 @@ public class LazySeekableInputStream extends SeekableInputStream implements Vect
     public void preadFully(long position, byte[] buffer, int offset, int length)
             throws IOException {
         SeekableInputStream in = delegate();
-        if (in instanceof VectoredReadable) {
-            ((VectoredReadable) in).preadFully(position, buffer, offset, length);
-            return;
-        }
-        synchronized (in) {
-            in.seek(position);
-            IOUtils.readFully(in, buffer, offset, length);
+        try {
+            if (in instanceof VectoredReadable) {
+                ((VectoredReadable) in).preadFully(position, buffer, offset, length);
+                return;
+            }
+            synchronized (in) {
+                in.seek(position);
+                IOUtils.readFully(in, buffer, offset, length);
+            }
+        } catch (IOException e) {
+            throw translateIfClosed(e);
         }
     }
 
     @Override
     public void seek(long desired) throws IOException {
-        delegate().seek(desired);
+        try {
+            delegate().seek(desired);
+        } catch (IOException e) {
+            throw translateIfClosed(e);
+        }
     }
 
     @Override
     public long getPos() throws IOException {
-        return delegate().getPos();
+        try {
+            return delegate().getPos();
+        } catch (IOException e) {
+            throw translateIfClosed(e);
+        }
     }
 
     @Override
     public int read() throws IOException {
-        return delegate().read();
+        try {
+            return delegate().read();
+        } catch (IOException e) {
+            throw translateIfClosed(e);
+        }
     }
 
     @Override
     public int read(byte[] b, int off, int len) throws IOException {
-        return delegate().read(b, off, len);
+        try {
+            return delegate().read(b, off, len);
+        } catch (IOException e) {
+            throw translateIfClosed(e);
+        }
     }
 
     @Override

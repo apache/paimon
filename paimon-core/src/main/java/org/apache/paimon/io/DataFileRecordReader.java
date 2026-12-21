@@ -285,17 +285,17 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
     }
 
     /**
-     * Propagate interruptions, cancellations and timeouts regardless of {@code
-     * scan.ignore-corrupt-files} so transient or cancelled reads are never silently treated as
-     * corrupt files. {@link InternalError} (such as {@link java.util.zip.ZipError}) is only caught
-     * so that it can be ignored as a corrupt file when enabled.
+     * Propagate interruptions, cancellations, timeouts and read buffer failures regardless of
+     * {@code scan.ignore-corrupt-files} so transient or cancelled reads are never silently treated
+     * as corrupt files. {@link InternalError} (such as {@link java.util.zip.ZipError}) is only
+     * caught so that it can be ignored as a corrupt file when enabled.
      */
     public static void rethrowIfNotIgnorable(Throwable e, boolean ignoreCorruptFiles)
             throws IOException {
         if (e instanceof InternalError && !ignoreCorruptFiles) {
             throw (InternalError) e;
         }
-        if (ExceptionUtils.isInterruptionOrTimeout(e)) {
+        if (ExceptionUtils.isInterruptionOrTimeout(e) || ExceptionUtils.isReadBufferException(e)) {
             ExceptionUtils.rethrowIOException(e);
         }
     }

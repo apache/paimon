@@ -44,9 +44,9 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public final class FileReadCache {
 
     /**
-     * Internal sentinel used to ask waiters to compete for a fresh load when the owner was
-     * cancelled, without overloading {@link CompletableFuture#cancel(boolean)} which JDK's {@link
-     * CompletableFuture#get()} confuses with a loader-thrown {@link CancellationException}.
+     * Ask waiters to retry when the owner was cancelled or its read buffer failed. {@link
+     * CompletableFuture#get()} cannot distinguish {@link CompletableFuture#cancel(boolean)} from a
+     * loader-thrown {@link CancellationException}.
      */
     private static final Object RETRY_SIGNAL = new Object();
 
@@ -117,7 +117,7 @@ public final class FileReadCache {
             try {
                 Object result = load.get();
                 if (result == RETRY_SIGNAL) {
-                    // The loader was cancelled. Compete for a fresh load with our own reader.
+                    // Compete for a fresh load with our own reader.
                     continue;
                 }
                 return key.type.cast(result);
@@ -154,7 +154,7 @@ public final class FileReadCache {
             } else {
                 boolean retry = false;
                 try {
-                    retry = !(failure instanceof Error) && isCancellation(failure);
+                    retry = !(failure instanceof Error) && shouldRetry(failure);
                 } finally {
                     if (retry) {
                         load.complete(RETRY_SIGNAL);
@@ -166,13 +166,14 @@ public final class FileReadCache {
         }
     }
 
-    private static boolean isCancellation(Throwable failure) {
+    private static boolean shouldRetry(Throwable failure) {
         if (ExceptionUtils.isTimeoutException(failure)
                 || ExceptionUtils.isFileNotFoundException(failure)) {
             return false;
         }
         return Thread.currentThread().isInterrupted()
-                || ExceptionUtils.isCancellationException(failure);
+                || ExceptionUtils.isCancellationException(failure)
+                || ExceptionUtils.isReadBufferException(failure);
     }
 
     public synchronized <T> void put(Key<T> key, T value, long size) {
