@@ -22,9 +22,13 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.format.parquet.ParquetSchemaConverter;
+import org.apache.paimon.predicate.Contains;
+import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FunctionVisitor;
+import org.apache.paimon.predicate.LeafBinaryFunction;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.Like;
 import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.ArrayType;
@@ -254,12 +258,12 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitEndsWith(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            return stringMatch(fieldRef, EndsWith.INSTANCE, literal);
         }
 
         @Override
         public FilterPredicate visitContains(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            return stringMatch(fieldRef, Contains.INSTANCE, literal);
         }
 
         @Override
@@ -279,7 +283,35 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitLike(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            return stringMatch(fieldRef, Like.INSTANCE, literal);
+        }
+
+        /**
+         * A string match min/max cannot bound, pushed down as a {@link StringMatchPredicate} so
+         * that a row group whose dictionary holds no matching value can still be dropped.
+         */
+        private FilterPredicate stringMatch(
+                FieldRef fieldRef, LeafBinaryFunction function, Object literal) {
+            DataTypeRoot root = fieldRef.type().getTypeRoot();
+            if ((root != DataTypeRoot.CHAR && root != DataTypeRoot.VARCHAR)
+                    || !(literal instanceof BinaryString || literal instanceof String)) {
+                throw new UnsupportedOperationException();
+            }
+            Operators.Column<?> column = toParquetColumn(fieldRef);
+            if (!(column instanceof Operators.BinaryColumn)) {
+                throw new UnsupportedOperationException();
+            }
+            StringMatchPredicate predicate =
+                    new StringMatchPredicate(
+                            function, fieldRef.type(), BinaryString.fromString(literal.toString()));
+            try {
+                // A pattern the function rejects, such as a malformed LIKE escape, is left to the
+                // engine instead of failing the read.
+                predicate.keep(Binary.EMPTY);
+            } catch (RuntimeException e) {
+                throw new UnsupportedOperationException(e);
+            }
+            return FilterApi.userDefined((Operators.BinaryColumn) column, predicate);
         }
 
         @Override
@@ -1185,6 +1217,49 @@ public class ParquetFilters {
         @Override
         public boolean inverseCanDrop(Statistics<Float> statistics) {
             return false;
+        }
+    }
+
+    /**
+     * Keeps string values a Paimon {@link LeafBinaryFunction} matches. Min/max statistics cannot
+     * bound a substring or pattern match, so only the dictionary level can drop a row group.
+     */
+    public static class StringMatchPredicate extends UserDefinedPredicate<Binary>
+            implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        private final LeafBinaryFunction function;
+        private final org.apache.paimon.types.DataType type;
+        private final BinaryString literal;
+
+        public StringMatchPredicate(
+                LeafBinaryFunction function,
+                org.apache.paimon.types.DataType type,
+                BinaryString literal) {
+            this.function = function;
+            this.type = type;
+            this.literal = literal;
+        }
+
+        @Override
+        public boolean keep(Binary value) {
+            return value != null
+                    && function.test(type, BinaryString.fromBytes(value.getBytes()), literal);
+        }
+
+        @Override
+        public boolean canDrop(Statistics<Binary> statistics) {
+            return false;
+        }
+
+        @Override
+        public boolean inverseCanDrop(Statistics<Binary> statistics) {
+            return false;
+        }
+
+        @Override
+        public String toString() {
+            return function.toJson() + "(" + literal + ")";
         }
     }
 }
