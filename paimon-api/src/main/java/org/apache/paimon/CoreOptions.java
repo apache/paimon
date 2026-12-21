@@ -1640,12 +1640,6 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Define partition by table options, cannot define partition on DDL and table options at the same time.");
 
-    public static final ConfigOption<Float> LOOKUP_HASH_LOAD_FACTOR =
-            key("lookup.hash-load-factor")
-                    .floatType()
-                    .defaultValue(0.75F)
-                    .withDescription("The index load factor for lookup.");
-
     public static final ConfigOption<Long> LOOKUP_CACHE_ROWS =
             key("lookup.cache-rows")
                     .longType()
@@ -3133,17 +3127,6 @@ public class CoreOptions implements Serializable {
                     .longType()
                     .defaultValue(100000L)
                     .withDescription("Row count per shard for global index.");
-
-    public static final ConfigOption<Integer> GLOBAL_INDEX_BUILD_MAX_SHARD =
-            key("global-index.build.max-shard")
-                    .intType()
-                    .defaultValue(32)
-                    .withDescription(
-                            "The preferred max number of shards for building global index. "
-                                    + "If the number of shards calculated by 'global-index.row-count-per-shard' "
-                                    + "exceeds this value, max-shard will be automatically increased "
-                                    + "to accommodate the data volume while keeping "
-                                    + "'global-index.row-count-per-shard' unchanged.");
 
     public static final ConfigOption<Integer> GLOBAL_INDEX_BUILD_MAX_PARALLELISM =
             key("global-index.build.max-parallelism")

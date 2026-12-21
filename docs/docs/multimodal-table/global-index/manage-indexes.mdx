@@ -494,7 +494,6 @@ These table options affect global index build and read behavior:
 | `sorted-index.null-bitmap-shuffle.enabled` | `false` | Enable adaptive null bitmap compression during Spark/Flink single-column BTree and Bitmap index shuffle. Disabled builds retain their original shuffle paths. |
 | `global-index.row-count-per-shard` | `100000` | Target row count per shard for vector and full-text index builds, and the Row ID shard width for Spark bitmap builds. |
 | `global-index.build.parallelism` | `1` | Number of shards built concurrently by the local PyPaimon builder. Each shard may use native worker threads, so increase this value conservatively. |
-| `global-index.build.max-shard` | `32` | Preferred maximum shard count for global index builds. |
 | `global-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building non-sorted global indexes. |
 | `global-index.thread-num` | `32` | Maximum number of concurrent threads for global index I/O. |
 | `visibility-callback.enabled` | `false` | Whether JVM batch or bounded-stream writers wait after commit for existing partition indexes to cover newly appended ranges. Does not hide the committed snapshot. |

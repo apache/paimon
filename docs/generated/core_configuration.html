@@ -939,12 +939,6 @@ under the License.
             <td>The max parallelism of Flink/Spark for building global index.</td>
         </tr>
         <tr>
-            <td><h5>global-index.build.max-shard</h5></td>
-            <td style="word-wrap: break-word;">32</td>
-            <td>Integer</td>
-            <td>The preferred max number of shards for building global index. If the number of shards calculated by 'global-index.row-count-per-shard' exceeds this value, max-shard will be automatically increased to accommodate the data volume while keeping 'global-index.row-count-per-shard' unchanged.</td>
-        </tr>
-        <tr>
             <td><h5>global-index.column-update-action</h5></td>
             <td style="word-wrap: break-word;">THROW_ERROR</td>
             <td><p>Enum</p></td>
@@ -1160,12 +1154,6 @@ Mainly to resolve data skew on primary keys. We recommend starting with 64 mb wh
             <td style="word-wrap: break-word;">(none)</td>
             <td>Duration</td>
             <td>The discovery interval of lookup continuous reading. This is used as an SQL hint. If it's not configured, the lookup function will fallback to 'continuous.discovery-interval'.</td>
-        </tr>
-        <tr>
-            <td><h5>lookup.hash-load-factor</h5></td>
-            <td style="word-wrap: break-word;">0.75</td>
-            <td>Float</td>
-            <td>The index load factor for lookup.</td>
         </tr>
         <tr>
             <td><h5>lookup.merge-buffer-size</h5></td>
