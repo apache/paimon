@@ -27,8 +27,10 @@ import sys
 import threading
 import warnings
 from collections import deque
+from copy import deepcopy
 from typing import Any, Callable, Iterator, List, Optional
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import torch
@@ -421,7 +423,8 @@ class TorchDataset(Dataset):
         for value in row_ids:
             if isinstance(value, pa.Scalar):
                 value = value.as_py()
-            if isinstance(value, bool):
+            if isinstance(value, (bool, np.bool_)) or (
+                    isinstance(value, torch.Tensor) and value.dtype == torch.bool):
                 raise TypeError("Expected an integer row ID, got bool")
             row_id = operator.index(value)
             pos = bisect.bisect_right(index.starts, row_id) - 1
@@ -431,10 +434,21 @@ class TorchDataset(Dataset):
         return self._read_row_ids(requested) if requested else []
 
     def _read_row_ids(self, row_ids):
+        unique_ids = set(row_ids)
         ranges = Range.sort_and_merge_overlap(
-            [Range(row_id, row_id) for row_id in set(row_ids)], True)
+            [Range(row_id, row_id) for row_id in unique_ids], True)
         splits = self._select_splits(ranges)
+        rows = self._read_selected_rows(splits, row_ids)
+        # In-place transforms must not affect other occurrences of the same sample.
+        if len(unique_ids) < len(row_ids):
+            for i, row_id in enumerate(row_ids):
+                if row_id in unique_ids:
+                    unique_ids.remove(row_id)
+                else:
+                    rows[i] = deepcopy(rows[i])
+        return rows
 
+    def _read_selected_rows(self, splits, row_ids):
         if isinstance(self._row_ids, _RowIdRangeIndex):
             from pypaimon.read.read_dispatch import try_read_torch_blob_batch
             rows = try_read_torch_blob_batch(self.table_read, splits, row_ids, self._blob_parallelism)

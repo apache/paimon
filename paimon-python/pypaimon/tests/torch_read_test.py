@@ -28,6 +28,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pyarrow as pa
 from parameterized import parameterized
 import torch
@@ -719,25 +720,30 @@ class TorchReadTest(unittest.TestCase):
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
+        from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
         from pypaimon.globalindex.indexed_split import IndexedSplit
         from pypaimon.read.query_auth_split import QueryAuthSplit
 
         identifier = 'default.test_map_demand_blobs'
         schema = Schema(fields=[
-            DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB'))
+            DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB')),
+            DataField(2, 'info', AtomicType('VARIANT'))
         ], options={'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
                     'file.format': 'parquet', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
                     'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier).copy({"source.split.target-size": "1 b"})
+        variant = GenericVariant.from_python(1)
+        info = {'value': variant.value(), 'metadata': variant.metadata()}
 
         def append(start):
             builder = table.new_batch_write_builder()
             writer, commit = builder.new_write(), builder.new_commit()
             try:
                 writer.write_arrow(pa.Table.from_pylist(
-                    [{'id': i, 'image': None if i == 2 else bytes([i])} for i in range(start, start + 5)],
+                    [{'id': i, 'image': None if i == 2 else bytes([i]), 'info': info}
+                     for i in range(start, start + 5)],
                     schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
                 commit.commit(writer.prepare_commit())
             finally:
@@ -799,11 +805,17 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual([by_id[i] for i in [7, 1, 7]], reversed_view.get_by_row_ids([7, 1, 7]))
         self.assertEqual([by_id[7], by_id[1]], reversed_view.get_by_row_ids(pa.array([7, 1])))
         self.assertEqual([], reversed_view.get_by_row_ids([]))
+        # The BLOB reader creates separate row dictionaries, but VARIANT values are mutable too.
+        with_info = table.new_read_builder().with_projection(['image', 'info']).new_read()
+        repeated = with_info.to_torch(splits).get_by_row_ids([7, 1, 7])
+        repeated[0]['info'].clear()
+        self.assertEqual(info, repeated[2]['info'])
         with patch.object(reversed_view, '_select_splits', side_effect=AssertionError('unexpected read')):
             for ids in ([0, 10], [-1]):
                 with self.assertRaises(KeyError):
                     reversed_view.get_by_row_ids(ids)
-            for ids in ([True], [1.5], ['2'], b'1', pa.array([True]), pa.array([None])):
+            for ids in ([True], [1.5], ['2'], b'1', pa.array([True]), pa.array([None]),
+                        torch.tensor([True, False]), [0, torch.tensor(True)], np.array([False])):
                 with self.assertRaises(TypeError):
                     reversed_view.get_by_row_ids(ids)
 
@@ -965,8 +977,12 @@ class TorchReadTest(unittest.TestCase):
         row_id_dataset = row_id_read.to_torch(
             row_id_splits, streaming=False)
         self.assertEqual(expected_row_id, row_id_dataset[0])
-        self.assertEqual([expected_row_id], row_id_dataset.get_by_row_ids([expected_row_id['_ROW_ID']]))
-        self.assertEqual([expected[0]], restored.get_by_row_ids([expected_row_id['_ROW_ID']]))
+        row_id = expected_row_id['_ROW_ID']
+        repeated = row_id_dataset.get_by_row_ids(torch.tensor([row_id, row_id]))
+        self.assertEqual([expected_row_id, expected_row_id], repeated)
+        repeated[0].pop('_ROW_ID')
+        self.assertEqual(expected_row_id, repeated[1])
+        self.assertEqual([expected[0]], restored.get_by_row_ids([row_id]))
 
         loader = DataLoader(
             dataset,
