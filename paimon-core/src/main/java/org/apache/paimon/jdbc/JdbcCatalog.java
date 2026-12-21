@@ -62,6 +62,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -76,6 +77,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.PATH;
@@ -679,34 +681,47 @@ public class JdbcCatalog extends AbstractCatalog {
         Path fromPath = getTableLocation(fromTable);
         Path toPath = getTableLocation(toTable);
         boolean renamedPath = false;
+        AtomicBoolean commitAttempted = new AtomicBoolean(false);
+        AtomicBoolean committed = new AtomicBoolean(false);
+        AtomicBoolean rolledBack = new AtomicBoolean(false);
         try {
-            if (!new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
-                // FileIO.rename merges the source into an existing destination directory, so
-                // reject an unregistered destination before moving anything.
-                if (fileIO.exists(toPath)) {
-                    throw new RuntimeException(
-                            "Failed to rename changes of table "
-                                    + toTable.getFullName()
-                                    + " to underlying files: destination already exists.");
-                }
-                // Rename the file system's table directory before updating catalog metadata, so a
-                // failed move leaves the catalog unchanged.
-                try {
-                    if (!fileIO.rename(fromPath, toPath)) {
-                        throw new RuntimeException(
-                                "Failed to rename changes of table "
-                                        + toTable.getFullName()
-                                        + " to underlying files.");
-                    }
-                } catch (IOException e) {
-                    throw new RuntimeException(
-                            "Failed to rename changes of table "
-                                    + toTable.getFullName()
-                                    + " to underlying files.",
-                            e);
-                }
-                renamedPath = true;
+            // Invariant: rename metadata only while we still own the source directory. An empty
+            // schema list means the source disappeared (for example a concurrent rename) or the
+            // directory is corrupt; updating the catalog alone would point at nothing.
+            if (new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
+                throw new RuntimeException(
+                        "Failed to rename table "
+                                + fromTable.getFullName()
+                                + ": source directory "
+                                + fromPath
+                                + " does not exist or contains no schema files.");
             }
+
+            // FileIO.rename merges the source into an existing destination directory, so reject
+            // an unregistered destination before moving anything.
+            if (fileIO.exists(toPath)) {
+                throw new RuntimeException(
+                        "Failed to rename changes of table "
+                                + toTable.getFullName()
+                                + " to underlying files: destination already exists.");
+            }
+            // Rename the file system's table directory before updating catalog metadata, so a
+            // failed move leaves the catalog unchanged.
+            try {
+                if (!fileIO.rename(fromPath, toPath)) {
+                    throw new RuntimeException(
+                            "Failed to rename changes of table "
+                                    + toTable.getFullName()
+                                    + " to underlying files.");
+                }
+            } catch (IOException e) {
+                throw new RuntimeException(
+                        "Failed to rename changes of table "
+                                + toTable.getFullName()
+                                + " to underlying files.",
+                        e);
+            }
+            renamedPath = true;
 
             // Update paimon_tables and paimon_table_properties on one connection so that both
             // changes commit or roll back together.
@@ -727,23 +742,33 @@ public class JdbcCatalog extends AbstractCatalog {
                                             fromTable.getDatabaseName(),
                                             fromTable.getObjectName());
                                 }
+                                commitAttempted.set(true);
                                 conn.commit();
+                                committed.set(true);
                             } catch (SQLException e) {
-                                try {
-                                    conn.rollback();
-                                } catch (SQLException rollbackError) {
-                                    e.addSuppressed(rollbackError);
-                                }
+                                rollback(conn, e, rolledBack);
                                 throw e;
                             } catch (RuntimeException e) {
-                                try {
-                                    conn.rollback();
-                                } catch (SQLException rollbackError) {
-                                    e.addSuppressed(rollbackError);
-                                }
+                                rollback(conn, e, rolledBack);
                                 throw e;
                             } finally {
-                                conn.setAutoCommit(autoCommit);
+                                // A committed rename is durable; a failure to restore auto-commit
+                                // must not propagate and trigger directory compensation.
+                                try {
+                                    conn.setAutoCommit(autoCommit);
+                                } catch (SQLException restoreError) {
+                                    // Do not return a connection with an unknown auto-commit
+                                    // state to the pool.
+                                    try {
+                                        conn.close();
+                                    } catch (SQLException closeError) {
+                                        restoreError.addSuppressed(closeError);
+                                    }
+                                    LOG.warn(
+                                            "Failed to restore auto-commit after renaming table {}",
+                                            toTable.getFullName(),
+                                            restoreError);
+                                }
                             }
                             return null;
                         });
@@ -755,7 +780,33 @@ public class JdbcCatalog extends AbstractCatalog {
                 throw new RuntimeException("Interrupted in table rename", e);
             }
         } catch (Exception e) {
-            if (renamedPath) {
+            Boolean reconciledCommit = null;
+            if (renamedPath && !committed.get() && commitAttempted.get() && !rolledBack.get()) {
+                // commit() threw: the outcome is unknown. Reconcile with a fresh query before
+                // touching the directory.
+                try {
+                    reconciledCommit = isRenameCommitted(fromTable, toTable);
+                } catch (Exception reconcileError) {
+                    e.addSuppressed(reconcileError);
+                }
+            }
+
+            if (committed.get() || Boolean.TRUE.equals(reconciledCommit)) {
+                // The metadata change is durable (possibly despite a commit error). Keep the
+                // directory at its new location.
+                LOG.warn(
+                        "Rename of table {} committed despite an error; skipping directory compensation.",
+                        fromTable.getFullName(),
+                        e);
+                return;
+            }
+
+            if (shouldCompensateDirectory(
+                    renamedPath,
+                    commitAttempted.get(),
+                    committed.get(),
+                    rolledBack.get(),
+                    reconciledCommit)) {
                 try {
                     if (!fileIO.rename(toPath, fromPath)) {
                         e.addSuppressed(
@@ -771,6 +822,47 @@ public class JdbcCatalog extends AbstractCatalog {
             }
             throw new RuntimeException("Failed to rename table " + fromTable.getFullName(), e);
         }
+    }
+
+    /**
+     * Decide whether a failed rename should move the directory back. Compensation is only safe when
+     * the transaction is known not to have committed: either commit was never attempted, it was
+     * rolled back, or an ambiguous commit was reconciled as not committed. An unreconciled
+     * ambiguous commit must not be compensated.
+     */
+    @VisibleForTesting
+    static boolean shouldCompensateDirectory(
+            boolean renamedPath,
+            boolean commitAttempted,
+            boolean committed,
+            boolean rolledBack,
+            Boolean reconciledCommit) {
+        if (!renamedPath || committed) {
+            return false;
+        }
+        if (commitAttempted && !rolledBack) {
+            return Boolean.FALSE.equals(reconciledCommit);
+        }
+        return true;
+    }
+
+    private static void rollback(Connection conn, Exception cause, AtomicBoolean rolledBack) {
+        try {
+            conn.rollback();
+            rolledBack.set(true);
+        } catch (SQLException rollbackError) {
+            cause.addSuppressed(rollbackError);
+        }
+    }
+
+    private boolean isRenameCommitted(Identifier fromTable, Identifier toTable) {
+        return JdbcUtils.tableExists(
+                        connections, catalogKey, toTable.getDatabaseName(), toTable.getObjectName())
+                && !JdbcUtils.tableExists(
+                        connections,
+                        catalogKey,
+                        fromTable.getDatabaseName(),
+                        fromTable.getObjectName());
     }
 
     @Override

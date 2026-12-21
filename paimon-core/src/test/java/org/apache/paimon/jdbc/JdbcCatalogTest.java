@@ -72,6 +72,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1135,6 +1136,79 @@ public class JdbcCatalogTest extends CatalogTestBase {
 
         losing.renameTable(winner, target, false);
         assertThat(other.listTables(database)).containsExactly("target_table");
+    }
+
+    @Test
+    public void testRenameTableRejectsDisappearedSourceDuringRename() throws Exception {
+        String database = "rename_reverse_race_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier winner = Identifier.create(database, "winner_table");
+        Identifier loser = Identifier.create(database, "loser_table");
+        String uri =
+                "jdbc:sqlite:file:"
+                        + UUID.randomUUID().toString().replace("-", "")
+                        + "?mode=memory&cache=shared";
+
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog other = initCatalog(props, uri);
+        other.createDatabase(database, false);
+        other.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+        AtomicBoolean raced = new AtomicBoolean();
+        FileIO racingFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean moved = super.rename(src, dst);
+                        if (moved && raced.compareAndSet(false, true)) {
+                            // The second client already passed its validation; resume its
+                            // renameTableImpl after the source directory has disappeared.
+                            try {
+                                other.renameTableImpl(source, loser);
+                                secondFailure.set(
+                                        new AssertionError("second client should have failed"));
+                            } catch (Throwable t) {
+                                secondFailure.set(t);
+                            }
+                        }
+                        return moved;
+                    }
+                };
+        JdbcCatalog client = initCatalog(props, uri, racingFileIO);
+
+        client.renameTable(source, winner, false);
+
+        assertThat(secondFailure.get()).isNotNull();
+        assertThat(secondFailure.get().getCause()).isNotNull();
+        assertThat(secondFailure.get().getCause().getMessage())
+                .contains("does not exist or contains no schema files");
+        assertThat(client.listTables(database)).containsExactly("winner_table");
+        assertDoesNotThrow(() -> client.getTable(winner));
+        assertThatThrownBy(() -> client.getTable(loser))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(((JdbcCatalog) client).getTableLocation(winner))).isTrue();
+        assertThat(fileIO.exists(((JdbcCatalog) client).getTableLocation(loser))).isFalse();
+    }
+
+    @Test
+    public void testRenameCompensationPolicy() {
+        // committed: never compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, true, false, null)).isFalse();
+        // known rollback: compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, true, null)).isTrue();
+        // commit never attempted: compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(true, false, false, false, null)).isTrue();
+        // ambiguous commit reconciled as not committed: compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, false, false)).isTrue();
+        // ambiguous commit reconciled as committed: do not compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, false, true)).isFalse();
+        // unreconciled ambiguous commit: do not compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, false, null)).isFalse();
+        // directory was not moved: never compensate
+        assertThat(JdbcCatalog.shouldCompensateDirectory(false, false, false, false, null))
+                .isFalse();
     }
 
     @Test
