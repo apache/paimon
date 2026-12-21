@@ -65,6 +65,47 @@ class DataEvolutionCompactRangePlannerTest extends TableTestBase {
                 .build();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSizeOnlyCandidatesDependOnSplittingOption(boolean splitLargeFiles) throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        ManifestFile manifestFile = table.store().manifestFileFactory().create();
+        List<ManifestEntry> entries = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            entries.add(add("normal-" + i + ".parquet", i * 10L, 10L, 200L));
+        }
+        List<ManifestFileMeta> manifests = manifestFile.write(entries);
+        DataEvolutionCompactRangePlanner.CandidateOptions options =
+                new DataEvolutionCompactRangePlanner.CandidateOptions(
+                        false,
+                        false,
+                        Long.MAX_VALUE,
+                        512L,
+                        512L,
+                        1L,
+                        5L,
+                        schemaId -> table.schema().logicalRowType(),
+                        null,
+                        splitLargeFiles);
+        Queue<DataEvolutionCompactRangePlanner.RangeBatch> batches =
+                plan(
+                        new DataEvolutionCompactRangePlanner(manifestFile, null, 100, options),
+                        manifests);
+
+        if (splitLargeFiles) {
+            assertThat(batches).isEmpty();
+        } else {
+            assertThat(batches).hasSize(1);
+            assertThat(batches.poll().toRanges())
+                    .containsExactly(
+                            new Range(0, 29),
+                            new Range(30, 59),
+                            new Range(60, 89),
+                            new Range(90, 119));
+        }
+    }
+
     @Test
     void testPlansLiveLogicalRangesInBoundedFileBatches() throws Exception {
         createTableDefault();
@@ -477,7 +518,8 @@ class DataEvolutionCompactRangePlannerTest extends TableTestBase {
                 1L,
                 2L,
                 schemaId -> table.schema().logicalRowType(),
-                null);
+                null,
+                false);
     }
 
     private Queue<DataEvolutionCompactRangePlanner.RangeBatch> plan(

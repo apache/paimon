@@ -62,6 +62,14 @@ normal file `[0, 9]` changes file boundaries without changing any row's ID.
 Dedicated files contained in either old range are contained in the new range,
 so they do not need rewriting just because the normal files were merged.
 
+Normal files can merge when their count reaches `compaction.min.file-num`.
+When `data-evolution.compaction.split-large-files=false` (the default), two or more
+normal files can also trigger compaction below this count if their combined weighted
+size exceeds `target-file-size`. Each file contributes at least
+`source.split.open-file-cost` to that size. This additional size trigger applies to
+both adjacent normal ranges and column versions of one range. Enabling large-file
+splitting disables it; normal files then retain the existing count and split triggers.
+
 Both Spark and Flink provide:
 
 ```sql
@@ -159,7 +167,15 @@ Selection uses these existing options:
 - `compaction.min.file-num` triggers selection when a group reaches that file
   count. Above the threshold, the planner selects enough newest files to reduce
   the count toward the threshold. A single selected file is left unchanged.
-  BLOB groups retain their existing two-file trigger.
+  Data Evolution normal-file batches can also trigger compaction below this
+  count when splitting is disabled (`data-evolution.compaction.split-large-files=false`)
+  and two or more files have a combined weighted size greater than
+  `target-file-size`. Each file contributes at least
+  `source.split.open-file-cost` to the weighted size. Such batches use a
+  two-file minimum for incremental selection and still apply the size-ratio and
+  amplification checks.
+  BLOB groups retain their existing two-file trigger, and VECTOR groups retain
+  the configured minimum count.
 - `compaction.size-ratio` is the percentage allowance when comparing the
   selected files' accumulated size with the next older version's size. A much
   larger older version stops size-based selection.
@@ -235,8 +251,18 @@ Every BLOB or VECTOR file must remain fully contained in a single normal file's
 row-ID range. An estimated cut inside a dedicated file moves to the end of its range,
 including any overlapping ranges from different columns or versions and ranges produced
 by dedicated compaction in the same batch. Output files may therefore exceed
-`target-file-size`. If these ranges prevent any split, file size alone does not trigger a compaction task. Normal
-merging based on `compaction.min.file-num` remains available.
+`target-file-size`. If a dedicated range covers the whole normal range, the file cannot
+be split at all and file size alone does not trigger a compaction task. If the estimated
+cut only snaps to the end of a range that covers part of it, the plan keeps the original
+range and the existing large-file trigger still rewrites the file. With splitting
+enabled, normal-file merging still requires `compaction.min.file-num`; the additional
+size trigger is disabled, including for multiple column versions of the same row range.
+This prevents the new trigger from repeatedly merging files produced by splitting.
+Existing file-count and large-file split triggers, incremental version selection, and
+dedicated compaction remain available. Files merged while splitting was disabled are
+still handled by the existing large-file trigger once splitting is enabled, including
+this same rewrite. Disable splitting to compact normal-file batches below the configured
+file count when their combined weighted size exceeds `target-file-size`.
 
 ### Materialize Deletion Vectors
 
