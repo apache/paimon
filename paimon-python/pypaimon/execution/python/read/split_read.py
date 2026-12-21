@@ -124,6 +124,18 @@ def format_identifier(file_name):
     return ext
 
 
+class _PreloadedDeletionVectorSplit(DataSplit):
+    """A temporary single-file split for in-process reads only.
+
+    The predicate reader reuses the deletion vector the planner loaded to
+    track physical row positions, avoiding a second read of the vector file.
+    """
+
+    def __init__(self, data_file, partition, bucket, deletion_file, deletion_vector):
+        super().__init__([data_file], partition, bucket, True, [deletion_file])
+        self.deletion_vector = deletion_vector
+
+
 class SplitRead(ABC):
     """Abstract base class for split reading operations."""
 
@@ -888,6 +900,10 @@ class SplitRead(ABC):
             for file in self.split.files)
 
     def _genarate_deletion_file_readers(self):
+        if isinstance(self.split, _PreloadedDeletionVectorSplit):
+            vector = self.split.deletion_vector
+            self.deletion_file_readers = {self.split.files[0].file_name: lambda: vector}
+            return
         self.deletion_file_readers = {}
         if self.split.data_deletion_files:
             for data_file, deletion_file in zip(self.split.files, self.split.data_deletion_files):
