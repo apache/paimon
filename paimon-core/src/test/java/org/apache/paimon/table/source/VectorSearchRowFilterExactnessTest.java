@@ -29,6 +29,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -38,6 +39,7 @@ import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
+import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
@@ -58,6 +60,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
@@ -85,10 +88,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 /**
  * Vector search with a row filter must rank an exact match set: candidate-only scalar index answers
@@ -1402,6 +1407,89 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         Predicate containsZeta =
                 new PredicateBuilder(table.rowType()).contains(1, BinaryString.fromString("zeta"));
         assertThat(search(table, containsZeta, 1)).isEmpty();
+    }
+
+    @Test
+    void testCompressedExactMatches() {
+        int rows = 10_000_000;
+        RoaringNavigableMap64 matches = new RoaringNavigableMap64();
+        for (int i = 0; i < rows; i += 2) {
+            matches.add(i);
+        }
+        RowType type = RowType.of(DataTypes.STRING());
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate term = builder.matchAny(0, "lake");
+        Predicate contains = builder.contains(0, BinaryString.fromString("ake"));
+        GlobalIndexEvaluator.Evaluation evaluation = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(evaluation.allPredicatesEvaluated()).thenReturn(true);
+        when(evaluation.result()).thenReturn(GlobalIndexResult.create(matches));
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(textFile("text", 0, 0, rows - 1, SIMPLE));
+        when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(term));
+        assertThat(FilteredRowIdReader.isExact(type, term, evaluation, files, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, term, evaluation, files, schema))
+                .isSameAs(matches);
+
+        files.add(scalarFile("bitmap", 0, rows - 1));
+        when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(contains));
+        assertThat(FilteredRowIdReader.isExact(type, contains, evaluation, files, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, contains, evaluation, files, schema))
+                .isSameAs(matches);
+
+        files.add(scalarFile("btree", 0, 1000));
+        assertThat(FilteredRowIdReader.isExact(type, contains, evaluation, files, schema))
+                .isFalse();
+        RoaringNavigableMap64 exact =
+                FilteredRowIdReader.exactMatches(
+                        mock(DataEvolutionGlobalIndexScanner.class),
+                        type,
+                        contains,
+                        evaluation,
+                        files,
+                        matches,
+                        schema);
+        assertThat(matches.getLongCardinality()).isEqualTo(rows / 2);
+        assertThat(exact.getLongCardinality()).isEqualTo(rows / 2 - 501);
+        assertThat(exact.intersects(0, 1001)).isFalse();
+        assertThat(RoaringNavigableMap64.and(exact, matches)).isEqualTo(exact);
+    }
+
+    @Test
+    void testExactMatchesAtLongMax() {
+        long end = Long.MAX_VALUE;
+        RoaringNavigableMap64 matches = RoaringNavigableMap64.bitmapOf(end - 4, end - 2, end);
+        RowType type = RowType.of(DataTypes.STRING());
+        Predicate filter = new PredicateBuilder(type).contains(0, BinaryString.fromString("ake"));
+        GlobalIndexEvaluator.Evaluation evaluation = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(evaluation.allPredicatesEvaluated()).thenReturn(true);
+        when(evaluation.result()).thenReturn(GlobalIndexResult.create(matches));
+        when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", end - 4, end - 4));
+        files.add(scalarFile("bitmap", end - 2, end));
+        // The gap between the two files contains no hit.
+        assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, evaluation, files, schema))
+                .isSameAs(matches);
+        files.add(scalarFile("btree", end - 1, end));
+        assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema)).isFalse();
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, evaluation, files, schema))
+                .containsExactly(end - 4, end - 2);
+        assertThat(matches.contains(end)).isTrue();
+    }
+
+    private static IndexFileMeta scalarFile(String type, long from, long to) {
+        return new IndexFileMeta(
+                type,
+                type + from,
+                1,
+                to - from + 1,
+                new GlobalIndexMeta(from, to, 0, null, null),
+                null);
     }
 
     @Test
