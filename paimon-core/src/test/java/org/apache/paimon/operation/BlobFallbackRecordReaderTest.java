@@ -821,6 +821,50 @@ public class BlobFallbackRecordReaderTest {
         assertThat(counts.get(oldFile.fileName()).skipCount).isEqualTo(3);
     }
 
+    @Test
+    public void testBlobFallbackRecordReaderPadsCorruptTailWithDeletionVectorAndRowRanges()
+            throws Exception {
+        DataFileMeta newFile = blobFile("new-file", 0, 4, 2);
+        DataFileMeta oldFile = blobFile("old-file", 0, 8, 1);
+        List<Range> rowRanges = ranges(0, 2, 4, 5, 7, 7);
+        BitmapDeletionVector deletionVector = new BitmapDeletionVector();
+        deletionVector.delete(2);
+        deletionVector.delete(5);
+
+        // The newer file is corrupt after row 0. Its padding over rows 1 to 3 must skip deleted
+        // row 2 and unselected row 3, and its gap over rows 4 to 7 must skip deleted row 5 and
+        // unselected row 6, so both groups stay aligned: row 1 is dropped, rows 4 and 7 come from
+        // the older file.
+        ReadResult rows =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file -> {
+                                    List<InternalRow> fileRows = fileRows(file, rowRanges);
+                                    return new ApplyDeletionVectorReader(
+                                            oneRowPerBatchReader(
+                                                    file,
+                                                    file == newFile
+                                                            ? fileRows.subList(0, 1)
+                                                            : fileRows),
+                                            deletionVector,
+                                            file.nonNullFirstRowId());
+                                },
+                                (reader, range) ->
+                                        new ApplyDeletionVectorReader(
+                                                reader, deletionVector, range.from),
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                rowRanges,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true));
+
+        assertThat(rows.rowIds).containsExactly(0L, 4L, 7L);
+        assertThat(rows.sequenceNumbers).containsExactly(2L, 1L, 1L);
+        assertThat(rows.nullBlobRowCount).isZero();
+    }
+
     private static Range enclosingRange(List<DataFileMeta> files) {
         return new Range(
                 files.stream().mapToLong(DataFileMeta::nonNullFirstRowId).min().getAsLong(),

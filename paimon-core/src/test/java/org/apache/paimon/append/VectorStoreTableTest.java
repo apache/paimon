@@ -1332,8 +1332,77 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         assertThat(vectors).containsExactly(10F, 12F, 13F);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLimitKeepsLaterSplitsWhenIgnoringLostVectorFile(boolean corrupt)
+            throws Exception {
+        FileStoreTable table = createTwoGroupLimitTable();
+        long base = table.latestSnapshot().get().id() - 3;
+
+        RowType readType =
+                RowType.of(
+                        table.rowType().getField("u"),
+                        table.rowType().getField("v"),
+                        SpecialFields.ROW_ID);
+        ReadBuilder complete =
+                incrementalRead(table, base, base + 3).withReadType(readType).withLimit(4);
+        List<Split> completeSplits = complete.newScan().plan().splits();
+        assertThat(completeSplits).hasSize(1);
+        assertThat(readProjected(complete, row -> row.getLong(2))).containsExactly(0L, 1L, 2L, 3L);
+
+        String lostVector =
+                ((DataSplit) completeSplits.get(0))
+                        .dataFiles().stream()
+                                .filter(file -> file.maxSequenceNumber() == base + 1)
+                                .findFirst()
+                                .get()
+                                .fileName();
+        FileStoreTable tableWithLost =
+                withUnreadableFile(table, lostVector, corrupt, new HashMap<>());
+        ReadBuilder read =
+                incrementalRead(tableWithLost, base, base + 3).withReadType(readType).withLimit(4);
+        assertThat(read.newScan().plan().splits()).hasSize(2);
+        assertThat(readProjected(read, row -> row.getLong(2))).containsExactly(3L, 4L, 5L, 6L);
+    }
+
     @Test
-    public void testLimitKeepsLaterSplitsWhenIgnoringLostVectorFile() throws Exception {
+    public void testLimitKeepsLaterSplitsWhenSkippingJsonParseErrors() throws Exception {
+        FileStoreTable table = createTwoGroupLimitTable();
+        long base = table.latestSnapshot().get().id() - 3;
+        RowType readType =
+                RowType.of(
+                        table.rowType().getField("u"),
+                        table.rowType().getField("v"),
+                        SpecialFields.ROW_ID);
+        List<Split> splits =
+                incrementalRead(table, base, base + 3)
+                        .withReadType(readType)
+                        .withLimit(4)
+                        .newScan()
+                        .plan()
+                        .splits();
+        assertThat(splits).hasSize(1);
+        DataFileMeta uFile =
+                ((DataSplit) splits.get(0))
+                        .dataFiles().stream()
+                                .filter(file -> file.maxSequenceNumber() == base + 1)
+                                .findFirst()
+                                .get();
+        replaceJsonLine(table, uFile, 1, "{not-valid-json");
+
+        // No ignore option is set: only the vector format can skip the bad line of row 1.
+        FileStoreTable ignoreParseTable =
+                table.copy(Collections.singletonMap("json.ignore-parse-errors", "true"));
+        ReadBuilder read =
+                incrementalRead(ignoreParseTable, base, base + 3)
+                        .withReadType(readType)
+                        .withLimit(4);
+        assertThat(read.newScan().plan().splits()).hasSize(2);
+        assertThat(readProjected(read, row -> row.getLong(2)))
+                .containsExactly(0L, 2L, 3L, 4L, 5L, 6L);
+    }
+
+    private FileStoreTable createTwoGroupLimitTable() throws Exception {
         createTableWithBlobAndVector();
         FileStoreTable writeTable = getTableDefault();
         try (BatchTableWrite write =
@@ -1359,35 +1428,10 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                         .copy(
                                 Collections.singletonMap(
                                         CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(), "1 b"));
-        long base = table.latestSnapshot().get().id();
         updateVectors(0, Collections.singletonList("u"), vectors(10, 3));
         updateVectors(1, Collections.singletonList("v"), vectors(21, 3));
         updateVectors(4, Collections.singletonList("v"), vectors(24, 3));
-
-        RowType readType =
-                RowType.of(
-                        table.rowType().getField("u"),
-                        table.rowType().getField("v"),
-                        SpecialFields.ROW_ID);
-        ReadBuilder complete =
-                incrementalRead(table, base, base + 3).withReadType(readType).withLimit(4);
-        List<Split> completeSplits = complete.newScan().plan().splits();
-        assertThat(completeSplits).hasSize(1);
-        assertThat(readProjected(complete, row -> row.getLong(2))).containsExactly(0L, 1L, 2L, 3L);
-
-        String lostVector =
-                ((DataSplit) completeSplits.get(0))
-                        .dataFiles().stream()
-                                .filter(file -> file.maxSequenceNumber() == base + 1)
-                                .findFirst()
-                                .get()
-                                .fileName();
-        FileStoreTable tableWithLost =
-                withUnreadableFile(table, lostVector, false, new HashMap<>());
-        ReadBuilder read =
-                incrementalRead(tableWithLost, base, base + 3).withReadType(readType).withLimit(4);
-        assertThat(read.newScan().plan().splits()).hasSize(2);
-        assertThat(readProjected(read, row -> row.getLong(2))).containsExactly(3L, 4L, 5L, 6L);
+        return table;
     }
 
     @Test
@@ -1878,6 +1922,29 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 .hasMessageContaining("is not null but can't find any file contains it");
     }
 
+    private static void replaceJsonLine(
+            FileStoreTable table, DataFileMeta file, int lineIndex, String badLine)
+            throws IOException {
+        Path path =
+                table.store()
+                        .pathFactory()
+                        .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
+                        .toPath(file);
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader reader =
+                new BufferedReader(
+                        new InputStreamReader(
+                                table.fileIO().newInputStream(path), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lines.add(line);
+            }
+        }
+        assertThat(lines).hasSize((int) file.rowCount());
+        lines.set(lineIndex, badLine);
+        table.fileIO().overwriteFileUtf8(path, String.join("\n", lines) + "\n");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"{not-valid-json", "null"})
     public void testJsonIgnoreParseErrorsAlignsBlobAndVectorByRowId(String badLine)
@@ -1898,25 +1965,7 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                 .filter(file -> !isBlobFile(file.fileName()))
                                 .findFirst()
                                 .get();
-        Path vectorPath =
-                table.store()
-                        .pathFactory()
-                        .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
-                        .toPath(vectorFile);
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader reader =
-                new BufferedReader(
-                        new InputStreamReader(
-                                table.fileIO().newInputStream(vectorPath),
-                                StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                lines.add(line);
-            }
-        }
-        assertThat(lines).hasSize(4);
-        lines.set(1, badLine);
-        table.fileIO().overwriteFileUtf8(vectorPath, String.join("\n", lines) + "\n");
+        replaceJsonLine(table, vectorFile, 1, badLine);
 
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.INCREMENTAL_BETWEEN.key(), base + "," + (base + 2));
