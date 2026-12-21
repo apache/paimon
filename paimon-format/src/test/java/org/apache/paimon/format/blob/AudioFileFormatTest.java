@@ -43,6 +43,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.zip.CRC32;
@@ -219,6 +221,41 @@ class AudioFileFormatTest {
             assertThat(new AudioFileMeta(in, bytes.length, null).physicalAudioNumber())
                     .isEqualTo(2);
         }
+    }
+
+    @Test
+    void skipsOnlyDeclaredAudioExtensions() throws IOException {
+        // Two rows, stride 2, stream 1. The opaque blocks need not be valid index arrays.
+        byte[] pack = extendedPack(0x80000004, new byte[] {1, -1, 2, 3, 4});
+        AudioFileMeta meta =
+                new AudioFileMeta(new ByteArraySeekableStream(pack), pack.length, null);
+        assertThat(meta.frame(1, "pack").startSample()).isEqualTo(2);
+        assertThat(meta.frame(1, "pack").streamIndex()).isEqualTo(1);
+
+        for (byte[] block : new byte[][] {{}, {-128}, {-128, 0}, {2, 1}, {0, 1}}) {
+            byte[] invalid = extendedPack(4, block);
+            assertThatThrownBy(
+                            () ->
+                                    new AudioFileMeta(
+                                            new ByteArraySeekableStream(invalid),
+                                            invalid.length,
+                                            null))
+                    .isInstanceOf(IOException.class);
+        }
+    }
+
+    private static byte[] extendedPack(int flags, byte[] blocks) {
+        byte[] arrays = {1, 2, 1, 4, 1, 0, 1, 0, 1, 8, 1, 4, 1, 2};
+        int size = Integer.BYTES + arrays.length + blocks.length;
+        ByteBuffer pack =
+                ByteBuffer.allocate(1 + size + AudioFormatWriter.FILE_FOOTER_LENGTH)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        pack.put((byte) 'x').putInt(flags | 3).put(arrays).put(blocks);
+        CRC32 crc = new CRC32();
+        crc.update(pack.array(), 1, size);
+        pack.putInt(size).putInt((int) crc.getValue());
+        pack.putInt(AudioFormatWriter.MAGIC_NUMBER).put(AudioFormatWriter.VERSION);
+        return pack.array();
     }
 
     @Test

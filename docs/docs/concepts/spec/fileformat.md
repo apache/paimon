@@ -510,7 +510,7 @@ Fixed-width integers are little-endian.
 +------------------------------+
 | Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
 +------------------------------+
-| Flags                        | 4 bytes, bit 0 indicates Span Strides, bit 1 indicates Span Stream Indexes
+| Flags                        | 4 bytes, bits 0–1 indicate optional arrays, bits 2–31 indicate extensions
 | Payload Lengths              | Byte length of each payload
 | Span Row Counts              | Number of logical rows in each span
 | Span Payload References      | Zero-based payload index, -1 for NULL, -2 for placeholder
@@ -518,9 +518,10 @@ Fixed-width integers are little-endian.
 | Span Sample Counts           | Number of sample frames per window
 | Span Strides                 | Present if bit 0 is set. Sample frames between window starts
 | Span Stream Indexes          | Present if bit 1 is set. Zero-based audio stream index
+| Optional Extensions          | One length-prefixed block per set bit from 2 to 31
 +------------------------------+
 | Metadata Length              | 4 bytes, metadata byte count
-| Metadata CRC32               | 4 bytes, checksum from flags through the last array
+| Metadata CRC32               | 4 bytes, checksum of all metadata including extensions
 | Magic Number                 | 4 bytes, 0x4F494455
 | Version                      | 1 byte, 1
 +------------------------------+
@@ -530,13 +531,19 @@ Each array starts with its encoded byte length (unsigned varint), followed by
 Delta-ZigZag-Varint values. Payload lengths sum to the data region size. Their prefix
 sums locate the payloads. Each span array has one entry per span.
 
-`Flags` applies to the entire file. A set bit includes the corresponding array
-for **all** spans. A clear bit omits the array. Bits 2–31 must be zero.
+`Flags` applies to the entire file. For bits 0 and 1, a set bit includes the
+corresponding array for all spans. A clear bit omits the array.
 
 | Bit (mask) | Array | Writer sets the bit if any span has | Reader default when clear |
 | --- | --- | --- | --- |
 | 0 (`0x01`) | Span Strides | A stride different from its sample count | Each span's own sample count |
 | 1 (`0x02`) | Span Stream Indexes | A nonzero audio stream index | Stream 0 for every span |
+
+Bits 2–31 indicate optional extensions that cannot change which samples a row selects.
+After the arrays, each set bit adds one block in ascending bit order. Each block starts
+with a canonical unsigned varint byte length followed by that many bytes.
+Readers skip unknown blocks by length and reject truncated blocks or undeclared trailing bytes.
+Changes to sample selection require a new format version. Readers reject unsupported versions.
 
 `streamIndex` counts only audio streams in the container, starting at zero.
 Channel selection is independent. Each sample frame contains one value per channel.
@@ -562,8 +569,7 @@ For example, a three-row span with `first_sample = 0`, `sample_count = 16000` an
 `stride = 8000` selects `[0, 16000)`, `[8000, 24000)` and `[16000, 32000)`.
 At 16 kHz, these are one-second windows with 50% overlap.
 
-Readers reject unknown flags and versions. Metadata length in bytes and row count
-must each fit in a signed 32-bit integer.
+Metadata length in bytes and row count must each fit in a signed 32-bit integer.
 
 A little-endian `AudioFrameDescriptor` identifies one decoded sample range:
 

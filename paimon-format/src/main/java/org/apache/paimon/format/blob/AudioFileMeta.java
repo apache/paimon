@@ -94,9 +94,6 @@ public class AudioFileMeta {
             throw corrupt("index checksum mismatch");
         }
         int flags = BytesUtils.getInt(bytes, 0);
-        if ((flags & ~(AudioFormatWriter.HAS_STRIDE | AudioFormatWriter.HAS_STREAM_INDEX)) != 0) {
-            throw corrupt("unknown metadata flags");
-        }
         ByteBuffer metadata = ByteBuffer.wrap(bytes);
         metadata.position(Integer.BYTES);
         lengths = readIndex(metadata);
@@ -109,6 +106,13 @@ public class AudioFileMeta {
                 (flags & AudioFormatWriter.HAS_STREAM_INDEX) != 0
                         ? readIndex(metadata)
                         : new long[spanLengths.length];
+        // Each remaining flag adds one length-prefixed, skippable block in bit order.
+        for (int bit = 2; bit < Integer.SIZE; bit++) {
+            if ((flags & (1 << bit)) != 0) {
+                int size = readLength(metadata);
+                metadata.position(metadata.position() + size);
+            }
+        }
         if (metadata.hasRemaining()) {
             throw corrupt("unexpected trailing metadata");
         }
@@ -171,13 +175,17 @@ public class AudioFileMeta {
         this.selection = selection == null ? null : selection.clone();
     }
 
+    private static int readLength(ByteBuffer metadata) throws IOException {
+        int size = VarLengthIntUtils.decodeInt(metadata);
+        if (size > metadata.remaining()) {
+            throw corrupt("invalid metadata block length");
+        }
+        return size;
+    }
+
     private static long[] readIndex(ByteBuffer metadata) throws IOException {
         try {
-            int size = VarLengthIntUtils.decodeInt(metadata);
-            if (size < 0 || size > metadata.remaining()) {
-                throw corrupt("invalid array length");
-            }
-            byte[] encoded = new byte[size];
+            byte[] encoded = new byte[readLength(metadata)];
             metadata.get(encoded);
             return DeltaVarintCompressor.decompress(encoded);
         } catch (RuntimeException e) {
