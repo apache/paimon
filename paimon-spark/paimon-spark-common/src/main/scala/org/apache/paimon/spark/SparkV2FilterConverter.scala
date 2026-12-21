@@ -18,12 +18,14 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.predicate.{Predicate, PredicateBuilder, Transform}
-import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
-import org.apache.paimon.types.{ArrayType, RowType}
+import org.apache.paimon.data.Timestamp
+import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
+import org.apache.paimon.spark.catalyst.optimizer.{PushDownArrayPredicates, PushDownTextMatch}
+import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonArrayTransform, toPaimonLiteral, toPaimonTransform}
+import org.apache.paimon.types.{ArrayType, DataType, DataTypeChecks, DataTypeFamily, MapType, RowType, VariantType}
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.connector.expressions.{Expression, Literal}
+import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.{And, Not, Or, Predicate => SparkPredicate}
 import org.apache.spark.sql.types.{ArrayType => SparkArrayType}
 
@@ -46,6 +48,12 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
   }
 
   private def convert(sparkPredicate: SparkPredicate): Predicate = {
+    // VARIANT has no literal representation in Paimon predicates. Spark exposes VARIANT as a
+    // string, so keep such comparisons in Spark instead of pushing them down.
+    if (comparesVariant(sparkPredicate)) {
+      throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+    }
+
     sparkPredicate.name() match {
       case EQUAL_TO =>
         sparkPredicate match {
@@ -53,7 +61,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             if (isNaN(literal)) {
               builder.isNaN(transform)
             } else {
-              builder.equal(transform, literal)
+              equal(transform, literal)
             }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -67,7 +75,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             } else if (isNaN(literal)) {
               builder.isNaN(transform)
             } else {
-              PredicateBuilder.and(builder.isNotNull(transform), builder.equal(transform, literal))
+              PredicateBuilder.and(builder.isNotNull(transform), equal(transform, literal))
             }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -76,7 +84,13 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case NOT_EQUAL =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
-            builder.notEqual(transform, literal)
+            nextMicro(transform, literal) match {
+              case Some(next) =>
+                PredicateBuilder.or(
+                  builder.lessThan(transform, literal),
+                  builder.greaterOrEqual(transform, next))
+              case None => builder.notEqual(transform, literal)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -84,7 +98,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case GREATER_THAN =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
-            builder.greaterThan(transform, literal)
+            nextMicro(transform, literal) match {
+              case Some(next) => builder.greaterOrEqual(transform, next)
+              case None => builder.greaterThan(transform, literal)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -92,6 +109,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case GREATER_THAN_OR_EQUAL =>
         sparkPredicate match {
           case BinaryPredicate((transform, literal)) =>
+            nextMicro(transform, literal)
             builder.greaterOrEqual(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -100,6 +118,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case LESS_THAN =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
+            nextMicro(transform, literal)
             builder.lessThan(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -108,7 +127,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case LESS_THAN_OR_EQUAL =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
-            builder.lessOrEqual(transform, literal)
+            nextMicro(transform, literal) match {
+              case Some(next) => builder.lessThan(transform, next)
+              case None => builder.lessOrEqual(transform, literal)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -116,7 +138,11 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case IN =>
         sparkPredicate match {
           case MultiPredicate(transform, literals) =>
-            builder.in(transform, literals.toList.asJava)
+            if (exceedsSparkTimestampPrecision(transform)) {
+              PredicateBuilder.or(literals.map(literal => equal(transform, literal)).asJava)
+            } else {
+              builder.in(transform, literals.toList.asJava)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -170,14 +196,19 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
 
-      case STRING_CONTAINS =>
+      case PushDownTextMatch.Symbol => PushDownTextMatch.convert(sparkPredicate, builder)
+
+      case ARRAY_MEMBERSHIP | STRING_CONTAINS =>
         sparkPredicate match {
-          case ArrayLiteralPredicate(transform, literals) =>
+          case ArrayLiteralPredicate(transform, literals)
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arraysOverlap(transform, literals.asJava)
-          case BinaryPredicate(transform, literal)
-              if transform.outputType().isInstanceOf[ArrayType] =>
+          case ArrayElementPredicate(transform, literal)
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arrayContains(transform, literal)
-          case BinaryPredicate(transform, literal) =>
+          case BinaryPredicate(transform, literal)
+              if sparkPredicate.name() == STRING_CONTAINS &&
+                !transform.outputType().isInstanceOf[ArrayType] =>
             builder.contains(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -190,6 +221,48 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
         PredicateBuilder.alwaysFalse()
 
       case _ => throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+    }
+  }
+
+  private def equal(transform: Transform, literal: Object): Predicate = {
+    nextMicro(transform, literal) match {
+      case Some(next) =>
+        PredicateBuilder.and(
+          builder.greaterOrEqual(transform, literal),
+          builder.lessThan(transform, next))
+      case None => builder.equal(transform, literal)
+    }
+  }
+
+  /**
+   * Spark reads a timestamp with sub-microsecond precision truncated to whole microseconds, so a
+   * comparison with a microsecond literal L holds for the stored values in [L, L + 1us). For such a
+   * column, returns L + 1us so callers can compare the stored values with the microsecond
+   * boundaries Spark sees. Only direct field accesses, including nested fields, can use these
+   * boundaries. Keep null literals unchanged so that IN and NOT IN retain SQL null semantics.
+   */
+  private def nextMicro(transform: Transform, literal: Object): Option[Timestamp] = {
+    if (!exceedsSparkTimestampPrecision(transform)) {
+      None
+    } else {
+      (transform, literal) match {
+        case (_: FieldTransform | _: NestedFieldTransform, null) => None
+        case (_: FieldTransform | _: NestedFieldTransform, timestamp: Timestamp) =>
+          Some(Timestamp.fromMicros(Math.addExact(timestamp.toMicros, 1L)))
+        case _ =>
+          throw new UnsupportedOperationException(
+            s"Cannot align $transform with Spark's microsecond timestamps.")
+      }
+    }
+  }
+
+  private def comparesVariant(sparkPredicate: SparkPredicate): Boolean = {
+    val children = sparkPredicate.children()
+    children.exists(_.isInstanceOf[Literal[_]]) && children.exists {
+      // Resolve the full path, a variant can also be nested inside a row or an array.
+      case ref: NamedReference =>
+        toPaimonTransform(ref, rowType).exists(transform => containsVariant(transform.outputType()))
+      case _ => false
     }
   }
 
@@ -238,8 +311,25 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
     def unapply(sparkPredicate: SparkPredicate): Option[(Transform, Seq[Object])] = {
       sparkPredicate.children() match {
         case Array(e: Expression, literal: Literal[_])
-            if literal.dataType().isInstanceOf[SparkArrayType] =>
-          toPaimonTransform(e, rowType).map((_, toPaimonArrayLiteral(literal)))
+            if literal.value() != null && literal.dataType().isInstanceOf[SparkArrayType] =>
+          toPaimonArrayTransform(e, rowType).collect {
+            case transform if transform.outputType().isInstanceOf[ArrayType] =>
+              (transform, toPaimonArrayLiteral(literal))
+          }
+        case _ => None
+      }
+    }
+  }
+
+  private object ArrayElementPredicate {
+    def unapply(sparkPredicate: SparkPredicate): Option[(Transform, Object)] = {
+      sparkPredicate.children() match {
+        case Array(e: Expression, r: Literal[_])
+            if r.value() != null && !r.dataType().isInstanceOf[SparkArrayType] =>
+          toPaimonArrayTransform(e, rowType).collect {
+            case transform if transform.outputType().isInstanceOf[ArrayType] =>
+              (transform, toPaimonLiteral(r))
+          }
         case _ => None
       }
     }
@@ -264,12 +354,40 @@ object SparkV2FilterConverter extends Logging {
   private val STRING_START_WITH = "STARTS_WITH"
   private val STRING_END_WITH = "ENDS_WITH"
   private val STRING_CONTAINS = "CONTAINS"
+  private val ARRAY_MEMBERSHIP = PushDownArrayPredicates.ARRAY_MEMBERSHIP_SYMBOL
   private val ALWAYS_TRUE = "ALWAYS_TRUE"
   private val ALWAYS_FALSE = "ALWAYS_FALSE"
+
+  private def exceedsSparkTimestampPrecision(transform: Transform): Boolean = {
+    val outputType = transform.outputType()
+    outputType != null && outputType.is(DataTypeFamily.TIMESTAMP) &&
+    DataTypeChecks.getPrecision(outputType) > SPARK_TIMESTAMP_PRECISION
+  }
+
+  private def exceedsSparkArrayTimestampPrecision(transform: Transform): Boolean = {
+    transform.outputType() match {
+      case arrayType: ArrayType =>
+        val elementType = arrayType.getElementType
+        elementType != null && elementType.is(DataTypeFamily.TIMESTAMP) &&
+        DataTypeChecks.getPrecision(elementType) > SPARK_TIMESTAMP_PRECISION
+      case _ => false
+    }
+  }
+
+  private val SPARK_TIMESTAMP_PRECISION = 6
 
   private def isNaN(value: Object): Boolean = value match {
     case f: java.lang.Float => f.isNaN
     case d: java.lang.Double => d.isNaN
+    case _ => false
+  }
+
+  /** Whether a VARIANT is nested anywhere inside the type, including array elements and maps. */
+  private def containsVariant(dataType: DataType): Boolean = dataType match {
+    case _: VariantType => true
+    case array: ArrayType => containsVariant(array.getElementType())
+    case map: MapType => containsVariant(map.getKeyType()) || containsVariant(map.getValueType())
+    case row: RowType => row.getFields.asScala.exists(field => containsVariant(field.`type`()))
     case _ => false
   }
 

@@ -36,6 +36,30 @@ class SortedFileMetaSelector:
         self._key_serializer = key_serializer
         self._comparator = key_serializer.create_comparator()
 
+    def full_range_bounds(self, total_row_count: Optional[int]) -> Optional[Tuple[object, object]]:
+        """Return the combined bounds only for a complete, non-null row-ID domain."""
+        if not total_row_count or total_row_count < 0 or not self._files:
+            return None
+        remaining = total_row_count
+        minimum = maximum = None
+        # Multiple files can share the same row-ID range. A single file's
+        # bounds say nothing about which row IDs its postings cover.
+        for file, meta in self._files:
+            if file.row_count < 0 or file.row_count > remaining:
+                return None
+            if meta.has_nulls or meta.first_key is None or meta.last_key is None:
+                return None
+            remaining -= file.row_count
+            first = self._key_serializer.deserialize(meta.first_key)
+            last = self._key_serializer.deserialize(meta.last_key)
+            if self._comparator(first, last) > 0:
+                return None
+            if minimum is None or self._comparator(first, minimum) < 0:
+                minimum = first
+            if maximum is None or self._comparator(last, maximum) > 0:
+                maximum = last
+        return (minimum, maximum) if remaining == 0 else None
+
     def _filter(self, predicate) -> List[GlobalIndexIOMeta]:
         return [io_meta for io_meta, idx_meta in self._files if predicate(idx_meta)]
 

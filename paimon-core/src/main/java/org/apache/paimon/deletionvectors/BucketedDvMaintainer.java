@@ -57,13 +57,16 @@ public class BucketedDvMaintainer {
      *
      * @param fileName The name of the file where the deletion occurred.
      * @param position The row position within the file that has been deleted.
+     * @return true if this call marks the position as deleted for the first time.
      */
-    public void notifyNewDeletion(String fileName, long position) {
+    public boolean notifyNewDeletion(String fileName, long position) {
         DeletionVector deletionVector =
                 deletionVectors.computeIfAbsent(fileName, k -> createNewDeletionVector());
         if (deletionVector.checkedDelete(position)) {
             modified = true;
+            return true;
         }
+        return false;
     }
 
     /**
@@ -87,7 +90,7 @@ public class BucketedDvMaintainer {
     public void mergeNewDeletion(String fileName, DeletionVector deletionVector) {
         DeletionVector old = deletionVectors.get(fileName);
         if (old != null) {
-            deletionVector.merge(old);
+            deletionVector = DeletionVector.merge(deletionVector, old);
         }
         deletionVectors.put(fileName, deletionVector);
         modified = true;

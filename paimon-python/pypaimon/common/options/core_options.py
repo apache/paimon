@@ -57,6 +57,7 @@ class MergeEngine(str, Enum):
     """
     DEDUPLICATE = "deduplicate"
     PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
     AGGREGATE = "aggregation"
     FIRST_ROW = "first-row"
 
@@ -78,6 +79,7 @@ class StartupMode(str, Enum):
     LATEST_FULL = "latest-full"
     FULL = "full"
     LATEST = "latest"
+    LATEST_DELTA = "latest-delta"
     COMPACTED_FULL = "compacted-full"
     FROM_TIMESTAMP = "from-timestamp"
     FROM_SNAPSHOT = "from-snapshot"
@@ -128,7 +130,6 @@ class CoreOptions:
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-delete",
         "partial-update.remove-record-on-sequence-group",
         "rowkind.field",
         "primary-key",
@@ -161,6 +162,7 @@ class CoreOptions:
     DISTINCT = "distinct"
     LIST_AGG_DELIMITER = "list-agg-delimiter"
     SUM_FAIL_ON_OVERFLOW = "sum.fail-on-overflow"
+    IGNORE_RETRACT = "ignore-retract"
     PRODUCT_FAIL_ON_OVERFLOW = "product.fail-on-overflow"
     NESTED_KEY = "nested-key"
     NESTED_KEY_NULL_STRATEGY = "nested-key-null-strategy"
@@ -539,7 +541,7 @@ class CoreOptions:
     BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = (
         ConfigOptions.key("blob.copy-buffer-size")
         .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(4))
+        .default_value(MemorySize.of_kibi_bytes(256))
         .with_description("Buffer size used when copying BLOB payloads into BLOB files.")
     )
 
@@ -580,6 +582,7 @@ class CoreOptions:
             "'default' resolves the actual mode from other scan options. "
             "'latest-full' reads the latest snapshot then streams changes. "
             "'latest' only streams changes without an initial snapshot. "
+            "'latest-delta' reads newly changed files from the latest snapshot. "
             "'from-timestamp' reads from a specific timestamp. "
             "'from-snapshot' reads from a specific snapshot. "
             "'incremental' reads incremental changes between two snapshots/tags."
@@ -799,7 +802,7 @@ class CoreOptions:
         .enum_type(MergeEngine)
         .default_value(MergeEngine.DEDUPLICATE)
         .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, aggregation, first-row.")
+                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
     )
 
     IGNORE_DELETE: ConfigOption[bool] = (
@@ -841,6 +844,21 @@ class CoreOptions:
             "Whether to skip append commits without changes. "
             "PyPaimon defaults to true; false allows tagging an empty table."
         )
+    )
+
+    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.lock-enabled")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Whether the REST catalog supports commit leases for this table.")
+    )
+
+    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.retry-acquire-lock")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Acquire a REST commit lease on publication retries. Requires "
+                          "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
     )
 
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
@@ -1214,8 +1232,8 @@ class CoreOptions:
         .boolean_type()
         .default_value(False)
         .with_description(
-            "Copy each LeRobot Episode's video packets into a separate MP4 "
-            "payload without re-encoding. Requires PyAV.")
+            "Remux each LeRobot Episode without re-encoding. When false, "
+            "Ray copies task-exclusive MP4s and remuxes shared files by task.")
     )
 
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
@@ -1225,6 +1243,13 @@ class CoreOptions:
         .with_description(
             "Maximum cached video decoders per video feature in a PyPaimon "
             "LeRobot DataLoader worker.")
+    )
+
+    READ_VIDEO_MAX_CACHED_FILES: ConfigOption[int] = (
+        ConfigOptions.key("read.video.max-cached-files")
+        .int_type()
+        .default_value(0)
+        .with_description("Maximum cached Arrow S3/OSS video file handles per collator. 0 disables pooling.")
     )
 
     READ_VIDEO_PREFETCH_MAX_BYTES: ConfigOption[int] = (
@@ -1666,6 +1691,12 @@ class CoreOptions:
     def scan_watermark(self, default=None):
         return self.options.get(CoreOptions.SCAN_WATERMARK, default)
 
+    def scan_file_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS, default)
+
+    def scan_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS, default)
+
     def source_split_target_size(self, default=None):
         return self.options.get(CoreOptions.SOURCE_SPLIT_TARGET_SIZE, default).get_bytes()
 
@@ -1824,6 +1855,12 @@ class CoreOptions:
 
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+
+    def rest_commit_retry_acquire_lock(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)
+
+    def rest_commit_lock_enabled(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)
@@ -2065,6 +2102,9 @@ class CoreOptions:
     def read_video_max_open_decoders(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS)
 
+    def read_video_max_cached_files(self) -> int:
+        return self._non_negative_video_option(CoreOptions.READ_VIDEO_MAX_CACHED_FILES)
+
     def read_video_decode_parallelism(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_DECODE_PARALLELISM)
 
@@ -2118,6 +2158,15 @@ class CoreOptions:
             ConfigOptions.key(
                 f'{CoreOptions.FIELDS_PREFIX}.{field_name}.'
                 f'{CoreOptions.SUM_FAIL_ON_OVERFLOW}'
+            )
+            .boolean_type()
+            .default_value(False)
+        )
+
+    def field_agg_ignore_retract(self, field_name: str) -> bool:
+        return self.options.get(
+            ConfigOptions.key(
+                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.IGNORE_RETRACT}'
             )
             .boolean_type()
             .default_value(False)

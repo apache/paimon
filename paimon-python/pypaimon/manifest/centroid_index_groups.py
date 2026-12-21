@@ -23,7 +23,7 @@ from struct import Struct
 from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 
 
-_HEADER = Struct('>8sBci')
+_HEADER = Struct('>8sBciqq')
 
 
 def _group_key(entry):
@@ -45,37 +45,74 @@ def check_centroid_deletes(survivors, deletes):
                                    % entry.index_file.file_name)
 
 
-def centroid_routers(entries):
+def centroid_routers(entries, retained):
     groups = defaultdict(list)
     for entry in entries:
         if entry.kind == 0:
             key = _group_key(entry)
             if key is not None:
                 groups[key].append(entry)
-    return [_validate_group(group) for group in groups.values()]
+    routers = []
+    definitions = {}
+    for key, group in groups.items():
+        router, roles = _validate_group(group)
+        routers.append(router)
+        _check_scalar_fields(key, definitions, roles)
+    if definitions:
+        # Only the router and Full Text entries are needed to resolve the retained fields.
+        types = defaultdict(set)
+        retained_routers = {}
+        for entry in retained:
+            key = _group_key(entry)
+            if key is None or key[:4] not in definitions:
+                continue
+            meta = entry.index_file.global_index_meta
+            if meta.is_centroid_router():
+                retained_routers[key] = meta
+            elif meta.index_meta[9:10] == b'T':
+                types[key].add(_HEADER.unpack_from(meta.index_meta)[3])
+        for key, meta in retained_routers.items():
+            _check_scalar_fields(key, definitions, _scalar_roles(meta, types.get(key, ())))
+    return routers
+
+
+def _scalar_roles(meta, full_text):
+    return {field: b'T' if field in full_text else b'B' for field in meta.extra_field_ids or []}
+
+
+def _check_scalar_fields(key, definitions, roles):
+    # An append inherits one router's fields, but visibility requires every field in the partition.
+    previous = definitions.setdefault(key[:4], roles)
+    if previous != roles:
+        raise RuntimeError("Conflicting centroid scalar fields %s and %s on vector field %s. "
+                           "Retry the operation against the latest snapshot." % (previous, roles, key[3]))
 
 
 def _validate_group(entries):
     invalid = RuntimeError("Incomplete or conflicting centroid generation for '%s'" % entries[0].index_file.file_name)
     routers = []
-    shards, bitmaps = {}, {}
+    batches = {}
     for entry in entries:
         file = entry.index_file
         descriptor = file.global_index_meta.index_meta
         if len(descriptor) < _HEADER.size:
             raise invalid
-        _, version, role, number = _HEADER.unpack_from(descriptor)
-        if version != 1 or number < 0 or file.file_size < 0 or file.row_count < 0:
+        _, version, role, number, offset, size = _HEADER.unpack_from(descriptor)
+        if (version != 1 or role not in (b'R', b'S', b'B', b'T')
+                or number < 0 or file.file_size < 0 or file.row_count < 0):
             raise invalid
         if role == b'R':
-            routers.append((entry, number))
-        elif role in (b'S', b'B'):
-            parts = shards if role == b'S' else bitmaps
-            if number in parts or file.file_size == 0 or file.row_count == 0:
+            if offset != 0 or size != 0:
                 raise invalid
-            parts[number] = file
+            routers.append((entry, number))
         else:
-            raise invalid
+            if offset < 0 or size <= 0 or file.file_size == 0 or file.row_count == 0:
+                raise invalid
+            shards, scalar_indexes = batches.setdefault((offset, size), ({}, {}))
+            parts = shards if role == b'S' else scalar_indexes
+            if number in parts:
+                raise invalid
+            parts[number] = (file, role)
     if len(routers) != 1:
         raise invalid
     router, nlist = routers[0]
@@ -83,32 +120,49 @@ def _validate_group(entries):
     meta = file.global_index_meta
     metric = meta.index_meta[_HEADER.size:]
     extra = meta.extra_field_ids or []
+    extra_ids = set(extra)
     range_length = meta.row_range_end - meta.row_range_start + 1
-    vector_count = sum(shard.row_count for shard in shards.values())
     if (file.row_count != 0 or (file.file_size == 0) != (nlist == 0)
             or metric not in (b'l2', b'inner_product', b'cosine')
-            or meta.index_field_id in extra or len(set(extra)) != len(extra)
-            or meta.row_range_start < 0 or range_length <= 0
-            or vector_count > range_length or (nlist > 0 and vector_count == 0)
-            or any(shard_id >= nlist for shard_id in shards)):
+            or meta.index_field_id in extra_ids or len(extra_ids) != len(extra)
+            or meta.row_range_start < 0 or range_length <= 0 or (batches and nlist == 0)
+            or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)):
         raise invalid
+    if extra and not batches:
+        raise RuntimeError("Centroid scalar fields require at least one non-null vector in each row-ID range.")
+    router_source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)
+    first_batch = next(iter(batches.values()))[1] if batches else {}
+    roles = {field: role for field, (_, role) in first_batch.items()}
     for entry in entries:
         part = entry.index_file.global_index_meta
-        if part.extra_field_ids != meta.extra_field_ids or part.source_meta != meta.source_meta:
+        if (part.extra_field_ids != meta.extra_field_ids
+                or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(part.source_meta)):
             raise invalid
-    for shard in shards.values():
-        payload = shard.global_index_meta.index_meta[_HEADER.size:]
-        if metric == b'l2' and file.index_type in ('ivf-flat', 'ivf-pq'):
-            if len(payload) != 4 or int.from_bytes(payload, 'big', signed=True) <= 0:
+        part_source = DataEvolutionIndexSourceMeta.deserialize(part.source_meta)
+        if part_source.scan_snapshot_id < router_source.scan_snapshot_id:
+            raise invalid
+    previous_end = 0
+    for (offset, size), (shards, scalar_indexes) in sorted(batches.items()):
+        vector_count = sum(shard.row_count for shard, _ in shards.values())
+        if (offset < previous_end or offset + size > range_length
+                or not 0 < vector_count <= size or any(shard_id >= nlist for shard_id in shards)):
+            raise invalid
+        previous_end = offset + size
+        for shard, _ in shards.values():
+            payload = shard.global_index_meta.index_meta[_HEADER.size:]
+            if metric == b'l2' and file.index_type in ('ivf-flat', 'ivf-pq'):
+                if len(payload) != 4 or int.from_bytes(payload, 'big', signed=True) <= 0:
+                    raise invalid
+            elif payload:
                 raise invalid
-        elif payload:
+        if (scalar_indexes.keys() != extra_ids or any(
+                index.row_count != vector_count or role != roles[field]
+                for field, (index, role) in scalar_indexes.items())):
             raise invalid
-    expected = dict.fromkeys(extra, vector_count) if vector_count else {}
-    if {field_id: bitmap.row_count for field_id, bitmap in bitmaps.items()} != expected:
-        raise invalid
-    if not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
-        raise invalid
-    source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)
-    if bitmaps and (source.source_schema_id is None or source.source_schema_id < 0):
-        raise invalid
-    return router
+        scalar_schemas = {
+            DataEvolutionIndexSourceMeta.deserialize(index.global_index_meta.source_meta).source_schema_id
+            for index, _ in scalar_indexes.values()
+        }
+        if len(scalar_schemas) > 1 or any(schema is None or schema < 0 for schema in scalar_schemas):
+            raise invalid
+    return router, roles

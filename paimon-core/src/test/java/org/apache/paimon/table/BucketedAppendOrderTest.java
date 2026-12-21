@@ -22,8 +22,11 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
@@ -34,7 +37,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -74,6 +79,52 @@ class BucketedAppendOrderTest extends TableTestBase {
             assertThat(table.store().newScan().plan().files()).hasSize(1);
             assertThat(readInitialStream(table)).containsExactlyElementsOf(expected);
         }
+    }
+
+    @Test
+    void testSequenceNumbersAcrossRolledCompactionFiles() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.BUCKET_KEY.key(), "id")
+                        .option(CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        int rowCount = 2500;
+        write(
+                table,
+                IntStream.range(0, rowCount).mapToObj(GenericRow::of).toArray(InternalRow[]::new));
+
+        // Lower the size target only for compaction to force multiple output files.
+        StreamWriteBuilder builder =
+                table.copy(Collections.singletonMap(CoreOptions.TARGET_FILE_SIZE.key(), "1 b"))
+                        .newStreamWriteBuilder();
+        try (StreamTableWrite write = builder.newWrite();
+                StreamTableCommit commit = builder.newCommit()) {
+            write.compact(BinaryRow.EMPTY_ROW, 0, true);
+            List<CommitMessage> messages = write.prepareCommit(true, 0);
+            assertThat(messages).hasSize(1);
+            List<DataFileMeta> files =
+                    ((CommitMessageImpl) messages.get(0)).compactIncrement().compactAfter();
+            assertThat(files).hasSizeGreaterThan(1);
+            long next = 0;
+            for (DataFileMeta file : files) {
+                assertThat(file.minSequenceNumber()).isEqualTo(next);
+                next += file.rowCount();
+                assertThat(file.maxSequenceNumber()).isEqualTo(next - 1);
+            }
+            assertThat(next).isEqualTo(rowCount);
+            commit.commit(0, messages);
+        }
+
+        // A new writer restores the next sequence number from the compacted files.
+        write(table, GenericRow.of(rowCount));
+        assertThat(table.store().newScan().plan().files())
+                .extracting(entry -> entry.file().minSequenceNumber())
+                .contains((long) rowCount);
     }
 
     private List<Integer> readInitialStream(FileStoreTable table) throws Exception {

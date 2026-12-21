@@ -31,6 +31,7 @@ import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -82,8 +83,10 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -124,6 +127,78 @@ class GlobalIndexQueryTest {
         assertThat(query.contributingFieldIds(rowType)).containsExactly(1);
     }
 
+    @Test
+    void testPlanningDropsAreNotReportedAsComplete() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataField(0, "number", DataTypes.INT()),
+                        new DataField(1, "category", DataTypes.STRING()),
+                        new DataField(2, "other", DataTypes.INT()));
+        PredicateBuilder b = new PredicateBuilder(rowType);
+        List<IndexFileMeta> files =
+                Collections.singletonList(indexFile("btree", "composite", 0, 99, 1, new int[] {0}));
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class))).thenReturn(new Path("index"));
+        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        when(reader.visitComposite(any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(0, 99)))));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
+                .thenReturn(reader);
+        GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
+        when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            factories.when(() -> GlobalIndexerFactoryUtils.load("btree")).thenReturn(factory);
+            factories
+                    .when(
+                            () ->
+                                    GlobalIndexerFactoryUtils.selectFiles(
+                                            any(), anyList(), any(), anyList()))
+                    .thenAnswer(invocation -> invocation.getArgument(3));
+            for (Predicate filter :
+                    Arrays.asList(
+                            PredicateBuilder.and(b.isNotNull(1), b.in(0, Arrays.asList(7, 8))),
+                            PredicateBuilder.and(b.isNotNull(1), b.equal(2, 7)))) {
+                GlobalIndexQuery query =
+                        GlobalIndexQuery.create(rowType, filter, files, paths, new Options());
+                assertThat(query.hasCompositeQuery()).isTrue();
+                List<Range> ranges = Collections.singletonList(new Range(0, 99));
+                DataOutputSerializer out = new DataOutputSerializer(256);
+                query.serialize(out);
+                GlobalIndexQuery restored =
+                        GlobalIndexQuery.deserialize(
+                                new DataInputDeserializer(out.getCopyOfBuffer()));
+                for (GlobalIndexQuery plan :
+                        Arrays.asList(query, query.forRanges(ranges), restored)) {
+                    GlobalIndexEvaluator.Evaluation evaluated =
+                            plan.evaluateWithCoverage(mock(FileIO.class), new Options(), ranges)
+                                    .get();
+                    assertThat(evaluated.result().results()).isNotEmpty();
+                    assertThat(evaluated.allPredicatesEvaluated()).isFalse();
+                    assertThat(evaluated.evaluatedPredicates()).isNotEmpty();
+                }
+            }
+            when(reader.visitComposite(any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.createEmpty())));
+            GlobalIndexEvaluator.Evaluation empty =
+                    GlobalIndexQuery.create(rowType, b.isNotNull(1), files, paths, new Options())
+                            .evaluateWithCoverage(
+                                    mock(FileIO.class),
+                                    new Options(),
+                                    Collections.singletonList(new Range(0, 99)))
+                            .get();
+            assertThat(empty.result().results()).isEmpty();
+            assertThat(empty.evaluatedPredicates()).isEmpty();
+            assertThat(empty.allPredicatesEvaluated()).isTrue();
+            assertThat(empty.coveredRanges()).containsExactly(new Range(0, 99));
+        }
+    }
+
     @TempDir java.nio.file.Path tempDir;
 
     @Test
@@ -131,7 +206,7 @@ class GlobalIndexQueryTest {
         RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.FLOAT()));
         ResultEntry router = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 2);
         ResultEntry shard =
-                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1);
+                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1, 0, 3);
         List<IndexFileMeta> files = new ArrayList<>();
         for (ResultEntry file : Arrays.asList(router, shard)) {
             files.add(
@@ -160,11 +235,11 @@ class GlobalIndexQueryTest {
                         dataSplit(), plan, Collections.emptyMap(), Collections.emptyList());
         IndexQuerySplit restored =
                 (IndexQuerySplit) SplitSerializer.deserialize(SplitSerializer.serialize(split));
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitIsNotNull(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenAnswer(
                         invocation -> {
                             List<GlobalIndexIOMeta> selected = invocation.getArgument(1);
@@ -235,18 +310,55 @@ class GlobalIndexQueryTest {
         }
     }
 
+    @Test
+    void testRoutesOverlappingGroupsWithoutDuplicatesOrReordering() throws Exception {
+        RowType rowType = RowType.of(DataTypes.INT());
+        Predicate predicate = new PredicateBuilder(rowType).equal(0, 1);
+        IndexFileMeta tail = indexFile("btree", "tail", 80, 120, 0, null);
+        IndexFileMeta nested = indexFile("btree", "nested", 80, 99, 0, null);
+        IndexFileMeta longGroup = indexFile("btree", "long", 0, 110, 0, null);
+        IndexFileMeta unrelated = indexFile("btree", "unrelated", 30, 40, 0, null);
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(
+                        invocation ->
+                                new Path(invocation.<IndexFileMeta>getArgument(0).fileName()));
+        Options options = new Options();
+        GlobalIndexQuery query =
+                GlobalIndexQuery.create(
+                        rowType,
+                        predicate,
+                        Arrays.asList(tail, nested, longGroup, unrelated),
+                        paths,
+                        options);
+        GlobalIndexQuery selected =
+                query.forRanges(
+                        Arrays.asList(
+                                new Range(115, 115), new Range(100, 100), new Range(110, 110)));
+        GlobalIndexQuery expected =
+                GlobalIndexQuery.create(
+                        rowType, predicate, Arrays.asList(tail, longGroup), paths, options);
+        DataOutputSerializer actualBytes = new DataOutputSerializer(256);
+        DataOutputSerializer expectedBytes = new DataOutputSerializer(256);
+        selected.serialize(actualBytes);
+        expected.serialize(expectedBytes);
+        assertThat(actualBytes.getCopyOfBuffer()).isEqualTo(expectedBytes.getCopyOfBuffer());
+    }
+
     @ParameterizedTest
-    @CsvSource({"false,false", "true,true"})
-    void testBoundedRangeUsesSingleScan(boolean lowerInclusive, boolean upperInclusive)
-            throws Exception {
+    @CsvSource({"false,false,0", "true,true,0", "false,false,100", "true,true,100"})
+    void testBoundedRangeUsesSingleScan(
+            boolean lowerInclusive, boolean upperInclusive, long rowOffset) throws Exception {
         RowType rowType = RowType.of(DataTypes.INT());
         PredicateBuilder builder = new PredicateBuilder(rowType);
         Predicate lower = lowerInclusive ? builder.greaterOrEqual(0, 5) : builder.greaterThan(0, 5);
         Predicate upper = upperInclusive ? builder.lessOrEqual(0, 9) : builder.lessThan(0, 9);
         Predicate range = new CompoundPredicate(And.INSTANCE, Arrays.asList(upper, lower));
+        Range groupRange = new Range(rowOffset, rowOffset + 99);
+        List<Range> scope = Collections.singletonList(new Range(rowOffset, rowOffset));
         List<IndexFileMeta> files = new ArrayList<>();
         for (int firstKey = 0; firstKey < 15; firstKey += 5) {
-            files.add(indexFile("btree", "index-" + firstKey, 0, 99, 0, null));
+            files.add(indexFile("btree", "index-" + firstKey, rowOffset, rowOffset + 99, 0, null));
         }
         IndexPathFactory paths = mock(IndexPathFactory.class);
         when(paths.toPath(any(IndexFileMeta.class)))
@@ -261,7 +373,7 @@ class GlobalIndexQueryTest {
                 new IndexQuerySplit(dataSplit(), plan, options.toMap(), Collections.emptyList());
         assertThat(SplitSerializer.deserialize(SplitSerializer.serialize(split))).isEqualTo(split);
 
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
@@ -271,23 +383,105 @@ class GlobalIndexQueryTest {
                                                         lowerInclusive ? 5 : 6,
                                                         upperInclusive ? 9 : 8)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any())).thenReturn(reader);
+        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any(), any()))
+                .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
         try (MockedStatic<GlobalIndexerFactoryUtils> factories =
                 mockStatic(GlobalIndexerFactoryUtils.class)) {
             factories.when(() -> GlobalIndexerFactoryUtils.load("btree")).thenReturn(factory);
-            List<Range> ranges = Collections.singletonList(new Range(0, 99));
+            List<Range> ranges = Collections.singletonList(groupRange);
             assertThat(plan.evaluate(mock(FileIO.class), options, ranges).results().toRangeList())
-                    .containsExactly(new Range(lowerInclusive ? 5 : 6, upperInclusive ? 9 : 8));
+                    .containsExactly(
+                            new Range(
+                                    rowOffset + (lowerInclusive ? 5 : 6),
+                                    rowOffset + (upperInclusive ? 9 : 8)));
             verify(indexer)
                     .createReader(
                             any(),
                             argThat(selected -> selected.size() == 3),
                             eq(100L),
                             anyList(),
+                            any(),
                             any());
             verify(reader).visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive));
+
+            when(reader.visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive)))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+            when(reader.visitGreaterOrEqual(any(), any()))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+            when(reader.visitGreaterThan(any(), any()))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+            when(reader.visitLessOrEqual(any(), any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(0, 9)))));
+            when(reader.visitLessThan(any(), any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(0, 8)))));
+            DataOutputSerializer serialized = new DataOutputSerializer(256);
+            plan.serialize(serialized);
+            GlobalIndexQuery restored =
+                    GlobalIndexQuery.deserialize(
+                            new DataInputDeserializer(serialized.getCopyOfBuffer()));
+            DataInputDeserializer rangeInput =
+                    new DataInputDeserializer(serialized.getCopyOfBuffer());
+            assertThat(rangeInput.readByte()).isEqualTo((byte) 1);
+            assertThat(rangeInput.readInt()).isEqualTo(1);
+            GlobalIndexQuery rangeLeaf = GlobalIndexQuery.deserialize(rangeInput);
+            when(reader.visitLessOrEqual(any(), any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(1, 9)))));
+            when(reader.visitLessThan(any(), any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(1, 8)))));
+            GlobalIndexEvaluator.Evaluation emptyRange =
+                    rangeLeaf.evaluateWithCoverage(mock(FileIO.class), options, scope).get();
+            // Each evaluation should try the combined range only once, even if it is declined.
+            verify(reader, times(2))
+                    .visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive));
+            assertThat(emptyRange.result().results()).isEmpty();
+            assertThat(emptyRange.coveredRanges()).containsExactly(new Range(rowOffset, rowOffset));
+            assertThat(emptyRange.allPredicatesEvaluated()).isTrue();
+            when(reader.visitLessOrEqual(any(), any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(0, 9)))));
+            when(reader.visitLessThan(any(), any()))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(0, 8)))));
+            for (GlobalIndexQuery candidate :
+                    Arrays.asList(plan, plan.forRanges(ranges), restored)) {
+                GlobalIndexEvaluator.Evaluation partial =
+                        candidate.evaluateWithCoverage(mock(FileIO.class), options, ranges).get();
+                assertThat(partial.allPredicatesEvaluated()).isFalse();
+                assertThat(partial.result().results().toRangeList())
+                        .containsExactly(
+                                new Range(rowOffset, rowOffset + (upperInclusive ? 9 : 8)));
+                assertThat(partial.coveredRanges()).containsExactly(groupRange);
+                GlobalIndexEvaluator.Evaluation unrestricted =
+                        candidate
+                                .evaluateWithCoverage(mock(FileIO.class), options, null, null)
+                                .get();
+                assertThat(unrestricted.coveredRanges()).containsExactly(groupRange);
+                assertThat(unrestricted.result().results().toRangeList())
+                        .isEqualTo(partial.result().results().toRangeList());
+                GlobalIndexEvaluator.Evaluation scoped =
+                        candidate.evaluateWithCoverage(mock(FileIO.class), options, scope).get();
+                assertThat(scoped.coveredRanges()).containsExactly(new Range(rowOffset, rowOffset));
+            }
+            GlobalIndexEvaluator.Evaluation uncovered =
+                    plan.evaluateWithCoverage(
+                                    mock(FileIO.class),
+                                    options,
+                                    Collections.singletonList(
+                                            new Range(rowOffset + 100, rowOffset + 101)))
+                            .get();
+            assertThat(uncovered.coveredRanges()).isEmpty();
         }
 
         assertThat(
@@ -359,6 +553,23 @@ class GlobalIndexQueryTest {
         }
         assertThat(files).hasSize(2);
         PredicateBuilder b = new PredicateBuilder(rowType);
+        if ("bitmap".equals(indexType)) {
+            List<Object> keys = Arrays.asList(1, 2);
+            List<Range> rows = Collections.singletonList(new Range(100, 102));
+            for (boolean negated : new boolean[] {false, true}) {
+                Predicate filter = negated ? b.notIn(0, keys) : b.in(0, keys);
+                GlobalIndexQuery query =
+                        GlobalIndexQuery.create(rowType, filter, files, paths, new Options());
+                FileIO counting = spy(fileIO);
+                assertThat(query.evaluate(counting, new Options(), rows).results().toRangeList())
+                        .isEqualTo(
+                                negated
+                                        ? Collections.emptyList()
+                                        : Collections.singletonList(new Range(101, 102)));
+                // Open the value file once, plus the null-only file for NOT IN.
+                verify(counting, times(negated ? 2 : 1)).newInputStream(any(Path.class));
+            }
+        }
         List<Predicate> predicates =
                 Arrays.asList(b.isNotNull(0), b.notEqual(0, 1), b.notIn(0, Arrays.asList(1, 3)));
         for (int i = 0; i < predicates.size(); i++) {
@@ -457,6 +668,144 @@ class GlobalIndexQueryTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void testEmptyShardCannotHideDeclinedLiveShard(boolean reverse, boolean declined)
+            throws Exception {
+        RowType type = RowType.of(new DataField(0, "name", DataTypes.STRING()));
+        Predicate predicate =
+                new PredicateBuilder(type)
+                        .contains(0, BinaryString.fromString("alpha"))
+                        .negate()
+                        .get();
+        List<IndexFileMeta> files =
+                new ArrayList<>(
+                        Arrays.asList(
+                                indexFile("btree", "live", 0, 9, 0, null),
+                                indexFile("btree", "empty", 10, 19, 0, null)));
+        if (reverse) {
+            Collections.reverse(files);
+        }
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(call -> new Path(call.<IndexFileMeta>getArgument(0).fileName()));
+        GlobalIndexQuery query =
+                GlobalIndexQuery.create(type, predicate, files, paths, new Options());
+        GlobalIndexQuery orQuery =
+                GlobalIndexQuery.create(
+                        type,
+                        PredicateBuilder.or(
+                                predicate,
+                                new PredicateBuilder(type)
+                                        .equal(0, BinaryString.fromString("alpha"))),
+                        files,
+                        paths,
+                        new Options());
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
+        when(reader.visitNotContains(any(), any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                declined
+                                        ? Optional.empty()
+                                        : Optional.of(GlobalIndexResult.createEmpty())));
+        when(reader.visitEqual(any(), any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(0, 0)))));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
+                .thenReturn(reader);
+        GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
+        when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
+        List<Range> ranges = Collections.singletonList(new Range(0, 19));
+        RoaringNavigableMap64 eligible = GlobalIndexResult.fromRange(new Range(0, 9)).results();
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            factories.when(() -> GlobalIndexerFactoryUtils.load("btree")).thenReturn(factory);
+            Optional<GlobalIndexEvaluator.Evaluation> result =
+                    query.evaluateWithCoverage(mock(FileIO.class), new Options(), ranges, eligible);
+            if (declined) {
+                assertThat(result).isEmpty();
+                assertThat(
+                                orQuery.evaluateWithCoverage(
+                                        mock(FileIO.class), new Options(), ranges, eligible))
+                        .isEmpty();
+            } else {
+                assertThat(result.get().result().results()).isEmpty();
+                assertThat(result.get().allPredicatesEvaluated()).isTrue();
+                assertThat(
+                                orQuery.evaluateWithCoverage(
+                                                mock(FileIO.class), new Options(), ranges, eligible)
+                                        .get()
+                                        .result()
+                                        .results())
+                        .containsExactly(0L);
+            }
+            assertThat(
+                            query.evaluateWithCoverage(
+                                    mock(FileIO.class),
+                                    new Options(),
+                                    ranges,
+                                    new RoaringNavigableMap64()))
+                    .isEmpty();
+            List<Range> outside = Collections.singletonList(new Range(20, 29));
+            assertThat(
+                            query.forRanges(outside)
+                                    .evaluateWithCoverage(
+                                            mock(FileIO.class), new Options(), outside, eligible))
+                    .isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testIndexOutsideEligibleRowsIsNotAnEmptyProof(boolean pruned) throws Exception {
+        RowType type = RowType.of(new DataField(0, "id", DataTypes.INT()));
+        Predicate predicate = new PredicateBuilder(type).equal(0, 0);
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class))).thenReturn(new Path("index"));
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            factories
+                    .when(
+                            () ->
+                                    GlobalIndexerFactoryUtils.selectFiles(
+                                            any(), anyList(), any(), anyList()))
+                    .thenAnswer(call -> pruned ? Collections.emptyList() : call.getArgument(3));
+            GlobalIndexQuery query =
+                    GlobalIndexQuery.create(
+                            type,
+                            predicate,
+                            Collections.singletonList(indexFile("btree", "deleted", 1, 1, 0, null)),
+                            paths,
+                            new Options());
+            List<Range> ranges = Collections.singletonList(new Range(0, 1));
+            RoaringNavigableMap64 eligible = GlobalIndexResult.fromRange(new Range(0, 0)).results();
+            DataOutputSerializer out = new DataOutputSerializer(256);
+            query.serialize(out);
+            GlobalIndexQuery restored =
+                    GlobalIndexQuery.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+            for (GlobalIndexQuery plan : Arrays.asList(query, query.forRanges(ranges), restored)) {
+                assertThat(
+                                plan.evaluateWithCoverage(
+                                        mock(FileIO.class), new Options(), ranges, eligible))
+                        .isEmpty();
+                if (pruned) {
+                    GlobalIndexEvaluator.Evaluation empty =
+                            plan.evaluateWithCoverage(
+                                            mock(FileIO.class),
+                                            new Options(),
+                                            ranges,
+                                            GlobalIndexResult.fromRange(new Range(1, 1)).results())
+                                    .get();
+                    assertThat(empty.result().results()).isEmpty();
+                    assertThat(empty.coveredRanges()).containsExactly(new Range(1, 1));
+                    assertThat(empty.allPredicatesEvaluated()).isTrue();
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"btree", "bitmap"})
     void testUnsupportedPredicateFailsAtRuntime(String indexType) {
         RowType rowType = RowType.of(DataTypes.DOUBLE());
@@ -469,11 +818,11 @@ class GlobalIndexQueryTest {
         GlobalIndexQuery and = create(indexType, rowType, PredicateBuilder.and(isNaN, equal), 1.0);
         assertThat(and).isNotNull();
 
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitIsNaN(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -519,6 +868,109 @@ class GlobalIndexQueryTest {
 
     @ParameterizedTest
     @ValueSource(longs = {0, 100, 4_294_967_296L})
+    void testSparseRankingBitmapKeepsReaderHintsCoarse(long offset) throws Exception {
+        long count = 2_000_000;
+        Range groupRange = new Range(offset, offset + count - 1);
+        RoaringNavigableMap64 eligible =
+                new RoaringNavigableMap64() {
+                    @Override
+                    public List<Range> toRangeList() {
+                        throw new AssertionError("Ranking masks must not expand into ranges");
+                    }
+                };
+        for (long row = offset; row <= groupRange.to; row += 2) {
+            eligible.add(row);
+        }
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
+        when(reader.visitEqual(any(), eq(1)))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(0, count - 1)))));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
+                .thenReturn(reader);
+        GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
+        when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
+        RowType type = RowType.of(DataTypes.INT());
+        GlobalIndexQuery query =
+                create(
+                        "bitmap",
+                        type,
+                        new PredicateBuilder(type).equal(0, 1),
+                        1,
+                        offset,
+                        groupRange.to);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            factories.when(() -> GlobalIndexerFactoryUtils.load("bitmap")).thenReturn(factory);
+            GlobalIndexEvaluator.Evaluation evaluation =
+                    query.evaluateWithCoverage(
+                                    mock(FileIO.class),
+                                    new Options(),
+                                    Collections.singletonList(groupRange),
+                                    eligible)
+                            .get();
+            assertThat(evaluation.allPredicatesEvaluated()).isTrue();
+            assertThat(evaluation.result().results().getLongCardinality()).isEqualTo(count / 2);
+            assertThat(evaluation.result().andNot(GlobalIndexResult.create(eligible)).results())
+                    .isEmpty();
+            assertThat(evaluation.coveredRanges()).containsExactly(groupRange);
+            assertThat(eligible.getLongCardinality()).isEqualTo(count / 2);
+            verify(indexer)
+                    .createReader(
+                            any(),
+                            anyList(),
+                            eq(count),
+                            eq(Collections.singletonList(new Range(0, count - 1))),
+                            any(),
+                            any());
+        }
+    }
+
+    @Test
+    void testMergesClippedBitmapShardsAcross32BitBoundary() throws Exception {
+        long boundary = 1L << 32;
+        RowType type = RowType.of(DataTypes.INT());
+        byte[] key = KeySerializer.create(DataTypes.INT()).serialize(1);
+        // IS NOT NULL matches each entire shard, including their overlapping rows.
+        byte[] meta = new SortedIndexFileMeta(key, key, false).serialize();
+        List<IndexFileMeta> files = new ArrayList<>();
+        for (long start : new long[] {boundary - 4, boundary + 1}) {
+            files.add(
+                    new IndexFileMeta(
+                            "bitmap",
+                            "shard-" + start,
+                            1,
+                            7,
+                            new GlobalIndexMeta(start, start + 6, 0, null, meta),
+                            null));
+        }
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(call -> new Path(call.<IndexFileMeta>getArgument(0).fileName()));
+        Options options = new Options();
+        GlobalIndexQuery plan =
+                GlobalIndexQuery.create(
+                        type, new PredicateBuilder(type).isNotNull(0), files, paths, options);
+        List<Range> ranges =
+                Arrays.asList(
+                        new Range(boundary - 2, boundary + 1),
+                        new Range(boundary + 3, boundary + 4));
+        GlobalIndexEvaluator.Evaluation evaluation =
+                plan.evaluateWithCoverage(mock(FileIO.class), options, ranges).get();
+        assertThat(evaluation.result().results())
+                .containsExactly(
+                        boundary - 2,
+                        boundary - 1,
+                        boundary,
+                        boundary + 1,
+                        boundary + 3,
+                        boundary + 4);
+        assertThat(evaluation.coveredRanges()).containsExactlyElementsOf(ranges);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 100, 4_294_967_296L})
     void testClipsBillionsOfMatchesBeforeMaterializingRanges(long offset) throws Exception {
         long lastRow = 3_000_000_100L;
         RoaringNavigableMap64 rows =
@@ -537,13 +989,13 @@ class GlobalIndexQueryTest {
                 };
         rows.addRange(new Range(0, lastRow));
         rows.andNot(GlobalIndexResult.fromRange(new Range(2, 2)).results());
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitEqual(any(), eq(1)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.create(rows))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -601,7 +1053,7 @@ class GlobalIndexQueryTest {
                                     .isEmpty())
                     .isTrue();
             verify(indexer, times(3))
-                    .createReader(any(), anyList(), eq(lastRow + 1), anyList(), any());
+                    .createReader(any(), anyList(), eq(lastRow + 1), anyList(), any(), any());
             verify(reader, times(3)).close();
             assertThat(rows.getLongCardinality()).isEqualTo(lastRow);
         }
@@ -613,13 +1065,14 @@ class GlobalIndexQueryTest {
         RowType rowType = RowType.of(DataTypes.INT());
         GlobalIndexQuery plan =
                 create(indexType, rowType, new PredicateBuilder(rowType).equal(0, 1), 1, 100, 199);
-        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
         when(reader.visitEqual(any(), eq(1)))
                 .thenReturn(
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.fromRange(new Range(0, 99)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any())).thenReturn(reader);
+        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any(), any()))
+                .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
         FileIO fileIO = mock(FileIO.class);
@@ -647,6 +1100,7 @@ class GlobalIndexQueryTest {
                             anyList(),
                             eq(100L),
                             eq(Collections.singletonList(new Range(10, 19))),
+                            any(),
                             any());
             verify(indexer)
                     .createReader(
@@ -654,8 +1108,10 @@ class GlobalIndexQueryTest {
                             anyList(),
                             eq(100L),
                             eq(Collections.singletonList(new Range(30, 39))),
+                            any(),
                             any());
-            verify(indexer, times(2)).createReader(any(), anyList(), eq(100L), anyList(), any());
+            verify(indexer, times(2))
+                    .createReader(any(), anyList(), eq(100L), anyList(), any(), any());
         }
     }
 

@@ -30,7 +30,7 @@ def check_global_index_sources(detection, latest_snapshot, merged_entries, delta
     for entry in detection.global_index_file_additions(index_entries):
         meta = entry.index_file.global_index_meta
         if meta.is_centroid_index() and not meta.is_centroid_router():
-            # The manifest validates common source metadata and row ranges for the group.
+            # The manifest requires the router's source snapshot to be the group's earliest.
             continue
         if not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
             continue
@@ -83,15 +83,15 @@ def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, i
     def retained(entry):
         meta = entry.index_file.global_index_meta
         return (meta is not None and meta.is_centroid_router() and entry.index_file.file_name not in removed
-                and (deletes or meta.has_centroid_bitmap_fields()))
+                and (deletes or meta.has_centroid_scalar_fields()))
 
     sources = [(snapshot.id, entry) for entry in IndexFileHandler(detection.table).scan(snapshot, retained)]
     if deletes and sources and _check_column_changes(detection, sources, deletes) is not None:
         raise RuntimeError("Delete affects an active centroid index. Prepare the delete again or drop the index.")
-    bitmap_sources = [(source_id, entry) for source_id, entry in sources
-                      if entry.index_file.global_index_meta.has_centroid_bitmap_fields()]
-    if updates and bitmap_sources and _check_column_changes(detection, bitmap_sources, updates) is not None:
-        raise RuntimeError("Update affects an active centroid index with Bitmap fields. "
+    scalar_sources = [(source_id, entry) for source_id, entry in sources
+                      if entry.index_file.global_index_meta.has_centroid_scalar_fields()]
+    if updates and scalar_sources and _check_column_changes(detection, scalar_sources, updates) is not None:
+        raise RuntimeError("Update affects an active centroid index with scalar fields. "
                            "Drop the index or use DROP_PARTITION_INDEX before updating.")
 
 

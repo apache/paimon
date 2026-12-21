@@ -19,13 +19,17 @@
 package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.SerializationAssignment;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.CodeGenUtils;
 import org.apache.paimon.codegen.RecordComparator;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -36,6 +40,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
+import org.apache.paimon.operation.DataEvolutionFileStoreScan;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.ManifestsReader;
 import org.apache.paimon.operation.metrics.CacheMetrics;
@@ -50,6 +55,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.PlanImpl;
+import org.apache.paimon.table.source.RowDiffSplit;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.SplitGenerator;
@@ -62,12 +68,15 @@ import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -86,6 +95,7 @@ import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETIO
 import static org.apache.paimon.operation.FileStoreScan.Plan.groupByPartFiles;
 import static org.apache.paimon.partition.PartitionPredicate.createPartitionPredicate;
 import static org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Implementation of {@link SnapshotReader}. */
 public class SnapshotReaderImpl implements SnapshotReader {
@@ -100,14 +110,16 @@ public class SnapshotReaderImpl implements SnapshotReader {
     private final SplitGenerator splitGenerator;
     private final BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer;
     private final FileStorePathFactory pathFactory;
-    private final String tableName;
+    private final Identifier tableIdentifier;
     private final IndexFileHandler indexFileHandler;
     @Nullable private final DVMetaCache dvMetaCache;
 
     private ScanMode scanMode = ScanMode.ALL;
     @Nullable private Snapshot specifiedSnapshot;
     private boolean hasNonPartitionFilter;
+    @Nullable private RowRangeIndex rowRangeIndex;
     private RecordComparator lazyPartitionComparator;
+    private RecordComparator lazyKeyComparator;
     private CacheMetrics dvMetaCacheMetrics;
 
     public SnapshotReaderImpl(
@@ -119,7 +131,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
             SplitGenerator splitGenerator,
             BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer,
             FileStorePathFactory pathFactory,
-            String tableName,
+            Identifier tableIdentifier,
             IndexFileHandler indexFileHandler,
             @Nullable DVMetaCache dvMetaCache) {
         this.scan = scan;
@@ -137,7 +149,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
         this.nonPartitionFilterConsumer = nonPartitionFilterConsumer;
         this.pathFactory = pathFactory;
 
-        this.tableName = tableName;
+        this.tableIdentifier = tableIdentifier;
         this.indexFileHandler = indexFileHandler;
         this.dvMetaCache = dvMetaCache;
     }
@@ -333,7 +345,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
     @Override
     public SnapshotReader withMetricRegistry(MetricRegistry registry) {
-        ScanMetrics scanMetrics = new ScanMetrics(registry, tableName);
+        ScanMetrics scanMetrics = new ScanMetrics(registry, tableIdentifier);
         dvMetaCacheMetrics = scanMetrics.getDvMetaCacheMetrics();
         scan.withMetrics(scanMetrics);
         return this;
@@ -341,12 +353,15 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
     @Override
     public SnapshotReader withRowRanges(List<Range> sortedPushdownRowRanges) {
-        scan.withRowRanges(sortedPushdownRowRanges);
-        return this;
+        return withRowRangeIndex(
+                sortedPushdownRowRanges == null
+                        ? null
+                        : RowRangeIndex.create(sortedPushdownRowRanges));
     }
 
     @Override
     public SnapshotReader withRowRangeIndex(RowRangeIndex rowRangeIndex) {
+        this.rowRangeIndex = rowRangeIndex;
         scan.withRowRangeIndex(rowRangeIndex);
         return this;
     }
@@ -393,6 +408,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     file ->
                             Math.abs(file.hashCode() % numberOfParallelSubtasks)
                                     == indexOfThisSubtask);
+        } else if (options.pkClusteringMergeOnRead()) {
+            // Keep the files of each bucket together, including the negative postpone bucket.
+            withBucketFilter(
+                    bucket ->
+                            Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
         } else {
             withBucketFilter(bucket -> bucket % numberOfParallelSubtasks == indexOfThisSubtask);
         }
@@ -414,8 +434,13 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     .forEach(entry -> sorted.put(entry.getKey(), entry.getValue()));
             grouped = sorted;
         }
+        boolean isStreaming = scanMode != ScanMode.ALL;
+        Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> deletionFilesMap =
+                !isStreaming && deletionVectors && snapshot != null
+                        ? scanDvIndex(snapshot, toPartBuckets(grouped))
+                        : null;
         List<DataSplit> splits =
-                generateSplits(snapshot, scanMode != ScanMode.ALL, splitGenerator, grouped);
+                generateSplits(snapshot, isStreaming, splitGenerator, grouped, deletionFilesMap);
         return new PlanImpl(
                 plan.watermark(), snapshot == null ? null : snapshot.id(), snapshot, (List) splits);
     }
@@ -424,16 +449,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
             @Nullable Snapshot snapshot,
             boolean isStreaming,
             SplitGenerator splitGenerator,
-            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> entries) {
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> entries,
+            @Nullable Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> deletionFilesMap) {
         List<DataSplit> splits = new ArrayList<>();
-        // Read deletion indexes at once to reduce file IO
-        Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> deletionFilesMap = null;
-        if (!isStreaming) {
-            deletionFilesMap =
-                    deletionVectors && snapshot != null
-                            ? scanDvIndex(snapshot, toPartBuckets(entries))
-                            : Collections.emptyMap();
-        }
         for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> entry : entries.entrySet()) {
             BinaryRow partition = entry.getKey();
             Map<Integer, List<ManifestEntry>> buckets = entry.getValue();
@@ -594,16 +612,24 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                         Pair.of(part, bucket), Collections.emptyMap());
                 // A primary-key diff must read both versions of a shared file when its visible
                 // rows changed. Append diffs only read newly added files.
-                deduplicate(
-                        beforeEntries,
-                        dataEntries,
-                        file ->
-                                tableSchema.primaryKeys().isEmpty()
-                                        || sameDeletionVector(
-                                                part,
-                                                bucket,
-                                                beforeVectors.get(file),
-                                                afterVectors.get(file)));
+                Set<ManifestEntry> unchangedEntries =
+                        deduplicate(
+                                beforeEntries,
+                                dataEntries,
+                                file ->
+                                        tableSchema.primaryKeys().isEmpty()
+                                                || sameDeletionVector(
+                                                        part,
+                                                        bucket,
+                                                        beforeVectors.get(file),
+                                                        afterVectors.get(file)));
+                // with deletion vectors, only level 0 files are not merged yet
+                if (!isStreaming
+                        && diffMergesUnchangedFiles()
+                        && (!deletionVectors
+                                || hasLevel0File(beforeEntries, dataEntries, unchangedEntries))) {
+                    keepOverlappingUnchangedFiles(unchangedEntries, beforeEntries, dataEntries);
+                }
 
                 List<DataFileMeta> before =
                         beforeEntries.stream()
@@ -648,13 +674,17 @@ public class SnapshotReaderImpl implements SnapshotReader {
     @Override
     public Plan readIncrementalDiff(Snapshot before) {
         withMode(ScanMode.ALL);
-        FileStoreScan.Plan plan = scan.plan();
+        FileStoreScan.Plan plan = planForIncrementalDiff(true);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles =
                 groupByPartFiles(plan.files(FileKind.ADD));
+        scan.withSnapshot(before);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles =
-                groupByPartFiles(scan.withSnapshot(before).plan().files(FileKind.ADD));
+                groupByPartFiles(planForIncrementalDiff(false).files(FileKind.ADD));
         TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
                 tableSchema, before, beforeFiles, plan.snapshot(), afterFiles);
+        if (options.dataEvolutionEnabled()) {
+            return toDataEvolutionIncrementalPlan(before, beforeFiles, plan, afterFiles);
+        }
         return toIncrementalPlan(
                 false,
                 new LazyField<>(() -> before),
@@ -662,6 +692,342 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 plan.snapshot(),
                 plan.watermark(),
                 afterFiles);
+    }
+
+    private FileStoreScan.Plan planForIncrementalDiff(boolean reportMetrics) {
+        return options.dataEvolutionEnabled()
+                ? evolutionScan().planForIncrementalDiff(reportMetrics)
+                : scan.plan();
+    }
+
+    private DataEvolutionFileStoreScan evolutionScan() {
+        return (DataEvolutionFileStoreScan) scan;
+    }
+
+    // Reassignment moves whole ranges to fresh IDs. A shared file covering each old range
+    // proves stability even for tags whose intervening snapshots have expired.
+    private void checkStableRowIds(
+            Snapshot before,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> oldFiles,
+            Snapshot end,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> newFiles) {
+        String error =
+                "Cannot rule out row ID reassignment in Data Evolution DIFF. Rebuild the baseline.";
+        checkState(
+                before.nextRowId() != null
+                        && end.nextRowId() != null
+                        && end.nextRowId() >= before.nextRowId(),
+                error);
+        if (before.nextRowId().equals(end.nextRowId())) {
+            return;
+        }
+        for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> part : oldFiles.entrySet()) {
+            for (Map.Entry<Integer, List<ManifestEntry>> bucket : part.getValue().entrySet()) {
+                Set<ManifestEntry> live =
+                        new HashSet<>(
+                                newFiles.getOrDefault(part.getKey(), Collections.emptyMap())
+                                        .getOrDefault(bucket.getKey(), Collections.emptyList()));
+                RowRangeIndex shared =
+                        RowRangeIndex.create(
+                                bucket.getValue().stream()
+                                        .filter(live::contains)
+                                        .map(entry -> entry.file().nonNullRowIdRange())
+                                        .collect(Collectors.toList()));
+                if (bucket.getValue().stream()
+                        .anyMatch(entry -> !shared.contains(entry.file().nonNullRowIdRange()))) {
+                    checkSnapshotHistory(before, end, error);
+                    return;
+                }
+            }
+        }
+    }
+
+    private void checkSnapshotHistory(Snapshot before, Snapshot end, String error) {
+        // Compaction or overwrite can replace every file. Check snapshot headers
+        // only in this case, without opening any intervening delta manifests.
+        Snapshot current = end;
+        while (current.id() > before.id()) {
+            checkState(SerializationAssignment.planFile(current) == null, error);
+            Snapshot previous;
+            try {
+                previous =
+                        current.id() == before.id() + 1
+                                ? before
+                                : snapshotManager.tryGetSnapshot(current.id() - 1);
+            } catch (FileNotFoundException e) {
+                throw new IllegalStateException(error, e);
+            }
+            checkState(
+                    previous.nextRowId() != null
+                            && previous.nextRowId() <= current.nextRowId()
+                            && (current.commitKind() != Snapshot.CommitKind.COMPACT
+                                    || current.nextRowId().equals(previous.nextRowId())),
+                    error);
+            current = previous;
+        }
+    }
+
+    private Plan toDataEvolutionIncrementalPlan(
+            Snapshot before,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles,
+            FileStoreScan.Plan afterPlan,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles) {
+        Snapshot end = afterPlan.snapshot();
+        checkStableRowIds(before, beforeFiles, end, afterFiles);
+        Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> endDvs =
+                deletionVectors
+                        ? scanDvIndex(end, toPartBuckets(afterFiles))
+                        : Collections.emptyMap();
+        Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> startDvs =
+                !deletionVectors || Objects.equals(before.indexManifest(), end.indexManifest())
+                        ? endDvs
+                        : scanDvIndex(before, toPartBuckets(beforeFiles));
+        DiffCandidates diff = new DiffCandidates();
+        for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> part : afterFiles.entrySet()) {
+            for (Map.Entry<Integer, List<ManifestEntry>> bucket : part.getValue().entrySet()) {
+                Set<ManifestEntry> oldFiles =
+                        new HashSet<>(
+                                beforeFiles
+                                        .getOrDefault(part.getKey(), Collections.emptyMap())
+                                        .getOrDefault(bucket.getKey(), Collections.emptyList()));
+                Pair<BinaryRow, Integer> key = Pair.of(part.getKey(), bucket.getKey());
+                Map<String, DeletionFile> oldDv =
+                        startDvs.getOrDefault(key, Collections.emptyMap());
+                Map<String, DeletionFile> newDv = endDvs.getOrDefault(key, Collections.emptyMap());
+                collectChangedRanges(
+                        diff, key, before.nextRowId(), oldFiles, bucket.getValue(), oldDv, newDv);
+            }
+        }
+
+        Set<DataFileMeta> comparisonOnly = new HashSet<>();
+        Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selected =
+                selectDependencies(diff, comparisonOnly);
+        List<Split> splits = generateEndSplits(end, selected, endDvs, diff);
+        if ((!diff.fields.isEmpty() || diff.compareVisibility) && !splits.isEmpty()) {
+            int[] projection =
+                    evolutionScan()
+                            .comparisonProjection(before.schemaId(), end.schemaId(), diff.fields);
+            List<DataSplit> startSplits = generateStartSplits(before, beforeFiles, startDvs, diff);
+            splits =
+                    RowDiffSplit.attach(
+                            startSplits, splits, end.schemaId(), projection, comparisonOnly);
+        }
+        evolutionScan().reportIncrementalDiffFileCounts(diff.skippedFiles, diff.resultedFiles);
+        return new PlanImpl(afterPlan.watermark(), end.id(), end, splits);
+    }
+
+    // Collect comparison fields across all buckets before pruning any dependencies.
+    private static final class DiffCandidates {
+        private final RangeHelper<ManifestEntry> ranges =
+                new RangeHelper<>(entry -> entry.file().nonNullRowIdRange());
+        private final Set<Integer> fields = new HashSet<>();
+        private final Map<Pair<BinaryRow, Integer>, List<List<ManifestEntry>>> groups =
+                new HashMap<>();
+        private final Map<Pair<BinaryRow, Integer>, RowRangeIndex> changedRanges = new HashMap<>();
+        private boolean compareVisibility;
+        private long skippedFiles;
+        private long resultedFiles;
+    }
+
+    private void collectChangedRanges(
+            DiffCandidates diff,
+            Pair<BinaryRow, Integer> key,
+            long nextRowId,
+            Set<ManifestEntry> oldFiles,
+            List<ManifestEntry> newFiles,
+            Map<String, DeletionFile> oldDv,
+            Map<String, DeletionFile> newDv) {
+        // Removing a partial update can expose an older value in a shared file.
+        Set<ManifestEntry> removed = new HashSet<>(oldFiles);
+        newFiles.forEach(removed::remove);
+        List<Range> removedRanges = new ArrayList<>();
+        List<ManifestEntry> comparisonFiles = new ArrayList<>();
+        for (ManifestEntry entry : removed) {
+            if (evolutionScan().matchesIncrementalDiffFile(entry)) {
+                removedRanges.add(entry.file().nonNullRowIdRange());
+                comparisonFiles.add(entry);
+            }
+        }
+        RowRangeIndex removedIndex = RowRangeIndex.create(removedRanges);
+        List<Range> addedRanges = new ArrayList<>();
+        List<List<ManifestEntry>> dependencies = new ArrayList<>();
+        for (List<ManifestEntry> group : diff.ranges.mergeOverlappingRanges(newFiles)) {
+            int firstAddedRange = addedRanges.size();
+            boolean changed = false;
+            boolean visibilityChanged = false;
+            for (ManifestEntry entry : group) {
+                Range range = entry.file().nonNullRowIdRange();
+                if (!oldFiles.contains(entry)) {
+                    if (!evolutionScan().matchesIncrementalDiffFile(entry)) {
+                        continue;
+                    }
+                    if (range.from < nextRowId) {
+                        comparisonFiles.add(entry);
+                    }
+                } else {
+                    // A cleared DV and a removed update can affect the same row.
+                    boolean restored =
+                            oldDv.containsKey(entry.fileName())
+                                    && !Objects.equals(
+                                            oldDv.get(entry.fileName()),
+                                            newDv.get(entry.fileName()))
+                                    && evolutionScan().matchesIncrementalDiffFile(entry);
+                    if (removedIndex.intersects(range.from, range.to)) {
+                        changed = true;
+                        for (Range overlap : removedIndex.intersectedRanges(range.from, range.to)) {
+                            addCandidateRange(addedRanges, overlap);
+                        }
+                    }
+                    if (!restored) {
+                        continue;
+                    }
+                    visibilityChanged = true;
+                }
+                changed = true;
+                addCandidateRange(addedRanges, range);
+            }
+            if (!changed) {
+                continue;
+            }
+            if (firstAddedRange == addedRanges.size()
+                    || !evolutionScan().matchesIncrementalDiffStats(group)) {
+                diff.skippedFiles += group.size();
+                addedRanges.subList(firstAddedRange, addedRanges.size()).clear();
+            } else {
+                diff.compareVisibility |= visibilityChanged;
+                dependencies.add(group);
+            }
+        }
+        if (!dependencies.isEmpty()) {
+            RowRangeIndex candidates = RowRangeIndex.create(addedRanges);
+            if (!comparisonFiles.isEmpty()) {
+                collectComparisonFields(oldFiles, candidates, comparisonFiles, diff.fields);
+            }
+            diff.groups.put(key, dependencies);
+            diff.changedRanges.put(key, candidates);
+        }
+    }
+
+    private void collectComparisonFields(
+            Set<ManifestEntry> oldFiles,
+            RowRangeIndex candidates,
+            List<ManifestEntry> comparisonFiles,
+            Set<Integer> fields) {
+        // Compaction may combine old and new rows in a single file.
+        List<Range> oldRanges =
+                oldFiles.stream()
+                        .map(entry -> entry.file().nonNullRowIdRange())
+                        .collect(Collectors.toList());
+        RowRangeIndex comparable =
+                RowRangeIndex.create(
+                        Range.and(candidates.ranges(), Range.sortAndMergeOverlap(oldRanges)));
+        for (ManifestEntry entry : comparisonFiles) {
+            Range range = entry.file().nonNullRowIdRange();
+            if (comparable.intersects(range.from, range.to)) {
+                fields.addAll(evolutionScan().fileFieldIdsForEntry(entry));
+            }
+        }
+    }
+
+    private Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selectDependencies(
+            DiffCandidates diff, Set<DataFileMeta> comparisonOnly) {
+        Set<Integer> fields = diff.fields;
+        Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selected = new HashMap<>();
+        diff.groups.forEach(
+                (key, values) -> {
+                    List<ManifestEntry> files = new ArrayList<>();
+                    for (List<ManifestEntry> group : values) {
+                        List<ManifestEntry> retained =
+                                // A mask on a comparison column can depend on another file.
+                                options.queryAuthEnabled() && !fields.isEmpty()
+                                        ? group
+                                        : evolutionScan()
+                                                .pruneIncrementalDiffDependencies(group, fields);
+                        retained = evolutionScan().dropIncrementalDiffStats(retained);
+                        files.addAll(retained);
+                        if (!fields.isEmpty() && retained.size() > 1) {
+                            // Select the output anchor from files present in the split.
+                            Set<String> output =
+                                    evolutionScan()
+                                            .pruneIncrementalDiffDependencies(
+                                                    retained, Collections.emptySet())
+                                            .stream()
+                                            .map(ManifestEntry::fileName)
+                                            .collect(Collectors.toSet());
+                            for (ManifestEntry entry : retained) {
+                                if (!output.contains(entry.fileName())) {
+                                    comparisonOnly.add(entry.file());
+                                }
+                            }
+                        }
+                    }
+                    selected.computeIfAbsent(key.getLeft(), ignored -> new HashMap<>())
+                            .put(key.getRight(), files);
+                });
+        return selected;
+    }
+
+    private List<Split> generateEndSplits(
+            Snapshot end,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selected,
+            Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> endDvs,
+            DiffCandidates diff) {
+        List<Split> splits = new ArrayList<>();
+        for (DataSplit split : generateSplits(end, false, splitGenerator, selected, endDvs)) {
+            List<Range> splitRanges =
+                    Range.sortAndMergeOverlap(
+                            split.dataFiles().stream()
+                                    .map(DataFileMeta::nonNullRowIdRange)
+                                    .collect(Collectors.toList()));
+            RowRangeIndex changed =
+                    diff.changedRanges.get(Pair.of(split.partition(), split.bucket()));
+            List<Range> selectedRanges = new ArrayList<>();
+            for (Range splitRange : splitRanges) {
+                selectedRanges.addAll(changed.intersectedRanges(splitRange.from, splitRange.to));
+            }
+            if (!selectedRanges.isEmpty()) {
+                splits.add(new IndexedSplit(split, selectedRanges, null));
+                diff.resultedFiles += split.dataFiles().size();
+            }
+        }
+        return splits;
+    }
+
+    private List<DataSplit> generateStartSplits(
+            Snapshot before,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles,
+            Map<Pair<BinaryRow, Integer>, Map<String, DeletionFile>> startDvs,
+            DiffCandidates diff) {
+        Map<BinaryRow, Map<Integer, List<ManifestEntry>>> candidates = new HashMap<>();
+        diff.changedRanges.forEach(
+                (key, index) -> {
+                    List<ManifestEntry> files = new ArrayList<>();
+                    for (ManifestEntry entry :
+                            beforeFiles
+                                    .getOrDefault(key.getLeft(), Collections.emptyMap())
+                                    .getOrDefault(key.getRight(), Collections.emptyList())) {
+                        Range range = entry.file().nonNullRowIdRange();
+                        if (index.intersects(range.from, range.to)) {
+                            files.add(entry);
+                        }
+                    }
+                    if (!files.isEmpty()) {
+                        candidates
+                                .computeIfAbsent(key.getLeft(), ignored -> new HashMap<>())
+                                .put(
+                                        key.getRight(),
+                                        evolutionScan().dropIncrementalDiffStats(files));
+                    }
+                });
+        return generateSplits(before, false, splitGenerator, candidates, startDvs);
+    }
+
+    private void addCandidateRange(List<Range> candidates, Range range) {
+        if (rowRangeIndex == null) {
+            candidates.add(range);
+        } else {
+            candidates.addAll(rowRangeIndex.intersectedRanges(range.from, range.to));
+        }
     }
 
     private RecordComparator partitionComparator() {
@@ -728,17 +1094,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
             return result;
         }
 
-        // 2. read from file system
         Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> partitionFileMetas =
-                dvMetaCache == null
-                        ? indexFileHandler.scanBuckets(
-                                snapshot, DELETION_VECTORS_INDEX, remainingBuckets)
-                        : indexFileHandler.scan(
-                                snapshot,
-                                DELETION_VECTORS_INDEX,
-                                remainingBuckets.stream()
-                                        .map(Pair::getLeft)
-                                        .collect(Collectors.toSet()));
+                indexFileHandler.scanBuckets(
+                        snapshot, DELETION_VECTORS_INDEX, remainingBuckets, dvMetaCache != null);
         partitionFileMetas.forEach(
                 (entry, indexFileMetas) -> {
                     Pair<BinaryRow, Integer> partitionBucket = entry;
@@ -809,10 +1167,108 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     /**
+     * Whether the value of a key in a diff also depends on the records in files which are unchanged
+     * between the two snapshots. A deletion vector table without merge-on-read only reads the
+     * changed files as before. Otherwise only a deduplicate table without sequence field can take
+     * the newest record as the value.
+     */
+    private boolean diffMergesUnchangedFiles() {
+        if (tableSchema.primaryKeys().isEmpty()
+                || (deletionVectors && !options.deletionVectorsMergeOnRead())) {
+            return false;
+        }
+        MergeEngine mergeEngine = options.mergeEngine();
+        if (mergeEngine == MergeEngine.FIRST_ROW) {
+            return false;
+        }
+        return mergeEngine != MergeEngine.DEDUPLICATE || !options.sequenceField().isEmpty();
+    }
+
+    /**
+     * Add the unchanged entries whose key range overlaps with the key range of a changed file back
+     * to both sides of the diff. These are all the files which can hold a changed key, the other
+     * keys have the same files on both sides.
+     */
+    private void keepOverlappingUnchangedFiles(
+            Set<ManifestEntry> unchangedEntries,
+            List<ManifestEntry> beforeEntries,
+            List<ManifestEntry> dataEntries) {
+        if (unchangedEntries.isEmpty()) {
+            return;
+        }
+        RecordComparator comparator = keyComparator();
+        List<DataFileMeta> changedFiles = new ArrayList<>();
+        beforeEntries.forEach(entry -> changedFiles.add(entry.file()));
+        dataEntries.forEach(entry -> changedFiles.add(entry.file()));
+        changedFiles.sort((a, b) -> comparator.compare(a.minKey(), b.minKey()));
+
+        // merge the key ranges of the changed files
+        List<BinaryRow> minKeys = new ArrayList<>();
+        List<BinaryRow> maxKeys = new ArrayList<>();
+        for (DataFileMeta file : changedFiles) {
+            int last = maxKeys.size() - 1;
+            if (last >= 0 && comparator.compare(file.minKey(), maxKeys.get(last)) <= 0) {
+                if (comparator.compare(file.maxKey(), maxKeys.get(last)) > 0) {
+                    maxKeys.set(last, file.maxKey());
+                }
+            } else {
+                minKeys.add(file.minKey());
+                maxKeys.add(file.maxKey());
+            }
+        }
+
+        List<ManifestEntry> overlapping = new ArrayList<>();
+        for (ManifestEntry entry : unchangedEntries) {
+            DataFileMeta file = entry.file();
+            // the first range which does not end before the file
+            int low = 0;
+            int high = maxKeys.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (comparator.compare(maxKeys.get(mid), file.minKey()) < 0) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            if (low < maxKeys.size() && comparator.compare(minKeys.get(low), file.maxKey()) <= 0) {
+                overlapping.add(entry);
+            }
+        }
+        if (!overlapping.isEmpty()) {
+            beforeEntries.addAll(overlapping);
+            dataEntries.addAll(overlapping);
+        }
+    }
+
+    @SafeVarargs
+    private static boolean hasLevel0File(Collection<ManifestEntry>... entries) {
+        for (Collection<ManifestEntry> list : entries) {
+            for (ManifestEntry entry : list) {
+                if (entry.file().level() == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private RecordComparator keyComparator() {
+        if (lazyKeyComparator == null) {
+            lazyKeyComparator =
+                    CodeGenUtils.newRecordComparator(
+                            tableSchema.logicalTrimmedPrimaryKeysType().getFieldTypes());
+        }
+        return lazyKeyComparator;
+    }
+
+    /**
      * Remove unchanged entries common to both lists using HashSet for O(n+m) complexity instead of
      * O(n*m) with List.remove().
+     *
+     * @return the removed entries
      */
-    private static void deduplicate(
+    private static Set<ManifestEntry> deduplicate(
             List<ManifestEntry> beforeEntries,
             List<ManifestEntry> dataEntries,
             Filter<String> unchangedFile) {
@@ -827,5 +1283,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     return false;
                 });
         dataEntries.removeAll(commonEntries);
+        return commonEntries;
     }
 }

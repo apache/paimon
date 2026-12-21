@@ -28,12 +28,15 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
@@ -41,6 +44,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.StreamTableScan;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -54,13 +58,40 @@ import java.util.List;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Unit tests for {@link BinlogTable}. */
 public class BinlogTableTest extends TableTestBase {
+
+    @Test
+    public void testSwitchToBranchPreservesBinlog() throws Exception {
+        String name = "events";
+        catalog.createTable(
+                identifier(name),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(name));
+        table.createBranch("dev");
+        write(table, GenericRow.of(1));
+        write(table.switchToBranch("dev"), GenericRow.of(2));
+
+        DataTable main = (DataTable) catalog.getTable(identifier(name + "$binlog"));
+        DataTable dev =
+                (DataTable) catalog.getTable(new Identifier(database, name, "dev", "binlog"));
+        InternalRow expected =
+                GenericRow.of(BinaryString.fromString("+I"), new GenericArray(new Object[] {2}));
+        assertThat(read(dev)).containsExactly(expected);
+        DataTable switched = main.switchToBranch("dev");
+        assertThat(read(switched)).containsExactly(expected);
+        assertThat(switched.rowType()).isEqualTo(dev.rowType());
+        assertThat(switched.name()).isEqualTo(dev.name());
+    }
 
     @Test
     public void testReadBatchSizerPropagatesToDataRead() {
@@ -89,6 +120,38 @@ public class BinlogTableTest extends TableTestBase {
     }
 
     @Test
+    public void testExecuteFilter() throws Exception {
+        BinlogTable table = createBinlogTable("binlog_filter", false);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        int kind = builder.indexOf("rowkind");
+        Predicate before = builder.equal(kind, BinaryString.fromString("-U"));
+        Predicate insert = builder.equal(kind, BinaryString.fromString("+I"));
+
+        assertThat(readWithFilter(table, before, false))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult());
+        assertThat(readWithFilter(table, null, true))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult());
+        assertThat(readWithFilter(table, before, true)).isEmpty();
+        assertThat(readWithFilter(table, insert, true, 2, 1))
+                .containsExactly(
+                        GenericRow.of(
+                                new GenericArray(new Object[] {3}),
+                                new GenericArray(new Object[] {2})));
+    }
+
+    @Test
+    public void testArrayFilterOnPartitionColumn() throws Exception {
+        BinlogTable table = createBinlogTable("binlog_partition_filter", false);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter = builder.arrayContains(builder.indexOf("pt"), 2);
+
+        int col = builder.indexOf("col1");
+        GenericRow expected = GenericRow.of(new GenericArray(new Object[] {6}));
+        assertThat(readWithFilter(table, filter, false, col)).contains(expected);
+        assertThat(readWithFilter(table, filter, true, col)).containsExactly(expected);
+    }
+
+    @Test
     public void testReadSequenceNumberWithTableOption() throws Exception {
         BinlogTable binlogTable = createBinlogTable("binlog_table_with_seq", true);
         assertThat(binlogTable.rowType().getFieldNames())
@@ -97,6 +160,11 @@ public class BinlogTableTest extends TableTestBase {
         List<InternalRow> result = read(binlogTable);
         List<InternalRow> expectRow = getExpectedResultWithSequenceNumber();
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectRow);
+
+        PredicateBuilder builder = new PredicateBuilder(binlogTable.rowType());
+        Predicate filter = builder.equal(builder.indexOf("_SEQUENCE_NUMBER"), 2L);
+        assertThat(readWithFilter(binlogTable, filter, true, 4))
+                .containsExactly(GenericRow.of(new GenericArray(new Object[] {6})));
     }
 
     @Test
@@ -175,20 +243,48 @@ public class BinlogTableTest extends TableTestBase {
                 binlogTable.newReadBuilder().withProjection(new int[] {0, 3}),
                 plan,
                 GenericRow.of(rowKind, values));
+
+        PredicateBuilder builder = new PredicateBuilder(binlogTable.rowType());
+        Predicate update = builder.equal(0, rowKind);
+        Predicate hasBefore = builder.arrayContains(3, before);
+        ReadBuilder matching =
+                binlogTable
+                        .newReadBuilder()
+                        .withFilter(PredicateBuilder.and(update, hasBefore))
+                        .withProjection(new int[] {3});
+        assertThat(readRows(matching, plan, true)).containsExactly(GenericRow.of(values));
+        ReadBuilder nonMatching =
+                binlogTable
+                        .newReadBuilder()
+                        .withFilter(builder.equal(0, BinaryString.fromString("-U")));
+        assertThat(readRows(nonMatching, plan, true)).isEmpty();
+    }
+
+    private List<InternalRow> readWithFilter(
+            BinlogTable table, Predicate predicate, boolean executeFilter, int... projection)
+            throws Exception {
+        ReadBuilder builder = table.newReadBuilder().withFilter(predicate);
+        if (projection.length > 0) {
+            builder.withProjection(projection);
+        }
+        return readRows(builder, builder.newScan().plan(), executeFilter);
+    }
+
+    private List<InternalRow> readRows(
+            ReadBuilder builder, TableScan.Plan plan, boolean executeFilter) throws Exception {
+        TableRead read = builder.newRead();
+        if (executeFilter) {
+            read.executeFilter();
+        }
+        InternalRowSerializer serializer = new InternalRowSerializer(builder.readType());
+        List<InternalRow> rows = new ArrayList<>();
+        read.createReader(plan).forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 
     private void assertStreamingUpdate(
-            ReadBuilder readBuilder, TableScan.Plan plan, InternalRow expected) {
-        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
-        List<InternalRow> rows = new ArrayList<>();
-        assertThatCode(
-                        () ->
-                                readBuilder
-                                        .newRead()
-                                        .createReader(plan)
-                                        .forEachRemaining(row -> rows.add(serializer.copy(row))))
-                .doesNotThrowAnyException();
-        assertThat(rows).containsExactly(expected);
+            ReadBuilder readBuilder, TableScan.Plan plan, InternalRow expected) throws Exception {
+        assertThat(readRows(readBuilder, plan, false)).containsExactly(expected);
     }
 
     private BinlogTable createBinlogTable(String tableName, boolean enableSequenceNumber)

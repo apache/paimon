@@ -357,6 +357,54 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: REPLACE TABLE rejects deprecated spark.paimon.branch") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (1), (2)")
+      sql("CALL sys.create_branch(table => 'test.t', branch => 'b')")
+      sql("INSERT INTO `t$branch_b` VALUES (10)")
+
+      withSQLConf("spark.paimon.branch" -> "b") {
+        val error1 = intercept[IllegalArgumentException] {
+          sql("REPLACE TABLE t AS SELECT * FROM `t$branch_main`")
+        }
+        Assertions.assertTrue(error1.getMessage.contains("Cannot 'replaceTable' for branch table"))
+
+        val error2 = intercept[IllegalArgumentException] {
+          sql("REPLACE TABLE t USING paimon TBLPROPERTIES ('branch' = 'main') AS SELECT 3 AS id")
+        }
+        Assertions.assertTrue(error2.getMessage.contains("Cannot 'replaceTable' for branch table"))
+      }
+
+      val error3 = intercept[IllegalArgumentException] {
+        sql("REPLACE TABLE t USING paimon TBLPROPERTIES ('branch' = 'b') AS SELECT 3 AS id")
+      }
+      Assertions.assertTrue(error3.getMessage.contains("Cannot 'replaceTable' for branch table"))
+
+      checkAnswer(sql("SELECT * FROM `t$branch_main` ORDER BY id"), Seq(Row(1), Row(2)))
+      checkAnswer(sql("SELECT * FROM `t$branch_b` ORDER BY id"), Seq(Row(10)))
+    }
+  }
+
+  test("Paimon DDL: REPLACE TABLE uncaches replaced table from CacheManager") {
+    withTable("s") {
+      sql("CREATE TABLE s (id INT) USING paimon")
+      sql("INSERT INTO s VALUES (1)")
+      try {
+        sql("CACHE TABLE s")
+        Assertions.assertFalse(spark.sharedState.cacheManager.isEmpty)
+
+        sql("REPLACE TABLE s AS SELECT 3 AS id")
+
+        checkAnswer(sql("SELECT * FROM s"), Seq(Row(3)))
+        Assertions.assertFalse(spark.catalog.isCached("s"))
+        Assertions.assertTrue(spark.sharedState.cacheManager.isEmpty)
+      } finally {
+        sql("UNCACHE TABLE IF EXISTS s")
+      }
+    }
+  }
+
   test("Paimon DDL: CREATE TABLE fails when table exists") {
     withTable("t") {
       sql("CREATE TABLE t (id BIGINT, data STRING) USING paimon")

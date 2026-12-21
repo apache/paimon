@@ -25,7 +25,7 @@ oversized files do not block the full CI run.
 
 | Changed paths | Java tests |
 | --- | --- |
-| `paimon-spark/**` | Spark 3/4, core and integrations, Flink 1/Spark E2E |
+| `paimon-spark/**` | Spark 3/4 (each split into two jobs), core and integrations, Flink 1/Spark E2E |
 | `paimon-flink/**` | Flink 1/2, core and integrations, both E2E groups, Iceberg GA |
 | `paimon-e2e-tests/**` | Both E2E groups |
 | `paimon-eslib/**` | ESLib |
@@ -55,6 +55,7 @@ or run both `test` and `verify`. Normal Maven checks remain enabled.
 
 Java dependency caches are isolated by suite, JDK and Scala. This prevents a
 small group's cache from permanently starving other groups of their dependencies.
+Pull requests only restore these caches; pushes save them.
 Failed Java jobs upload Surefire reports with a seven-day retention period.
 Python builds only the Java modules used by the mixed-language tests and their
 dependencies; its Python version and compatibility coverage is preserved.
@@ -73,7 +74,7 @@ the routing/command tests before starting expensive jobs. Locally:
 ```sh
 python3 -m unittest discover -s tools/ci -p 'test_*.py'
 actionlint -shellcheck= -pyflakes=
-CI_DRY_RUN=true bash tools/ci/run-java-tests.sh spark3 2.12 8
+CI_DRY_RUN=true bash tools/ci/run-java-tests.sh spark3-a 2.12 8
 ```
 
 When adding an engine version, update both the matrix in `plan.py` and the

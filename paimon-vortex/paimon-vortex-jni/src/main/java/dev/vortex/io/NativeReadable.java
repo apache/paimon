@@ -31,6 +31,16 @@ import java.nio.ByteBuffer;
  */
 public interface NativeReadable extends Closeable {
 
+    /** Maximum gap in bytes between reads the native reader may merge. */
+    default int coalesceDistance() {
+        return 1024 * 1024;
+    }
+
+    /** Maximum span in bytes of a merged read. */
+    default int coalesceMaxSize() {
+        return 16 * 1024 * 1024;
+    }
+
     /**
      * A stable, unique name of the source, normally its location. It keys the session footer cache
      * and must not contain glob characters ({@code *?[}).

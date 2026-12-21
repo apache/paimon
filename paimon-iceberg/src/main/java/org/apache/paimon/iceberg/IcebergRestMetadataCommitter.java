@@ -85,6 +85,9 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
 
     private static final String REST_CATALOG_NAME = "rest-catalog";
 
+    @VisibleForTesting static volatile Runnable onCatalogOpen;
+    @VisibleForTesting static volatile Runnable onCatalogClose;
+
     private final RESTCatalog restCatalog;
     private final FileIO fileIO;
     private final Path metadataDirectory;
@@ -144,6 +147,17 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     @Override
     public String identifier() {
         return "rest";
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (restCatalog != null) {
+            Runnable closeHook = onCatalogClose;
+            if (closeHook != null) {
+                closeHook.run();
+            }
+            restCatalog.close();
+        }
     }
 
     @Override
@@ -332,8 +346,7 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
             // add all schemas
             addAndSetCurrentSchema(
                     newMetadata.schemas(), newMetadata.currentSchemaId(), updateBuilder);
-            updateBuilder.addPartitionSpec(newMetadata.spec());
-            updateBuilder.setDefaultPartitionSpec(newMetadata.defaultSpecId());
+            updateBuilder.setDefaultPartitionSpec(newMetadata.spec());
 
             // add snapshot
             addNewSnapshot(newMetadata.currentSnapshot(), updateBuilder);
@@ -382,6 +395,10 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     private RESTCatalog initRestCatalog(Map<String, String> restConfigs, Configuration conf) {
         restConfigs.put(ICEBERG_CATALOG_TYPE, "rest");
         Catalog catalog = CatalogUtil.buildIcebergCatalog(REST_CATALOG_NAME, restConfigs, conf);
+        Runnable openHook = onCatalogOpen;
+        if (openHook != null) {
+            openHook.run();
+        }
         return (RESTCatalog) catalog;
     }
 

@@ -20,19 +20,21 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.data.Decimal
 import org.apache.paimon.fs.{FileIO, Path}
-import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.stats.ColStats
+import org.apache.paimon.spark.{PaimonBaseScan, PaimonSparkTestBase}
+import org.apache.paimon.stats.{ColStats, Statistics => PaimonStats}
 import org.apache.paimon.utils.DateTimeUtils
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.plans.logical.Statistics
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project, Statistics}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Assertions
 
 import java.util.UUID
 
-abstract class AnalyzeTableTestBase extends PaimonSparkTestBase {
+abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSparkPlanHelper {
 
   test("Paimon analyze: analyze table only") {
     spark.sql(s"""
@@ -179,6 +181,24 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase {
     spark.sql(s"CREATE TABLE T (id STRING, name STRING, pt STRING) PARTITIONED BY (id, pt) ")
     assertThatThrownBy(() => spark.sql(s"ANALYZE TABLE T PARTITION (pt = '1') COMPUTE STATISTICS"))
       .hasMessageContaining("Analyze table partition is not supported")
+  }
+
+  test("Paimon analyze: collect statistics for a newly added column") {
+    spark.sql("CREATE TABLE T (id INT) USING PAIMON")
+    spark.sql("INSERT INTO T VALUES (1), (2)")
+    val dataSnapshot = loadTable("T").snapshotManager().latestSnapshot()
+
+    spark.sql("ALTER TABLE T ADD COLUMNS (label INT)")
+    spark.sql("ANALYZE TABLE T COMPUTE STATISTICS FOR COLUMNS label")
+
+    val table = loadTable("T")
+    val stats = table.statistics().get()
+    Assertions.assertEquals(dataSnapshot.id(), stats.snapshotId())
+    Assertions.assertEquals(table.schema().id(), stats.schemaId())
+    val labelStats = stats.colStats().get("label")
+    Assertions.assertEquals(2L, labelStats.nullCount().getAsLong)
+    Assertions.assertFalse(labelStats.min().isPresent)
+    Assertions.assertFalse(labelStats.max().isPresent)
   }
 
   test("Paimon analyze: analyze all supported cols") {
@@ -349,6 +369,12 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase {
         8),
       colStats.get("ts")
     )
+
+    // Catalyst cannot evaluate TIMESTAMP_NTZ bounds when estimating an equality filter.
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val df = sql("SELECT ts FROM T WHERE ts = TIMESTAMP_NTZ '2020-01-01 00:00:00.123456'")
+      assert(df.queryExecution.optimizedPlan.stats.rowCount.exists(_ > 0))
+    }
   }
 
   test("Paimon analyze: analyze unsupported cols") {
@@ -468,7 +494,414 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase {
 
     val stats = getScanStatistic("SELECT * FROM T")
     Assertions.assertEquals(2L, stats.rowCount.get.longValue)
-    Assertions.assertEquals(if (gteqSpark3_4) 4 else 0, stats.attributeStats.size)
+    Assertions.assertEquals(4, stats.attributeStats.size)
+  }
+
+  test("Paimon analyze: CBO filter and project estimation drives broadcast join") {
+    withTable("fact_t", "dim_t") {
+      sql("""
+            |CREATE TABLE fact_t (f_sk BIGINT, d_sk BIGINT, payload STRING)
+            |USING PAIMON
+            |TBLPROPERTIES ('file.format' = 'parquet', 'file.compression' = 'zstd')
+            |""".stripMargin)
+      sql("""
+            |CREATE TABLE dim_t (d_sk BIGINT, status STRING, pad STRING)
+            |USING PAIMON
+            |TBLPROPERTIES ('file.format' = 'parquet', 'file.compression' = 'zstd')
+            |""".stripMargin)
+
+      sql("""
+            |INSERT INTO fact_t
+            |SELECT id, id % 20000, repeat('x', 40)
+            |FROM range(100000)
+            |""".stripMargin)
+      sql("""
+            |INSERT INTO dim_t
+            |SELECT
+            |  id,
+            |  element_at(array('S', 'M', 'D', 'W', 'U'), CAST(id % 5 AS INT) + 1),
+            |  repeat('p', 64)
+            |FROM range(20000)
+            |""".stripMargin)
+
+      sql("ANALYZE TABLE fact_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE dim_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val query =
+        """
+          |SELECT count(*)
+          |FROM fact_t f
+          |JOIN dim_t d ON f.d_sk = d.d_sk
+          |WHERE d.status = 'S'
+          |""".stripMargin
+
+      withSparkSQLConf(
+        "spark.sql.cbo.enabled" -> "true",
+        "spark.sql.cbo.joinReorder.enabled" -> "false",
+        "spark.sql.adaptive.enabled" -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "100000"
+      ) {
+        val df = sql(query)
+        val optimized = df.queryExecution.optimizedPlan
+        val dimProject = optimized.collectFirst {
+          case p: Project if p.output.map(_.name) == Seq("d_sk") => p
+        }.get
+        val dimFilter = dimProject.collectFirst { case f: Filter => f }.get
+        val dimScan = dimFilter.collectFirst { case r: DataSourceV2ScanRelation => r }.get
+
+        assert(dimScan.stats.rowCount.contains(BigInt(20000L)), s"scan stats=${dimScan.stats}")
+        assert(dimScan.stats.attributeStats.size == 2, s"scan stats=${dimScan.stats}")
+        assert(dimFilter.stats.rowCount.contains(BigInt(4000L)), s"filter stats=${dimFilter.stats}")
+        assert(
+          dimProject.stats.rowCount.contains(BigInt(4000L)),
+          s"project stats=${dimProject.stats}")
+        assert(
+          dimProject.stats.sizeInBytes == BigInt(4000L * 16L),
+          s"project stats=${dimProject.stats}")
+
+        val initialPlan = df.queryExecution.sparkPlan
+        assert(
+          collect(initialPlan) { case j: BroadcastHashJoinExec => j }.nonEmpty,
+          s"Expected BroadcastHashJoinExec in initial plan:\n$initialPlan")
+        assert(
+          collect(initialPlan) { case j: SortMergeJoinExec => j }.isEmpty,
+          s"Unexpected SortMergeJoinExec in initial plan:\n$initialPlan")
+
+        checkAnswer(df, Row(20000L) :: Nil)
+        val finalPlan = df.queryExecution.executedPlan
+        assert(
+          collect(finalPlan) { case j: BroadcastHashJoinExec => j }.nonEmpty,
+          s"Expected BroadcastHashJoinExec in final AQE plan:\n$finalPlan")
+      }
+
+      // With CBO disabled, SizeInBytesOnlyStatsPlanVisitor scales scan size across Project.
+      withSparkSQLConf(
+        "spark.sql.cbo.enabled" -> "false",
+        "spark.sql.adaptive.enabled" -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "100000"
+      ) {
+        val df = sql(query)
+        val dimProject = df.queryExecution.optimizedPlan.collectFirst {
+          case p: Project if p.output.map(_.name) == Seq("d_sk") => p
+        }.get
+        assert(dimProject.stats.rowCount.isEmpty)
+        assert(dimProject.stats.sizeInBytes == BigInt(80000L), s"project stats=${dimProject.stats}")
+        checkAnswer(df, Row(20000L) :: Nil)
+      }
+    }
+  }
+
+  test("Paimon analyze: CBO uses avgLen to avoid broadcasting wide compressed table") {
+    withTable("fact_t", "item_t") {
+      sql("""
+            |CREATE TABLE fact_t (f_sk BIGINT, i_sk BIGINT)
+            |USING PAIMON
+            |TBLPROPERTIES ('file.format' = 'parquet', 'file.compression' = 'zstd')
+            |""".stripMargin)
+      sql("""
+            |CREATE TABLE item_t (i_sk BIGINT, i_desc STRING)
+            |USING PAIMON
+            |TBLPROPERTIES ('file.format' = 'parquet', 'file.compression' = 'zstd')
+            |""".stripMargin)
+
+      sql("INSERT INTO fact_t SELECT id, id % 10000 FROM range(100000)")
+      sql("INSERT INTO item_t SELECT id, repeat('a', 100) FROM range(10000)")
+
+      sql("ANALYZE TABLE fact_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE item_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val query =
+        """
+          |SELECT count(i.i_desc)
+          |FROM fact_t f
+          |JOIN item_t i ON f.i_sk = i.i_sk
+          |""".stripMargin
+
+      withSparkSQLConf(
+        "spark.sql.cbo.enabled" -> "true",
+        "spark.sql.cbo.joinReorder.enabled" -> "false",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.autoBroadcastJoinThreshold" -> "500000"
+      ) {
+        val df = sql(query)
+        val itemFilter = df.queryExecution.optimizedPlan.collectFirst {
+          case f: Filter if f.output.exists(_.name == "i_desc") => f
+        }.get
+        // With avgLen=100, size is >= 10000 * (8 + 100) = 1,080,000 (vs 360,000 with defaultSize=20).
+        assert(
+          itemFilter.stats.sizeInBytes >= BigInt(10000L * (8L + 100L)),
+          s"item filter stats=${itemFilter.stats}")
+        val initialPlan = df.queryExecution.sparkPlan
+        assert(
+          collect(initialPlan) { case j: SortMergeJoinExec => j }.nonEmpty,
+          s"Expected SortMergeJoinExec for wide in-memory table:\n$initialPlan")
+        checkAnswer(df, Row(100000L) :: Nil)
+      }
+    }
+  }
+
+  test("Paimon analyze: pruned partition does not collapse IS NOT NULL estimate to zero") {
+    withTable("part_t") {
+      sql("""
+            |CREATE TABLE part_t (id BIGINT, v STRING, pt INT)
+            |USING PAIMON
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO part_t SELECT id, CAST(NULL AS STRING), 0 FROM range(1000)")
+      sql("INSERT INTO part_t SELECT id, 'val', 1 FROM range(500)")
+      sql("ANALYZE TABLE part_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("SELECT id FROM part_t WHERE pt = 1 AND v IS NOT NULL")
+        val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+        assert(filter.stats.rowCount.exists(_ > BigInt(0L)), s"filter stats=${filter.stats}")
+        assert(filter.stats.sizeInBytes > BigInt(1L), s"filter stats=${filter.stats}")
+        assert(df.count() == 500L)
+      }
+    }
+  }
+
+  test("Paimon analyze: pruned partition does not collapse IS NULL estimate to zero") {
+    withTable("part_null_t") {
+      sql("""
+            |CREATE TABLE part_null_t (id BIGINT, v STRING, pt INT)
+            |USING PAIMON
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO part_null_t SELECT id, 'val', 0 FROM range(10000)")
+      sql("INSERT INTO part_null_t SELECT id, CAST(NULL AS STRING), 1 FROM range(10)")
+      sql("ANALYZE TABLE part_null_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("SELECT id FROM part_null_t WHERE pt = 1 AND v IS NULL")
+        val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+        assert(filter.stats.rowCount.contains(BigInt(10L)), s"filter stats=${filter.stats}")
+        assert(df.count() == 10L)
+      }
+    }
+  }
+
+  test("Paimon analyze: pruned partition after append falls back stale nullCount") {
+    withTable("part_append_t") {
+      sql("""
+            |CREATE TABLE part_append_t (id BIGINT, v STRING, pt INT)
+            |USING PAIMON
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO part_append_t SELECT id, CAST(NULL AS STRING), 0 FROM range(1000)")
+      sql("ANALYZE TABLE part_append_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("INSERT INTO part_append_t SELECT id, 'val', 1 FROM range(500)")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("SELECT id FROM part_append_t WHERE pt = 1 AND v IS NOT NULL")
+        val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+        assert(filter.stats.rowCount.exists(_ > BigInt(0L)), s"filter stats=${filter.stats}")
+        assert(filter.stats.sizeInBytes > BigInt(1L), s"filter stats=${filter.stats}")
+        assert(df.count() == 500L)
+      }
+    }
+  }
+
+  test("Paimon analyze: numeric equality after append does not estimate an empty result") {
+    sql("CREATE TABLE T (k INT) USING PAIMON")
+    sql("INSERT INTO T VALUES (1), (1)")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    sql("INSERT INTO T VALUES (1)")
+
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val df = sql("SELECT k FROM T WHERE k = 1")
+      val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+      assert(filter.stats.rowCount.contains(BigInt(3)), s"filter stats=${filter.stats}")
+      assert(df.count() == 3L)
+    }
+  }
+
+  test("Paimon analyze: separate table and column statistics commits retain column stats") {
+    sql("CREATE TABLE T (k INT, b BOOLEAN) USING PAIMON")
+    sql("INSERT INTO T SELECT CAST(id % 2 AS INT), id % 2 = 0 FROM range(100)")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS")
+
+    // Flink adds column stats in a second ANALYZE commit with the original snapshot ID.
+    val table = loadTable("T")
+    val stats = table.statistics().get()
+    stats.colStats().put("k", ColStats.newColStats(0, 2L, 0, 1, 0L, null, null))
+    stats.colStats().put("b", ColStats.newColStats(1, 2L, null, null, 0L, null, null))
+    def commitColumnStats(columnStats: PaimonStats): Unit = {
+      val commit = table.newBatchWriteBuilder().newCommit()
+      try {
+        commit.updateStatistics(columnStats)
+      } finally {
+        commit.close()
+      }
+    }
+
+    commitColumnStats(stats)
+    val scanStats = getScanStatistic("SELECT * FROM T")
+    // Flink reports boolean counts without bounds. Catalyst would infer an all-null column.
+    assert(scanStats.attributeStats.keys.map(_.name).toSet == Set("k"))
+    assert(scanStats.attributeStats.values.head.distinctCount.contains(BigInt(2)))
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val df = sql("SELECT k FROM T WHERE k = 1")
+      val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+      assert(filter.stats.rowCount.contains(BigInt(50)), s"filter stats=${filter.stats}")
+    }
+
+    // An append between collecting stats and recording the snapshot ID changes the row count.
+    commitColumnStats(
+      new PaimonStats(stats.snapshotId(), stats.schemaId(), 99L, null, stats.colStats()))
+    assert(getScanStatistic("SELECT k FROM T").attributeStats.isEmpty)
+
+    // Even with the same row count, an intervening write invalidates the original stats.
+    sql("INSERT OVERWRITE T SELECT 2, false FROM range(100)")
+    commitColumnStats(stats)
+    assert(getScanStatistic("SELECT k FROM T").attributeStats.isEmpty)
+  }
+
+  test("Paimon analyze: full outer join on all-null string keys does not divide by zero") {
+    withTable("null_left_t", "null_right_t") {
+      sql("CREATE TABLE null_left_t (k STRING, v INT) USING PAIMON")
+      sql("CREATE TABLE null_right_t (k STRING, v INT) USING PAIMON")
+      sql("INSERT INTO null_left_t SELECT CAST(NULL AS STRING), CAST(id AS INT) FROM range(10)")
+      sql("INSERT INTO null_right_t SELECT CAST(NULL AS STRING), CAST(id AS INT) FROM range(10)")
+      sql("ANALYZE TABLE null_left_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE null_right_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("""
+                       |SELECT count(*)
+                       |FROM (
+                       |  SELECT l.v
+                       |  FROM null_left_t l
+                       |  FULL OUTER JOIN null_right_t r ON l.k = r.k
+                       |) j
+                       |CROSS JOIN range(2)
+                       |""".stripMargin)
+        checkAnswer(df, Row(40L) :: Nil)
+
+        val scanStats = getScanStatistic("SELECT k FROM null_left_t")
+        val kStat = scanStats.attributeStats.values.head
+        assert(kStat.distinctCount.isEmpty, s"kStat=$kStat")
+        assert(kStat.nullCount.contains(BigInt(10L)), s"kStat=$kStat")
+        assert(kStat.avgLen.isDefined, s"kStat=$kStat")
+      }
+    }
+  }
+
+  test("Paimon analyze: three-table join with joinReorder enabled plans cleanly") {
+    withTable("t_a", "t_b", "t_c") {
+      sql("CREATE TABLE t_a (k INT, a_v STRING) USING PAIMON")
+      sql("CREATE TABLE t_b (k INT, b_v STRING) USING PAIMON")
+      sql("CREATE TABLE t_c (k INT, tag STRING) USING PAIMON")
+      sql("INSERT INTO t_a SELECT CAST(id AS INT), repeat('a', 32) FROM range(1000)")
+      sql("INSERT INTO t_b SELECT CAST(id AS INT), repeat('b', 32) FROM range(1000)")
+      sql("INSERT INTO t_c SELECT CAST(id AS INT), CAST(id AS STRING) FROM range(1000)")
+      sql("ANALYZE TABLE t_a COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE t_b COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE t_c COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf(
+        "spark.sql.cbo.enabled" -> "true",
+        "spark.sql.cbo.joinReorder.enabled" -> "true",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.autoBroadcastJoinThreshold" -> "5000"
+      ) {
+        val df = sql("""
+                       |SELECT count(*)
+                       |FROM t_a a
+                       |JOIN t_b b ON a.k = b.k
+                       |JOIN t_c c ON b.k = c.k
+                       |WHERE c.tag = '1'
+                       |""".stripMargin)
+        val cFilter = df.queryExecution.optimizedPlan.collectFirst {
+          case f: Filter if f.output.exists(_.name == "tag") => f
+        }.get
+        assert(cFilter.stats.rowCount.contains(BigInt(1L)), s"cFilter stats=${cFilter.stats}")
+        val initialPlan = df.queryExecution.sparkPlan
+        assert(
+          collect(initialPlan) { case j: BroadcastHashJoinExec => j }.nonEmpty,
+          s"Expected BroadcastHashJoinExec for filtered table c:\n$initialPlan")
+        checkAnswer(df, Row(1L) :: Nil)
+      }
+    }
+  }
+
+  test("Paimon analyze: CBO propagates column stats through CTE, snapshot path, and edge tables") {
+    withTable("fact_t", "dim_t", "empty_t", "no_stats_t") {
+      sql("""
+            |CREATE TABLE fact_t (f_sk BIGINT, d_sk BIGINT)
+            |USING PAIMON
+            |""".stripMargin)
+      sql("""
+            |CREATE TABLE dim_t (d_sk BIGINT, status STRING)
+            |USING PAIMON
+            |""".stripMargin)
+      sql("CREATE TABLE empty_t (d_sk BIGINT, status STRING) USING PAIMON")
+      sql("CREATE TABLE no_stats_t (d_sk BIGINT, status STRING) USING PAIMON")
+
+      sql("INSERT INTO fact_t SELECT id, id % 20000 FROM range(40000)")
+      sql("""
+            |INSERT INTO dim_t
+            |SELECT id, element_at(array('S', 'M', 'D', 'W', 'U'), CAST(id % 5 AS INT) + 1)
+            |FROM range(20000)
+            |""".stripMargin)
+      sql("INSERT INTO no_stats_t SELECT id, 'S' FROM range(100)")
+
+      sql("ANALYZE TABLE fact_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE dim_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf(
+        "spark.sql.cbo.enabled" -> "true",
+        "spark.sql.cbo.joinReorder.enabled" -> "false",
+        "spark.sql.adaptive.enabled" -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "100000"
+      ) {
+        // Unfiltered scan keeps snapshot statistics fast path while exposing column stats.
+        val scanRel =
+          sql("SELECT d_sk, status FROM dim_t").queryExecution.optimizedPlan.collectFirst {
+            case r: DataSourceV2ScanRelation => r
+          }.get
+        assert(scanRel.stats.rowCount.contains(BigInt(20000L)))
+        assert(scanRel.stats.attributeStats.size == 2)
+        assert(scanRel.scan.asInstanceOf[PaimonBaseScan].reportDriverMetrics().isEmpty)
+
+        // Multi-reference CTE keeps filtered stats through join selection.
+        val cteQuery =
+          """
+            |WITH filtered_dim AS (
+            |  SELECT d_sk, rand(0) AS r FROM dim_t WHERE status = 'S'
+            |)
+            |SELECT count(r) FROM (
+            |  SELECT d.r FROM fact_t f JOIN filtered_dim d ON f.d_sk = d.d_sk
+            |  UNION ALL
+            |  SELECT d.r FROM fact_t f JOIN filtered_dim d ON f.d_sk = d.d_sk
+            |)
+            |""".stripMargin
+        val cteDf = sql(cteQuery)
+        val cteInitial = cteDf.queryExecution.sparkPlan
+        assert(
+          collect(cteInitial) { case j: BroadcastHashJoinExec => j }.size == 2,
+          s"Expected 2 BroadcastHashJoinExec in CTE plan:\n$cteInitial")
+        assert(
+          collect(cteInitial) { case j: SortMergeJoinExec => j }.isEmpty,
+          s"Unexpected SortMergeJoinExec in CTE plan:\n$cteInitial")
+        checkAnswer(cteDf, Row(16000L) :: Nil)
+
+        // Empty and unanalyzed tables plan cleanly without column stats.
+        val emptyScan = sql(
+          "SELECT * FROM empty_t WHERE status = 'S'").queryExecution.optimizedPlan.collectFirst {
+          case r: DataSourceV2ScanRelation => r
+        }.get
+        assert(emptyScan.stats.rowCount.contains(BigInt(0L)))
+        assert(emptyScan.stats.attributeStats.isEmpty)
+
+        val unanalyzedDf = sql("SELECT d_sk FROM no_stats_t WHERE status = 'S'")
+        val unanalyzedScan = unanalyzedDf.queryExecution.optimizedPlan.collectFirst {
+          case r: DataSourceV2ScanRelation => r
+        }.get
+        assert(unanalyzedScan.stats.attributeStats.isEmpty)
+        assert(unanalyzedDf.count() == 100L)
+      }
+    }
   }
 
   test("Paimon analyze: partition filter push down hit") {
@@ -591,12 +1024,17 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase {
   }
 
   protected def getScanStatistic(sql: String): Statistics = {
-    val relation = spark
-      .sql(sql)
-      .queryExecution
-      .optimizedPlan
-      .collectFirst { case relation: DataSourceV2ScanRelation => relation }
-      .get
-    relation.computeStats()
+    // Since Spark 4.3 (SPARK-58315), a V2 scan reports only its size without plan stats
+    var stats: Statistics = null
+    withSparkSQLConf("spark.sql.cbo.planStats.enabled" -> "true") {
+      stats = spark
+        .sql(sql)
+        .queryExecution
+        .optimizedPlan
+        .collectFirst { case relation: DataSourceV2ScanRelation => relation }
+        .get
+        .computeStats()
+    }
+    stats
   }
 }

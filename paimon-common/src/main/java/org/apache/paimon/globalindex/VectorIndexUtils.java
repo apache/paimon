@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.FloatType;
 import org.apache.paimon.types.VectorType;
@@ -29,9 +30,26 @@ import javax.annotation.Nullable;
 
 import java.util.Arrays;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
 /** Materialization at the portable vector index boundary. */
 public final class VectorIndexUtils {
     private VectorIndexUtils() {}
+
+    public static void validateVectorColumn(DataField field) {
+        DataType type = field.type();
+        boolean supported;
+        if (type instanceof VectorType) {
+            supported = ((VectorType) type).getElementType() instanceof FloatType;
+        } else if (type instanceof ArrayType) {
+            supported =
+                    ((ArrayType) type).getElementType() instanceof FloatType || isMultiVector(type);
+        } else {
+            supported = false;
+        }
+        checkArgument(
+                supported, "Unsupported vector column type: %s (column '%s')", type, field.name());
+    }
 
     public static boolean isMultiVector(DataType type) {
         if (!(type instanceof ArrayType)) {

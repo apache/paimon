@@ -29,7 +29,6 @@ import dev.vortex.api.Session;
 import dev.vortex.api.VortexWriteSummary;
 import dev.vortex.api.VortexWriter;
 import org.apache.arrow.c.ArrowArray;
-import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BaseVariableWidthVector;
@@ -44,25 +43,19 @@ import javax.annotation.Nullable;
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.function.Supplier;
 
 /**
  * Vortex records writer using the Arrow C Data Interface.
  *
  * <p>The native writer moves each exported Arrow array and keeps references to its buffers until
- * the batch is encoded, which can be after {@code writeBatch} returns. The exported array holds its
+ * the batch is encoded, which can be after {@code writeArray} returns. The exported array holds its
  * own reference to each buffer, so after the export this writer clears its vectors instead of
- * overwriting buffers that the native writer can still read. All buffers come from one allocator,
- * which is closed only after the native writer is finished.
+ * overwriting buffers that the native writer can still read.
  */
 public class VortexRecordsWriter implements BundleFormatWriter {
 
     private static final Logger LOG = LoggerFactory.getLogger(VortexRecordsWriter.class);
-
-    /** The compression ratio to assume until the native writer has written enough bytes. */
-    private static final double INITIAL_COMPRESSION_RATIO = 0.25;
-
-    /** Bytes on the sink from which the observed compression ratio is used. */
-    private static final long MIN_OBSERVED_BYTES = 1024 * 1024;
 
     private final ArrowFormatCWriter arrowWriter;
     private final VortexWriter nativeWriter;
@@ -74,27 +67,44 @@ public class VortexRecordsWriter implements BundleFormatWriter {
     @Nullable private VortexWriteSummary summary;
     private boolean closed;
 
-    VortexRecordsWriter(ArrowFormatCWriter arrowWriter, VortexOutput output, Session session)
+    VortexRecordsWriter(
+            Supplier<ArrowFormatCWriter> writerSupplier,
+            VortexOutput output,
+            Session session,
+            boolean compact)
             throws IOException {
-        this.arrowWriter = arrowWriter;
         this.output = output.writable();
         this.path = output.name();
 
+        ArrowFormatCWriter writer = null;
         try {
+            writer = writerSupplier.get();
+            this.arrowWriter = writer;
             this.nativeWriter =
                     output.open(
                             session,
                             arrowWriter.getVectorSchemaRoot().getSchema(),
-                            arrowWriter.getAllocator());
+                            arrowWriter.getAllocator(),
+                            compact);
         } catch (Throwable t) {
             closeQuietly(this.output, t);
-            closeQuietly(arrowWriter, t);
+            closeQuietly(writer, t);
             throw t;
         }
     }
 
     @Override
     public void addElement(InternalRow internalRow) throws IOException {
+        checkOpen();
+        try {
+            writeRow(internalRow);
+        } catch (Throwable failure) {
+            abort(failure);
+            throw failure;
+        }
+    }
+
+    private void writeRow(InternalRow internalRow) throws IOException {
         if (!arrowWriter.write(internalRow)) {
             flush();
             if (!arrowWriter.write(internalRow)) {
@@ -105,6 +115,16 @@ public class VortexRecordsWriter implements BundleFormatWriter {
 
     @Override
     public void writeBundle(BundleRecords bundleRecords) throws IOException {
+        checkOpen();
+        try {
+            writeBundleInternal(bundleRecords);
+        } catch (Throwable failure) {
+            abort(failure);
+            throw failure;
+        }
+    }
+
+    private void writeBundleInternal(BundleRecords bundleRecords) throws IOException {
         if (bundleRecords instanceof ArrowBundleRecords) {
             ArrowBundleRecords arrowBundle = (ArrowBundleRecords) bundleRecords;
             if (arrowWriter.formatWriter().isArrowBundleSchemaCompatible(arrowBundle)) {
@@ -115,7 +135,7 @@ public class VortexRecordsWriter implements BundleFormatWriter {
         }
 
         for (InternalRow row : bundleRecords) {
-            addElement(row);
+            writeRow(row);
         }
     }
 
@@ -136,18 +156,32 @@ public class VortexRecordsWriter implements BundleFormatWriter {
             return 0;
         }
 
-        long written = nativeWriter.bytesWritten();
-        long javaBuffered = arrowWriter.empty() ? 0 : arrowWriter.formatWriter().memoryUsed();
+        // Native accounting includes queued batches. Only the current Arrow batch is missing.
+        long size = nativeWriter.estimatedSize();
+        if (!arrowWriter.empty()) {
+            size +=
+                    (long)
+                            (arrowWriter.formatWriter().memoryUsed()
+                                    * nativeWriter.compressionRatio());
+        }
+        return size;
+    }
 
-        // The native counters lag behind the input: batches that are queued or being encoded are
-        // neither buffered nor written. So take the compression ratio of the input that has left
-        // the native buffers, once enough of it reached the sink, and apply it to all input.
-        long flushedInput = acceptedBytes - nativeWriter.bufferedBytes();
-        double ratio =
-                written >= MIN_OBSERVED_BYTES && flushedInput > 0
-                        ? Math.min(1.0, (double) written / flushedInput)
-                        : INITIAL_COMPRESSION_RATIO;
-        return Math.max(written, (long) ((acceptedBytes + javaBuffered) * ratio));
+    private void checkOpen() {
+        if (closed) {
+            throw new IllegalStateException("Vortex writer already closed");
+        }
+    }
+
+    private void abort(Throwable failure) {
+        closed = true;
+        try {
+            nativeWriter.abort();
+        } catch (Throwable t) {
+            failure.addSuppressed(t);
+        }
+        closeQuietly(output, failure);
+        closeQuietly(arrowWriter, failure);
     }
 
     @Override
@@ -157,22 +191,17 @@ public class VortexRecordsWriter implements BundleFormatWriter {
         }
         closed = true;
 
-        Throwable failure = null;
         try {
             flush();
-        } catch (Throwable t) {
-            failure = t;
-        }
-
-        // finish() blocks until the native writer has encoded and released every batch.
-        try {
             summary = nativeWriter.finish();
-        } catch (Throwable t) {
-            failure = addSuppressed(failure, t);
+        } catch (Throwable failure) {
+            // finish consumes the writer even on error. abort is then a no-op.
+            abort(failure);
+            throw failure;
         }
 
-        failure = closeQuietly(output, failure);
-        failure = closeArrowWriter(failure);
+        Throwable failure = closeQuietly(output, null);
+        failure = closeQuietly(arrowWriter, failure);
 
         LOG.debug(
                 "Wrote {} uncompressed Arrow bytes in {} ms of native calls to {}.",
@@ -200,6 +229,11 @@ public class VortexRecordsWriter implements BundleFormatWriter {
 
         VectorSchemaRoot root = arrowWriter.getVectorSchemaRoot();
         writeRoot(root, arrowWriter.getAllocator());
+
+        if (closed) {
+            // The last batch needs no replacement buffers.
+            return;
+        }
 
         // The exported array keeps the buffers alive for the native writer. Clear the vectors so
         // that the next batch allocates new buffers instead of resetting the exported ones, and
@@ -241,36 +275,20 @@ public class VortexRecordsWriter implements BundleFormatWriter {
 
     private void writeRoot(VectorSchemaRoot root, BufferAllocator allocator) throws IOException {
         acceptedBytes += bufferBytes(root);
-        try (ArrowArray array = ArrowArray.allocateNew(allocator);
-                ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
-            Data.exportVectorSchemaRoot(allocator, root, null, array, schema);
+        // The writer owns the schema. Bundle roots pass the same schema check before export.
+        try (ArrowArray array = ArrowArray.allocateNew(allocator)) {
+            Data.exportVectorSchemaRoot(allocator, root, null, array);
             long start = System.nanoTime();
             try {
-                nativeWriter.writeBatch(array.memoryAddress(), schema.memoryAddress());
+                nativeWriter.writeArray(array.memoryAddress());
             } finally {
                 writeNanos += System.nanoTime() - start;
-                // The native writer moves the array and borrows the schema. Release what is
-                // still ours.
-                ArrowUtils.releaseCDataIfNeeded(array, schema);
+                // Release any export the native writer did not take ownership of.
+                if (array.snapshot().release != 0) {
+                    array.release();
+                }
             }
         }
-    }
-
-    @Nullable
-    private Throwable closeArrowWriter(@Nullable Throwable failure) {
-        try {
-            arrowWriter.close();
-        } catch (IllegalStateException e) {
-            // Arrow reports buffers that a native release callback has not returned yet as a
-            // leak. The native writer is finished, so they are freed when it drops them.
-            if (e.getMessage() == null || !e.getMessage().contains("Memory was leaked")) {
-                return addSuppressed(failure, e);
-            }
-            LOG.debug("Arrow buffers of {} were still referenced on close.", path, e);
-        } catch (Throwable t) {
-            return addSuppressed(failure, t);
-        }
-        return failure;
     }
 
     private static long bufferBytes(VectorSchemaRoot root) {

@@ -26,6 +26,7 @@ import pandas
 from pypaimon import PaimonVirtualFileSystem
 from pypaimon.api.api_response import ConfigResponse
 from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.api.client import AlreadyExistsException
 from pypaimon.tests.rest.api_test import RESTCatalogServer
 
 
@@ -122,6 +123,17 @@ class PVFSTest(unittest.TestCase):
         ds = ray.data.read_parquet(filesystem=fs, paths=path)
         print(ds.count())
         self.assertEqual(ds.count(), 5)
+
+    def test_makedirs_database(self):
+        catalog_path = f"pvfs://{self.catalog}"
+        path = f"{catalog_path}/analytics"
+        databases = set(self.pvfs.ls(catalog_path, detail=False))
+        self.pvfs.makedirs(path)
+        self.assertEqual(set(self.pvfs.ls(catalog_path, detail=False)), databases | {path})
+
+        self.pvfs.makedirs(path, exist_ok=True)
+        with self.assertRaises(AlreadyExistsException):
+            self.pvfs.makedirs(path, exist_ok=False)
 
     def test_api(self):
         nested_dir = self.temp_path / self.database / self.table

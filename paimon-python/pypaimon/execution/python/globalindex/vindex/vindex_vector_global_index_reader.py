@@ -17,6 +17,8 @@
 
 """Vector index queries using the paimon-vindex Python SDK."""
 
+import math
+
 import numpy as np
 
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
@@ -47,6 +49,8 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         return _completed_future(results)
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
+        if include_row_ids is not None and include_row_ids.is_empty():
+            return [None] * len(vectors)
         self._ensure_loaded()
 
         queries = self._validate_queries(vectors)
@@ -97,10 +101,7 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         total_vectors = getattr(self._metadata, "total_vectors", limit)
         effective_k = min(limit, int(total_vectors))
         if include_row_ids is not None:
-            cardinality = include_row_ids.cardinality()
-            if cardinality == 0:
-                return 0
-            effective_k = min(effective_k, cardinality)
+            effective_k = min(effective_k, include_row_ids.cardinality())
         return effective_k
 
     def _create_reader(self, index_input, file_path):
@@ -167,6 +168,8 @@ def _values_for_query(values, query_index, effective_k):
 
 def _convert_distance_to_score(distance, metric):
     if metric == "l2":
+        if distance < 0.0 and math.isfinite(distance):
+            distance = 0.0
         return 1.0 / (1.0 + distance)
     if metric == "cosine":
         return 1.0 - distance

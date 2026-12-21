@@ -18,7 +18,6 @@
 
 package org.apache.paimon.flink.compact;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
@@ -76,23 +75,29 @@ public class AppendTableCompactor {
             boolean isStreaming) {
         this.table = table;
         this.commitUser = commitUser;
-        CoreOptions coreOptions = table.coreOptions();
-        this.write = (BaseAppendFileStoreWrite) table.store().newWrite(commitUser);
-        if (coreOptions.rowTrackingEnabled()) {
-            write.withWriteType(SpecialFields.rowTypeWithRowTracking(table.rowType()));
-        }
+        this.write = createWrite();
         this.result = new LinkedList<>();
         this.compactExecutorsupplier = lazyCompactExecutor;
         this.compactionMetrics =
                 metricGroup == null
                         ? null
-                        : new CompactionMetrics(new FlinkMetricRegistry(metricGroup), table.name());
+                        : new CompactionMetrics(
+                                new FlinkMetricRegistry(metricGroup), table.identifier());
         this.metricsReporter =
                 compactionMetrics == null
                         ? null
                         // partition and bucket fields are no use.
                         : this.compactionMetrics.createReporter(BinaryRow.EMPTY_ROW, 0);
         this.compactRefresher = CompactRefresher.create(isStreaming, table, this::replace);
+    }
+
+    private BaseAppendFileStoreWrite createWrite() {
+        BaseAppendFileStoreWrite newWrite =
+                (BaseAppendFileStoreWrite) table.store().newWrite(commitUser);
+        if (table.coreOptions().rowTrackingEnabled()) {
+            newWrite.withWriteType(SpecialFields.rowTypeWithRowTracking(table.rowType()));
+        }
+        return newWrite;
     }
 
     public void processElement(AppendCompactTask task) throws Exception {
@@ -216,7 +221,7 @@ public class AppendTableCompactor {
         this.table = newTable;
         List<State<InternalRow>> states = write.checkpoint();
         this.write.close();
-        this.write = (BaseAppendFileStoreWrite) newTable.store().newWrite(commitUser);
+        this.write = createWrite();
         this.write.restore(states);
     }
 

@@ -571,7 +571,7 @@ class CompositeBTreeFallbackTest(
                 scalar_files.append(IndexFileMeta(
                     index_type='btree', file_name=written.file_name,
                     file_size=file_io.get_file_size(index_path + '/' + written.file_name),
-                    row_count=7,
+                    row_count=written.row_count,
                     global_index_meta=GlobalIndexMeta(
                         0, 6, field.id, None, written.meta),
                 ))

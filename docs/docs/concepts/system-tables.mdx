@@ -36,7 +36,7 @@ System tables expose table state and catalog metadata through SQL. Use a table s
 | --- | --- |
 | Commit history and schema versions | [Snapshots](#snapshots-table), [Schemas](#schemas-table) |
 | Configuration | [Options](#options-table), [All table options](#all-options-table), [Catalog options](#catalog-options-table) |
-| Physical files and data distribution | [Files](#files-table), [Manifests](#manifests-table), [Partitions](#partitions-table), [Buckets](#buckets-table) |
+| Physical files and data distribution | [Files](#files-table), [Manifests](#manifests-table), [Partitions](#partitions-table), [Buckets](#buckets-table), [Physical files size](#physical-files-size-table) |
 | Index coverage and key ranges | [File indexes](#file-indexes-table), [Table indexes](#table-indexes-table), [File key ranges](#file-key-ranges-table) |
 | Changes and read views | [Audit log](#audit-log-table), [Binlog](#binlog-table), [Read-optimized](#read-optimized-table) |
 | Retained versions and streaming progress | [Tags](#tags-table), [Branches](#branches-table), [Consumers](#consumers-table) |
@@ -45,7 +45,7 @@ System tables expose table state and catalog metadata through SQL. Use a table s
 
 The sections below describe syntax and availability. Some system tables require particular table
 features or options to be enabled. On tables with `query-auth.enabled = true`, the `files`,
-`file_key_ranges`, `row_ranges`, `binlog`, and `statistics` system tables are unavailable because their raw
+`file_key_ranges`, `row_ranges`, `binlog`, `statistics`, and `physical_files_size` system tables are unavailable because their raw
 metadata cannot be covered by column masking.
 
 ## Data System Table
@@ -221,6 +221,10 @@ The `binlog` table represents each data column as an array. During a streaming c
 it packs an update-before and update-after pair into one row, with `[before, after]` in each
 array. Insertions and deletions use single-element arrays. A batch read uses single-element
 arrays and does not perform this pairing.
+
+To read the binlog on a branch named `dev`, open `T$branch_dev$binlog` in the catalog.
+In Java, calling `switchToBranch("dev")` on `T$binlog` returns `T$branch_dev$binlog`.
+Reapply any dynamic options you need to the returned table.
 
 The following Flink example assumes that the underlying table produces update-before and
 update-after records; see [Changelog Producers](../primary-key-table/changelog-producer).
@@ -582,6 +586,69 @@ You can also select these columns directly from the original table (without usin
 ```sql
 SELECT *, _ROW_ID, _SEQUENCE_NUMBER FROM my_table;
 ```
+
+### Physical Files Size Table
+
+The `physical_files_size` system table reports the physical size and file count of recognized
+manifest, data, and index files, including orphan files. Other table metadata, such as snapshots,
+schemas, and tags, is excluded. The sum of the three size columns may therefore differ from the
+total size of the table directory.
+
+It always returns exactly one row, with zeros for a table that has no files yet.
+
+```sql
+SELECT * FROM `my_table$physical_files_size`;
+
+/*
++---------------------+---------------------+-----------------+----------------+------------------+-----------------+
+| manifest_file_count | manifest_file_size  | data_file_count | data_file_size | index_file_count | index_file_size |
++---------------------+---------------------+-----------------+----------------+------------------+-----------------+
+|                   4 |                3210 |               2 |           2145 |                1 |             512 |
++---------------------+---------------------+-----------------+----------------+------------------+-----------------+
+1 rows in set
+*/
+```
+
+To report the total of the recognized files:
+
+```sql
+SELECT
+    manifest_file_size + data_file_size + index_file_size
+        AS total_size_in_bytes,
+    manifest_file_count + data_file_count + index_file_count
+        AS total_file_count
+FROM `my_table$physical_files_size`;
+```
+
+| Columns | Meaning |
+| --- | --- |
+| `manifest_file_count`, `manifest_file_size` | Files directly under `manifest/` named `manifest-*`, `manifest-list-*` or `index-manifest-*`, and every file directly under `statistics/`. |
+| `data_file_count`, `data_file_size` | Every file under a bucket directory, at any depth, that is not an index file. |
+| `index_file_count`, `index_file_size` | Every file directly under `index/`, and the files named `index-*` sitting directly in a bucket directory. |
+
+The `manifest/`, `index/` and `statistics/` directories are listed without recursion, so only their
+direct files count.
+
+Files are classified by where they live, not by what a snapshot references, so a file a snapshot no
+longer references is counted until it is physically removed, and a file written by a writer that is
+still running is counted as well. A file that matches none of the layouts above is ignored: a file
+in the table root, `snapshot/`, `schema/`, `tag/`, `changelog/` or `branch/`, a file under
+`manifest/` with another name, a file deeper under `manifest/`, `index/` or `statistics/`, and a
+file in a data path directory that sits in no bucket.
+
+Bucket directories are discovered under the default table layout and under every
+`data-file.path-directory` recorded in a retained schema of any branch, so files written under a
+path directory that a later `REPLACE TABLE` replaced are still counted. A bucket directory may hold
+another bucket directory or a data path directory; the files below those are counted through the
+bucket they belong to, never twice. Files outside the table
+location are not counted: data on `data-file.external-paths` and files registered by `import_files`
+without being copied into the table directory. A `data-file.path-directory` that resolves outside
+the table location is rejected, because such a directory can be shared with another table. Bucket
+directories are shared across branches, so the result covers the whole table even when the
+identifier specifies a branch.
+
+The table lists files on storage in a single task, so its running time grows with the number of
+directories and files, and the result reflects the files observed during the scan.
 
 ## Global System Table
 

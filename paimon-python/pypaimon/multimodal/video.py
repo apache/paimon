@@ -23,17 +23,20 @@ import sys
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing, contextmanager
 from fractions import Fraction
 from itertools import chain
+from threading import RLock
 
 try:
     from contextvars import copy_context
 except ImportError:  # Python 3.6
     copy_context = None
 
-from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.uri_reader import FileUriReader
+from pypaimon.table.row.blob import Blob, OffsetInputStream, VideoFrameDescriptor
 
 
 _TORCH_AUTOCAST_DEVICE_TYPES = ("cpu", "cuda", "xpu", "ipu", "hpu", "xla", "mps")
@@ -139,76 +142,148 @@ def _raw_video_time_base(fps):
     return 1 / rate
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Preserve HEVC packets and assign constant-rate presentation timestamps."""
-    from array import array
-    import shutil
-    import tempfile
+class _SequentialVideoInput:
+    """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
+    def __init__(self, source, replay):
+        self.source = source
+        self.replay = replay
+
+    def read(self, size):
+        data = self.source.read(size)
+        if self.replay is not None:
+            self.replay.write(data)
+        return data
+
+
+# Older MOV demuxers discard the composition time table for larger offsets.
+_LEGACY_CTTS_LIMIT = 1 << 28
+# Allow headroom for decoder buffering beyond frame reordering, but bound
+# the queue if a missing frame prevents packets from being emitted.
+_MAX_PENDING_HEVC_PACKETS = 64
+# HEVC Annex A.4.2 allows up to 16 decoded pictures, including the current one.
+_MAX_HEVC_DELAY = 15
+
+
+def _hevc_packets(container, time_base):
+    """Yield packets in decode order once their presentation order is known."""
+    pending = {}
+    ordinals = {}
+    received = presented = emitted = 0
+    for packet in container.demux(video=0):
+        if packet.size:
+            # Carry decode order through the decoder, including B-frame reordering.
+            packet.pts = received
+            packet.dts = None
+            packet.time_base = time_base
+            pending[received] = packet
+            received += 1
+        # The final empty packet flushes delayed frames.
+        for frame in packet.decode():
+            identity = frame.pts
+            if frame.is_corrupt or identity not in pending or identity in ordinals:
+                raise ValueError("Cannot determine raw HEVC frame order.")
+            ordinals[identity] = presented
+            presented += 1
+        while emitted in ordinals:
+            yield pending.pop(emitted), ordinals.pop(emitted)
+            emitted += 1
+        # A missing frame must not cause us to retain the rest of the video.
+        if len(pending) > _MAX_PENDING_HEVC_PACKETS:
+            raise ValueError("Too many pending raw HEVC packets.")
+    if not emitted or pending:
+        raise ValueError("Raw HEVC must contain one decodable frame per packet.")
+
+
+def _timed_hevc_packets(container, time_base, replay):
+    packets = _hevc_packets(container, time_base)
+    if replay is None:
+        for index, (packet, pts) in enumerate(packets):
+            yield packet, pts, index - _MAX_HEVC_DELAY
+        return
+
+    # B-frames can first appear arbitrarily late. Determine the minimum DTS
+    # lead across the entire input before writing any packets in this case.
+    from array import array
+    ordinals = array("q")
+    delay = 0
+    for _, pts in packets:
+        delay = max(delay, len(ordinals) - pts)
+        ordinals.append(pts)
+    replay.seek(0)
+    with _require_video_av().open(replay, "r", format="hevc") as saved:
+        index = 0
+        for packet in saved.demux(video=0):
+            if packet.size:
+                if index >= len(ordinals):
+                    raise ValueError("Raw HEVC packet count changed during remux.")
+                yield packet, ordinals[index], index - delay
+                index += 1
+        if index != len(ordinals):
+            raise ValueError("Raw HEVC packet count changed during remux.")
+
+
+def _remux_raw_hevc(source, output_path, time_base):
+    """Read the source once and preserve HEVC packets at a constant frame rate."""
     av = _require_video_av()
-    # Snapshot to disk for both passes.
-    with tempfile.TemporaryFile() as raw:
-        shutil.copyfileobj(source, raw, length=1024 * 1024)
-        raw.seek(0)
-        ordinals = array("q")
-        frame_count = 0
-        delay = 0
-        with av.open(raw) as container:
-            if container.format.name != "hevc" or len(container.streams) != 1:
-                raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
-            for packet in container.demux(video=0):
-                if packet.size:
-                    # Track packet IDs through B-frame reordering.
-                    packet.pts = len(ordinals)
-                    packet.dts = None
-                    packet.time_base = time_base
-                    ordinals.append(-1)
-                for frame in packet.decode():
-                    identity = frame.pts
-                    if frame.is_corrupt or identity is None or not 0 <= identity < len(ordinals) \
-                            or ordinals[identity] != -1:
-                        raise ValueError("Cannot determine raw HEVC frame order.")
-                    ordinals[identity] = frame_count
-                    delay = max(delay, identity - frame_count)
-                    frame_count += 1
-        if not frame_count or frame_count != len(ordinals):
-            raise ValueError("Raw HEVC must contain one decodable frame per packet.")
-        raw.seek(0)
-        with av.open(raw) as container, av.open(output_path, "w", format="mp4") as output:
+    with ExitStack() as stack:
+        # Large tick counts can overflow the composition offset with a fixed
+        # lead. Cache only these inputs for local replay without a second decode.
+        replay = None
+        # PTS may advance by the pending window in addition to the DTS lead.
+        max_offset = (_MAX_PENDING_HEVC_PACKETS + _MAX_HEVC_DELAY) * time_base.numerator
+        if max_offset > _LEGACY_CTTS_LIMIT:
+            import tempfile
+            replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
+        # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
+        raw = _SequentialVideoInput(source, replay)
+        container = stack.enter_context(av.open(raw, buffer_size=1024 * 1024))
+        if container.format.name != "hevc" or len(container.streams) != 1:
+            raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
+        # Represent the edit list duration exactly even at fractional frame rates.
+        scale = str(time_base.denominator)
+        options = {"movie_timescale": scale, "video_track_timescale": scale}
+        packets = _timed_hevc_packets(container, time_base, replay)
+        with av.open(output_path, "w", format="mp4", options=options) as output, closing(packets):
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
-            stream.time_base = time_base
             output.start_encoding()
-            if (time_base / stream.time_base).denominator != 1:
+            ticks = time_base / stream.time_base
+            if ticks.denominator != 1:
                 raise ValueError("MP4 cannot represent source_fps exactly.")
-            packet_time_bases = {}
+            last_duration = None
             count = 0
-            for packet in container.demux(video=0):
-                if not packet.size:
-                    continue
+            for packet, pts, dts in packets:
+                if dts > pts:
+                    raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
-                if duration <= 0:
+                if duration is None or duration <= 0:
                     raise ValueError("Raw HEVC packet has no duration.")
-                if duration not in packet_time_bases:
+                if duration != last_duration:
                     exact = time_base / duration
                     bounded = exact.limit_denominator(2147483647)
-                    error = abs(bounded - exact) * duration * (frame_count + delay + 1)
-                    # Every PTS/DTS and duration must round to the same MP4 tick.
-                    if bounded <= 0 or bounded.numerator > 2147483647 or error >= stream.time_base / 2:
-                        raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
-                    packet_time_bases[duration] = bounded
-                packet.pts = ordinals[count] * duration
-                packet.dts = (count - delay) * duration
-                packet.time_base = packet_time_bases[duration]
+                    error = abs(bounded - exact) * duration
+                    last_duration = duration
+                # Every PTS/DTS and duration must round to the same MP4 tick.
+                if (bounded <= 0 or bounded.numerator > 2147483647
+                        or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
+                    raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
+                if (pts - dts) * ticks.numerator > _LEGACY_CTTS_LIMIT:
+                    raise ValueError("HEVC composition offset exceeds the limit supported by older FFmpeg readers.")
+                packet.pts = pts * duration
+                packet.dts = dts * duration
+                packet.time_base = bounded
                 packet.stream = stream
                 output.mux(packet)
                 count += 1
-            if count != frame_count:
-                raise ValueError("Raw HEVC packet count changed during remux.")
-        return frame_count
+    # Read the finalized MP4 sample count without decoding the video again.
+    with av.open(output_path) as mp4:
+        if mp4.streams.video[0].frames != count:
+            raise ValueError("HEVC frame count changed during remux.")
+    return count
 
 
 def _inspect_video_frames(source):
@@ -378,39 +453,220 @@ class _PrefetchedVideo(io.BytesIO):
                 super().close()
 
 
-class _VideoMetadataCache(weakref.WeakValueDictionary):
-    """Retain bounded container mappings across decoder eviction."""
+class VideoMetadataCache:
+    """Process-local cache for parsed video metadata.
+
+    Values must support weak references. Strong retention requires ``nbytes``
+    and is bounded by bytes and entry count. Create a new cache in each worker;
+    operations on an inherited cache fail without touching its objects or locks.
+    """
 
     def __init__(self, max_bytes=16 * 1024 * 1024, max_entries=64):
-        super().__init__()
-        self._retained = OrderedDict()
-        self._bytes = 0
         self._max_bytes = max_bytes
         self._max_entries = max_entries
+        self._values = weakref.WeakValueDictionary()
+        self._retained = OrderedDict()
+        self._bytes = 0
+        self._lock = RLock()
+        self._pending = {}
+        self._owner_pid = os.getpid()
+
+    def _ensure_process_local(self):
+        if self._owner_pid != os.getpid():
+            raise RuntimeError("Create a new VideoMetadataCache in the child process.")
 
     def get(self, key, default=None):
-        if key in self._retained:
-            self._retained.move_to_end(key)
-        return super().get(key, default)
+        self._ensure_process_local()
+        with self._lock:
+            if key in self._retained:
+                self._retained.move_to_end(key)
+            return self._values.get(key, default)
 
     def __setitem__(self, key, value):
-        super().__setitem__(key, value)
-        previous = self._retained.pop(key, None)
-        if previous is not None:
-            self._bytes -= previous.nbytes
-        size = getattr(value, "nbytes", None)
-        if size is None or size > self._max_bytes:
-            return
-        self._retained[key] = value
-        self._bytes += size
-        while self._bytes > self._max_bytes or len(self._retained) > self._max_entries:
-            _, removed = self._retained.popitem(last=False)
-            self._bytes -= removed.nbytes
+        self._ensure_process_local()
+        with self._lock:
+            self._values[key] = value
+            previous = self._retained.pop(key, None)
+            if previous is not None:
+                self._bytes -= previous.nbytes
+            size = getattr(value, "nbytes", None)
+            if size is None or size > self._max_bytes:
+                return
+            self._retained[key] = value
+            self._bytes += size
+            while self._bytes > self._max_bytes or len(self._retained) > self._max_entries:
+                _, removed = self._retained.popitem(last=False)
+                self._bytes -= removed.nbytes
+
+    def __getitem__(self, key):
+        self._ensure_process_local()
+        with self._lock:
+            value = self._values[key]
+            if key in self._retained:
+                self._retained.move_to_end(key)
+            return value
+
+    def __delitem__(self, key):
+        self._ensure_process_local()
+        with self._lock:
+            del self._values[key]
+            previous = self._retained.pop(key, None)
+            if previous is not None:
+                self._bytes -= previous.nbytes
+
+    def __len__(self):
+        self._ensure_process_local()
+        with self._lock:
+            return len(self._values)
+
+    def get_or_load(self, key, loader):
+        """Return a cached value, sharing one in-flight load per key."""
+        self._ensure_process_local()
+        with self._lock:
+            value = self.get(key)
+            if value is not None:
+                return value
+            pending = self._pending.get(key)
+            owner = pending is None
+            if owner:
+                pending = self._pending[key] = Future()
+        if not owner:
+            return pending.result()
+        try:
+            value = loader()
+            with self._lock:
+                self[key] = value
+                self._pending.pop(key)
+                pending.set_result(value)
+            return value
+        except BaseException as error:
+            with self._lock:
+                self._pending.pop(key)
+                pending.set_exception(error)
+            raise
 
     def clear(self):
-        self._retained.clear()
-        self._bytes = 0
-        super().clear()
+        self._ensure_process_local()
+        with self._lock:
+            self._retained.clear()
+            self._bytes = 0
+            self._values.clear()
+
+
+_VideoMetadataCache = VideoMetadataCache
+
+
+class _VideoStorageScope:
+    """Hash a FileIO by identity and keep it alive while its keys are cached."""
+
+    def __init__(self, file_io):
+        self._file_io = file_io
+
+    def __hash__(self):
+        return id(self._file_io)
+
+    def __eq__(self, other):
+        return isinstance(other, _VideoStorageScope) and self._file_io is other._file_io
+
+
+class _VideoFileHandle:
+    def __init__(self, stream):
+        self.stream = stream
+        self.leases = weakref.WeakSet()
+        self.failed = False
+
+
+class _VideoFileCursor(io.RawIOBase):
+    """An independent cursor on a pooled Arrow input file."""
+
+    def __init__(self, handle):
+        super().__init__()
+        self._handle = handle
+        self._position = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        self._checkClosed()
+        return self._position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        self._checkClosed()
+        if whence == io.SEEK_CUR:
+            offset += self._position
+        elif whence == io.SEEK_END:
+            offset += self._handle.stream.size()
+        elif whence != io.SEEK_SET:
+            raise ValueError("Invalid seek origin: %s" % whence)
+        if offset < 0:
+            raise ValueError("Negative seek position: %s" % offset)
+        self._position = offset
+        return offset
+
+    def read(self, size=-1):
+        self._checkClosed()
+        stream = self._handle.stream
+        try:
+            remaining = max(0, stream.size() - self._position)
+            size = remaining if size is None or size < 0 else min(size, remaining)
+            data = stream.read_at(size, self._position) if size else b""
+        except Exception:
+            self._handle.failed = True
+            raise
+        self._position += len(data)
+        return data
+
+    def readinto(self, buffer):
+        data = self.read(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+
+class _PooledVideoInputStream(OffsetInputStream):
+    def readinto(self, buffer):
+        view = memoryview(buffer).cast("B")
+        if view.readonly:
+            raise TypeError("readinto requires a writable buffer")
+        return super().readinto(view)
+
+
+class _VideoFilePool:
+    def __init__(self, capacity):
+        self._capacity = capacity
+        self._handles = OrderedDict()
+
+    def open(self, file_io, path):
+        key = (file_io, path)
+        handle = self._handles.get(key)
+        if handle is not None and handle.failed:
+            if any(not lease.closed for lease in handle.leases):
+                return None
+            self._handles.pop(key)
+            handle.stream.close()
+            handle = None
+        if handle is None:
+            if len(self._handles) >= self._capacity:
+                idle = next((item for item, candidate in self._handles.items()
+                             if all(lease.closed for lease in candidate.leases)), None)
+                if idle is None:
+                    return None
+                self._handles.pop(idle).stream.close()
+            handle = _VideoFileHandle(FileUriReader(file_io).new_input_stream(path))
+            self._handles[key] = handle
+        self._handles.move_to_end(key)
+        cursor = _VideoFileCursor(handle)
+        handle.leases.add(cursor)
+        return cursor
+
+    def close(self):
+        with ExitStack() as close:
+            for handle in self._handles.values():
+                close.callback(handle.stream.close)
+            self._handles.clear()
 
 
 class VideoFrameCollator:
@@ -442,6 +698,9 @@ class VideoFrameCollator:
     and worker; decoder buffers, RGB outputs and temporary copies are additional.
 
     The cache is process-local and keyed by physical video payload identity.
+    The table option ``read.video.max-cached-files`` bounds pooled file handles.
+    Share a caller-owned ``metadata_cache`` to reuse parsed indexes across
+    collators using the same FileIO in one process.
     ``collate_fn`` defaults to PyTorch's ``default_collate`` and may be replaced
     for decoders that already return batched objects.
     """
@@ -459,7 +718,8 @@ class VideoFrameCollator:
             decode_batch_fn=None,
             range_parallelism=4,
             prefetch_max_bytes=0,
-            decode_parallelism=1):
+            decode_parallelism=1,
+            metadata_cache=None):
         if not video_column:
             raise ValueError("video_column is required.")
         if not callable(decoder_factory):
@@ -493,12 +753,14 @@ class VideoFrameCollator:
                 or not isinstance(decode_parallelism, int)
                 or decode_parallelism <= 0):
             raise ValueError("decode_parallelism must be a positive int.")
+        if metadata_cache is not None and not isinstance(metadata_cache, VideoMetadataCache):
+            raise TypeError("metadata_cache must be a VideoMetadataCache.")
 
         raw_table = getattr(table, "raw_table", table)
         file_io = getattr(raw_table, "file_io", None)
         if file_io is None:
             raise ValueError("table must provide raw_table.file_io or file_io.")
-
+        options = getattr(raw_table, "options", None)
         self.file_io = file_io
         self.video_column = video_column
         self.decoder_factory = decoder_factory
@@ -512,7 +774,12 @@ class VideoFrameCollator:
         self.decode_parallelism = decode_parallelism
         self._decode_pool = _VideoDecodePool()
         self._decoders = OrderedDict()
-        self._video_metadata_cache = _VideoMetadataCache()
+        self._max_cached_video_files = (options.read_video_max_cached_files()
+                                        if isinstance(options, CoreOptions) else 0)
+        self._video_file_pool = None
+        self._video_metadata_cache = (metadata_cache if metadata_cache is not None
+                                      else VideoMetadataCache())
+        self._metadata_cache_owned = metadata_cache is None
         self._owner_pid = os.getpid()
 
     def __call__(self, rows):
@@ -528,7 +795,8 @@ class VideoFrameCollator:
         self._decode_pool.close()
         resources = list(self._decoders.values())
         self._decoders.clear()
-        self._video_metadata_cache = _VideoMetadataCache()
+        if self._metadata_cache_owned:
+            self._video_metadata_cache = VideoMetadataCache()
         first_error = None
         for resource in resources:
             try:
@@ -536,6 +804,14 @@ class VideoFrameCollator:
             except Exception as error:
                 if first_error is None:
                     first_error = error
+        if self._video_file_pool is not None:
+            try:
+                self._video_file_pool.close()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+            finally:
+                self._video_file_pool = None
         if first_error is not None:
             raise first_error
 
@@ -546,6 +822,8 @@ class VideoFrameCollator:
         state["_decoders"] = OrderedDict()
         state["_decode_pool"] = _VideoDecodePool()
         state["_video_metadata_cache"] = None
+        state["_video_file_pool"] = None
+        state["_metadata_cache_owned"] = True
         state["_owner_pid"] = None
         return state
 
@@ -687,14 +965,7 @@ class VideoFrameCollator:
             _, evicted = self._decoders.popitem(last=False)
             self._close_resource(evicted)
 
-        # Reuse the table's resolved FileIO. Rebuilding a reader from raw URI
-        # options can drop merged REST/DLF storage credentials in workers.
-        stream = Blob.from_file(
-            self.file_io,
-            descriptor.uri,
-            descriptor.offset,
-            descriptor.length,
-        ).new_input_stream()
+        stream = self._open_video_stream(descriptor)
         try:
             retained = sum(
                 getattr(cached_stream, "video_prefetch_bytes", 0)
@@ -711,7 +982,7 @@ class VideoFrameCollator:
                 del payload
             # Replica decoders share metadata, while their decode state stays separate.
             stream.video_metadata_cache = self._video_metadata_cache
-            stream.video_metadata_key = descriptor
+            stream.video_metadata_key = (_VideoStorageScope(self.file_io), descriptor)
             stream.video_length = descriptor.length
             stream.video_moov_range = (getattr(descriptor, "moov_offset", 0),
                                        getattr(descriptor, "moov_length", 0))
@@ -737,6 +1008,30 @@ class VideoFrameCollator:
         self._decoders[cache_key] = resource
         return decoder
 
+    def _open_video_stream(self, descriptor):
+        file_io = self.file_io
+        if self._max_cached_video_files and descriptor.uri.endswith(".video"):
+            import pyarrow.fs as pafs
+            from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+            from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+
+            if type(file_io) is RESTTokenFileIO:
+                file_io = file_io.file_io()
+            # Arrow may raise ImportError for missing optional backends.
+            if isinstance(file_io, PyArrowFileIO) and isinstance(
+                    file_io.filesystem, vars(pafs).get("S3FileSystem", ())):
+                if self._video_file_pool is None:
+                    self._video_file_pool = _VideoFilePool(self._max_cached_video_files)
+                cursor = self._video_file_pool.open(file_io, descriptor.uri)
+                if cursor is not None:
+                    try:
+                        return _PooledVideoInputStream(cursor, descriptor.offset, descriptor.length)
+                    except BaseException:
+                        cursor.close()
+                        raise
+        return Blob.from_file(
+            file_io, descriptor.uri, descriptor.offset, descriptor.length).new_input_stream()
+
     def _collate(self, rows):
         if self.collate_fn is not None:
             return self.collate_fn(rows)
@@ -750,6 +1045,9 @@ class VideoFrameCollator:
         return default_collate(rows)
 
     def _ensure_process_local_cache(self):
+        if not self._metadata_cache_owned:
+            # Check before cleanup or replacement can finalize inherited indexes.
+            self._video_metadata_cache._ensure_process_local()
         pid = os.getpid()
         if self._owner_pid == pid:
             return
@@ -758,6 +1056,8 @@ class VideoFrameCollator:
         try:
             self.close()
         finally:
+            self._video_metadata_cache = VideoMetadataCache()
+            self._metadata_cache_owned = True
             self._owner_pid = pid
 
     @staticmethod

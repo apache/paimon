@@ -32,9 +32,11 @@ import org.apache.paimon.data.columnar.ColumnarRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatWriter;
+import org.apache.paimon.format.parquet.reader.ParquetColumnVector;
 import org.apache.paimon.format.parquet.writer.RowDataParquetBuilder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.NestedFieldTransform;
@@ -63,11 +65,14 @@ import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.parquet.crypto.ColumnEncryptionProperties;
+import org.apache.parquet.crypto.FileEncryptionProperties;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.util.HadoopOutputFile;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.ConversionPatterns;
@@ -85,6 +90,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.crypto.KeyGenerator;
 
 import java.io.File;
 import java.io.IOException;
@@ -107,6 +114,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.format.parquet.ParquetSchemaConverter.computeMinBytesForDecimalPrecision;
+import static org.apache.paimon.utils.ReflectionUtils.getPrivateFieldValue;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
@@ -316,7 +324,7 @@ public class ParquetReadWriteTest {
     }
 
     @Test
-    void testDynamicReadBatchSizeForNestedTypes() throws IOException {
+    void testDynamicReadBatchSizeForNestedTypes() throws Exception {
         List<InternalRow> records = prepareNestedData(20);
         Path path = createTempParquetFileByPaimon(folder, records, 10, NESTED_ARRAY_MAP_TYPE);
         ParquetReaderFactory factory =
@@ -332,9 +340,11 @@ public class ParquetReadWriteTest {
                         new FormatReaderContext(
                                 fileIO, path, fileIO.getFileSize(path), null, sizer))) {
             assertThat(readNestedBatch(reader, serializer, results)).isEqualTo(5);
+            assertArrayLevelReuse(reader);
 
             sizer.setBatchSize(2);
             assertThat(readNestedBatch(reader, serializer, results)).isEqualTo(2);
+            assertArrayLevelReuse(reader);
 
             sizer.setBatchSize(8);
             assertThat(readNestedBatch(reader, serializer, results)).isEqualTo(8);
@@ -342,6 +352,8 @@ public class ParquetReadWriteTest {
         }
 
         compareNestedRow(records, results);
+        assertThat(results).extracting(row -> row.getArray(1).size()).containsOnly(2);
+        assertThat(results).extracting(row -> row.getArray(2).size()).containsOnly(4);
     }
 
     @Test
@@ -402,6 +414,20 @@ public class ParquetReadWriteTest {
         }
         batch.releaseBatch();
         return capacity;
+    }
+
+    private static void assertArrayLevelReuse(RecordReader<InternalRow> reader) throws Exception {
+        // ARRAY<INT> and ARRAY<ARRAY<INT>> share levels. ARRAY<MAP> and ARRAY<ROW> do not.
+        ParquetColumnVector[] columns = getPrivateFieldValue(reader, "columnVectors");
+        for (String field : Arrays.asList("repetitionLevels", "definitionLevels")) {
+            Object levels = getPrivateFieldValue(columns[1], field);
+            assertThat(levels)
+                    .as(field)
+                    .isNotNull()
+                    .isSameAs(getPrivateFieldValue(columns[2], field))
+                    .isNotSameAs(getPrivateFieldValue(columns[3], field))
+                    .isNotSameAs(getPrivateFieldValue(columns[4], field));
+        }
     }
 
     private static class BatchResult {
@@ -943,6 +969,56 @@ public class ParquetReadWriteTest {
                                 .withId(2));
         Type actual = ParquetSchemaConverter.convertToParquetMessageType(rowType);
         assertThat(actual).isEqualTo(expected);
+    }
+
+    @Test
+    void testFooterCacheDoesNotDecryptUnprojectedColumns() throws Exception {
+        Path path = new Path(folder.getPath(), "encrypted-column.parquet");
+        MessageType schema =
+                Types.buildMessage()
+                        .optional(INT32)
+                        .named("id")
+                        .optional(INT32)
+                        .named("payload")
+                        .named("test");
+        KeyGenerator keys = KeyGenerator.getInstance("AES");
+        keys.init(128);
+        ColumnPath payload = ColumnPath.get("payload");
+        ColumnEncryptionProperties column =
+                ColumnEncryptionProperties.builder(payload)
+                        .withKey(keys.generateKey().getEncoded())
+                        .build();
+        FileEncryptionProperties encryption =
+                FileEncryptionProperties.builder(keys.generateKey().getEncoded())
+                        .withPlaintextFooter()
+                        .withEncryptedColumns(Collections.singletonMap(payload, column))
+                        .build();
+        try (ParquetWriter<Group> writer =
+                ExampleParquetWriter.builder(
+                                HadoopOutputFile.fromPath(
+                                        new org.apache.hadoop.fs.Path(path.toString()),
+                                        new Configuration()))
+                        .withType(schema)
+                        .withEncryption(encryption)
+                        .build()) {
+            writer.write(
+                    new SimpleGroupFactory(schema)
+                            .newGroup()
+                            .append("id", 7)
+                            .append("payload", 42));
+        }
+
+        LocalFileIO io = LocalFileIO.create();
+        RowType projection = RowType.builder().field("id", DataTypes.INT()).build();
+        ParquetReaderFactory factory =
+                new ParquetReaderFactory(new Options(), projection, 1024, null);
+        FileReadCache cache = new FileReadCache(8 << 20);
+        FormatReaderContext context =
+                new FormatReaderContext(io, path, io.getFileSize(path), null, null, cache);
+        try (RecordReader<InternalRow> reader = factory.createReader(context)) {
+            assertThat(reader.readBatch().next().getInt(0)).isEqualTo(7);
+        }
+        assertThat(cache.retainedBytes()).isZero();
     }
 
     @Test

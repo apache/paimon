@@ -53,6 +53,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.MergeEngine.AGGREGATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.PARTIAL_UPDATE;
+import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
 
 /** {@link FileStoreScan} for {@link KeyValueFileStore}. */
 public class KeyValueFileStoreScan extends AbstractFileStoreScan {
@@ -66,6 +67,7 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     private final boolean fileIndexReadEnabled;
     private final boolean fileIndexReadIgnoreUnknownType;
 
+    @Nullable private BucketSelector keySelector;
     private Predicate keyFilter;
     private Predicate valueFilter;
     private boolean valueFilterForceEnabled = false;
@@ -120,13 +122,25 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     }
 
     public KeyValueFileStoreScan withKeyFilter(Predicate predicate) {
+        keySelector = null;
+        notEvolvedKeyFilterMapping.clear();
         this.keyFilter = predicate;
         return this;
     }
 
     @Override
     public FileStoreScan withCompleteFilter(Predicate predicate) {
-        this.bucketSelectConverter.convert(predicate).ifPresent(this::withTotalAwareBucketFilter);
+        boolean routeKeyStats =
+                keyFilter != null
+                        && scanMode == ScanMode.ALL
+                        && schema.bucketKeys().size() == 1
+                        && schema.bucketKeys().equals(schema.trimmedPrimaryKeys());
+        BucketSelector selector =
+                bucketSelectConverter.createSelector(predicate, routeKeyStats ? keyFilter : null);
+        keySelector = routeKeyStats ? selector : null;
+        if (selector != null) {
+            withTotalAwareBucketFilter(selector);
+        }
         return this;
     }
 
@@ -161,6 +175,11 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         }
 
         DataFileMeta file = entry.file();
+        if (keySelector != null && scanMode == ScanMode.ALL && file.schemaId() == schema.id()) {
+            notEvolvedFilter =
+                    keySelector.keyFilterForBucket(
+                            entry.bucket(), entry.totalBuckets(), notEvolvedFilter);
+        }
         SimpleStatsEvolution.Result stats =
                 fieldKeyStatsConverters
                         .getOrCreate(file.schemaId())
@@ -231,6 +250,7 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         }
 
         return mergeEngine != PARTIAL_UPDATE
+                && mergeEngine != SPARSE_UPDATE
                 && mergeEngine != AGGREGATE
                 && !deletionVectorsEnabled
                 && valueFilter == null
@@ -292,8 +312,10 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     }
 
     private List<ManifestEntry> filterWholeBucketAllFiles(List<ManifestEntry> entries) {
-        if (!deletionVectorsEnabled
-                && (mergeEngine == PARTIAL_UPDATE || mergeEngine == AGGREGATE)) {
+        // A sparse row can satisfy a predicate only after values from overlapping files merge.
+        if (mergeEngine == SPARSE_UPDATE
+                || (!deletionVectorsEnabled
+                        && (mergeEngine == PARTIAL_UPDATE || mergeEngine == AGGREGATE))) {
             return entries;
         }
 

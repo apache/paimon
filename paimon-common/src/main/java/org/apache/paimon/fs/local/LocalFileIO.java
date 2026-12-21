@@ -129,7 +129,7 @@ public class LocalFileIO implements FileIO {
                 List<FileStatus> fileList = new ArrayList<>(names.length);
                 for (String name : names) {
                     try {
-                        fileList.add(getFileStatus(new Path(path, name)));
+                        fileList.add(getFileStatus(new Path(path, new Path(null, null, name))));
                     } catch (FileNotFoundException ignore) {
                         // ignore the files not found since the dir list may have changed since the
                         // names[] list was generated.
@@ -214,7 +214,9 @@ public class LocalFileIO implements FileIO {
         File srcFile = toFile(src);
         File dstFile = toFile(dst);
         File dstParent = dstFile.getParentFile();
-        dstParent.mkdirs();
+        if (dstParent != null) {
+            dstParent.mkdirs();
+        }
         try {
             RENAME_LOCK.lock();
             if (dstFile.exists()) {
@@ -246,7 +248,10 @@ public class LocalFileIO implements FileIO {
         if (!overwrite && exists(targetPath)) {
             return;
         }
-        toPath(targetPath.getParent()).toFile().mkdirs();
+        Path targetParent = targetPath.getParent();
+        if (targetParent != null) {
+            toPath(targetParent).toFile().mkdirs();
+        }
         Files.copy(toPath(sourcePath), toPath(targetPath), StandardCopyOption.REPLACE_EXISTING);
     }
 

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
@@ -29,6 +30,8 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.TextMatch;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.DataField;
@@ -135,15 +138,20 @@ public class DataEvolutionFullTextScan implements FullTextScan {
                         .collect(Collectors.toList());
         List<IndexFileMeta> fullTextIndexFiles = new ArrayList<>();
         List<IndexFileMeta> scalarIndexFiles = new ArrayList<>();
+        boolean termFilter = TextMatch.isPresentIn(filter);
         for (IndexFileMeta indexFile : allIndexFiles) {
             boolean fullText = isFullTextIndexFile(indexFile, textColumnIds);
             if (fullText) {
                 fullTextIndexFiles.add(indexFile);
             }
-            // A dedicated full-text index cannot evaluate scalar predicates; a multi-field index
-            // (text carried next to scalar extra fields) can serve both roles.
+            // The same native shard can supply a term prefilter and rank the surviving rows.
+            // Multi-field indexes can also filter on their extra fields.
             GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
-            if (containsAnyField(meta, filterFieldIds) && (!fullText || hasExtraFields(meta))) {
+            if (containsAnyField(meta, filterFieldIds)
+                    && (!fullText
+                            || hasExtraFields(meta)
+                            || (termFilter
+                                    && TextMatch.INDEX_TYPE.equals(indexFile.indexType())))) {
                 scalarIndexFiles.add(indexFile);
             }
         }
@@ -180,19 +188,48 @@ public class DataEvolutionFullTextScan implements FullTextScan {
             }
         }
 
-        @Nullable Snapshot planSnapshot = snapshot;
-        return new Plan() {
-            @Override
-            public List<FullTextSearchSplit> splits() {
-                return splits;
-            }
+        FileStoreTable readTable = table;
+        if (snapshot != null
+                && table instanceof FallbackReadFileStoreTable
+                && mayReadData(splits)) {
+            readTable = ((FallbackReadFileStoreTable) table).pinBranchSnapshots(snapshot);
+        }
+        return new PlanImpl(splits, snapshot, readTable);
+    }
 
-            @Override
-            @Nullable
-            public Snapshot snapshot() {
-                return planSnapshot;
-            }
-        };
+    private boolean mayReadData(List<FullTextSearchSplit> splits) {
+        return !splits.isEmpty()
+                && (splits.stream().anyMatch(RawFullTextSearchSplit.class::isInstance)
+                        || (filter != null
+                                && (table.coreOptions().scalarPrefilterSearchMode()
+                                                != GlobalIndexSearchMode.FAST
+                                        || FilteredRowIdReader.shouldRefine(table, filter))));
+    }
+
+    static final class PlanImpl implements Plan {
+        private final List<FullTextSearchSplit> splits;
+        @Nullable private final Snapshot snapshot;
+        final FileStoreTable readTable;
+
+        private PlanImpl(
+                List<FullTextSearchSplit> splits,
+                @Nullable Snapshot snapshot,
+                FileStoreTable readTable) {
+            this.splits = splits;
+            this.snapshot = snapshot;
+            this.readTable = readTable;
+        }
+
+        @Override
+        public List<FullTextSearchSplit> splits() {
+            return splits;
+        }
+
+        @Override
+        @Nullable
+        public Snapshot snapshot() {
+            return snapshot;
+        }
     }
 
     /**

@@ -18,6 +18,8 @@
 
 package org.apache.paimon.utils;
 
+import org.roaringbitmap.ContainerPointer;
+import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.longlong.LongIterator;
 import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
@@ -48,6 +50,9 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     private static final int RANGE_LIST_SELECT_SAMPLE_SIZE = 64;
 
+    // Six run searches covering 4096 hits take roughly 128 select calls.
+    private static final int SHIFT_RUN_SEARCH_BUDGET = 6;
+
     private static final long ROARING_CONTAINER_SPAN = 1L << 16;
 
     private static final long SCOPE_BATCH_SPAN = 256 * ROARING_CONTAINER_SPAN;
@@ -59,7 +64,7 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
     private final Roaring64NavigableMap roaring64NavigableMap;
 
     public RoaringNavigableMap64() {
-        this.roaring64NavigableMap = new Roaring64NavigableMap();
+        this.roaring64NavigableMap = new Roaring64NavigableMap(SizedBitmap::new);
     }
 
     private RoaringNavigableMap64(Roaring64NavigableMap bitmap) {
@@ -252,6 +257,99 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
         resetBitmapCaches(roaring64NavigableMap);
     }
 
+    /** Adds the shifted values of a different bitmap directly to this bitmap. */
+    public void orWithOffset(RoaringNavigableMap64 other, long offset) {
+        if (offset == 0) {
+            if (other != this) {
+                or(other);
+            }
+            return;
+        }
+        Preconditions.checkArgument(other != this, "Cannot shift a bitmap into itself.");
+        if (other.isEmpty()) {
+            return;
+        }
+
+        long first = other.roaring64NavigableMap.first();
+        long last = other.last();
+        if (offset > 0 && first >= 0 && last >= 0 && last <= Long.MAX_VALUE - offset) {
+            long count = other.getLongCardinality();
+            if (last - first == count - 1) {
+                addInclusiveRange(first + offset, last + offset);
+                return;
+            }
+            if (other.shouldUseSelectRanges(count)) {
+                addShiftedRuns(other, offset, count, last);
+                return;
+            }
+        }
+
+        // Iterate sparse hits directly, even after a dense prefix. Point-wise addition also
+        // preserves the original behavior for signed values and overflow.
+        other.roaring64NavigableMap.forEach(rowId -> roaring64NavigableMap.addLong(rowId + offset));
+    }
+
+    private void addShiftedRuns(RoaringNavigableMap64 source, long offset, long count, long last) {
+        long index = 0;
+        long batchStart = 0;
+        int searches = 0;
+        while (index < count) {
+            long start = source.roaring64NavigableMap.select(index);
+            if (last - start == count - index - 1) {
+                addInclusiveRange(start + offset, last + offset);
+                return;
+            }
+            // Periodic gaps can pass the density sample. Refill the search budget only after
+            // enough hits, so a long prefix cannot hide a fragmented tail.
+            if (index - batchStart >= RANGE_LIST_SELECT_MIN_CARDINALITY) {
+                batchStart = index;
+                searches = 0;
+            }
+            if (searches >= SHIFT_RUN_SEARCH_BUDGET) {
+                long end = source.batchWindowEnd(index, count, start, last);
+                if (end >= start) {
+                    RoaringNavigableMap64 window = source.intersectScope(new Range(start, end));
+                    addShiftedWindow(window, offset, (index - batchStart) / searches);
+                    index += window.getLongCardinality();
+                    batchStart = index;
+                    searches = 0;
+                    continue;
+                }
+            }
+            long endIndex = source.findRangeEndIndex(index, count, start);
+            long rangeOffset = endIndex - index;
+            addInclusiveRange(start + offset, start + offset + rangeOffset);
+            searches++;
+            index = endIndex + 1;
+        }
+    }
+
+    private void addShiftedWindow(
+            RoaringNavigableMap64 window, long offset, long averageRunLength) {
+        // For periodic gaps, find runs sequentially but still shift each run in bulk.
+        // For sparse hits, adding individual rows avoids a range operation per hit.
+        if (averageRunLength >= RANGE_LIST_SELECT_SAMPLE_SIZE) {
+            window.visitRangesByIterator(
+                    window.getLongCardinality(),
+                    false,
+                    (start, end) -> addInclusiveRange(start + offset, end + offset));
+        } else {
+            window.roaring64NavigableMap.forEach(
+                    rowId -> roaring64NavigableMap.addLong(rowId + offset));
+        }
+    }
+
+    private void addInclusiveRange(long start, long end) {
+        if (start == end) {
+            add(start);
+        } else if (end == Long.MAX_VALUE) {
+            roaring64NavigableMap.addRange(start, end);
+            add(end);
+        } else {
+            roaring64NavigableMap.addRange(start, end + 1);
+        }
+    }
+
     public void and(RoaringNavigableMap64 other) {
         roaring64NavigableMap.and(other.roaring64NavigableMap);
         resetBitmapCaches(roaring64NavigableMap);
@@ -344,6 +442,32 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     public void clear() {
         roaring64NavigableMap.clear();
+    }
+
+    /** Estimates the memory held by the decoded bitmap and its containers. */
+    public long retainedSizeInBytes() {
+        // The delegate counts the map entries and their keys. Include the map, wrapper and
+        // empty cardinality arrays as well.
+        return 192L + roaring64NavigableMap.getLongSizeInBytes();
+    }
+
+    /** Roaring64 delegates the size of each 32-bit bucket to its bitmap. */
+    private static final class SizedBitmap extends RoaringBitmap {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public long getLongSizeInBytes() {
+            // Bitmap, RoaringArray and the headers of the key and container arrays.
+            long size = 96L;
+            ContainerPointer pointer = getContainerPointer();
+            while (pointer.getContainer() != null) {
+                // getSizeInBytes only accounts for the payload. Include the container object,
+                // backing array header, alignment, key and reference even for a single hit.
+                size += 56L + pointer.getContainer().getSizeInBytes();
+                pointer.advance();
+            }
+            return size;
+        }
     }
 
     public byte[] serialize() throws IOException {

@@ -23,6 +23,9 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -32,20 +35,21 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
-import org.apache.paimon.predicate.GreaterOrEqual;
 import org.apache.paimon.predicate.LeafPredicate;
-import org.apache.paimon.predicate.LessOrEqual;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -54,6 +58,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -61,10 +66,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
@@ -93,15 +96,22 @@ class GlobalIndexQuery {
     /** A query's index groups; empty when none overlap this data split. */
     private final List<IndexGroup> groups;
 
+    /** Whether planning retained every condition. */
+    private final boolean complete;
+
+    @Nullable private volatile GroupRangeLookup rangeLookup;
+
     private GlobalIndexQuery(
             @Nullable Predicate predicate,
             boolean union,
             List<GlobalIndexQuery> children,
-            List<IndexGroup> groups) {
+            List<IndexGroup> groups,
+            boolean complete) {
         this.predicate = predicate;
         this.union = union;
         this.children = children;
         this.groups = groups;
+        this.complete = complete;
     }
 
     @Nullable
@@ -139,7 +149,7 @@ class GlobalIndexQuery {
             Options options) {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
-            Optional<FieldRef> field = leaf.fieldRefOptional();
+            Optional<FieldRef> field = GlobalIndexEvaluator.indexField(leaf);
             if (!field.isPresent()) {
                 return null;
             }
@@ -158,6 +168,7 @@ class GlobalIndexQuery {
         }
         List<GlobalIndexQuery> children = new ArrayList<>();
         List<Predicate> predicates = GlobalIndexEvaluator.normalizedChildren(compound);
+        boolean complete = true;
         if (!union) {
             while (!predicates.isEmpty()) {
                 CompositeCandidate selected =
@@ -172,15 +183,26 @@ class GlobalIndexQuery {
                         selected.group.indexFields().stream()
                                 .map(DataField::id)
                                 .collect(Collectors.toSet());
-                predicates.removeIf(
+                if (predicates.removeIf(
                         child -> {
                             Set<Integer> residualFields = collectFieldIds(rowType, child);
                             return !residualFields.isEmpty()
                                     && keyFields.containsAll(residualFields);
-                        });
+                        })) {
+                    complete = false;
+                }
             }
         }
 
+        // A deferred lookup opens a reader per child. Batch bitmap lookups only after
+        // composite planning, leaving other index definitions their original comparisons.
+        GlobalIndexEvaluator.combineInPredicates(
+                compound.function(),
+                predicates,
+                field -> {
+                    List<IndexGroup> indexed = groups.get(rowType.getField(field.name()).id());
+                    return indexed != null && indexed.stream().allMatch(IndexGroup::isBitmap);
+                });
         for (int i = 0; i < predicates.size(); i++) {
             Predicate child = predicates.get(i);
             GlobalIndexQuery query = null;
@@ -217,13 +239,14 @@ class GlobalIndexQuery {
                 if (union) {
                     return null;
                 }
+                complete = false;
             } else {
                 children.add(query);
             }
         }
         return children.isEmpty()
                 ? null
-                : new GlobalIndexQuery(null, union, children, Collections.emptyList());
+                : new GlobalIndexQuery(null, union, children, Collections.emptyList(), complete);
     }
 
     @Nullable
@@ -321,7 +344,8 @@ class GlobalIndexQuery {
                     PredicateBuilder.and(plan.predicates()),
                     false,
                     Collections.emptyList(),
-                    groups);
+                    groups,
+                    true);
         }
     }
 
@@ -335,19 +359,37 @@ class GlobalIndexQuery {
         if (fieldGroups == null) {
             return null;
         }
+        boolean arrayFieldPredicate =
+                predicate instanceof LeafPredicate
+                        && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
+        boolean textMatch =
+                predicate instanceof LeafPredicate
+                        && ((LeafPredicate) predicate).function() instanceof TextMatch;
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
+            // Child postings only cover supported membership predicates on the indexed child.
+            boolean arrayFieldIndex =
+                    DataEvolutionIndexSchema.isArrayFieldIndex(group.type, group.field.type());
+            if (arrayFieldIndex != arrayFieldPredicate
+                    || (arrayFieldPredicate
+                            && !MultiValueGlobalIndexerFactory.canEvaluateArrayField(
+                                    (LeafPredicate) predicate, group.files))) {
+                continue;
+            }
             // Scalar lookups use independent single-field index definitions.
             if (group.extraFields.isEmpty()
+                    && (!textMatch || TextMatch.INDEX_TYPE.equals(group.type))
                     && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
-                            || RTreeGlobalIndexerFactory.canEvaluate(predicate))) {
+                            || RTreeGlobalIndexerFactory.canEvaluate(
+                                    group.indexFields(), predicate))) {
                 selectedGroups.add(group.selectFiles(predicate));
             }
         }
         if (selectedGroups.isEmpty()) {
             return null;
         }
-        return new GlobalIndexQuery(predicate, false, Collections.emptyList(), selectedGroups);
+        return new GlobalIndexQuery(
+                predicate, false, Collections.emptyList(), selectedGroups, true);
     }
 
     /** Only prune when metadata proves no match throughout the requested row ranges. */
@@ -360,6 +402,12 @@ class GlobalIndexQuery {
         return union
                 ? children.stream().allMatch(child -> child.isEmpty(ranges))
                 : children.stream().anyMatch(child -> child.isEmpty(ranges));
+    }
+
+    boolean hasArrayFieldQuery() {
+        return predicate == null
+                ? children.stream().anyMatch(GlobalIndexQuery::hasArrayFieldQuery)
+                : DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(predicate);
     }
 
     boolean hasCompositeQuery() {
@@ -414,37 +462,124 @@ class GlobalIndexQuery {
 
     /** Keep original row-ID offsets while removing groups unrelated to this data split. */
     GlobalIndexQuery forRanges(List<Range> ranges) {
-        List<IndexGroup> selected = new ArrayList<>();
-        for (IndexGroup group : groups) {
-            if (ranges.stream()
-                    .anyMatch(
-                            range ->
-                                    Range.intersect(
-                                            group.range.from,
-                                            group.range.to,
-                                            range.from,
-                                            range.to))) {
-                selected.add(group);
+        List<IndexGroup> selected;
+        if (ranges.isEmpty() || groups.isEmpty()) {
+            selected = Collections.emptyList();
+        } else if (groups.size() == 1) {
+            Range group = groups.get(0).range;
+            selected =
+                    ranges.stream()
+                                    .anyMatch(
+                                            range ->
+                                                    Range.intersect(
+                                                            group.from,
+                                                            group.to,
+                                                            range.from,
+                                                            range.to))
+                            ? groups
+                            : Collections.emptyList();
+        } else {
+            GroupRangeLookup lookup = rangeLookup;
+            if (lookup == null) {
+                lookup = new GroupRangeLookup(groups);
+                rangeLookup = lookup;
             }
+            selected = lookup.select(groups, ranges);
         }
         List<GlobalIndexQuery> selectedChildren = new ArrayList<>();
         for (GlobalIndexQuery child : children) {
             selectedChildren.add(child.forRanges(ranges));
         }
         // Keep children without local groups so readers can retain their uncertain candidates.
-        return new GlobalIndexQuery(predicate, union, selectedChildren, selected);
+        return new GlobalIndexQuery(predicate, union, selectedChildren, selected, complete);
+    }
+
+    /** Range routing keeps the original group order, including overlapping index definitions. */
+    private static final class GroupRangeLookup {
+
+        private final Integer[] ordered;
+        private final long[] maxEnds;
+
+        private GroupRangeLookup(List<IndexGroup> groups) {
+            ordered = new Integer[groups.size()];
+            for (int i = 0; i < groups.size(); i++) {
+                ordered[i] = i;
+            }
+            Arrays.sort(ordered, Comparator.comparingLong(i -> groups.get(i).range.from));
+            maxEnds = new long[ordered.length];
+            long max = Long.MIN_VALUE;
+            for (int i = 0; i < ordered.length; i++) {
+                max = Math.max(max, groups.get(ordered[i]).range.to);
+                maxEnds[i] = max;
+            }
+        }
+
+        private List<IndexGroup> select(List<IndexGroup> groups, List<Range> ranges) {
+            Set<Integer> matches = new HashSet<>();
+            for (Range range : ranges) {
+                for (int i = firstEndingAtOrAfter(range.from); i < ordered.length; i++) {
+                    int groupIndex = ordered[i];
+                    Range group = groups.get(groupIndex).range;
+                    if (group.from > range.to) {
+                        break;
+                    }
+                    if (group.to >= range.from) {
+                        matches.add(groupIndex);
+                    }
+                }
+            }
+            if (matches.isEmpty()) {
+                return Collections.emptyList();
+            }
+            if (matches.size() == groups.size()) {
+                return groups;
+            }
+            List<Integer> selected = new ArrayList<>(matches);
+            Collections.sort(selected);
+            return selected.stream().map(groups::get).collect(Collectors.toList());
+        }
+
+        private int firstEndingAtOrAfter(long rowId) {
+            int low = 0;
+            int high = maxEnds.length;
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (maxEnds[mid] < rowId) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return low;
+        }
     }
 
     GlobalIndexResult evaluate(FileIO fileIO, Options options, List<Range> ranges)
             throws IOException {
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        return evaluateWithExecutor(fileIO, options, ranges, executor, false).get().result();
+        return evaluateWithExecutor(fileIO, options, ranges, executor, false, null, null)
+                .get()
+                .result();
     }
 
     /** Retain candidates wherever a child predicate cannot be evaluated by an index. */
     Optional<GlobalIndexResult> evaluateCandidates(
             FileIO fileIO, Options options, List<Range> ranges) throws IOException {
+        boolean fast =
+                new CoreOptions(options).scalarIndexSearchMode()
+                        == CoreOptions.GlobalIndexSearchMode.FAST;
+        // FAST must not fill gaps in one array child's coverage with rows indexed for another.
+        if (fast && hasArrayFieldQuery()) {
+            return evaluateWithCoverage(fileIO, options, ranges).map(Evaluation::result);
+        }
+        return evaluateCandidates(fileIO, options, ranges, fast);
+    }
+
+    private Optional<GlobalIndexResult> evaluateCandidates(
+            FileIO fileIO, Options options, List<Range> ranges, boolean fast) throws IOException {
+        // Deferred splits must reopen the planned files on recovery. A catalog cache hit
+        // could otherwise hide a missing index before the reader skips checkpointed records.
         if (ranges.isEmpty()) {
             return Optional.of(GlobalIndexResult.createEmpty());
         }
@@ -452,7 +587,7 @@ class GlobalIndexQuery {
             GlobalIndexResult result = null;
             for (GlobalIndexQuery child : children) {
                 Optional<GlobalIndexResult> candidates =
-                        child.evaluateCandidates(fileIO, options, ranges);
+                        child.evaluateCandidates(fileIO, options, ranges, fast);
                 if (!candidates.isPresent()) {
                     if (union) {
                         return Optional.empty();
@@ -470,8 +605,7 @@ class GlobalIndexQuery {
         }
         if (predicate instanceof LeafPredicate
                 && ((LeafPredicate) predicate).function() instanceof BBoxIntersects
-                && new CoreOptions(options).scalarIndexSearchMode()
-                        == CoreOptions.GlobalIndexSearchMode.FAST) {
+                && fast) {
             return Optional.of(
                     evaluateWithCoverage(fileIO, options, ranges)
                             .map(Evaluation::result)
@@ -495,59 +629,121 @@ class GlobalIndexQuery {
     /** Preserve unsupported-reader fallback and coverage of the paths that actually contributed. */
     Optional<Evaluation> evaluateWithCoverage(FileIO fileIO, Options options, List<Range> ranges)
             throws IOException {
+        return evaluateWithCoverage(fileIO, options, ranges, null);
+    }
+
+    Optional<Evaluation> evaluateWithCoverage(
+            FileIO fileIO,
+            Options options,
+            @Nullable List<Range> ranges,
+            @Nullable RoaringNavigableMap64 eligibleRows)
+            throws IOException {
+        return evaluateWithCoverage(fileIO, options, ranges, eligibleRows, null);
+    }
+
+    Optional<Evaluation> evaluateWithCoverage(
+            FileIO fileIO,
+            Options options,
+            @Nullable List<Range> ranges,
+            @Nullable RoaringNavigableMap64 eligibleRows,
+            @Nullable GlobalIndexCache cache)
+            throws IOException {
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        return evaluateWithExecutor(fileIO, options, ranges, executor, true);
+        return evaluateWithExecutor(fileIO, options, ranges, executor, true, eligibleRows, cache);
     }
 
     private Optional<Evaluation> evaluateWithExecutor(
             FileIO fileIO,
             Options options,
-            List<Range> ranges,
+            @Nullable List<Range> ranges,
             ExecutorService executor,
-            boolean allowUnsupported)
+            boolean allowUnsupported,
+            @Nullable RoaringNavigableMap64 eligibleRows,
+            @Nullable GlobalIndexCache cache)
             throws IOException {
         if (predicate == null) {
             GlobalIndexResult result = null;
             Set<Integer> fields = new HashSet<>();
+            List<Predicate> evaluatedPredicates = new ArrayList<>();
             List<Range> coverage = null;
+            boolean complete = this.complete;
             for (GlobalIndexQuery child : children) {
                 Optional<Evaluation> evaluation =
                         child.evaluateWithExecutor(
-                                fileIO, options, ranges, executor, allowUnsupported);
+                                fileIO,
+                                options,
+                                ranges,
+                                executor,
+                                allowUnsupported,
+                                eligibleRows,
+                                cache);
                 if (!evaluation.isPresent()) {
                     if (union) {
                         return Optional.empty();
                     }
+                    complete = false;
                     continue;
                 }
+                complete &= evaluation.get().allPredicatesEvaluated();
                 GlobalIndexResult matches = evaluation.get().result();
+                if (!union && matches.results().isEmpty()) {
+                    // Preserve the false conjunct's own coverage before intersecting with
+                    // siblings: it proves the AND empty even where those siblings are unindexed.
+                    return Optional.of(
+                            new Evaluation(
+                                    matches,
+                                    evaluation.get().contributingFieldIds(),
+                                    evaluation.get().coveredRanges(),
+                                    true,
+                                    Collections.emptyList()));
+                }
                 result =
                         result == null ? matches : union ? result.or(matches) : result.and(matches);
                 fields.addAll(evaluation.get().contributingFieldIds());
+                if (!matches.results().isEmpty()) {
+                    evaluatedPredicates.addAll(evaluation.get().evaluatedPredicates());
+                }
                 List<Range> childCoverage = evaluation.get().coveredRanges();
                 coverage = coverage == null ? childCoverage : Range.and(coverage, childCoverage);
             }
+            // An empty intersection proves this AND false within its covered ranges,
+            // even when another conjunct could not be evaluated by an index.
+            if (!union && result != null && result.results().isEmpty()) {
+                complete = true;
+                evaluatedPredicates.clear();
+            }
             return result == null
                     ? Optional.empty()
-                    : Optional.of(new Evaluation(result, fields, coverage));
+                    : Optional.of(
+                            new Evaluation(
+                                    result, fields, coverage, complete, evaluatedPredicates));
         }
-        GlobalIndexResult result = GlobalIndexResult.createEmpty();
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
         Set<Integer> fields = new HashSet<>();
         List<Range> coverage = new ArrayList<>();
-        boolean supported = groups.isEmpty();
+        boolean evaluated = false;
+        boolean declined = false;
+        boolean complete = this.complete;
         for (IndexGroup group : groups) {
-            if (group.files.isEmpty()) {
-                supported = true;
-                fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
-                coverage.add(group.range);
-                continue;
-            }
-            Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> query =
-                    predicateQuery(group);
             GlobalIndexResult splitRows = localSplitRows(ranges, group.range);
             if (splitRows.results().isEmpty()) {
-                supported = true;
+                continue;
+            }
+            // Reader range hints stay coarse; deletion gaps remain a compressed bitmap.
+            List<Range> readerRanges = splitRows.results().toRangeList();
+            if (eligibleRows != null) {
+                splitRows =
+                        splitRows.and(
+                                GlobalIndexResult.create(eligibleRows.relativeRange(group.range)));
+                if (splitRows.results().isEmpty()) {
+                    continue;
+                }
+            }
+            if (group.files.isEmpty()) {
+                evaluated = true;
+                fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
+                coverage.add(group.range);
                 continue;
             }
             GlobalIndexer indexer =
@@ -557,20 +753,44 @@ class GlobalIndexQuery {
                             meta -> fileIO.newInputStream(meta.filePath()),
                             group.readerFiles(),
                             group.range.count(),
-                            splitRows.results().toRangeList(),
-                            executor)) {
-                Optional<GlobalIndexResult> matches = query.apply(reader).get();
+                            readerRanges,
+                            executor,
+                            cache)) {
+                Optional<GlobalIndexResult> matches;
+                if (group.isCompositeBTree()) {
+                    matches = reader.visitComposite(predicate).get();
+                } else if (predicate instanceof LeafPredicate) {
+                    matches = predicate.visit(reader).get();
+                } else {
+                    CompoundPredicate range = (CompoundPredicate) predicate;
+                    Optional<RangeScan> scan = GlobalIndexEvaluator.planRange(reader, range);
+                    matches = scan.isPresent() ? scan.get().execute().get() : Optional.empty();
+                    if (scan.isPresent() && !matches.isPresent()) {
+                        Optional<Evaluation> bounds =
+                                GlobalIndexEvaluator.evaluateBounds(
+                                                new RowType(group.indexFields()),
+                                                Collections.singletonList(reader),
+                                                range,
+                                                splitRows)
+                                        .get();
+                        if (bounds.isPresent()) {
+                            complete &= bounds.get().allPredicatesEvaluated();
+                            matches = Optional.of(bounds.get().result());
+                        }
+                    }
+                }
                 if (!matches.isPresent()) {
                     if (allowUnsupported) {
+                        declined = true;
                         continue;
                     }
                     throw new IOException("Index reader does not support predicate: " + predicate);
                 }
-                supported = true;
+                evaluated = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
                 coverage.add(group.range);
-                // Clip in index-local coordinates before offset() iterates the retained rows.
-                result = result.or(splitRows.and(matches.get()).offset(group.range.from));
+                // Clip in index-local coordinates and add the shifted rows to the shared bitmap.
+                result.orWithOffset(splitRows.and(matches.get()).results(), group.range.from);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while evaluating index query split", e);
@@ -578,36 +798,33 @@ class GlobalIndexQuery {
                 throw new IOException("Failed to evaluate index query split", e.getCause());
             }
         }
-        return supported
+        // Out-of-scope shards cannot prove a predicate empty on uncovered or declined live rows.
+        if (eligibleRows != null && (!evaluated || declined)) {
+            return Optional.empty();
+        }
+        return evaluated || !declined
                 ? Optional.of(
-                        new Evaluation(result, fields, Range.sortAndMergeOverlap(coverage, true)))
+                        new Evaluation(
+                                GlobalIndexResult.create(result),
+                                fields,
+                                ranges == null
+                                        ? Range.sortAndMergeOverlap(coverage, true)
+                                        : Range.and(
+                                                Range.sortAndMergeOverlap(coverage, true),
+                                                Range.sortAndMergeOverlap(ranges, true)),
+                                complete,
+                                result.isEmpty()
+                                        ? Collections.emptyList()
+                                        : Collections.singletonList(predicate)))
                 : Optional.empty();
     }
 
-    private Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>>
-            predicateQuery(IndexGroup group) {
-        if (group.isCompositeBTree()) {
-            return reader -> reader.visitComposite(predicate);
+    private static GlobalIndexResult localSplitRows(
+            @Nullable List<Range> ranges, Range groupRange) {
+        // An unrestricted scan already owns the entire group, regardless of other shards.
+        if (ranges == null) {
+            return GlobalIndexResult.fromRange(new Range(0, groupRange.count() - 1));
         }
-        if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf = (LeafPredicate) predicate;
-            return reader ->
-                    leaf.function().visit(reader, leaf.fieldRefOptional().get(), leaf.literals());
-        }
-        List<Predicate> bounds = ((CompoundPredicate) predicate).children();
-        LeafPredicate lower = (LeafPredicate) bounds.get(0);
-        LeafPredicate upper = (LeafPredicate) bounds.get(1);
-        FieldRef field = lower.fieldRefOptional().get();
-        return reader ->
-                reader.visitRange(
-                        field,
-                        lower.literals().get(0),
-                        upper.literals().get(0),
-                        lower.function() instanceof GreaterOrEqual,
-                        upper.function() instanceof LessOrEqual);
-    }
-
-    private static GlobalIndexResult localSplitRows(List<Range> ranges, Range groupRange) {
         List<Range> localRanges = new ArrayList<>();
         for (Range range : ranges) {
             long from = Math.max(range.from, groupRange.from);
@@ -689,7 +906,7 @@ class GlobalIndexQuery {
                 }
                 groups.add(new IndexGroup(indexType, field, extraFields, range, files));
             }
-            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups);
+            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups, true);
         }
         if (type != 1 && type != 2) {
             throw new IOException("Unknown index query node: " + type);
@@ -699,7 +916,8 @@ class GlobalIndexQuery {
         for (int i = 0; i < size; i++) {
             children.add(deserialize(in));
         }
-        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList());
+        // The v1 format does not retain planning completeness; require data verification.
+        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList(), false);
     }
 
     static void writeString(DataOutputView out, String value) throws IOException {
@@ -800,6 +1018,10 @@ class GlobalIndexQuery {
             return "btree".equals(type) && !extraFields.isEmpty();
         }
 
+        private boolean isBitmap() {
+            return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type);
+        }
+
         private boolean routed() {
             return !files.isEmpty() && CentroidIndexMeta.isWrapped(files.get(0).metadata());
         }
@@ -811,7 +1033,7 @@ class GlobalIndexQuery {
             List<GlobalIndexIOMeta> decoded = new ArrayList<>(files.size());
             for (GlobalIndexIOMeta file : files) {
                 decoded.add(
-                        CentroidIndexMeta.file(
+                        CentroidIndexMeta.decode(
                                 file.filePath(),
                                 file.fileSize(),
                                 file.rowCount(),

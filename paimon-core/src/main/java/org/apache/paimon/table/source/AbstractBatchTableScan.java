@@ -29,10 +29,12 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.snapshot.FullStartingScanner;
+import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.ReadPlanStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.StartingScanner;
 import org.apache.paimon.table.source.snapshot.StartingScanner.ScannedResult;
+import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.SnapshotManager;
@@ -63,6 +65,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     private TopN topN;
 
     @Nullable private String readProtectionTagName;
+    @Nullable private String startReadProtectionTag;
 
     protected AbstractBatchTableScan(
             TableSchema schema,
@@ -115,15 +118,12 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     /** Selects the snapshot for a single-snapshot scan before planning its data splits. */
     @Nullable
     public Snapshot prepareSnapshot() {
-        if (startingScanner == null) {
-            startingScanner = createStartingScanner(false);
-        }
-        if (!(startingScanner instanceof ReadPlanStartingScanner)) {
+        StartingScanner scanner = startingScanner();
+        if (!(scanner instanceof ReadPlanStartingScanner)) {
             return null;
         }
 
-        SnapshotReader configured =
-                ((ReadPlanStartingScanner) startingScanner).prepareRead(snapshotReader);
+        SnapshotReader configured = ((ReadPlanStartingScanner) scanner).prepareRead(snapshotReader);
         return configured == null ? null : configured.specifiedSnapshot();
     }
 
@@ -144,17 +144,21 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
             return preProcessedPlan;
         }
 
-        if (startingScanner == null) {
-            startingScanner = createStartingScanner(false);
-        }
+        StartingScanner scanner = startingScanner();
 
         StartingScanner.Result result;
+        // A DE comparison can discard whole candidate splits, even with no user filter.
+        if (options().dataEvolutionEnabled() && scanner instanceof IncrementalDiffStartingScanner) {
+            result = scanner.scan(snapshotReader);
+            return postProcessPlan(DataFilePlan.fromResult(result));
+        }
+
         Optional<StartingScanner.Result> pushed = applyPushDownLimit();
         if (pushed.isPresent()) {
             result = pushed.get();
         } else {
             pushed = applyPushDownTopN();
-            result = pushed.orElseGet(() -> startingScanner.scan(snapshotReader));
+            result = pushed.orElseGet(() -> scanner.scan(snapshotReader));
         }
 
         if (result instanceof ScannedResult) {
@@ -162,6 +166,29 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         }
 
         return postProcessPlan(DataFilePlan.fromResult(result));
+    }
+
+    @Override
+    protected void protectDiffSnapshots(Plan plan) {
+        if (!(startingScanner instanceof IncrementalDiffStartingScanner)
+                || !options().dataEvolutionEnabled()
+                || !(plan instanceof SnapshotReader.Plan)) {
+            return;
+        }
+        Duration retention = options().scanPlanAutoTagTimeRetained();
+        if (retention != null) {
+            IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) startingScanner;
+            SnapshotManager sm = snapshotReader.snapshotManager();
+            BatchReadTagCreator creator =
+                    new BatchReadTagCreator(
+                            new TagManager(sm.fileIO(), sm.tablePath(), sm.branch()),
+                            sm,
+                            retention);
+            readProtectionTagName = creator.createReadTag(diff.end());
+            if (plan.splits().stream().anyMatch(RowDiffSplit.class::isInstance)) {
+                startReadProtectionTag = creator.createReadTag(diff.start());
+            }
+        }
     }
 
     @Nullable
@@ -179,16 +206,29 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         // it would report partitions the caller cannot read, and pushing a filter on a masked
         // column against raw partition values would drop partitions the query matches
         applyAuthRules();
-        if (startingScanner == null) {
-            startingScanner = createStartingScanner(false);
-        }
-        return startingScanner.scanPartitions(snapshotReader);
+        return startingScanner().scanPartitions(snapshotReader);
     }
 
     @Override
     public List<BinaryRow> topNPartitions(int num, int partitionFieldCount) {
         return PartitionTopNUtils.topNFileStorePartitions(
                 listPartitionEntries(), schema.logicalPartitionType(), num, partitionFieldCount);
+    }
+
+    /** Whether the resolved starting scanner implements an incremental DIFF. */
+    public boolean usesSnapshotDiff() {
+        StartingScanner scanner = startingScanner();
+        return scanner instanceof IncrementalDiffStartingScanner
+                // A timestamp DIFF starting before snapshot 1 reads the end snapshot directly.
+                || (scanner instanceof StaticFromSnapshotStartingScanner
+                        && options().startupMode() == CoreOptions.StartupMode.INCREMENTAL);
+    }
+
+    private StartingScanner startingScanner() {
+        if (startingScanner == null) {
+            startingScanner = createStartingScanner(false);
+        }
+        return startingScanner;
     }
 
     private Optional<StartingScanner.Result> applyPushDownLimit() {
@@ -298,6 +338,18 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     @Nullable
     public String readProtectionTagName() {
         return readProtectionTagName;
+    }
+
+    @Override
+    public List<String> readProtectionTagNames() {
+        List<String> tags = new ArrayList<>(2);
+        if (readProtectionTagName != null) {
+            tags.add(readProtectionTagName);
+        }
+        if (startReadProtectionTag != null) {
+            tags.add(startReadProtectionTag);
+        }
+        return tags;
     }
 
     protected final void maybeCreateReadProtectionTag(long snapshotId) {

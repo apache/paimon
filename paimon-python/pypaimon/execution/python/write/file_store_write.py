@@ -285,13 +285,22 @@ class FileStoreWrite:
         elif self.table.is_primary_key_table:
             writer_type = (PostponeDataWriter if bucket == BucketMode.POSTPONE_BUCKET.value
                            else KeyValueDataWriter)
+            from pypaimon.execution.python.read.reader.aggregation_merge_function import (
+                AggregateMergeFunction)
+            from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+                ReducerMergeFunctionWrapper)
+            merge_function = self._build_pk_merge_function()
+            if writer_type is KeyValueDataWriter and isinstance(merge_function, AggregateMergeFunction):
+                # Like Java SortBufferWriteBuffer. The postpone writer validates
+                # retracts with the unwrapped function, as Java does.
+                merge_function = ReducerMergeFunctionWrapper(merge_function)
             return writer_type(
                 table=self.table,
                 partition=partition,
                 bucket=bucket,
                 max_seq_number=(0 if bucket == BucketMode.POSTPONE_BUCKET.value else max_seq_number()),
                 options=options,
-                merge_function=self._build_pk_merge_function(),
+                merge_function=merge_function,
                 changelog_producer=self.changelog_producer)
         else:
             seq_number = 0 if self.table.bucket_mode() == BucketMode.BUCKET_UNAWARE else max_seq_number()
@@ -318,14 +327,14 @@ class FileStoreWrite:
         fallback merge semantics that discard input values.
 
         Partial-update with out-of-scope options (sequence-group,
-        per-field aggregator, ignore-delete, remove-record-on-*) does
+        per-field aggregator, ignore-delete, remove-record-on-sequence-group) does
         **not** fall back: ``partial_update_unsupported_options`` sees
         the configured keys and re-raises, so the first
         ``write_arrow`` call (where ``_create_data_writer`` first runs)
         surfaces the error. Silently degrading to dedupe there is the
         same live corruption pattern this PR exists to close.
 
-        ``with_write_type`` (column-subset writes) on a PK table is
+        Outside sparse-update tables, ``with_write_type`` (column-subset writes) is
         also rejected here. The buffer layout
         ``_add_system_fields`` produces would carry only the subset
         on the value side, while a ``MergeFunction`` such as
@@ -348,6 +357,11 @@ class FileStoreWrite:
 
         engine = self.options.merge_engine()
         raw_options = self.options.options.to_map()
+
+        if engine == MergeEngine.SPARSE_UPDATE:
+            from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
+            return SparseUpdateMergeFunction(
+                len(self.table.trimmed_primary_keys), [f.id for f in self.table.fields])
 
         if self.write_cols is not None:
             raise NotImplementedError(

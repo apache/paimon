@@ -17,13 +17,16 @@
 
 import calendar
 import re
+import struct
 from abc import ABC, ABCMeta, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time
+from functools import partial
 from decimal import Decimal
 from numbers import Real
 from typing import Any, ClassVar, Dict, List, Optional, Sequence, cast
 
+import pandas
 import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
@@ -33,10 +36,29 @@ from pypaimon.common.decimal_arrow_predicate import (
     decimal_arrow_expression,
 )
 from pypaimon.manifest.schema.simple_stats import SimpleStats
+from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
 from pypaimon.table.row.internal_row import InternalRow
 
 
+_TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
+_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
+if hasattr(pyarrow, "RunEndEncodedScalar"):
+    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
+
+
+def _unwrap_encoded_scalar(value):
+    # as_py() can turn a valid encoded timestamp into pandas.NaT.
+    # Custom extension scalar classes can give their storage a different meaning.
+    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
+        value = value.value
+    return value
+
+
 def _combine_arrow_expressions(expressions, combine):
+    # Callers may use the result for exact row filtering. Even for AND,
+    # a partial expression would require separately evaluating the residual.
+    if any(expression is None for expression in expressions):
+        return None
     while len(expressions) > 1:
         next_level = []
         for index in range(0, len(expressions), 2):
@@ -51,16 +73,80 @@ def _combine_arrow_expressions(expressions, combine):
 
 
 def _timestamp_literal_in_field_units(value, unit):
-    """Express a datetime exactly in column units without a bounded ns cast."""
+    """Express a timestamp literal exactly in column units without a bounded ns cast."""
     if value is None:
         return None
-    micros = calendar.timegm(value.timetuple()) * 1000000 + value.microsecond
-    offset = value.utcoffset()
-    if offset is not None:
-        micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
-    nanos = micros * 1000 + getattr(value, 'nanosecond', 0)
-    scale = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}[unit]
+    if isinstance(value, pyarrow.TimestampScalar):
+        if not value.is_valid:
+            return None
+        nanos = value.value * 10 ** _TIMESTAMP_UNIT_SCALE[value.type.unit]
+    else:
+        # timetuple() also calls dst(), which a fixed-offset tzinfo need not supply.
+        seconds = calendar.timegm((value.year, value.month, value.day, value.hour, value.minute, value.second))
+        micros = seconds * 1000000 + value.microsecond
+        offset = value.utcoffset()
+        if offset is not None:
+            micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
+        # Some datetime subclasses include the microseconds in their nanosecond attribute.
+        nanos = micros * 1000 + (getattr(value, 'nanosecond', 0) % 1000)
+    scale = _TIMESTAMP_UNIT_SCALE[unit]
+    ticks, remainder = divmod(nanos, 10 ** scale)
+    if not remainder:
+        return ticks
     return Decimal((int(nanos < 0), tuple(int(digit) for digit in str(abs(nanos))), -scale))
+
+
+class TimeLiterals(list):
+    """Preserve nanoseconds that datetime.time cannot represent."""
+
+    def __init__(self, values):
+        super().__init__(values)
+        self.nanos = [self.to_nanos(v) if v is not None else None for v in values]
+
+    @staticmethod
+    def to_nanos(value):
+        if isinstance(value, pyarrow.Time64Scalar):
+            # PyArrow 6 does not expose Time64Scalar.value.
+            return value.value if hasattr(value, 'value') else value.cast(pyarrow.int64()).as_py()
+        seconds = (value.hour * 60 + value.minute) * 60 + value.second
+        return (seconds * 1000000 + value.microsecond) * 1000
+
+
+class TimestampLiterals(list):
+    """Keep Arrow timestamps for the reader and reuse exact ticks for Python comparisons."""
+
+    def __init__(self, values, method):
+        super().__init__(values)
+        self._membership = method in ('in', 'notIn')
+        self._ticks = {}
+
+    def in_units(self, unit, aware):
+        key = (unit, aware)
+        if key not in self._ticks:
+            self._ticks[key] = self._convert(unit, aware)
+        return self._ticks[key]
+
+    def _convert(self, unit, aware):
+        ticks = []
+        for value in self:
+            if value is None:
+                ticks.append(None)
+                continue
+            if isinstance(value, pyarrow.TimestampScalar):
+                literal_aware = value.type.tz is not None
+            elif isinstance(value, datetime) and value is not pandas.NaT:
+                literal_aware = value.utcoffset() is not None
+            else:
+                return None
+            if literal_aware != aware:
+                if self._membership:
+                    continue  # A naive timestamp cannot equal an aware one.
+                return None
+            tick = _timestamp_literal_in_field_units(value, unit)
+            if self._membership and not isinstance(tick, int):
+                continue  # A fractional tick cannot equal any stored value.
+            ticks.append(tick)
+        return ticks
 
 
 @dataclass
@@ -74,6 +160,23 @@ class Predicate:
 
     testers: ClassVar[Dict[str, Any]] = {}
 
+    def constant_value(self) -> Optional[bool]:
+        """Return the value of a constant leaf, or None for other predicates."""
+        tester = self._constant_tester()
+        return tester.test_by_value(None, self.literals) if tester is not None else None
+
+    def _compound_children(self) -> List['Predicate']:
+        if self.literals is None:
+            raise ValueError("Compound predicate requires a child list.")
+        return self.literals
+
+    def _constant_tester(self):
+        if self.method in ('and', 'or') and not self._compound_children():
+            return self.testers[AlwaysTrue.name if self.method == 'and' else AlwaysFalse.name]
+        if self.method in (AlwaysTrue.name, AlwaysFalse.name):
+            return self.testers[self.method]
+        return None
+
     def new_index(self, index: int):
         return Predicate(
             method=self.method,
@@ -83,6 +186,8 @@ class Predicate:
             field_path=self.field_path)
 
     def new_literals(self, literals: List[Any]):
+        if isinstance(self.literals, ArrayLiterals):
+            literals = ArrayLiterals(self.field, self.literals.column_type, literals)
         return Predicate(
             method=self.method,
             index=self.index,
@@ -91,6 +196,9 @@ class Predicate:
             field_path=self.field_path)
 
     def test(self, record: InternalRow) -> bool:
+        constant = self.constant_value()
+        if constant is not None:
+            return constant
         if self.method == 'and':
             return all(p.test(record) for p in self.literals)
         if self.method == 'or':
@@ -99,15 +207,28 @@ class Predicate:
         field_value = record.get_field(self.index)
         tester = Predicate.testers.get(self.method)
         if tester:
+            if isinstance(self.literals, TimeLiterals) and isinstance(field_value, time):
+                return tester.test_by_value(self.literals.to_nanos(field_value), self.literals.nanos)
+            if (isinstance(self.literals, TimestampLiterals)
+                    and isinstance(field_value, datetime) and field_value is not pandas.NaT):
+                ticks = self.literals.in_units('ns', field_value.utcoffset() is not None)
+                if ticks is not None:
+                    return tester.test_by_value(_timestamp_literal_in_field_units(field_value, 'ns'), ticks)
             return tester.test_by_value(field_value, self.literals)
         raise ValueError(f"Unsupported predicate method: {self.method}")
 
     def test_by_simple_stats(self, stat: SimpleStats, row_count: int) -> bool:
         """Test predicate against BinaryRow stats with denseIndexMapping like Java implementation."""
+        tester = self._constant_tester()
+        if tester is not None:
+            return tester.test_by_stats(None, None, self.literals)
         if self.method == 'and':
             return all(p.test_by_simple_stats(stat, row_count) for p in self.literals)
         if self.method == 'or':
             return any(p.test_by_simple_stats(stat, row_count) for p in self.literals)
+        if self.method in ARRAY_METHODS:
+            # Column bounds do not describe individual array elements.
+            return True
         if self.field_path and len(self.field_path) > 1:
             # Parent ROW stats do not describe a nested field transform.
             return True
@@ -148,11 +269,25 @@ class Predicate:
 
         tester = Predicate.testers.get(self.method)
         if tester:
+            if isinstance(self.literals, TimeLiterals) and isinstance(min_value, time):
+                return tester.test_by_stats(self.literals.to_nanos(min_value), self.literals.to_nanos(max_value),
+                                            self.literals.nanos)
+            if isinstance(self.literals, TimestampLiterals) and isinstance(min_value, datetime):
+                if min_value is pandas.NaT or max_value is pandas.NaT:
+                    return True
+                ticks = self.literals.in_units('ns', min_value.utcoffset() is not None)
+                if ticks is None:
+                    return True  # Incomparable bounds cannot exclude this file.
+                return tester.test_by_stats(_timestamp_literal_in_field_units(min_value, 'ns'),
+                                            _timestamp_literal_in_field_units(max_value, 'ns'), ticks)
             return tester.test_by_stats(min_value, max_value, self.literals)
         raise ValueError(f"Unsupported predicate method: {self.method}")
 
     def to_arrow(self, schema: Optional[pyarrow.Schema] = None) -> Any:
         """Convert to Arrow, using the input schema for exact decimal comparisons."""
+        tester = self._constant_tester()
+        if tester is not None:
+            return tester.test_by_arrow(None, self.literals)
         if self.method == 'and':
             return _combine_arrow_expressions(
                 [
@@ -224,21 +359,54 @@ class Predicate:
 
         field = pyarrow_dataset.field(self.field)
         literals = self.literals
+        if isinstance(literals, TimeLiterals):
+            time_type = pyarrow.time64('ns')
+            return self._temporal_arrow_expression(field.cast(time_type), time_type, literals.nanos)
         if schema is not None and self.field in schema.names:
             field_type = schema.field(self.field).type
-            if (pyarrow.types.is_timestamp(field_type) and literals
-                    and any(getattr(value, 'nanosecond', 0) for value in literals)
-                    and all(value is None or (isinstance(value, datetime)
-                                              and (value.utcoffset() is None) == (field_type.tz is None))
-                            for value in literals)):
+            if (field_type == pyarrow.time32('ms') and literals
+                    and all(value is None or isinstance(value, time) for value in literals)):
+                # PyArrow 6 requires matching time units. Only widen the column
+                # when a literal would lose precision at millisecond resolution.
+                if any(value is not None and value.microsecond % 1000 for value in literals):
+                    field_type = pyarrow.time64('us')
+                    field = field.cast(field_type)
+                return self._temporal_arrow_expression(field, field_type, literals)
+            if (pyarrow.types.is_integer(field_type) and literals
+                    and all(value is None or (isinstance(value, int) and not isinstance(value, bool))
+                            for value in literals)
+                    and any(value is not None and not -2 ** 63 <= value < 2 ** 63 for value in literals)
+                    and self.method in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
+                                        'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween')):
+                # Arrow infers Python integers as int64. Compare wide literals
+                # exactly using a decimal type that fits every integer column.
+                integer_type = pyarrow.decimal128(20, 0)
+                return decimal_arrow_expression(
+                    field.cast(integer_type), integer_type, self.method, literals)
+            if pyarrow.types.is_timestamp(field_type) and literals:
                 # Arrow otherwise infers datetime subclasses at microsecond
                 # resolution. Compare exact column units without promoting
                 # wide ms/us columns or companion literals into bounded ns.
                 # Reuse DECIMAL's floor/ceiling and SQL membership semantics.
-                units_type = pyarrow.decimal128(19, 0)
-                return decimal_arrow_expression(
-                    field.cast(pyarrow.int64()).cast(units_type), units_type, self.method,
-                    [_timestamp_literal_in_field_units(value, field_type.unit) for value in literals])
+                ticks = None
+                if isinstance(literals, TimestampLiterals):
+                    ticks = literals.in_units(field_type.unit, field_type.tz is not None)
+                    if ticks is not None:
+                        # Keep the column typed for row-group pruning. A file may use
+                        # finer units, so Arrow must be able to promote the literals safely.
+                        nanos = 10 ** _TIMESTAMP_UNIT_SCALE[field_type.unit]
+                        if all(t is None or (isinstance(t, int) and -2 ** 63 <= t * nanos < 2 ** 63) for t in ticks):
+                            return self._temporal_arrow_expression(field, field_type, ticks)
+                        field = field.cast(field_type)
+                elif (any(getattr(value, 'nanosecond', 0) for value in literals)
+                      and all(value is None or (isinstance(value, datetime)
+                                                and (value.utcoffset() is None) == (field_type.tz is None))
+                              for value in literals)):
+                    ticks = [_timestamp_literal_in_field_units(value, field_type.unit) for value in literals]
+                if ticks is not None:
+                    units_type = pyarrow.decimal128(19, 0)
+                    return decimal_arrow_expression(
+                        field.cast(pyarrow.int64()).cast(units_type), units_type, self.method, ticks)
             if (
                 pyarrow.types.is_decimal(field_type)
                 and literals
@@ -271,6 +439,15 @@ class Predicate:
             return tester.test_by_arrow(field, literals)
 
         raise ValueError("Unsupported predicate method: {}".format(self.method))
+
+    def _temporal_arrow_expression(self, field, field_type, ticks):
+        if self.method in ('in', 'notIn'):
+            if self.method == 'notIn' and None in ticks:
+                return field.is_valid() & field.is_null()
+            matches = field.isin(pyarrow.array(ticks, type=field_type))
+            return (matches if self.method == 'in' else ~matches) & field.is_valid()
+        literals = [pyarrow.scalar(t, type=field_type) for t in ticks]
+        return self.testers[self.method].test_by_arrow(field, literals)
 
 
 class RegisterMeta(ABCMeta):
@@ -317,6 +494,32 @@ def _is_nan(value) -> bool:
 def _has_nan(min_v, max_v, literals, arity) -> bool:
     # NaN stats cannot safely prune with IEEE row comparisons.
     return _is_nan(min_v) or _is_nan(max_v) or any(_is_nan(v) for v in (literals or [])[:arity])
+
+
+class AlwaysTrue(Tester):
+    name = "alwaysTrue"
+
+    def test_by_value(self, val, literals) -> bool:
+        return True
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return pyarrow_dataset.scalar(True)
+
+
+class AlwaysFalse(Tester):
+    name = "alwaysFalse"
+
+    def test_by_value(self, val, literals) -> bool:
+        return False
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        return False
+
+    def test_by_arrow(self, val, literals):
+        return pyarrow_dataset.scalar(False)
 
 
 class Equal(Tester):
@@ -480,6 +683,8 @@ class NotIn(Tester):
         # Any null literal makes SQL NOT IN unknown for every non-matching row.
         if any(literal is None for literal in literals):
             return val.is_valid() & val.is_null()
+        if not literals:
+            return val.is_valid()
         return (~val.isin(literals)) & val.is_valid()
 
 
@@ -581,6 +786,20 @@ class IsNotNull(Tester):
         return val.is_valid()
 
 
+class IsNaN(Tester):
+    name = "isNaN"
+
+    def test_by_value(self, val, literals) -> bool:
+        return _is_nan(val)
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        # Finite bounds can omit NaN values.
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return None
+
+
 class NotBetween(Tester):
     name = "notBetween"
     literal_arity = 2
@@ -604,6 +823,7 @@ class NotBetween(Tester):
 class Like(Tester):
     name = "like"
     literal_arity = 1
+    negated = False
 
     @staticmethod
     def _sql_like_to_regex(pattern: str, escape_char: str = '\\') -> str:
@@ -641,10 +861,117 @@ class Like(Tester):
         if not isinstance(val, str):
             return False
         pattern = self._sql_like_to_regex(str(literals[0]))
-        return bool(re.fullmatch(pattern, val))
+        matches = re.fullmatch(pattern, val) is not None
+        return not matches if self.negated else matches
 
     def test_by_stats(self, min_v, max_v, literals) -> bool:
         return not _null_literal(literals)
 
     def test_by_arrow(self, val, literals) -> bool:
         return True
+
+
+class NotLike(Like):
+    name = "notLike"
+    negated = True
+
+
+ARRAY_METHODS = frozenset(('arrayContains', 'arraysOverlap', 'arrayContainsAll'))
+
+
+def _array_element_key(value, float_format=None):
+    if value is None:
+        return None
+    if float_format or isinstance(value, float):
+        # Java Float/Double.compare canonicalizes NaNs and distinguishes signed zeros.
+        try:
+            return struct.pack(float_format or '>d', float('nan') if value != value else value)
+        except (OverflowError, struct.error):
+            return struct.pack(float_format or '>d', float('-inf') if value < 0 else float('inf'))
+    if isinstance(value, pyarrow.TimestampScalar):
+        return value.type.tz is not None, _timestamp_literal_in_field_units(value, 'ns')
+    if isinstance(value, datetime):
+        # Compare instants across time zones, including repeated local times.
+        aware = value.utcoffset() is not None
+        if isinstance(value, pandas.Timestamp):
+            value = pyarrow.scalar(value.asm8)
+        return aware, _timestamp_literal_in_field_units(value, 'ns')
+    return bytes(value) if isinstance(value, bytearray) else value
+
+
+class ArrayLiterals(list):
+    """Typed literals and their lookup keys, prepared once by the builder."""
+
+    def __init__(self, field, column_type, literals):
+        if not isinstance(column_type, ArrayType):
+            raise ValueError("Expected an ARRAY field for {!r}, got {}".format(field, column_type))
+        element = column_type.element
+        if not isinstance(element, AtomicType) or element.type.upper() in ('BLOB', 'VARIANT'):
+            raise ValueError("Unsupported ARRAY element type {} for {!r}".format(element, field))
+        self.column_type = column_type
+        element_type = PyarrowFieldParser.from_paimon_type(element)
+        self.key = _array_element_key
+        if pyarrow.types.is_floating(element_type):
+            float_format = '>f' if pyarrow.types.is_float32(element_type) else '>d'
+            self.key = partial(_array_element_key, float_format=float_format)
+        if isinstance(literals, (str, bytes, bytearray)):
+            raise TypeError("Expected a sequence of element literals for {!r}".format(field))
+        super().__init__(bytes(v) if isinstance(v, bytearray) else v for v in literals)
+        for i, value in enumerate(self):
+            if value is not None and not self._valid_literal(element_type, value):
+                raise ValueError("Invalid literal at position {} for {!r} ({}): {!r}".format(
+                    i, field, column_type, value))
+        self.keys = frozenset(self.key(v) for v in self)
+
+    @staticmethod
+    def _valid_literal(t, value):
+        if pyarrow.types.is_timestamp(t):
+            if isinstance(value, pyarrow.TimestampScalar):
+                return value.is_valid and (value.type.tz is None) == (t.tz is None)
+            return isinstance(value, datetime) and (value.utcoffset() is None) == (t.tz is None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return pyarrow.types.is_integer(t) or pyarrow.types.is_floating(t) or pyarrow.types.is_decimal(t)
+        if isinstance(value, float):
+            return pyarrow.types.is_floating(t)
+        if isinstance(value, Decimal):
+            return pyarrow.types.is_decimal(t) and value.is_finite()
+        if isinstance(value, time):
+            return pyarrow.types.is_time(t) and value.utcoffset() is None
+        return isinstance(value, (bool, str, bytes, date)) and pyarrow.scalar(value).type == t
+
+
+class ArrayContains(Tester):
+    name = 'arrayContains'
+
+    def test_by_value(self, val, literals) -> bool:
+        if val is None:
+            return False
+        if isinstance(val, (str, bytes, bytearray, dict)) or not hasattr(val, '__iter__'):
+            raise ValueError("Expected an ARRAY value for membership filtering")
+        if isinstance(literals, ArrayLiterals):
+            key, keys = literals.key, literals.keys
+        else:
+            key = _array_element_key
+            keys = frozenset(map(key, literals))
+        values = (key(v) for v in val if v is not None)
+        return self.matches(values, keys)
+
+    def matches(self, values, keys):
+        return any(value in keys for value in values)
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return None
+
+
+class ArraysOverlap(ArrayContains):
+    name = 'arraysOverlap'
+
+
+class ArrayContainsAll(ArrayContains):
+    name = 'arrayContainsAll'
+
+    def matches(self, values, keys):
+        return not keys or (None not in keys and not keys.difference(values))

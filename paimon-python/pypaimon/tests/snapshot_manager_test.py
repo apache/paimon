@@ -19,8 +19,15 @@
 Tests for SnapshotManager batch lookahead functionality.
 """
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
+
+from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.snapshot.snapshot_manager import SnapshotManager
 
 
 def _create_mock_snapshot(snapshot_id: int, commit_kind: str = "APPEND"):
@@ -36,6 +43,12 @@ def _create_mock_snapshot(snapshot_id: int, commit_kind: str = "APPEND"):
 def _create_mock_snapshot_with_time(snapshot_id: int, time_millis: int):
     snapshot = _create_mock_snapshot(snapshot_id)
     snapshot.time_millis = time_millis
+    return snapshot
+
+
+def _create_mock_snapshot_with_watermark(snapshot_id: int, watermark):
+    snapshot = _create_mock_snapshot(snapshot_id)
+    snapshot.watermark = watermark
     return snapshot
 
 
@@ -186,6 +199,159 @@ class SnapshotManagerTest(unittest.TestCase):
             manager.try_get_earliest_snapshot()
 
 
+class SnapshotManagerEarlierThanTest(unittest.TestCase):
+    """Java TimeTravelUtil.earlierThanTimeMills semantics for batch reads."""
+
+    def _manager(self, snapshots):
+        file_io = Mock()
+        file_io.exists.return_value = True
+        file_io.read_file_utf8.return_value = "1"
+        manager = _build_manager(file_io)
+        latest_id = max(snapshots)
+        manager.get_latest_snapshot = lambda: snapshots[latest_id]
+        manager.get_snapshot_by_id = lambda sid: snapshots.get(sid)
+        return manager
+
+    def test_returns_latest_snapshot_strictly_before_timestamp(self):
+        manager = self._manager({
+            2: _create_mock_snapshot_with_time(2, 2000),
+            3: _create_mock_snapshot_with_time(3, 3000),
+        })
+
+        self.assertEqual(manager.earlier_than_time_mills(2500), 2)
+        self.assertEqual(manager.earlier_than_time_mills(3000), 2)
+        self.assertEqual(manager.earlier_than_time_mills(4000), 3)
+
+    def test_equal_earliest_timestamp_starts_at_that_snapshot(self):
+        manager = self._manager({
+            2: _create_mock_snapshot_with_time(2, 2000),
+            3: _create_mock_snapshot_with_time(3, 3000),
+        })
+
+        # id + 1 must point back at the earliest snapshot itself.
+        self.assertEqual(manager.earlier_than_time_mills(2000), 1)
+
+    def test_returns_none_when_every_snapshot_is_newer(self):
+        manager = self._manager({
+            2: _create_mock_snapshot_with_time(2, 2000),
+            3: _create_mock_snapshot_with_time(3, 3000),
+        })
+
+        self.assertIsNone(manager.earlier_than_time_mills(1999))
+        self.assertIsNone(manager.earlier_than_time_mills(0))
+
+
+class SnapshotManagerWatermarkTest(unittest.TestCase):
+    """Java SnapshotManager.laterOrEqualWatermark semantics."""
+
+    def _manager(self, snapshots):
+        manager = _build_manager(Mock())
+        manager.list_snapshot_ids = Mock(return_value=sorted(snapshots))
+        manager.get_snapshot_by_id = lambda snapshot_id: snapshots.get(snapshot_id)
+        manager.get_latest_snapshot = lambda: snapshots[max(snapshots)]
+        manager.try_get_earliest_snapshot = lambda *args: snapshots[min(snapshots)]
+        return manager
+
+    def test_missing_watermarks_inherit_nearest_earlier_value(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+            4: _create_mock_snapshot_with_watermark(4, None),
+            5: _create_mock_snapshot_with_watermark(5, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_no_snapshot_returns_none(self):
+        manager = _build_manager(Mock())
+        manager.get_latest_snapshot = lambda: None
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
+
+    def test_catalog_latest_snapshot_bounds_the_search(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap2 = _create_mock_snapshot_with_watermark(2, 20)
+        manager = self._manager({1: snap1, 2: snap2})
+        # The loader has published only snapshot 1; snapshot 2 is already
+        # visible in storage but must not be selected.
+        manager.get_latest_snapshot = lambda: snap1
+        manager.try_get_earliest_snapshot = lambda *args: snap1
+
+        self.assertIsNone(manager.later_or_equal_watermark(15))
+        self.assertEqual(manager.later_or_equal_watermark(5).id, 1)
+        manager.list_snapshot_ids.assert_not_called()
+
+    def test_min_value_is_a_missing_watermark(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, -(1 << 63)),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_repeated_watermarks_return_the_earliest(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, 20),
+            4: _create_mock_snapshot_with_watermark(4, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+
+    def test_snapshot_id_gaps_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            4: _create_mock_snapshot_with_watermark(4, 20),
+            8: _create_mock_snapshot_with_watermark(8, None),
+        })
+
+        # The contiguous fast path hits the missing IDs 2/3 and must fall
+        # back to the retained ID list.
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 4)
+        self.assertEqual(manager.later_or_equal_watermark(0).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
+    def test_gap_fallback_respects_the_earliest_bound(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap3 = _create_mock_snapshot_with_watermark(3, None)
+        snap5 = _create_mock_snapshot_with_watermark(5, 20)
+        manager = self._manager({1: snap1, 3: snap3, 5: snap5})
+        # EARLIEST points at snapshot 3; snapshot 1 is a stale file below it.
+        # The fast path hits the missing ID 4 and must not fall back to 1.
+        manager.try_get_earliest_snapshot = lambda *args: snap3
+        manager.get_latest_snapshot = lambda: snap5
+
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 5)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
+    def test_leading_missing_watermarks_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+            3: _create_mock_snapshot_with_watermark(3, 30),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 3)
+        self.assertIsNone(manager.later_or_equal_watermark(40))
+
+    def test_all_missing_watermarks_return_none(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+        })
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
+
+
 def _file_info(path):
     info = Mock()
     info.path = path
@@ -242,9 +408,158 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
         present = {self.SNAP_DIR}
         file_io = Mock()
         file_io.exists.side_effect = lambda p: p in present
+        file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
         file_io.list_status.return_value = []
         manager = _build_manager(file_io)
         self.assertIsNone(manager._get_latest_snapshot_from_filesystem())
+
+    def test_missing_directory_does_not_require_legacy_oss_listing(self):
+        from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+
+        file_io = Mock()
+        file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
+        file_io.exists.return_value = False
+        file_io.list_status.side_effect = LegacyOssDirectoryListingError('listing unsupported')
+        manager = _build_manager(file_io)
+        self.assertIsNone(manager.get_latest_snapshot())
+        file_io.exists.assert_called_once_with(self.SNAP_DIR)
+        file_io.list_status.assert_not_called()
+
+    def test_missing_hint_directory_probe_errors_propagate(self):
+        for error in (PermissionError('directory access denied'), TimeoutError('directory timeout')):
+            with self.subTest(error=type(error).__name__):
+                file_io = Mock()
+                file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
+                file_io.exists.side_effect = error
+                file_io.list_status.return_value = []
+                manager = _build_manager(file_io)
+                with self.assertRaises(type(error)):
+                    manager.get_latest_snapshot()
+                file_io.list_status.assert_not_called()
+
+
+class SnapshotManagerLatestReadTest(unittest.TestCase):
+    """Latest resolution must observe commits and expiration even with cached bytes."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file_io = LocalFileIO()
+        self.manager = SnapshotManager(self.file_io, str(self.root))
+        self.hint = Path(self.manager.latest_file)
+
+    def _write_snapshot(self, snapshot_id):
+        path = Path(self.manager.get_snapshot_path(snapshot_id))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            'version': 3, 'id': snapshot_id, 'schemaId': 0,
+            'baseManifestList': 'manifest-list-base-{}'.format(snapshot_id),
+            'deltaManifestList': 'manifest-list-delta-{}'.format(snapshot_id),
+            'totalRecordCount': snapshot_id * 10, 'deltaRecordCount': 10,
+            'commitUser': 'latest-read-test', 'commitIdentifier': snapshot_id,
+            'commitKind': 'APPEND', 'timeMillis': snapshot_id * 1000,
+        }), encoding='utf-8')
+        return path
+
+    def test_valid_hint_reads_without_directory_or_hint_preflight(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        with patch.object(self.file_io, 'exists', wraps=self.file_io.exists) as exists:
+            with patch.object(self.file_io, 'list_status', wraps=self.file_io.list_status) as listing:
+                snapshot = self.manager.get_latest_snapshot()
+        self.assertEqual(1, snapshot.id)
+        self.assertEqual(10, snapshot.total_record_count)
+        self.assertEqual('manifest-list-base-1', snapshot.base_manifest_list)
+        listing.assert_not_called()
+        self.assertEqual([self.manager.get_snapshot_path(1), self.manager.get_snapshot_path(2)],
+                         [call[0][0] for call in exists.call_args_list])
+
+    def test_same_manager_observes_commits_with_stale_hint(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        self.assertEqual(1, self.manager.get_latest_snapshot().id)
+        self._write_snapshot(2)
+        self._write_snapshot(3)
+        self.assertEqual(3, self.manager.get_latest_snapshot().id)
+
+    def test_cached_snapshot_bytes_do_not_resurrect_expired_snapshot(self):
+        expired = self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        cache = CachingFileIO(self.file_io, LocalMemoryCacheManager(1024 * 1024))
+        manager = SnapshotManager(cache, str(self.root))
+        self.assertEqual(1, manager.get_latest_snapshot().id)
+        cached_content = cache.read_file_utf8(str(expired))
+        # Delete outside the wrapper, as another process running snapshot GC would.
+        expired.unlink()
+        self.assertEqual(cached_content, cache.read_file_utf8(str(expired)))
+        with self.assertRaisesRegex(RuntimeError, 'none could be resolved'):
+            manager.get_latest_snapshot()
+        self._write_snapshot(3)
+        self.assertEqual(3, manager.get_latest_snapshot().id)
+
+    def test_missing_empty_and_corrupt_hints_reconcile_real_files(self):
+        self._write_snapshot(2)
+        for content in (None, '', 'not-an-id'):
+            with self.subTest(content=content):
+                if content is None:
+                    if self.hint.exists():
+                        self.hint.unlink()
+                else:
+                    self.hint.write_text(content, encoding='utf-8')
+                self.assertEqual(2, self.manager.get_latest_snapshot().id)
+
+    def test_empty_table_and_corrupt_hint_are_distinct(self):
+        self.assertIsNone(self.manager.get_latest_snapshot())
+        # Some FileIO implementations raise instead of returning an empty listing.
+        with patch.object(self.file_io, 'list_status', side_effect=FileNotFoundError('directory removed')):
+            self.assertIsNone(self.manager.get_latest_snapshot())
+        self.hint.parent.mkdir()
+        self.assertIsNone(self.manager.get_latest_snapshot())
+        self.hint.write_text('not-an-id', encoding='utf-8')
+        with self.assertRaisesRegex(RuntimeError, 'none could be resolved'):
+            self.manager.get_latest_snapshot()
+        with patch.object(self.file_io, 'list_status', side_effect=FileNotFoundError('directory removed')):
+            with self.assertRaisesRegex(RuntimeError, 'none could be resolved'):
+                self.manager.get_latest_snapshot()
+
+    def test_unreadable_hint_never_turns_an_unresolved_table_into_empty(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        real_read = self.file_io.read_file_utf8
+
+        def read(path):
+            if path == str(self.hint):
+                raise PermissionError('hint access denied')
+            return real_read(path)
+
+        with patch.object(self.file_io, 'read_file_utf8', side_effect=read):
+            # Existing behavior permits recovery using a readable listed snapshot.
+            self.assertEqual(1, self.manager.get_latest_snapshot().id)
+            with patch.object(self.file_io, 'list_status', return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, 'hint access denied'):
+                    self.manager.get_latest_snapshot()
+
+    def test_snapshot_probe_and_listing_errors_propagate(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        real_exists = self.file_io.exists
+        for snapshot_id in (1, 2):
+            with self.subTest(snapshot_id=snapshot_id):
+                denied = self.manager.get_snapshot_path(snapshot_id)
+
+                def exists(path):
+                    if path == denied:
+                        raise PermissionError('snapshot access denied')
+                    return real_exists(path)
+
+                with patch.object(self.file_io, 'exists', side_effect=exists):
+                    with self.assertRaisesRegex(PermissionError, 'snapshot access denied'):
+                        self.manager.get_latest_snapshot()
+        self.hint.unlink()
+        with patch.object(self.file_io, 'list_status', side_effect=TimeoutError('listing timeout')):
+            with self.assertRaisesRegex(TimeoutError, 'listing timeout'):
+                self.manager.get_latest_snapshot()
 
 
 if __name__ == '__main__':

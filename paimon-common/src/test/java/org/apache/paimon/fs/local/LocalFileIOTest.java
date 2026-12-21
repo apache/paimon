@@ -19,12 +19,19 @@
 package org.apache.paimon.fs.local;
 
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.OperatingSystem;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.UUID;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** Tests for {@link LocalFileIO}. */
 public class LocalFileIOTest {
@@ -45,5 +52,55 @@ public class LocalFileIOTest {
 
         fileIO.copyFile(srcFile, dstFile, false);
         assertThat(fileIO.readFileUtf8(dstFile)).isEqualTo("foobar");
+    }
+
+    @Test
+    public void testListStatusWithColonInChildName() throws Exception {
+        assumeThat(OperatingSystem.isWindows())
+                .describedAs("Windows does not allow ':' in file names.")
+                .isFalse();
+        Files.createFile(tempDir.resolve("tag-demo:old"));
+        Files.createFile(tempDir.resolve("plain.txt"));
+
+        FileIO fileIO = new LocalFileIO();
+        FileStatus[] statuses = fileIO.listStatus(new Path(tempDir.toString()));
+
+        assertThat(statuses)
+                .extracting(status -> status.getPath().getName())
+                .containsExactlyInAnyOrder("tag-demo:old", "plain.txt");
+    }
+
+    @Test
+    public void testTryToWriteAtomicWithBareFileName() throws Exception {
+        String fileName = "paimon-local-atomic-test-" + UUID.randomUUID() + ".txt";
+        Path target = new Path(fileName);
+        java.nio.file.Path localTarget = Paths.get(fileName);
+
+        FileIO fileIO = LocalFileIO.create();
+        try {
+            assertThat(fileIO.tryToWriteAtomic(target, "first")).isTrue();
+            assertThat(fileIO.readFileUtf8(target)).isEqualTo("first");
+            assertThat(fileIO.tryToWriteAtomic(target, "second")).isFalse();
+            assertThat(fileIO.readFileUtf8(target)).isEqualTo("first");
+        } finally {
+            Files.deleteIfExists(localTarget);
+        }
+    }
+
+    @Test
+    public void testCopyFileWithBareFileName() throws Exception {
+        Path srcFile = new Path(tempDir.resolve("src.txt").toUri());
+        String dstFileName = "paimon-local-copy-test-" + UUID.randomUUID() + ".txt";
+        Path dstFile = new Path(dstFileName);
+        java.nio.file.Path localTarget = Paths.get(dstFileName);
+
+        FileIO fileIO = LocalFileIO.create();
+        fileIO.writeFile(srcFile, "copied-content", false);
+        try {
+            fileIO.copyFile(srcFile, dstFile, false);
+            assertThat(fileIO.readFileUtf8(dstFile)).isEqualTo("copied-content");
+        } finally {
+            Files.deleteIfExists(localTarget);
+        }
     }
 }

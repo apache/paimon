@@ -46,6 +46,41 @@ public class RenamingTwoPhaseOutputStreamTest {
     }
 
     @Test
+    void testCleanupFailurePreservesCloseFailureAndExistingTarget() throws IOException {
+        fileIO.writeFile(targetPath, "existing", false);
+        IOException closeFailure = new IOException("cannot close staging");
+        RuntimeException cleanupFailure = new RuntimeException("cannot delete staging");
+        FileIO failingFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public PositionOutputStream newOutputStream(Path path, boolean overwrite)
+                            throws IOException {
+                        return new PositionOutputStreamWrapper(
+                                super.newOutputStream(path, overwrite)) {
+                            @Override
+                            public void close() throws IOException {
+                                super.close();
+                                throw closeFailure;
+                            }
+                        };
+                    }
+
+                    @Override
+                    public boolean delete(Path path, boolean recursive) {
+                        throw cleanupFailure;
+                    }
+                };
+        RenamingTwoPhaseOutputStream stream =
+                new RenamingTwoPhaseOutputStream(failingFileIO, targetPath, true);
+        stream.write(new byte[] {1, 2, 3});
+
+        assertThatThrownBy(stream::closeForCommit)
+                .isSameAs(closeFailure)
+                .hasSuppressedException(cleanupFailure);
+        assertThat(fileIO.readFileUtf8(targetPath)).isEqualTo("existing");
+    }
+
+    @Test
     void testSuccessfulCommit() throws IOException {
         RenamingTwoPhaseOutputStream stream =
                 new RenamingTwoPhaseOutputStream(fileIO, targetPath, false);

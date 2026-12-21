@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Union, TYPE_CHECKING
 
 import pyarrow
 
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimeLiterals, TimestampLiterals, _unwrap_encoded_scalar
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.read.explain import ExplainResult
@@ -85,10 +85,42 @@ def _normalize_sql_literals(expression: str) -> str:
 
 
 def _normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) -> Optional[Predicate]:
-    """Parse a SQL-like WHERE string into a Predicate; pass a Predicate through."""
+    """Parse a SQL-like WHERE string or normalize Arrow literals in a Predicate."""
     if isinstance(predicate, str):
         return parse_where_clause(predicate, fields)
-    return predicate
+    return _normalize_scalar_literals(predicate)
+
+
+def _normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predicate]:
+    """Prepare Arrow literals once for both scan planning and row filtering."""
+    if predicate is None or not predicate.literals or isinstance(predicate.literals, (TimeLiterals, TimestampLiterals)):
+        return predicate
+    literals = predicate.literals
+    if predicate.method in ('and', 'or'):
+        values = [_normalize_scalar_literals(child) for child in literals]
+    else:
+        # Keep valid timestamps in Arrow units; as_py() can lose precision
+        # or turn the earliest valid nanosecond timestamp into pandas.NaT.
+        if not any(isinstance(value, pyarrow.Scalar) for value in literals):
+            return predicate
+        values = []
+        has_submicro_time = False
+        for value in literals:
+            value = _unwrap_encoded_scalar(value)
+            if (isinstance(value, pyarrow.Time64Scalar) and value.is_valid
+                    and value.type == pyarrow.time64('ns') and TimeLiterals.to_nanos(value) % 1000):
+                has_submicro_time = True
+            elif isinstance(value, pyarrow.Scalar) and (not value.is_valid or not isinstance(
+                    value, pyarrow.TimestampScalar)):
+                value = value.as_py()
+            values.append(value)
+        if has_submicro_time:
+            return predicate.new_literals(TimeLiterals(values))
+        if predicate.method not in ARRAY_METHODS and any(isinstance(v, pyarrow.TimestampScalar) for v in values):
+            return predicate.new_literals(TimestampLiterals(values, predicate.method))
+    if all(value is original for value, original in zip(values, literals)):
+        return predicate
+    return predicate.new_literals(values)
 
 
 class _ReadPredicateBuilder(PredicateBuilder):
@@ -146,7 +178,7 @@ class ReadBuilder:
                 or not predicate_matches_physical_names(partition_filter)
                 or not predicate_field_names(partition_filter).issubset(self.table.partition_keys)):
             raise ValueError('Partition filter must reference only partition keys of a partitioned table')
-        self._partition_filter = partition_filter
+        self._partition_filter = _normalize_scalar_literals(partition_filter)
         return self
 
     def with_projection(
@@ -162,21 +194,28 @@ class ReadBuilder:
         """
         if isinstance(projection, dict):
             name_paths, variants, outputs = self._parse_expression_projection(projection)
-            output = OutputProjection(outputs, True)
-        else:
-            fields = self._table_read_fields()
-            indexes = self._resolve_projection_paths(projection) if projection else []
-            if projection is None:
-                return self.with_read_type(self.table.fields)
-            name_paths = Projection.of(indexes).to_name_paths(fields)
-            output_indexes = (indexes if any(len(path) > 1 for path in indexes)
-                              else [path[0] for path in indexes])
-            flat_fields = Projection.of(output_indexes).project(fields)
-            output = OutputProjection([(field.name, path) for field, path in zip(flat_fields, name_paths)])
-            variants = None
-        read_type = project_read_type(self._table_read_fields(), name_paths)
-        self.with_read_type(with_variant_extractions(read_type, variants))
-        self._output_projection = output
+            read_type = project_read_type(self._table_read_fields(), name_paths)
+            self.with_read_type(with_variant_extractions(read_type, variants))
+            self._output_projection = OutputProjection(outputs, True)
+            return self
+        if projection is None:
+            return self.with_read_type(self.table.fields)
+        return self._with_projection_columns(self._resolve_projection_columns(projection))
+
+    def _resolve_projection_columns(self, projection):
+        """Resolve list selectors to ordered (output name, source path) pairs."""
+        fields = self._table_read_fields()
+        indexes = self._resolve_projection_paths(projection) if projection else []
+        name_paths = Projection.of(indexes).to_name_paths(fields)
+        output_indexes = (indexes if any(len(path) > 1 for path in indexes)
+                          else [path[0] for path in indexes])
+        flat_fields = Projection.of(output_indexes).project(fields)
+        return [(field.name, path) for field, path in zip(flat_fields, name_paths)]
+
+    def _with_projection_columns(self, columns):
+        paths = [path for _, path in columns]
+        self.with_read_type(project_read_type(self._table_read_fields(), paths))
+        self._output_projection = OutputProjection(columns)
         return self
 
     def with_read_type(self, read_type: List[DataField]) -> 'ReadBuilder':
@@ -233,6 +272,9 @@ class ReadBuilder:
         if self._output_projection is not None and not self._output_projection.named:
             fields, name_paths = reader_adapter(fields, self._table_read_fields(), self._output_projection)
             paths = {field.name: path for field, path in zip(fields, name_paths)}
+        elif self._read_type is not None:
+            # Bind top-level predicates to their source columns for file pruning.
+            paths = {field.name: [field.name] for field in fields}
         return _ReadPredicateBuilder(
             fields, self._map_key_output_names(), paths)
 

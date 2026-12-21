@@ -22,51 +22,13 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import vortex_pushdown_loses_rows
-from pypaimon.schema.data_types import AtomicType, DataField
 
 UTC = datetime.timezone.utc
-
-
-class VortexPushdownLosesRowsTest(unittest.TestCase):
-    """The Vortex pushdown guard for floating point literals."""
-
-    def setUp(self):
-        self.fields = [
-            DataField(0, 'id', AtomicType('INT')),
-            DataField(1, 'd', AtomicType('DOUBLE')),
-            DataField(2, 'f', AtomicType('FLOAT')),
-        ]
-        self.builder = PredicateBuilder(self.fields)
-
-    def test_zero_and_nan_literals_block_pushdown(self):
-        for predicate in [
-            self.builder.equal('d', 0.0),
-            self.builder.greater_or_equal('d', -0.0),
-            self.builder.not_equal('f', float('nan')),
-            self.builder.is_in('d', [1.0, 0.0]),
-            self.builder.between('f', -1.0, 0.0),
-            self.builder.and_predicates([
-                self.builder.equal('id', 1), self.builder.less_than('d', float('nan'))]),
-        ]:
-            self.assertTrue(vortex_pushdown_loses_rows(predicate, self.fields), predicate)
-
-    def test_other_literals_allow_pushdown(self):
-        for predicate in [
-            None,
-            self.builder.equal('d', 1.5),
-            self.builder.greater_than('f', -2.0),
-            self.builder.equal('id', 0),
-            self.builder.is_null('d'),
-            self.builder.or_predicates([
-                self.builder.equal('d', 2.0), self.builder.equal('id', 0)]),
-        ]:
-            self.assertFalse(vortex_pushdown_loses_rows(predicate, self.fields), predicate)
 
 
 @unittest.skipIf(sys.version_info < (3, 11), "vortex-data requires Python >= 3.11")
@@ -120,6 +82,21 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
 
     def test_timestamp_filter(self):
         self._assert_rows([2], lambda pb: pb.equal('ts', datetime.datetime(2024, 1, 2)))
+
+    def test_float_filters_reach_vortex(self):
+        from vortex.arrow.expression import arrow_to_vortex
+
+        converted = []
+
+        def convert(expression, schema):
+            result = arrow_to_vortex(expression, schema)
+            converted.append(result)
+            return result
+
+        with mock.patch('vortex.arrow.expression.arrow_to_vortex', convert):
+            self._assert_rows([1, 2], lambda pb: pb.equal('d', -0.0))
+            self._assert_rows([1, 2, 3, 4], lambda pb: pb.not_equal('d', float('nan')))
+        self.assertEqual(len(converted), 2)
 
     def test_signed_zero_keeps_paimon_equality(self):
         # PyArrow comparisons treat 0.0 and -0.0 as equal.

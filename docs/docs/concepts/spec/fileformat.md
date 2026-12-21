@@ -276,11 +276,11 @@ Format Options:
 | Option | Default | Type | Description |
 |:---|:---|:---|:---|
 | `vortex.worker-threads` | 4 | Integer | Minimum number of native threads that decode and encode Vortex data in the background. The pool is shared by the whole JVM and only grows. With 0 threads, only the thread that reads or writes a file drives the native work for it. |
-| `vortex.compact-encodings` | false | Boolean | PyPaimon only. Write with the compact Vortex encodings, which make files smaller and reads somewhat slower. |
+| `vortex.compact-encodings` | false | Boolean | Java and PyPaimon writers can use compact encodings to reduce file size at the cost of read throughput. |
 | `vortex.write.edition` | core2025.10.0 | String | The Vortex edition that writers use. An edition sets the encodings and layouts that a file can contain. The default is readable by Paimon 2.0 and 2.1 in Java and in PyPaimon. See the upgrade order below before you set a newer edition. |
 
 Java writers hand at least 8192 rows to Vortex in each batch, because every batch costs a native
-call and becomes a separate chunk. `write-batch-memory` still limits the memory of each batch.
+call and becomes a separate chunk. `write.batch-memory` still limits the memory of each batch.
 
 Upgrade and rollback:
 

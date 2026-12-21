@@ -27,7 +27,7 @@ behaviour when no aggregator is configured is ``last_non_null_value``.
 
 The second half of the file exercises the merge-engine-support guard:
 tables that configure aggregation with options pypaimon does not yet
-implement (retract opt-ins, sequence-group, out-of-scope aggregator
+implement (remove-record-on-delete, sequence-group, out-of-scope aggregator
 identifiers) must raise ``NotImplementedError`` at TableRead
 construction rather than silently fall back to a wrong answer.
 """
@@ -262,15 +262,6 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         )
 
     @pytest.mark.python_write
-    @pytest.mark.python_read
-    def test_field_ignore_retract_rejected(self):
-        self._create_and_expect_unsupported(
-            'agg_reject_ignore_retract',
-            {'fields.total.ignore-retract': 'true'},
-            'fields.total.ignore-retract',
-        )
-
-    @pytest.mark.python_write
     def test_unsupported_stream_write_rejected_at_construction(self):
         table = self._create_pk_table(
             'agg_stream_reject', field_aggs={'total': 'sum'},
@@ -441,6 +432,113 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         rows = rb.new_read().to_arrow(splits).to_pylist()
         self.assertEqual(rows, [{'p': 1, 'id': 1, 'v': 30}])
 
+    # -- retract rows ---------------------------------------------------
+
+    def _create_rowkind_table(self, table_name, pa_schema, options):
+        all_options = {
+            'bucket': '1',
+            'merge-engine': 'aggregation',
+            'rowkind.field': 'op',
+            'fields.op.aggregate-function': 'last_value',
+        }
+        all_options.update(options)
+        full = 'default.{}'.format(table_name)
+        self.catalog.create_table(full, Schema.from_pyarrow_schema(
+            pa_schema, primary_keys=['id'], options=all_options), False)
+        return self.catalog.get_table(full)
+
+    @staticmethod
+    def _write_rows(table, pa_schema, rows):
+        wb = table.new_batch_write_builder()
+        w = wb.new_write()
+        c = wb.new_commit()
+        try:
+            w.write_arrow(pa.Table.from_pylist(rows, schema=pa_schema))
+            c.commit(w.prepare_commit())
+        finally:
+            w.close()
+            c.close()
+
+    @staticmethod
+    def _read_without_op(table, columns):
+        rb = table.new_read_builder().with_projection(columns)
+        splits = rb.new_scan().plan().splits()
+        return sorted(rb.new_read().to_arrow(splits).to_pylist(),
+                      key=lambda r: r['id'])
+
+    @pytest.mark.python_write
+    @pytest.mark.python_read
+    def test_retract_rows_fold_into_aggregation(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('label', pa.string()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_retract_rows', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'fields.max_score.aggregate-function': 'max',
+            'fields.max_score.ignore-retract': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 5, 'label': 'a', 'op': '+I'},
+            {'id': 2, 'total': 7, 'max_score': 3, 'label': 'x', 'op': '+I'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 5, 'label': 'a', 'op': '-U'},
+            {'id': 1, 'total': 25, 'max_score': 4, 'label': 'b', 'op': '+U'},
+            {'id': 2, 'total': 7, 'max_score': 3, 'label': 'x', 'op': '-D'},
+            {'id': 3, 'total': 1, 'max_score': 1, 'label': 'y', 'op': '-D'},
+        ])
+        # Same result as Java: sum subtracts, max ignores the retract, and
+        # last_non_null_value clears the field on a non-null retract. A key
+        # with only a DELETE keeps its row kind and is not read back.
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total', 'max_score', 'label']),
+            [{'id': 1, 'total': 25, 'max_score': 5, 'label': 'b'},
+             {'id': 2, 'total': 0, 'max_score': 3, 'label': None}])
+
+    @pytest.mark.python_write
+    @pytest.mark.python_read
+    def test_retract_on_aggregator_without_retract_fails(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_retract_max', pa_schema, {
+            'fields.max_score.aggregate-function': 'max',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'max_score': 5, 'op': '+I'}])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'max_score': 5, 'op': '-U'}])
+        with self.assertRaisesRegex(
+                NotImplementedError, "'max' does not support retraction"):
+            self._read_without_op(table, ['id', 'max_score'])
+
+    @pytest.mark.python_write
+    @pytest.mark.python_read
+    def test_keyless_nested_update_retract_removes_one_copy(self):
+        item = pa.struct([('a', pa.int32()), ('b', pa.string())])
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('items', pa.list_(item)),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_retract_nested', pa_schema, {
+            'fields.items.aggregate-function': 'nested_update',
+        })
+        b = {'a': 1, 'b': 'B'}
+        c = {'a': 2, 'b': 'C'}
+        self._write_rows(table, pa_schema, [{'id': 1, 'items': [b], 'op': '+I'}])
+        self._write_rows(table, pa_schema, [{'id': 1, 'items': [b], 'op': '+I'}])
+        self._write_rows(table, pa_schema, [{'id': 1, 'items': [c], 'op': '+I'}])
+        self._write_rows(table, pa_schema, [{'id': 1, 'items': [b], 'op': '-U'}])
+        rows = self._read_without_op(table, ['id', 'items'])
+        self.assertEqual(len(rows), 1)
+        self.assertCountEqual(rows[0]['items'], [b, c])
 
 if __name__ == '__main__':
     unittest.main()

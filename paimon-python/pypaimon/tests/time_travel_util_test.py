@@ -61,6 +61,15 @@ class _StubSnapshotManager:
                 return snap
         return None
 
+    def earlier_than_time_mills(self, timestamp):
+        result = None
+        for snap in sorted(self._snapshots.values(), key=lambda s: s.id):
+            if snap.time_millis < timestamp:
+                result = snap
+            else:
+                break
+        return None if result is None else result.id
+
 
 class _StubTagManager:
     def __init__(self, tags):
@@ -177,6 +186,20 @@ class TimeTravelUtilTest(unittest.TestCase):
         )
         self.assertIs(result, snap1)
 
+    def test_resolves_timestamp_string_exact_millis(self):
+        from datetime import datetime
+
+        # Format in the system zone so the parsed timestamp is 1001 ms since the epoch.
+        timestamp = datetime.fromtimestamp(1).strftime('%Y-%m-%d %H:%M:%S.001')
+        previous = _StubSnapshot(1, time_millis=1000)
+        exact = _StubSnapshot(2, time_millis=1001)
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            Options({'scan.timestamp': timestamp}),
+            _StubTagManager({}),
+            _StubSnapshotManager([previous, exact]),
+        )
+        self.assertIs(result, exact)
+
     def test_timestamp_string_invalid_format_raises(self):
         snap1 = _StubSnapshot(1, time_millis=1000)
         mgr = _StubSnapshotManager([snap1])
@@ -216,6 +239,46 @@ class TimeTravelUtilTest(unittest.TestCase):
                 _StubTagManager({}),
                 None,
             )
+
+    def test_file_creation_time_resolves_to_latest_snapshot(self):
+        snap1 = _StubSnapshot(1, time_millis=1000)
+        snap2 = _StubSnapshot(2, time_millis=2000)
+        mgr = _StubSnapshotManager([snap1, snap2])
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            Options({'scan.file-creation-time-millis': '1500'}),
+            _StubTagManager({}),
+            mgr,
+        )
+        self.assertIs(result, snap2)
+
+    def test_creation_timestamp_resolves_to_first_newer_snapshot(self):
+        snap1 = _StubSnapshot(1, time_millis=1000)
+        snap3 = _StubSnapshot(3, time_millis=3000)
+        mgr = _StubSnapshotManager([snap1, snap3])
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            Options({'scan.creation-time-millis': '2000'}),
+            _StubTagManager({}),
+            mgr,
+        )
+        self.assertIs(result, snap3)
+
+    def test_creation_timestamp_falls_back_to_latest_snapshot(self):
+        snap1 = _StubSnapshot(1, time_millis=1000)
+        snap2 = _StubSnapshot(2, time_millis=2000)
+        mgr = _StubSnapshotManager([snap1, snap2])
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            Options({'scan.creation-time-millis': '5000'}),
+            _StubTagManager({}),
+            mgr,
+        )
+        self.assertIs(result, snap2)
+
+    def test_creation_time_keys_require_snapshot_manager(self):
+        for key in ('scan.file-creation-time-millis', 'scan.creation-time-millis'):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    TimeTravelUtil.try_travel_to_snapshot(
+                        Options({key: '1000'}), _StubTagManager({}), None)
 
     def test_rejects_multiple_time_travel_options(self):
         mgr = _StubSnapshotManager([_StubSnapshot(1, time_millis=1000)])

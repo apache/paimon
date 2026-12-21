@@ -47,6 +47,7 @@ import org.apache.paimon.mergetree.LookupLevels;
 import org.apache.paimon.mergetree.MergeSorter;
 import org.apache.paimon.mergetree.compact.LookupMergeTreeCompactRewriter.FirstRowMergeFunctionWrapperFactory;
 import org.apache.paimon.mergetree.compact.LookupMergeTreeCompactRewriter.LookupMergeFunctionWrapperFactory;
+import org.apache.paimon.mergetree.compact.LookupMergeTreeCompactRewriter.SequenceLookupMergeFunctionWrapperFactory;
 import org.apache.paimon.mergetree.lookup.LookupSerializerFactory;
 import org.apache.paimon.mergetree.lookup.PersistEmptyProcessor;
 import org.apache.paimon.mergetree.lookup.PersistPositionProcessor;
@@ -69,6 +70,7 @@ import javax.annotation.Nullable;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.apache.paimon.CoreOptions.ChangelogProducer.FULL_COMPACTION;
@@ -332,6 +334,13 @@ public class MergeTreeCompactManagerFactory implements KvCompactionManagerFactor
             PersistProcessor.Factory<?> processorFactory;
             LookupMergeTreeCompactRewriter.MergeFunctionWrapperFactory<?> wrapperFactory;
             FileReaderFactory<KeyValue> lookupReaderFactory = readerFactory;
+            Function<Long, RowType> lookupFileSchema =
+                    schemaId -> schemaManager.schema(schemaId).logicalRowType();
+            boolean deduplicateWithDv =
+                    lookupStrategy.deletionVector
+                            && !lookupStrategy.produceChangelog
+                            && mergeEngine == DEDUPLICATE;
+            List<String> sequenceFields = options.sequenceField();
             if (lookupStrategy.isFirstRow) {
                 if (options.deletionVectorsEnabled()) {
                     throw new UnsupportedOperationException(
@@ -344,23 +353,41 @@ public class MergeTreeCompactManagerFactory implements KvCompactionManagerFactor
                                 .build(partition, bucket, dvFactory);
                 processorFactory = PersistEmptyProcessor.factory();
                 wrapperFactory = new FirstRowMergeFunctionWrapperFactory();
+            } else if (deduplicateWithDv
+                    && !sequenceFields.isEmpty()
+                    && recordLevelExpire == null) {
+                RowType lookupType;
+                if (!options.lookupRemoteFileEnabled()
+                        || options.lookupRemotePositionAndSequenceEnabled()) {
+                    lookupType = valueType.project(sequenceFields);
+                    lookupReaderFactory =
+                            readerFactoryBuilder
+                                    .copyWithoutProjection()
+                                    .withReadValueType(lookupType)
+                                    .build(partition, bucket, dvFactory);
+                    processorFactory = PersistValueAndPosProcessor.sequenceFactory(lookupType);
+                    // The lookup identifier includes the sequence fields' IDs, types and order.
+                    lookupFileSchema = ignored -> lookupType;
+                } else {
+                    lookupType = valueType;
+                    processorFactory = PersistValueAndPosProcessor.factory(lookupType);
+                }
+                wrapperFactory =
+                        new SequenceLookupMergeFunctionWrapperFactory(
+                                valueType, lookupType, options);
             } else {
-                if (lookupStrategy.deletionVector) {
-                    if (lookupStrategy.produceChangelog
-                            || mergeEngine != DEDUPLICATE
-                            || !options.sequenceField().isEmpty()) {
-                        processorFactory = PersistValueAndPosProcessor.factory(valueType);
-                    } else {
-                        processorFactory = PersistPositionProcessor.factory();
-                        // Record-level expiration still inspects value fields.
-                        if (recordLevelExpire == null) {
-                            lookupReaderFactory =
-                                    readerFactoryBuilder
-                                            .copyWithoutProjection()
-                                            .withReadValueType(RowType.of())
-                                            .build(partition, bucket, dvFactory);
-                        }
+                if (deduplicateWithDv && sequenceFields.isEmpty()) {
+                    processorFactory = PersistPositionProcessor.factory();
+                    // Record-level expiration still inspects value fields.
+                    if (recordLevelExpire == null) {
+                        lookupReaderFactory =
+                                readerFactoryBuilder
+                                        .copyWithoutProjection()
+                                        .withReadValueType(RowType.of())
+                                        .build(partition, bucket, dvFactory);
                     }
+                } else if (lookupStrategy.deletionVector) {
+                    processorFactory = PersistValueAndPosProcessor.factory(valueType);
                 } else {
                     processorFactory = PersistValueProcessor.factory(valueType);
                 }
@@ -372,7 +399,12 @@ public class MergeTreeCompactManagerFactory implements KvCompactionManagerFactor
             }
             LookupLevels<?> lookupLevels =
                     createLookupLevels(
-                            partition, bucket, levels, processorFactory, lookupReaderFactory);
+                            partition,
+                            bucket,
+                            levels,
+                            processorFactory,
+                            lookupReaderFactory,
+                            lookupFileSchema);
             RemoteLookupFileManager<?> remoteLookupFileManager = null;
             if (options.lookupRemoteFileEnabled()) {
                 remoteLookupFileManager =
@@ -416,7 +448,8 @@ public class MergeTreeCompactManagerFactory implements KvCompactionManagerFactor
             int bucket,
             Levels levels,
             PersistProcessor.Factory<T> processorFactory,
-            FileReaderFactory<KeyValue> readerFactory) {
+            FileReaderFactory<KeyValue> readerFactory,
+            Function<Long, RowType> lookupFileSchema) {
         if (ioManager == null) {
             throw new RuntimeException(
                     "Can not use lookup, there is no temp disk directory to use.");
@@ -434,7 +467,7 @@ public class MergeTreeCompactManagerFactory implements KvCompactionManagerFactor
                             options.get(CoreOptions.LOOKUP_CACHE_MAX_DISK_SIZE));
         }
         return new LookupLevels<>(
-                schemaId -> schemaManager.schema(schemaId).logicalRowType(),
+                lookupFileSchema,
                 schema.id(),
                 levels,
                 keyComparatorSupplier.get(),

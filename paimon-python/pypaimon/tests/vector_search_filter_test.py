@@ -527,6 +527,28 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
 class VectorReaderFactoryTest(unittest.TestCase):
     """Vector reader factory compatibility."""
 
+    def test_empty_row_id_filter_skips_vector_index_load(self):
+        from pypaimon.execution.native.read.vindex_reader import NativeVindexVectorGlobalIndexReader
+        from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
+            LuminaVectorGlobalIndexReader,
+        )
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader,
+        )
+        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+
+        args = (mock.Mock(), "/indexes", [GlobalIndexIOMeta("vec.index", 1)])
+        batch = BatchVectorSearch([[1., 0.], [0., 1.]], 1, "embedding", include_row_ids=RoaringBitmap64())
+        for reader in (VindexVectorGlobalIndexReader(*args),
+                       PythonVindexVectorGlobalIndexReader(*args),
+                       NativeVindexVectorGlobalIndexReader(*args, None, mock.Mock()),
+                       LuminaVectorGlobalIndexReader(*args)):
+            with self.subTest(reader=type(reader).__name__), reader, mock.patch.object(
+                    reader, "_ensure_loaded", side_effect=AssertionError("Unexpected index load")):
+                self.assertIsNone(reader.visit_vector_search(batch.for_index(0)).result())
+                self.assertEqual([None, None], reader.visit_batch_vector_search(batch).result())
+
     def test_lumina_reader_accepts_new_and_legacy_identifiers(self):
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
             LUMINA_IDENTIFIERS,
@@ -1081,15 +1103,17 @@ class VectorSearchFilterTest(unittest.TestCase):
                                      [f.file_name for f in raw[0].scalar_index_files])
 
     def test_read_threads_prefilter_bitmap_as_include_row_ids(self):
-        """preFilter bitmap from scanner.scan(filter) must reach each split's
-        VectorSearch, offset-rebased to local coords by OffsetGlobalIndexReader.
-        Also: the vector reader's io_meta carries external_path."""
+        for first_id, expected in ((5, None), (6, [1, 2, 3, 4])):
+            with self.subTest(first_id=first_id):
+                self._check_prefilter_bitmap_as_include_row_ids(first_id, expected)
+
+    def _check_prefilter_bitmap_as_include_row_ids(self, first_id, expected):
         filter_pred = Predicate(method="greaterOrEqual", index=0, field="id",
-                                literals=[5])
+                                literals=[first_id])
         scan_plan = self._builder(filter_pred).new_vector_search_scan().scan()
 
         bitmap = RoaringBitmap64()
-        for rid in range(5, 10):
+        for rid in range(first_id, 10):
             bitmap.add(rid)
         scanner = mock.MagicMock()
         scanner.scan.return_value = GlobalIndexResult.create(bitmap)
@@ -1136,22 +1160,16 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual(1, scanner.scan.call_count)
         self.assertIs(filter_pred, scanner.scan.call_args[0][0])
 
-        # [0,4] sees empty local bitmap; [5,9] is fully included and stays None.
-        include_summary = sorted(
-            ("all", None)
-            if vs.include_row_ids is None
-            else ("bitmap", vs.include_row_ids.cardinality())
-            for vs in captured_searches
-        )
-        self.assertEqual([("all", None), ("bitmap", 0)], include_summary)
+        # Skip [0,4] and pass no bitmap when [5,9] is fully included.
+        self.assertEqual(1, len(captured_searches))
+        include = captured_searches[0].include_row_ids
+        self.assertEqual(expected, None if include is None else include.to_list())
 
         # Vector reader io_meta carries external_path from IndexFileMeta.
         seen_paths = {meta.external_path
                       for metas in captured_io_metas
                       for meta in metas}
-        self.assertEqual(
-            {"oss://bucket/vec-0.index", "oss://bucket/vec-1.index"},
-            seen_paths)
+        self.assertEqual({"oss://bucket/vec-1.index"}, seen_paths)
 
     def test_indexed_vector_search_filters_deleted_rows(self):
         from pypaimon.globalindex.vector_search_result import (
@@ -1497,7 +1515,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
         class _FakeLazyReader:
             def __init__(self_inner, key_serializer, file_io, index_path,
-                         io_metas, executor=None, fallback_scan_max_size=None):
+                         io_metas, executor=None, fallback_scan_max_size=None, total_row_count=None):
                 captured_io_metas.append(list(io_metas))
 
             def close(self_inner):
@@ -1826,10 +1844,10 @@ class VectorSearchFilterTest(unittest.TestCase):
                 GlobalIndexResult,
                 "from_ranges",
                 side_effect=AssertionError("row ranges entered a bitmap")):
-            result = reader._read_raw_arrow(ranges, include_filter=True)
+            result = reader._read_raw_search(ranges, None, reader._query_vector)
 
         self.assertEqual(ranges, calls["global_index_ranges"])
-        self.assertEqual(1, result.num_rows)
+        self.assertEqual([10], result.results().to_list())
 
     def test_scan_threads_builder_options_to_raw_split_index_type(self):
         from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
@@ -2010,7 +2028,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2074,7 +2092,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             observed_types.append(index_type)
             return [_StubReader()]
 
@@ -2141,7 +2159,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2206,7 +2224,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2255,7 +2273,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader() for _ in io_metas]
 
         with mock.patch(
@@ -2307,7 +2325,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             observed_types.append(index_type)
             return [_StubReader()]
 

@@ -29,10 +29,13 @@ import org.apache.paimon.partition.PartitionTimeExtractor;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PartitionModification;
 import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ChainPartitionProjector;
 import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.InternalRowPartitionComputer;
+import org.apache.paimon.utils.Preconditions;
+import org.apache.paimon.utils.RowDataToObjectArrayConverter;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
@@ -42,6 +45,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -89,6 +93,8 @@ public class ChainTablePartitionExpire implements PartitionExpire {
     private final ChainPartitionProjector projector;
     private final RecordComparator chainPartitionComparator;
     private final InternalRowPartitionComputer partitionComputer;
+    private final RowDataToObjectArrayConverter partitionConverter;
+    private final int[] chainPartitionIndices;
     private final List<String> partitionKeys;
     private final List<String> chainPartitionKeys;
     private final boolean endInputCheckPartitionExpire;
@@ -135,6 +141,18 @@ public class ChainTablePartitionExpire implements PartitionExpire {
                         partitionType,
                         allPartitionKeys.toArray(new String[0]),
                         options.legacyPartitionName());
+        this.partitionConverter = new RowDataToObjectArrayConverter(partitionType);
+        this.chainPartitionIndices = new int[chainFieldCount];
+        for (int i = 0; i < chainFieldCount; i++) {
+            String key = chainPartitionKeys.get(i);
+            int index = allPartitionKeys.indexOf(key);
+            Preconditions.checkArgument(
+                    index >= 0,
+                    "Chain partition key %s not found in partition keys %s",
+                    key,
+                    allPartitionKeys);
+            this.chainPartitionIndices[i] = index;
+        }
         this.endInputCheckPartitionExpire = endInputCheckPartitionExpire;
 
         long rndSeconds = 0;
@@ -383,11 +401,16 @@ public class ChainTablePartitionExpire implements PartitionExpire {
 
     private LocalDateTime extractPartitionTime(BinaryRow partition) {
         try {
-            LinkedHashMap<String, String> partValues =
-                    partitionComputer.generatePartValues(partition);
-            List<String> chainValues = new ArrayList<>();
-            for (String key : chainPartitionKeys) {
-                chainValues.add(partValues.get(key));
+            Object[] values = partitionConverter.convert(partition);
+            RowType partitionType = partitionConverter.rowType();
+            List<Object> chainValues = new ArrayList<>(chainPartitionIndices.length);
+            for (int index : chainPartitionIndices) {
+                Object value = values[index];
+                if (value != null
+                        && partitionType.getTypeAt(index).getTypeRoot() == DataTypeRoot.DATE) {
+                    value = LocalDate.ofEpochDay((Integer) value);
+                }
+                chainValues.add(value);
             }
             return timeExtractor.extract(chainPartitionKeys, chainValues);
         } catch (Exception e) {

@@ -20,10 +20,13 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.DataFormatTestUtil;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.fs.Path;
@@ -1179,6 +1182,59 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testRenameNestedFieldPreservesParentAggregation() throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(), tablePath)) {
+            Identifier identifier = new Identifier("db", "events");
+            catalog.createDatabase(identifier.getDatabaseName(), false);
+            catalog.createTable(
+                    identifier,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column(
+                                    "payload",
+                                    DataTypes.ROW(
+                                            DataTypes.FIELD(0, "old_status", DataTypes.INT()),
+                                            DataTypes.FIELD(1, "message", DataTypes.INT())))
+                            .column("status", DataTypes.INT())
+                            .primaryKey("id")
+                            .option("bucket", "1")
+                            .option("merge-engine", "aggregation")
+                            .option("fields.payload.aggregate-function", "first_value")
+                            .build(),
+                    false);
+
+            FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                write.write(GenericRow.of(1, GenericRow.of(11, 1000), 100));
+                commit.commit(0, write.prepareCommit(false, 0));
+            }
+
+            catalog.alterTable(
+                    identifier,
+                    SchemaChange.renameColumn(new String[] {"payload", "old_status"}, "new_status"),
+                    false);
+            table = (FileStoreTable) catalog.getTable(identifier);
+            RowType rowType = table.rowType();
+            assertThat(((RowType) rowType.getTypeAt(1)).getFieldNames())
+                    .containsExactly("new_status", "message");
+
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                write.write(GenericRow.of(1, GenericRow.of(22, 2000), 200));
+                commit.commit(1, write.prepareCommit(false, 1));
+            }
+
+            List<String> rows = new ArrayList<>();
+            forEachRemaining(
+                    table,
+                    null,
+                    row -> rows.add(DataFormatTestUtil.toStringWithRowKind(row, rowType)));
+            assertThat(rows).containsExactly("1, (11, 1000), 200");
+        }
+    }
+
+    @Test
     public void testRenameFieldReferencedByOptions() throws Exception {
         ImmutableMap.Builder<String, String> mapBuilder = ImmutableMap.builder();
 
@@ -1248,6 +1304,63 @@ public class SchemaEvolutionTest {
                         .toArray(new Map.Entry[0]);
 
         assertThat(newSchema.options()).contains(entries);
+    }
+
+    @Test
+    public void testRenameTopLevelColumnPreservesNestedKey() throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(), tablePath)) {
+            Identifier orders = new Identifier("db", "orders");
+            catalog.createDatabase(orders.getDatabaseName(), false);
+            RowType item =
+                    DataTypes.ROW(
+                            DataTypes.FIELD(0, "sku", DataTypes.INT()),
+                            DataTypes.FIELD(1, "category", DataTypes.INT()));
+            catalog.createTable(
+                    orders,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("sku", DataTypes.INT())
+                            .column("items", DataTypes.ARRAY(item))
+                            .primaryKey("id")
+                            .option("bucket", "1")
+                            .option("merge-engine", "aggregation")
+                            .option("write-only", "true")
+                            .option("file.format", "parquet")
+                            .option("fields.items.aggregate-function", "nested_update")
+                            .option("fields.items.nested-key", "sku")
+                            .build(),
+                    false);
+
+            FileStoreTable table = (FileStoreTable) catalog.getTable(orders);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                for (int sku : new int[] {11, 22}) {
+                    GenericArray items = new GenericArray(new Object[] {GenericRow.of(sku, 7)});
+                    write.write(GenericRow.of(1, 42, items));
+                    commit.commit(sku, write.prepareCommit(false, sku));
+                }
+            }
+
+            assertThat(readItemSkus(table)).containsExactlyInAnyOrder(11, 22);
+            catalog.alterTable(orders, SchemaChange.renameColumn("sku", "category"), false);
+            FileStoreTable renamed = (FileStoreTable) catalog.getTable(orders);
+            assertThat(readItemSkus(renamed)).containsExactlyInAnyOrder(11, 22);
+            assertThat(renamed.options()).containsEntry("fields.items.nested-key", "sku");
+        }
+    }
+
+    private List<Integer> readItemSkus(FileStoreTable table) throws IOException {
+        List<Integer> skus = new ArrayList<>();
+        forEachRemaining(
+                table,
+                null,
+                row -> {
+                    InternalArray items = row.getArray(2);
+                    for (int i = 0; i < items.size(); i++) {
+                        skus.add(items.getRow(i, 2).getInt(0));
+                    }
+                });
+        return skus;
     }
 
     @Test

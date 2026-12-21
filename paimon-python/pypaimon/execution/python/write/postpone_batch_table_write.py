@@ -27,7 +27,6 @@ from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucke
 from pypaimon.write.row_utils import (
     normalize_inline_blob_row,
     require_columns,
-    row_to_named_values,
     row_values_to_arrow_table,
 )
 
@@ -99,7 +98,7 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         if not self._buffer_input(table):
             return super().write_arrow(table)
         self._pending_inputs.extend(
-            ("batch", batch) for batch in table.to_batches())
+            ("batch", batch, self.file_store_write.write_cols) for batch in table.to_batches())
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket=None):
         if bucket is not None:
@@ -107,14 +106,13 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         data = self._prepare_arrow_data(data)
         if not self._buffer_input(data):
             return super().write_arrow_batch(data)
-        self._pending_inputs.append(("batch", data))
+        self._pending_inputs.append(("batch", data, self.file_store_write.write_cols))
 
     def write_row(self, row):
         if self._plan_provided:
             return super().write_row(row)
 
-        values_by_name = row_to_named_values(
-            row, self.table.table_schema.fields)
+        values_by_name = self._row_input_values(row)
         column_names = (
             self.file_store_write.write_cols
             if self.file_store_write.write_cols is not None
@@ -143,14 +141,14 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
             values_by_name, self.table.table_schema.fields, column_names)
         size = self._planner.input_partition_stats(arrow_row)[partition][1]
         self._pending_inputs.append(
-            ("row", (row, partition, size)))
+            ("row", (row, partition, size), self.file_store_write.write_cols))
 
     def _flush_pending_inputs(self):
         if not self._pending_inputs:
             return
 
         partition_stats = {}
-        for input_type, value in self._pending_inputs:
+        for input_type, value, _ in self._pending_inputs:
             if input_type == "batch":
                 stats_by_partition = (
                     self._planner.input_partition_stats(value))
@@ -168,11 +166,17 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         self.row_key_extractor.with_bucket_plan(self._bucket_plan)
         inputs = self._pending_inputs
         self._pending_inputs = []
-        for input_type, value in inputs:
-            if input_type == "batch":
-                super().write_arrow_batch(value)
-            else:
-                super().write_row(value[0])
+        # A sparse writer can change its projection while new partitions wait for their bucket plan.
+        write_cols = self.file_store_write.write_cols
+        try:
+            for input_type, value, input_cols in inputs:
+                self.file_store_write.write_cols = input_cols
+                if input_type == "batch":
+                    super().write_arrow_batch(value)
+                else:
+                    super().write_row(value[0])
+        finally:
+            self.file_store_write.write_cols = write_cols
 
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         self._flush_pending_inputs()

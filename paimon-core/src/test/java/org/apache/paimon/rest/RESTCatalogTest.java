@@ -23,6 +23,7 @@ import org.apache.paimon.PagedList;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.TableType;
 import org.apache.paimon.append.AppendCompactTask;
+import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogTestBase;
@@ -2917,8 +2918,10 @@ public abstract class RESTCatalogTest extends CatalogTestBase {
                 Catalog.FunctionNotExistException.class, () -> catalog.getFunction(identifier));
     }
 
-    @Test
-    void testListFunctions() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testListFunctions(boolean caching) throws Exception {
+        Catalog catalog = caching ? new CachingCatalog(this.catalog, new Options()) : this.catalog;
         String db1 = "db_rest_catalog_db";
         String db2 = "db2_rest_catalog";
         Identifier identifier = new Identifier(db1, "list_function");
@@ -6014,7 +6017,13 @@ public abstract class RESTCatalogTest extends CatalogTestBase {
         maskConstant(identifier, "secret");
 
         for (String suffix :
-                Arrays.asList("files", "file_key_ranges", "row_ranges", "binlog", "statistics")) {
+                Arrays.asList(
+                        "files",
+                        "file_key_ranges",
+                        "row_ranges",
+                        "binlog",
+                        "statistics",
+                        "physical_files_size")) {
             Identifier sysId =
                     Identifier.create(
                             identifier.getDatabaseName(),

@@ -29,6 +29,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.predicate.FieldRef;
@@ -42,6 +43,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
@@ -50,19 +52,28 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.StreamTableWrite;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.SnapshotTest.newSnapshotManager;
@@ -128,6 +139,28 @@ public class FilesTableTest extends TableTestBase {
                 .containsExactlyInAnyOrder("{1, 10}-1-0");
         assertThat(readPartBucketLevel(builder.equal(5, 5)))
                 .containsExactlyInAnyOrder("{2, 20}-0-5");
+    }
+
+    @Test
+    public void testBucketFilterOrder() throws Exception {
+        write(table, GenericRow.of(3, 1, 10, 1));
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(1, 0);
+        Predicate upper = builder.lessThan(1, 2);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper)))
+                .containsExactly("{1, 10}-1-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower)))
+                .containsExactly("{1, 10}-1-0");
+    }
+
+    @Test
+    public void testLevelFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(5, 0);
+        Predicate upper = builder.lessThan(5, 3);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower))).isEmpty();
     }
 
     private List<String> readPartBucketLevel(Predicate predicate) throws IOException {
@@ -283,6 +316,214 @@ public class FilesTableTest extends TableTestBase {
                                 Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "3"));
         assertThatThrownBy(() -> read(filesTable))
                 .satisfies(anyCauseMatches(IllegalArgumentException.class));
+    }
+
+    private void dropSecondPartition() throws Exception {
+        Map<String, String> partition = new HashMap<>();
+        partition.put("pt1", "2");
+        partition.put("pt2", "20");
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncatePartitions(Collections.singletonList(partition));
+        }
+    }
+
+    @Test
+    public void testCompactedFullListsPartitionsDroppedLater() throws Exception {
+        compact(table, row(2, 20), 0);
+        List<InternalRow> expected = getExpectedResult(3L);
+        dropSecondPartition();
+
+        filesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_MODE.key(), "compacted-full"));
+        assertThat(read(filesTable)).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(
+                        readPartBucketLevel(
+                                new PredicateBuilder(FilesTable.TABLE_TYPE).equal(0, "{2, 20}")))
+                .containsExactly("{2, 20}-0-5");
+    }
+
+    @Test
+    public void testFilesPlanListsPartitionsOnce() throws Exception {
+        TableScan.Plan plan = filesTable.newScan().plan();
+        dropSecondPartition();
+
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+        assertThat(plan.splits()).isSameAs(splits);
+        assertThat(filesTable.newScan().plan().splits()).hasSize(1);
+    }
+
+    @Test
+    public void testTimeTravelListsPartitionsDroppedLater() throws Exception {
+        List<InternalRow> expectedRow = getExpectedResult(2L);
+        table.createTag("tag2", 2L);
+        dropSecondPartition();
+
+        assertThat(readPartBucketLevel(null))
+                .containsExactlyInAnyOrder("{1, 10}-0-0", "{1, 10}-0-0");
+        String timestamp = Long.toString(snapshotManager.snapshot(2L).timeMillis());
+        assertThat(read(filesTable, Pair.of(CoreOptions.SCAN_SNAPSHOT_ID, "2")))
+                .containsExactlyInAnyOrderElementsOf(expectedRow);
+        assertThat(
+                        read(
+                                filesTable,
+                                Pair.of(CoreOptions.SCAN_MODE, "from-snapshot-full"),
+                                Pair.of(CoreOptions.SCAN_SNAPSHOT_ID, "2")))
+                .containsExactlyInAnyOrderElementsOf(expectedRow);
+        assertThat(read(filesTable, Pair.of(CoreOptions.SCAN_VERSION, "tag2")))
+                .containsExactlyInAnyOrderElementsOf(expectedRow);
+        assertThat(read(filesTable, Pair.of(CoreOptions.SCAN_TIMESTAMP_MILLIS, timestamp)))
+                .containsExactlyInAnyOrderElementsOf(expectedRow);
+        assertThat(read(filesTable, Pair.of(CoreOptions.SCAN_CREATION_TIME_MILLIS, timestamp)))
+                .containsExactlyInAnyOrderElementsOf(expectedRow);
+
+        filesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "tag2"));
+        assertThat(read(filesTable)).containsExactlyInAnyOrderElementsOf(expectedRow);
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartBucketLevel(builder.equal(0, "{2, 20}")))
+                .containsExactlyInAnyOrder("{2, 20}-0-0", "{2, 20}-0-0");
+        assertThat(
+                        readPartBucketLevel(
+                                buildInPredicate(
+                                        BinaryString.fromString("{9, 90}"),
+                                        BinaryString.fromString("{2, 20}"))))
+                .containsExactlyInAnyOrder("{2, 20}-0-0", "{2, 20}-0-0");
+        assertThat(readPartBucketLevel(builder.greaterThan(0, BinaryString.fromString("{1, 10}"))))
+                .containsExactlyInAnyOrder("{2, 20}-0-0", "{2, 20}-0-0");
+    }
+
+    @Test
+    public void testTimeTravelListsPartitionsOverwrittenLater() throws Exception {
+        List<InternalRow> expectedRow = getExpectedResult(2L);
+        table.createTag("tag2", 2L);
+        // Statically overwrite the whole table with only partition {1, 10}.
+        BatchWriteBuilder builder =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DYNAMIC_PARTITION_OVERWRITE.key(), "false"))
+                        .newBatchWriteBuilder()
+                        .withOverwrite();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(9, 1, 10, 9));
+            commit.commit(write.prepareCommit());
+        }
+
+        assertThat(readPartBucketLevel(null)).containsExactlyInAnyOrder("{1, 10}-1-5");
+        assertThat(read(filesTable, Pair.of(CoreOptions.SCAN_TAG_NAME, "tag2")))
+                .containsExactlyInAnyOrderElementsOf(expectedRow);
+    }
+
+    @Test
+    public void testWatermarkListsPartitionsDroppedLater() throws Exception {
+        try (StreamTableWrite writer = table.newWrite(commitUser);
+                TableCommitImpl commit = (TableCommitImpl) table.newCommit(commitUser)) {
+            writer.write(GenericRow.of(3, 1, 10, 5));
+            ManifestCommittable batch = new ManifestCommittable(1L, 100L);
+            writer.prepareCommit(true, 1L).forEach(batch::addFileCommittable);
+            commit.commit(batch);
+        }
+        List<InternalRow> expected = getExpectedResult(3L);
+        dropSecondPartition();
+        assertThat(read(filesTable, Pair.of(CoreOptions.SCAN_WATERMARK, "100")))
+                .containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    public void testTimeTravelIncludesLevelZeroFiles() throws Exception {
+        Identifier id = identifier("levels");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("p", DataTypes.INT())
+                        .primaryKey("pk", "p")
+                        .partitionKeys("p")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true")
+                        .option(CoreOptions.MERGE_ENGINE.key(), "first-row")
+                        .build();
+        catalog.createTable(id, schema, false);
+        FileStoreTable levels = getTable(id);
+        write(levels, ioManager, GenericRow.of(1, 1));
+        filesTable =
+                new FilesTable(
+                        levels.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1")));
+        assertThat(readPartBucketLevel(null)).containsExactly("{1}-0-0");
+    }
+
+    @Test
+    public void testFileMonitorIgnoresMissingTag() throws Exception {
+        assertThat(
+                        read(
+                                filesTable,
+                                Pair.of(CoreOptions.STREAM_SCAN_MODE, "file-monitor"),
+                                Pair.of(CoreOptions.SCAN_TAG_NAME, "missing")))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult(2L));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.snapshot-id,999",
+        "scan.watermark,999",
+        "scan.timestamp,invalid",
+        "scan.mode,from-creation-timestamp",
+        "scan.file-creation-time-millis,bad"
+    })
+    public void testInvalidScanOnlyFailsForMatchingPartitions(String option, String value)
+            throws Exception {
+        filesTable = (FilesTable) filesTable.copy(Collections.singletonMap(option, value));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartBucketLevel(builder.equal(0, "{9, 90}"))).isEmpty();
+        assertThatThrownBy(() -> readPartBucketLevel(builder.equal(0, "{1, 10}")))
+                .isInstanceOf(RuntimeException.class);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.bucket,no",
+        "stream-scan-mode,compact-bucket-table",
+        "stream-scan-mode,bad",
+        "full-compaction.delta-commits,0"
+    })
+    public void testInvalidCompactedScanOnlyFailsForMatchingPartitions(String option, String value)
+            throws Exception {
+        compact(table, row(2, 20), 0);
+        dropSecondPartition();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCAN_MODE.key(), "compacted-full");
+        options.put(option, value);
+        filesTable = (FilesTable) filesTable.copy(options);
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartBucketLevel(builder.equal(0, "{2, 20}"))).isEmpty();
+        assertThatThrownBy(() -> readPartBucketLevel(builder.equal(0, "{1, 10}")))
+                .isInstanceOf(RuntimeException.class);
+    }
+
+    @Test
+    public void testMissingTagOnlyFailsForMatchingPartitions() throws Exception {
+        filesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "nope"));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartBucketLevel(builder.equal(0, "{9, 90}"))).isEmpty();
+        assertThat(readPartBucketLevel(builder.equal(0, "[2]"))).isEmpty();
+        assertThatThrownBy(() -> read(filesTable))
+                .satisfies(
+                        anyCauseMatches(
+                                IllegalArgumentException.class, "Tag 'nope' doesn't exist."));
+
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncateTable();
+        }
+        assertThat(read(filesTable)).isEmpty();
     }
 
     @Test
@@ -467,5 +708,87 @@ public class FilesTableTest extends TableTestBase {
                             null));
         }
         return expectedRow;
+    }
+
+    @Test
+    public void testFallbackBranchFilesTable() throws Exception {
+        table.createBranch("backup");
+        FileStoreTable backup = table.switchToBranch("backup");
+        // Write a partition that exists only on backup, and also write a conflicting row on backup
+        // for {2, 20} (main already has {1, 10} and {2, 20}).
+        write(backup, GenericRow.of(10, 3, 30, 99), GenericRow.of(20, 2, 20, 88));
+        compact(backup, row(2, 20), 0);
+
+        FilesTable fallbackFilesTable =
+                new FilesTable(new FallbackReadFileStoreTable(table, backup, true));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+
+        // Unfiltered query lists partitions from both main and backup, while {2, 20} stays on main.
+        List<InternalRow> allRows = read(fallbackFilesTable);
+        List<String> partitions =
+                allRows.stream().map(r -> r.getString(0).toString()).collect(Collectors.toList());
+        assertThat(partitions).contains("{1, 10}", "{2, 20}", "{3, 30}");
+        // {2, 20} must come from main (level 0, min_key [1]/[2]), not backup (compacted level 5).
+        assertThat(
+                        allRows.stream()
+                                .filter(r -> "{2, 20}".equals(r.getString(0).toString()))
+                                .map(r -> r.getInt(5)))
+                .containsOnly(0);
+
+        // Filtered query on fallback-only partition {3, 30} returns the backup file.
+        List<InternalRow> fallbackOnlyRows =
+                readWithPredicate(fallbackFilesTable, builder.equal(0, "{3, 30}"));
+        assertThat(fallbackOnlyRows).hasSize(1);
+        assertThat(fallbackOnlyRows.get(0).getString(0).toString()).isEqualTo("{3, 30}");
+
+        // Filtering by level=5 must not fall back to backup for {2, 20} which exists on main.
+        assertThat(
+                        readWithPredicate(
+                                fallbackFilesTable,
+                                PredicateBuilder.and(
+                                        builder.equal(0, "{2, 20}"), builder.equal(5, 5))))
+                .isEmpty();
+
+        // Filtering by bucket=1 on {2, 20} must preserve main priority even if main has only
+        // bucket 0 or different bucket files.
+        assertThat(
+                        readWithPredicate(
+                                fallbackFilesTable,
+                                PredicateBuilder.and(
+                                        builder.equal(0, "{2, 20}"), builder.equal(1, 1))))
+                .isEmpty();
+    }
+
+    @Test
+    public void testFallbackBranchUsesBranchLocalSchemaForStats() throws Exception {
+        table.createBranch("backup");
+        table.schemaManager()
+                .copyWithBranch("backup")
+                .commitChanges(SchemaChange.setOption("snapshot.num-retained.min", "5"));
+        FileStoreTable backup = table.switchToBranch("backup");
+        write(backup, GenericRow.of(10, 3, 30, 99));
+
+        FilesTable fallbackFilesTable =
+                new FilesTable(new FallbackReadFileStoreTable(table, backup, true));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+
+        List<InternalRow> rows = readWithPredicate(fallbackFilesTable, builder.equal(0, "{3, 30}"));
+        assertThat(rows).hasSize(1);
+        InternalRow row = rows.get(0);
+        // Schema ID 1 exists only on backup; stats must use backup's SchemaManager.
+        assertThat(row.getLong(4)).isEqualTo(1L);
+        assertThat(row.getString(11).toString()).contains("col1=99");
+        assertThat(row.getString(12).toString()).contains("col1=99");
+    }
+
+    private List<InternalRow> readWithPredicate(FilesTable targetTable, Predicate predicate)
+            throws IOException {
+        ReadBuilder readBuilder = targetTable.newReadBuilder().withFilter(predicate);
+        List<InternalRow> rows = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .createReader(readBuilder.newScan().plan())
+                .forEachRemaining(rows::add);
+        return rows;
     }
 }

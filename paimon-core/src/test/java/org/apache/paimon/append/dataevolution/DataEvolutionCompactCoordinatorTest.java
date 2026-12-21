@@ -24,6 +24,12 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
@@ -51,10 +57,12 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +73,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
@@ -1418,6 +1427,469 @@ public class DataEvolutionCompactCoordinatorTest {
 
         assertThat(deserialized).isEqualTo(task);
         assertThat(deserialized.type()).isEqualTo(DataEvolutionCompactTask.TaskType.BLOB);
+    }
+
+    @Test
+    public void testSerializerBlobTaskWithDeletionFiles() throws IOException {
+        DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
+
+        List<DataFileMeta> files =
+                Collections.singletonList(createDataFileMeta("single.blob", 0L, 100L, 0, 1024));
+        List<DataEvolutionBlobCompactTask.AnchorDeletionFile> deletionFiles =
+                Arrays.asList(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(50L, 99L), new DeletionFile("index-2", 64L, 32L, 15L)),
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(0L, 49L), new DeletionFile("index-1", 0L, 24L, 10L)));
+
+        BinaryRow partition = BinaryRow.singleColumn(7);
+        DataEvolutionBlobCompactTask task =
+                new DataEvolutionBlobCompactTask(partition, files, deletionFiles);
+
+        byte[] bytes = serializer.serialize(task);
+        DataEvolutionCompactTask deserialized =
+                serializer.deserialize(serializer.getVersion(), bytes);
+
+        assertThat(deserialized).isEqualTo(task);
+        assertThat(deserialized.type()).isEqualTo(DataEvolutionCompactTask.TaskType.BLOB);
+        DataEvolutionBlobCompactTask blobTask = (DataEvolutionBlobCompactTask) deserialized;
+        assertThat(blobTask.deletionFiles())
+                .containsExactly(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(0L, 49L), new DeletionFile("index-1", 0L, 24L, 10L)),
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(50L, 99L), new DeletionFile("index-2", 64L, 32L, 15L)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(doubles = {0.0d, -0.1d, 1.1d, Double.NaN, Double.POSITIVE_INFINITY})
+    public void testBlobCompactionDeleteRatioThresholdValidation(double invalidRatio) {
+        CoreOptions defaults = new CoreOptions(new Options());
+        assertThat(defaults.blobCompactionRemoveDeletedPayloads()).isFalse();
+        assertThat(defaults.blobCompactionDeleteRatioThreshold()).isEqualTo(0.3d);
+
+        Options options = new Options();
+        options.set(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD, invalidRatio);
+        assertThatThrownBy(() -> new CoreOptions(options).blobCompactionDeleteRatioThreshold())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key());
+    }
+
+    @Test
+    public void testAssignDeleteRowCountValidation() {
+        DataFileMeta file = createDataFileMeta("file.blob", 0L, 100L, 0, 1024);
+        assertThat(file.assignDeleteRowCount(0L).deleteRowCount()).contains(0L);
+        assertThat(file.assignDeleteRowCount(100L).deleteRowCount()).contains(100L);
+        assertThatThrownBy(() -> file.assignDeleteRowCount(-1L))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> file.assignDeleteRowCount(101L))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testDvReclaimDoesNotDragLargeHealthyNeighborOverTargetSize() {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        long mb = 1024L * 1024L;
+        long target = 64L * mb;
+
+        // Case 1: healthy 58 MiB before shrunk 70->42 MiB (58+42 > 64) -> only D1 rewritten.
+        List<ManifestEntry> entries1 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeBlobEntry("h1.blob", 0L, 100L, 58L * mb, "pic"),
+                        makeBlobEntry("d1.blob", 100L, 100L, 70L * mb, "pic"));
+        Map<String, DeletionFile> dvs1 =
+                Collections.singletonMap("n2.parquet", new DeletionFile("dv-1", 0L, 16L, 40L));
+        List<DataEvolutionCompactTask> blobTasks1 =
+                blobTasksOnly(
+                        blobDvPlanner(target, 2, dvs1, 0.3d, blobRowType).compactPlan(entries1));
+        assertThat(blobTasks1).hasSize(1);
+        assertThat(blobTasks1.get(0).compactBefore()).containsExactly(entries1.get(3).file());
+
+        // Case 2: shrunk 70->42 MiB before healthy 58 MiB (42+58 > 64) -> only D1 rewritten.
+        List<ManifestEntry> entries2 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeBlobEntry("d1.blob", 0L, 100L, 70L * mb, "pic"),
+                        makeBlobEntry("h1.blob", 100L, 100L, 58L * mb, "pic"));
+        Map<String, DeletionFile> dvs2 =
+                Collections.singletonMap("n1.parquet", new DeletionFile("dv-2", 0L, 16L, 40L));
+        List<DataEvolutionCompactTask> blobTasks2 =
+                blobTasksOnly(
+                        blobDvPlanner(target, 2, dvs2, 0.3d, blobRowType).compactPlan(entries2));
+        assertThat(blobTasks2).hasSize(1);
+        assertThat(blobTasks2.get(0).compactBefore()).containsExactly(entries2.get(2).file());
+
+        // Case 3: healthy 58 MiB + fully-deleted 70->4 MiB floor + healthy 58 MiB -> [H1, D1]
+        // flushed at 62 MiB, H2 is NOT dragged into a 120 MiB output.
+        List<ManifestEntry> entries3 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeEntry("n3.parquet", 200L, 100L, 100),
+                        makeBlobEntry("h1.blob", 0L, 100L, 58L * mb, "pic"),
+                        makeBlobEntry("d1.blob", 100L, 100L, 70L * mb, "pic"),
+                        makeBlobEntry("h2.blob", 200L, 100L, 58L * mb, "pic"));
+        Map<String, DeletionFile> dvs3 =
+                Collections.singletonMap("n2.parquet", new DeletionFile("dv-3", 0L, 16L, 100L));
+        List<DataEvolutionCompactTask> blobTasks3 =
+                blobTasksOnly(
+                        blobDvPlanner(target, 2, dvs3, 0.3d, blobRowType).compactPlan(entries3));
+        assertThat(blobTasks3).hasSize(1);
+        assertThat(blobTasks3.get(0).compactBefore())
+                .containsExactly(entries3.get(3).file(), entries3.get(4).file());
+
+        // Case 4: two adjacent shrunk files (42 + 42 MiB) -> both need reclaim, merged in one pass.
+        List<ManifestEntry> entries4 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeBlobEntry("d1.blob", 0L, 100L, 70L * mb, "pic"),
+                        makeBlobEntry("d2.blob", 100L, 100L, 70L * mb, "pic"));
+        Map<String, DeletionFile> dvs4 = new HashMap<>();
+        dvs4.put("n1.parquet", new DeletionFile("dv-4a", 0L, 16L, 40L));
+        dvs4.put("n2.parquet", new DeletionFile("dv-4b", 0L, 16L, 40L));
+        List<DataEvolutionCompactTask> blobTasks4 =
+                blobTasksOnly(
+                        blobDvPlanner(target, 2, dvs4, 0.3d, blobRowType).compactPlan(entries4));
+        assertThat(blobTasks4).hasSize(1);
+        assertThat(blobTasks4.get(0).compactBefore())
+                .containsExactly(entries4.get(2).file(), entries4.get(3).file());
+    }
+
+    @Test
+    public void testFullyDeletedBlobFilesUseFourMiBEstimatedFloor() {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        long mb = 1024L * 1024L;
+        List<ManifestEntry> entries = new ArrayList<>();
+        Map<String, DeletionFile> dvs = new HashMap<>();
+        // 10 adjacent 100%-deleted 64 MiB blob files with 16 MiB target -> 4 MiB floor per file
+        // caps each task at 4 files: [4, 4, 2].
+        for (int i = 0; i < 10; i++) {
+            String normalName = "n" + i + ".parquet";
+            entries.add(makeEntry(normalName, i * 100L, 100L, 100));
+            entries.add(makeBlobEntry("d" + i + ".blob", i * 100L, 100L, 64L * mb, "pic"));
+            dvs.put(normalName, new DeletionFile("dv-" + i, 0L, 16L, 100L));
+        }
+
+        List<DataEvolutionCompactTask> blobTasks =
+                blobTasksOnly(
+                        blobDvPlanner(16L * mb, 2, dvs, 0.3d, blobRowType).compactPlan(entries));
+        assertThat(blobTasks).hasSize(3);
+        assertThat(blobTasks.get(0).compactBefore()).hasSize(4);
+        assertThat(blobTasks.get(1).compactBefore()).hasSize(4);
+        assertThat(blobTasks.get(2).compactBefore()).hasSize(2);
+
+        // Run 2: 10 already-purged tiny (1024 B) all-NULL files also respect the 4 MiB floor so
+        // coalescing stays bounded at 4 files per task: [4, 4, 2].
+        List<ManifestEntry> purgedEntries = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String normalName = "n" + i + ".parquet";
+            purgedEntries.add(makeEntry(normalName, i * 100L, 100L, 100));
+            ManifestEntry purgedBlob =
+                    makeBlobEntry("p" + i + ".blob", i * 100L, 100L, 1024L, "pic");
+            purgedEntries.add(
+                    ManifestEntry.create(
+                            purgedBlob.kind(),
+                            purgedBlob.partition(),
+                            purgedBlob.bucket(),
+                            purgedBlob.totalBuckets(),
+                            purgedBlob.file().assignDeleteRowCount(100L)));
+        }
+        List<DataEvolutionCompactTask> run2Tasks =
+                blobTasksOnly(
+                        blobDvPlanner(16L * mb, 2, dvs, 0.3d, blobRowType)
+                                .compactPlan(purgedEntries));
+        assertThat(run2Tasks).hasSize(3);
+        assertThat(run2Tasks.get(0).compactBefore()).hasSize(4);
+        assertThat(run2Tasks.get(1).compactBefore()).hasSize(4);
+        assertThat(run2Tasks.get(2).compactBefore()).hasSize(2);
+    }
+
+    @Test
+    public void testHighRowCountPurgedBlobFilesRespectIndexMemoryFloor() {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        long mb = 1024L * 1024L;
+        long target = 32L * mb;
+        long rowsPerFile = 2_000_000L; // 2M * 16 B = 32,000,000 B (~30.5 MiB) -> 2 files exceed 32M
+        long hugeRowsPerFile = 2_097_152L; // 2^21 * 16 B = exact 32 MiB
+
+        // Run 1: two adjacent 100%-deleted files with 32 MiB BlobFileMeta index footprint each ->
+        // kept as two standalone tasks instead of merging into a 4M-row monster file.
+        List<ManifestEntry> run1Entries =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, hugeRowsPerFile, 100),
+                        makeEntry("n2.parquet", hugeRowsPerFile, hugeRowsPerFile, 100),
+                        makeBlobEntry("d1.blob", 0L, hugeRowsPerFile, 64L * mb, "pic"),
+                        makeBlobEntry(
+                                "d2.blob", hugeRowsPerFile, hugeRowsPerFile, 64L * mb, "pic"));
+        Map<String, DeletionFile> dvs = new HashMap<>();
+        dvs.put("n1.parquet", new DeletionFile("dv-1", 0L, 16L, hugeRowsPerFile));
+        dvs.put("n2.parquet", new DeletionFile("dv-2", 0L, 16L, hugeRowsPerFile));
+        List<DataEvolutionCompactTask> run1Tasks =
+                blobTasksOnly(
+                        blobDvPlanner(target, 2, dvs, 0.3d, blobRowType).compactPlan(run1Entries));
+        assertThat(run1Tasks).hasSize(2);
+        assertThat(run1Tasks.get(0).compactBefore()).hasSize(1);
+        assertThat(run1Tasks.get(1).compactBefore()).hasSize(1);
+
+        // Run 2: already-purged tiny-on-disk all-NULL files with 32 MiB index footprint each must
+        // NOT be merged back together on the next compaction pass.
+        ManifestEntry purged1 = makeBlobEntry("p1.blob", 0L, hugeRowsPerFile, 1024L, "pic");
+        ManifestEntry purged2 =
+                makeBlobEntry("p2.blob", hugeRowsPerFile, hugeRowsPerFile, 1024L, "pic");
+        List<ManifestEntry> run2Entries =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, hugeRowsPerFile, 100),
+                        makeEntry("n2.parquet", hugeRowsPerFile, hugeRowsPerFile, 100),
+                        ManifestEntry.create(
+                                purged1.kind(),
+                                purged1.partition(),
+                                purged1.bucket(),
+                                purged1.totalBuckets(),
+                                purged1.file().assignDeleteRowCount(hugeRowsPerFile)),
+                        ManifestEntry.create(
+                                purged2.kind(),
+                                purged2.partition(),
+                                purged2.bucket(),
+                                purged2.totalBuckets(),
+                                purged2.file().assignDeleteRowCount(hugeRowsPerFile)));
+        List<DataEvolutionCompactTask> run2Tasks =
+                blobTasksOnly(
+                        blobDvPlanner(target, 2, dvs, 0.3d, blobRowType).compactPlan(run2Entries));
+        assertThat(run2Tasks).isEmpty();
+
+        // Sanity check: slightly smaller row count (rowsPerFile * 16 < target) still allows
+        // merging if combined within bounds.
+        assertThat(rowsPerFile * 16L).isLessThan(target);
+    }
+
+    @Test
+    public void testPreloadDeletionVectorsReusesInputStreamPerPhysicalDvFile(
+            @TempDir java.nio.file.Path tempDir) throws IOException {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        long mb = 1024L * 1024L;
+        java.nio.file.Path sharedDvPath = tempDir.resolve("index-shared-dv");
+        List<DeletionFile> sharedDvs =
+                writeSharedDvFile(
+                        sharedDvPath,
+                        new long[] {0L, 1L, 2L, 3L},
+                        new long[] {0L, 1L, 2L, 3L},
+                        new long[] {0L, 1L, 2L, 3L});
+
+        // 3 normal files (10 rows each), each split into 2 blob files ([0..4] 80% deleted and
+        // [5..9] 0% deleted) so intersection != anchorRange forces reading the DV bitmaps.
+        List<ManifestEntry> entries = new ArrayList<>();
+        Map<String, DeletionFile> dvs = new HashMap<>();
+        for (int i = 0; i < 3; i++) {
+            String normalName = "n" + i + ".parquet";
+            long base = i * 10L;
+            entries.add(makeEntry(normalName, base, 10L, 100));
+            entries.add(makeBlobEntry("b" + i + "_a.blob", base, 5L, 64L * mb, "pic"));
+            entries.add(makeBlobEntry("b" + i + "_b.blob", base + 5L, 5L, 64L * mb, "pic"));
+            dvs.put(normalName, sharedDvs.get(i));
+        }
+
+        // Test both triggerNormalFile=false (minFileNum=5) and triggerNormalFile=true
+        // (minFileNum=2): all 3 anchor DVs share one physical file -> opened ONLY ONCE.
+        for (long minFileNum : new long[] {5L, 2L}) {
+            AtomicInteger openCount = new AtomicInteger();
+            FileIO countingFileIO =
+                    new LocalFileIO() {
+                        @Override
+                        public SeekableInputStream newInputStream(Path path) throws IOException {
+                            if (path.toString().equals(sharedDvPath.toString())) {
+                                openCount.incrementAndGet();
+                            }
+                            return super.newInputStream(path);
+                        }
+                    };
+            List<DataEvolutionCompactTask> blobTasks =
+                    blobTasksOnly(
+                            blobDvPlanner(
+                                            64L * mb,
+                                            minFileNum,
+                                            dvs,
+                                            0.3d,
+                                            blobRowType,
+                                            countingFileIO)
+                                    .compactPlan(entries));
+            assertThat(blobTasks).hasSize(3);
+            assertThat(openCount.get()).isEqualTo(1);
+        }
+
+        // Already 100%-purged blob files must not open the physical DV file at all.
+        List<ManifestEntry> fullyPurgedEntries = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            String normalName = "n" + i + ".parquet";
+            long base = i * 10L;
+            fullyPurgedEntries.add(makeEntry(normalName, base, 10L, 100));
+            ManifestEntry a = makeBlobEntry("b" + i + "_a.blob", base, 5L, 64L * mb, "pic");
+            ManifestEntry b = makeBlobEntry("b" + i + "_b.blob", base + 5L, 5L, 64L * mb, "pic");
+            fullyPurgedEntries.add(
+                    ManifestEntry.create(
+                            a.kind(),
+                            a.partition(),
+                            a.bucket(),
+                            a.totalBuckets(),
+                            a.file().assignDeleteRowCount(5L)));
+            fullyPurgedEntries.add(
+                    ManifestEntry.create(
+                            b.kind(),
+                            b.partition(),
+                            b.bucket(),
+                            b.totalBuckets(),
+                            b.file().assignDeleteRowCount(5L)));
+        }
+        AtomicInteger purgedOpenCount = new AtomicInteger();
+        FileIO purgedCountingFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.toString().equals(sharedDvPath.toString())) {
+                            purgedOpenCount.incrementAndGet();
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        List<DataEvolutionCompactTask> purgedTasks =
+                blobTasksOnly(
+                        blobDvPlanner(64L * mb, 5L, dvs, 0.3d, blobRowType, purgedCountingFileIO)
+                                .compactPlan(fullyPurgedEntries));
+        assertThat(purgedTasks).isEmpty();
+        assertThat(purgedOpenCount.get()).isZero();
+    }
+
+    private static List<DeletionFile> writeSharedDvFile(
+            java.nio.file.Path path, long[]... deletedPositionsList) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        List<DeletionFile> result = new ArrayList<>();
+        for (long[] deletedPositions : deletedPositionsList) {
+            long offset = out.size();
+            BitmapDeletionVector dv = new BitmapDeletionVector();
+            for (long pos : deletedPositions) {
+                dv.delete(pos);
+            }
+            byte[] bytes = DeletionVector.serializeToBytes(dv);
+            out.write(bytes);
+            result.add(
+                    new DeletionFile(
+                            path.toString(),
+                            offset,
+                            bytes.length - 8L,
+                            (long) deletedPositions.length));
+        }
+        java.nio.file.Files.write(path, out.toByteArray());
+        return result;
+    }
+
+    private DataEvolutionCompactCoordinator.CompactPlanner blobDvPlanner(
+            long blobTargetFileSize,
+            long compactMinFileNum,
+            Map<String, DeletionFile> partitionDeletionFiles,
+            double blobDeletionRatio,
+            RowType currentRowType) {
+        return blobDvPlanner(
+                blobTargetFileSize,
+                compactMinFileNum,
+                partitionDeletionFiles,
+                blobDeletionRatio,
+                currentRowType,
+                null);
+    }
+
+    private DataEvolutionCompactCoordinator.CompactPlanner blobDvPlanner(
+            long blobTargetFileSize,
+            long compactMinFileNum,
+            Map<String, DeletionFile> partitionDeletionFiles,
+            double blobDeletionRatio,
+            RowType currentRowType,
+            FileIO fileIO) {
+        return new DataEvolutionCompactCoordinator.CompactPlanner(
+                true,
+                false,
+                Long.MAX_VALUE,
+                10_000L,
+                blobTargetFileSize,
+                1L,
+                compactMinFileNum,
+                schemaId -> currentRowType,
+                fieldIds(currentRowType),
+                10_000L,
+                null,
+                null,
+                Collections.singletonMap(BinaryRow.EMPTY_ROW, partitionDeletionFiles),
+                blobDeletionRatio,
+                fileIO);
+    }
+
+    @Test
+    public void testSpanningBlobSeesDeletionVectorsFromAllSpannedNormalFiles(
+            @TempDir java.nio.file.Path tempDir) throws IOException {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        FileIO fileIO = LocalFileIO.create();
+        DeletionFile dv1 = writeDvFile(tempDir.resolve("dv1"), 6L, 8L);
+        DeletionFile dv2 = writeDvFile(tempDir.resolve("dv2"), 0L, 2L, 4L);
+
+        // Two oversized normal files (compactMinFileNum = 5 -> triggerNormalFile == false) with
+        // one blob file [5, 14] spanning both normal files.
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 10L, 20_000),
+                        makeEntry("n2.parquet", 10L, 10L, 20_000),
+                        makeBlobEntry("span.blob", 5L, 10L, 600, "pic"));
+
+        // Case 1: DVs on BOTH spanned normal files (2 in n1 + 3 in n2 = 5/10 >= 30%).
+        Map<String, DeletionFile> bothDvs = new HashMap<>();
+        bothDvs.put("n1.parquet", dv1);
+        bothDvs.put("n2.parquet", dv2);
+        List<DataEvolutionCompactTask> tasks1 =
+                blobTasksOnly(
+                        blobDvPlanner(512, 5, bothDvs, 0.3d, blobRowType, fileIO)
+                                .compactPlan(entries));
+        assertThat(tasks1).hasSize(1);
+        DataEvolutionBlobCompactTask blobTask1 = (DataEvolutionBlobCompactTask) tasks1.get(0);
+        assertThat(blobTask1.compactBefore()).containsExactly(entries.get(2).file());
+        assertThat(blobTask1.deletionFiles())
+                .containsExactly(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(new Range(0L, 9L), dv1),
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(10L, 19L), dv2));
+
+        // Case 2: DV ONLY on the second spanned normal file (0 in n1 + 3 in n2 = 3/10 >= 30%).
+        Map<String, DeletionFile> secondOnlyDv = Collections.singletonMap("n2.parquet", dv2);
+        List<DataEvolutionCompactTask> tasks2 =
+                blobTasksOnly(
+                        blobDvPlanner(512, 5, secondOnlyDv, 0.3d, blobRowType, fileIO)
+                                .compactPlan(entries));
+        assertThat(tasks2).hasSize(1);
+        DataEvolutionBlobCompactTask blobTask2 = (DataEvolutionBlobCompactTask) tasks2.get(0);
+        assertThat(blobTask2.compactBefore()).containsExactly(entries.get(2).file());
+        assertThat(blobTask2.deletionFiles())
+                .containsExactly(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(10L, 19L), dv2));
+    }
+
+    private static DeletionFile writeDvFile(java.nio.file.Path path, long... deletedPositions)
+            throws IOException {
+        BitmapDeletionVector dv = new BitmapDeletionVector();
+        for (long pos : deletedPositions) {
+            dv.delete(pos);
+        }
+        byte[] bytes = DeletionVector.serializeToBytes(dv);
+        java.nio.file.Files.write(path, bytes);
+        return new DeletionFile(
+                path.toString(), 0L, bytes.length - 8L, (long) deletedPositions.length);
+    }
+
+    private static List<DataEvolutionCompactTask> blobTasksOnly(
+            List<DataEvolutionCompactTask> tasks) {
+        return tasks.stream()
+                .filter(task -> task.type() == DataEvolutionCompactTask.TaskType.BLOB)
+                .collect(Collectors.toList());
     }
 
     @Test

@@ -89,6 +89,11 @@ public class OnlyPartitionKeyEqualVisitor implements FunctionVisitor<Boolean> {
     }
 
     @Override
+    public Boolean visitTextMatch(FieldRef fieldRef, String query, boolean all, String options) {
+        return false;
+    }
+
+    @Override
     public Boolean visitArrayContains(FieldRef fieldRef, Object literal) {
         return false;
     }

@@ -131,7 +131,8 @@ public class AppendDeleteFileMaintainer implements BaseAppendDeleteFileMaintaine
     public void notifyNewDeletionVector(String dataFile, DeletionVector deletionVector) {
         DeletionFile previous = notifyRemovedDeletionVector(dataFile);
         if (previous != null) {
-            deletionVector.merge(dvIndexFile.readDeletionVector(previous));
+            deletionVector =
+                    DeletionVector.merge(deletionVector, dvIndexFile.readDeletionVector(previous));
         }
         deletionVectors.put(dataFile, deletionVector);
     }

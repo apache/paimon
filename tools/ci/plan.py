@@ -31,9 +31,13 @@ SUITES = [
     ("flink1-common", "Flink 1 / Common", 8, "2.12", 100),
     ("flink1-connectors", "Flink 1 / Connectors and CDC", 8, "2.12", 60),
     ("flink2", "Flink 2 / Common and connectors", 11, "2.12", 120),
-    ("spark3", "Spark 3 / Scala 2.12", 8, "2.12", 90),
-    ("spark3", "Spark 3 / Scala 2.13", 8, "2.13", 90),
-    ("spark4", "Spark 4 / Scala 2.13", 17, "2.13", 90),
+    # Spark suites are split by measured module time so they finish in parallel.
+    ("spark3-a", "Spark 3 / Scala 2.12 / 3.2 and 3.5", 8, "2.12", 90),
+    ("spark3-b", "Spark 3 / Scala 2.12 / UT, 3.3 and 3.4", 8, "2.12", 90),
+    ("spark3-a", "Spark 3 / Scala 2.13 / 3.2 and 3.5", 8, "2.13", 90),
+    ("spark3-b", "Spark 3 / Scala 2.13 / UT, 3.3 and 3.4", 8, "2.13", 90),
+    ("spark4-a", "Spark 4 / Scala 2.13 / UT", 17, "2.13", 90),
+    ("spark4-b", "Spark 4 / Scala 2.13 / 4.0 and 4.1", 17, "2.13", 90),
     ("spark42", "Spark 4.2 / Scala 2.13", 17, "2.13", 90),
     ("spark43", "Spark 4.3 / Scala 2.13", 17, "2.13", 90),
     ("e2e-flink1", "E2E / Flink 1 and Spark interoperability", 8, "2.12", 60),
@@ -47,7 +51,7 @@ ALL_JAVA = {suite[0] for suite in SUITES}
 REST_SPECS = {"docs/static/rest-catalog-open-api.yaml", "docs/static/rest-management-open-api.yaml"}
 OPENAPI_V4_ACTIONS = "paimon-api/src/main/java/org/apache/paimon/rest/auth/DLFOpenApiActions.java"
 FLINK = {"flink1-common", "flink1-connectors", "flink2"}
-SPARK = {"spark3", "spark4", "spark42", "spark43"}
+SPARK = {"spark3-a", "spark3-b", "spark4-a", "spark4-b", "spark42", "spark43"}
 E2E = {"e2e-flink1", "e2e-flink2"}
 
 
@@ -67,6 +71,10 @@ def select(paths, full=False):
             docs = True
             continue
         if path.endswith(".md"):
+            continue
+        if path.startswith("tools/compatibility/"):
+            selected.add("core")
+            licensing = True
             continue
         if path.startswith("paimon-python/") or path == ".github/workflows/ci-python.yml":
             python = True

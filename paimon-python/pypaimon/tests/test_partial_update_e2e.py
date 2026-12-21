@@ -306,10 +306,10 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
     # supports these options; native_write_capabilities_test covers that path.
     # When a user pairs ``merge-engine: partial-update`` with any option
     # this port doesn't implement (sequence-group, per-field aggregator
-    # override, ignore-delete, partial-update.remove-record-on-*), we
-    # must raise rather than silently run the simple last-non-null merge
-    # — otherwise we'd reproduce the same silent-corruption pattern this
-    # PR exists to close.
+    # override, ignore-delete, partial-update.remove-record-on-sequence-
+    # group), we must raise rather than silently run the simple
+    # last-non-null merge — otherwise we'd reproduce the same
+    # silent-corruption pattern this PR exists to close.
 
     def _assert_partial_update_unsupported(self, table_name, extra_options,
                                            expected_keys):
@@ -360,19 +360,28 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
         )
 
     @pytest.mark.python_write
-    def test_partial_update_with_remove_record_on_delete_raises(self):
-        self._assert_partial_update_unsupported(
+    def test_partial_update_with_remove_record_on_delete_is_supported(self):
+        """``remove-record-on-delete`` only changes how retract rows are
+        merged, so plain INSERT writes must read back as usual."""
+        table = self._create_pk_table(
             'pu_rrod',
-            {'partial-update.remove-record-on-delete': 'true'},
-            ['partial-update.remove-record-on-delete'],
+            extra_options={'partial-update.remove-record-on-delete': 'true'},
+        )
+        self._write(table, [{'id': 1, 'a': 'A', 'b': None, 'c': None}])
+        self._write(table, [{'id': 1, 'a': None, 'b': 'B', 'c': None}])
+
+        self.assertEqual(
+            self._read(table),
+            [{'id': 1, 'a': 'A', 'b': 'B', 'c': None}],
         )
 
     @pytest.mark.python_write
     def test_partial_update_with_remove_record_on_sequence_group_raises(self):
         self._assert_partial_update_unsupported(
             'pu_rrosg',
-            {'partial-update.remove-record-on-sequence-group': 'true'},
-            ['partial-update.remove-record-on-sequence-group'],
+            # Like Java, the option must name the ordering field of a sequence group.
+            {'fields.b.sequence-group': 'a', 'partial-update.remove-record-on-sequence-group': 'b'},
+            ['fields.b.sequence-group'],
         )
 
     @pytest.mark.python_read
@@ -385,7 +394,7 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
         silently bypassed validation because raw-convertible splits skip
         ``MergeFileSplitRead`` entirely -- the read path's
         ``_build_merge_function`` never ran, so an option like
-        ``partial-update.remove-record-on-delete`` was ignored on read.
+        ``ignore-delete`` was ignored on read.
 
         The shared dispatch now also fires on the write path's first
         flush (see ``_assert_partial_update_unsupported``), so we skip
@@ -393,15 +402,15 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
         construction time regardless of whether data exists.
         """
         table = self._create_pk_table(
-            'pu_rrod_raw_convertible',
-            extra_options={'partial-update.remove-record-on-delete': 'true'},
+            'pu_ignore_delete_raw_convertible',
+            extra_options={'ignore-delete': 'true'},
         )
         rb = table.new_read_builder()
         with self.assertRaises(NotImplementedError) as cm:
             rb.new_read()
         msg = str(cm.exception)
         self.assertIn('partial-update', msg)
-        self.assertIn('partial-update.remove-record-on-delete', msg)
+        self.assertIn('ignore-delete', msg)
 
     def test_partial_update_with_explicit_ignore_delete_false_does_not_raise(self):
         """Explicitly setting ignore-delete=false is equivalent to leaving

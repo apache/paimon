@@ -116,8 +116,9 @@ changing a session option later affects newly created scans.
 In grouped mode, Paimon preserves complete splits and can provide multiple read units for the
 same bucket. Spark may group those units into one task per bucket. When a supported join uses
 `spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled=true`, Spark can use
-multiple tasks for a bucket. This is a join optimization; enabling grouped mode can still reduce
-the parallelism of a plain scan or TopN query.
+multiple tasks for a bucket. This is a join optimization. On Spark 4.1 and earlier, enabling
+grouped mode can still reduce the parallelism of a plain scan or TopN query; since Spark 4.2,
+Spark groups the read units of a bucket only where an operator such as a join requires it.
 
 Grouped mode requires Spark 3.3 or later and a supported fixed-bucket layout. If Spark V2
 bucketing is disabled, or the scan cannot report a supported bucket layout, Paimon uses regular
@@ -244,6 +245,48 @@ filter adjacent to its scan operation so Spark can pass runtime filters to Paimo
 Scans below expressions using `input_file_name()`, `input_file_block_start()`, or
 `input_file_block_length()` are skipped: these functions need the source reader's
 task-local file context, which is not carried through a shuffle.
+
+### Reducing join and rank inputs
+
+The standard `PaimonSparkSessionExtensions` registers four independent optimizations
+in Spark 3 and Spark 4. All are disabled by default. Enable only the ones that help
+your workload. For example, to filter rank candidates for subsequent queries, run
+
+```sql
+SET `spark.paimon.rank.filter-candidates.enabled`=true;
+```
+
+The three join optimizations preserve join order. They skip hinted joins and
+respect CBO join reordering.
+
+* `spark.paimon.join.in-subquery.enabled` can use a semi join inside a positive
+  `IN` filter on a partitioned append table. When the subquery projects only a left
+  key, additional matches on the right cannot add that key to the membership set.
+  The filter stays in place. `NOT IN` and correlated checks keep their original plans.
+* `spark.paimon.join.deduplicate-semi-keys.enabled` groups repeated build
+  keys before a null-safe semi join, such as one produced by `INTERSECT`. It targets
+  a projection of integer or long columns from a lookup joined to a partitioned
+  append table and a filtered lookup. Nearly unique keys can make grouping more
+  expensive than exchanging the original rows.
+* `spark.paimon.join.prune-empty.enabled` can eliminate an inner join
+  when a filtered, unpartitioned input has an empty split plan. This requires
+  full scans to be allowed. A row count estimate of zero is insufficient. Planning
+  the filtered input can require additional metadata reads.
+
+`spark.paimon.rank.filter-candidates.enabled` handles `RANK() <= K` with
+one string, integer, long or date partition column, one numeric sort column and K
+from 1 to 1024. Each task drops a row only after seeing K strictly better rows in
+that group. Ties pass through. Spark still computes the final rank. Each task stores
+at most 16384 sort values across at most 1024 keys and stops filtering if a new key
+exceeds the size or capacity limit. Many ties can add CPU work without reducing
+shuffle. On Spark 3.5 and later, the strategy leaves a native `WindowGroupLimit` in
+place and only filters candidates when Spark has not planned that operator.
+
+These optimizations target ordinary Paimon append tables in batch queries with ANSI
+mode off. With ANSI mode enabled (the Spark 4 default), Spark retains its normal plan.
+The rules exclude query authorization, row tracking, data evolution, deletion vectors,
+explicit scan buckets and automatic scan protection tags. Logical rewrites also skip
+per-read overrides.
 
 ### TopN with NaN File Statistics
 

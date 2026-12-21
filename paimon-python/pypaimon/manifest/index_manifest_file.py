@@ -259,7 +259,7 @@ class IndexManifestFile:
         survivors = [e for e in previous
                      if (e.index_file.index_type, e.index_file.file_name) not in delete_files]
         check_centroid_deletes(survivors, deletes)
-        routers = centroid_routers(adds)
+        routers = centroid_routers(adds, survivors)
         if routers:
             ordinary_adds = [entry for entry in adds if not _is_centroid_entry(entry)]
             _validate_retained_global_index_files(routers, ordinary_adds)
@@ -381,7 +381,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if meta.has_centroid_bitmap_fields() else tuple(meta.extra_field_ids or ())
+        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
         groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)

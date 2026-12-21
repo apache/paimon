@@ -18,8 +18,10 @@
 
 package org.apache.paimon.table.sink;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
@@ -28,6 +30,7 @@ import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.PartitionExpire;
@@ -64,6 +67,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -88,7 +92,7 @@ public class TableCommitImpl implements InnerTableCommit {
     private final ConsumerManager consumerManager;
     private final ExecutorService maintainExecutor;
     private final AtomicReference<Throwable> maintainError;
-    private final String tableName;
+    private final Identifier tableIdentifier;
     private final boolean forceCreatingSnapshot;
     private final int threadNum;
     private final ExecutorService fileCheckExecutor;
@@ -106,7 +110,7 @@ public class TableCommitImpl implements InnerTableCommit {
             @Nullable Duration consumerExpireTime,
             ConsumerManager consumerManager,
             ExpireExecutionMode expireExecutionMode,
-            String tableName,
+            Identifier tableIdentifier,
             boolean forceCreatingSnapshot,
             int threadNum) {
         if (partitionExpire != null) {
@@ -129,7 +133,7 @@ public class TableCommitImpl implements InnerTableCommit {
                                         Thread.currentThread().getName() + "expire-main-thread"));
         this.maintainError = new AtomicReference<>(null);
 
-        this.tableName = tableName;
+        this.tableIdentifier = tableIdentifier;
         this.forceCreatingSnapshot = forceCreatingSnapshot;
         this.threadNum = threadNum;
         this.fileCheckExecutor = FileOperationThreadPool.getExecutorService(threadNum);
@@ -209,7 +213,7 @@ public class TableCommitImpl implements InnerTableCommit {
 
     @Override
     public InnerTableCommit withMetricRegistry(MetricRegistry registry) {
-        commit.withMetrics(new CommitMetrics(registry, tableName));
+        commit.withMetrics(new CommitMetrics(registry, tableIdentifier));
         return this;
     }
 
@@ -217,6 +221,20 @@ public class TableCommitImpl implements InnerTableCommit {
     public void commit(List<CommitMessage> commitMessages) {
         checkCommitted();
         commit(COMMIT_IDENTIFIER, commitMessages);
+    }
+
+    /** Publishes refreshed target data and its progress in the same snapshot. */
+    public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
+        checkCommitted();
+        commit.setMaterializedTableRefresh(true);
+        try {
+            commitMultiple(
+                    singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                    false,
+                    refreshState);
+        } finally {
+            commit.setMaterializedTableRefresh(false);
+        }
     }
 
     @Override
@@ -263,6 +281,11 @@ public class TableCommitImpl implements InnerTableCommit {
     @Override
     public void compactManifests() {
         commit.compactManifest();
+    }
+
+    @Override
+    public void compactManifests(Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
+        commit.compactManifest(merger);
     }
 
     public boolean rollbackToAsLatest(Tag targetTag) {
@@ -312,10 +335,17 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
+        commitMultiple(committables, checkAppendFiles, null);
+    }
+
+    private void commitMultiple(
+            List<ManifestCommittable> committables,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
             for (ManifestCommittable committable : committables) {
-                newSnapshots += commit.commit(committable, checkAppendFiles);
+                newSnapshots += commit.commit(committable, checkAppendFiles, refreshState);
             }
             if (!committables.isEmpty()) {
                 maintain(
@@ -339,9 +369,10 @@ public class TableCommitImpl implements InnerTableCommit {
             }
             int newSnapshots =
                     overwriteStaticPartitions == null
-                            ? commit.overwritePartition(overwritePartitionSpec, committable)
+                            ? commit.overwritePartition(
+                                    overwritePartitionSpec, committable, refreshState)
                             : commit.overwriteStaticPartitions(
-                                    overwriteStaticPartitions, committable);
+                                    overwriteStaticPartitions, committable, refreshState);
             maintain(
                     committable.identifier(),
                     maintainExecutor,

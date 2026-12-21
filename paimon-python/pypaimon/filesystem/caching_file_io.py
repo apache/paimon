@@ -221,8 +221,9 @@ class LocalDiskCacheManager:
 
         need_evict = False
         with self._lock:
+            # Another reader may have filled this block while we wrote the temporary file.
+            self._current_size += len(data) - self._entry_index.get(path, 0)
             self._entry_index[path] = len(data)
-            self._current_size += len(data)
             need_evict = (self._max_size_bytes < (2 ** 63 - 1)
                           and self._current_size > self._max_size_bytes)
         if need_evict:
@@ -573,6 +574,9 @@ class CachingFileIO(FileIO):
 
     def create_blob_presigned_url(self, *args, **kwargs):
         return self._delegate.create_blob_presigned_url(*args, **kwargs)
+
+    def _presign_video_clip(self, clip, validity, **options):
+        return self._delegate._presign_video_clip(clip, validity, **options)
 
     def write_parquet(self, *args, **kwargs):
         return self._delegate.write_parquet(*args, **kwargs)

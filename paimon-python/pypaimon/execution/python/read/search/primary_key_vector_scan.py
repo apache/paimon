@@ -16,6 +16,7 @@
 # under the License.
 
 
+from collections import namedtuple
 from copy import copy
 
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
@@ -35,6 +36,7 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import t
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
+from pypaimon.utils.roaring_bitmap import RoaringBitmap
 
 
 class PrimaryKeyVectorScan(VectorSearchScan):
@@ -91,7 +93,11 @@ class PrimaryKeyVectorScan(VectorSearchScan):
             lambda entry: _matches(entry, self._vector_column.id, index_type,
                                    self._partition_filter))
         return PrimaryKeyVectorScanPlan(
-            snapshot.id, _bucket_splits(source_splits, entries, snapshot.id), snapshot)
+            snapshot.id,
+            _bucket_splits(
+                source_splits, entries, snapshot.id,
+                allow_pruned_sources=self._filter is not None),
+            snapshot)
 
 
 def _matches(entry, field_id, index_type, partition_filter):
@@ -102,7 +108,7 @@ def _matches(entry, field_id, index_type, partition_filter):
             and (partition_filter is None or partition_filter.test(entry.partition)))
 
 
-def _bucket_splits(source_splits, entries, snapshot_id=None):
+def _bucket_splits(source_splits, entries, snapshot_id=None, allow_pruned_sources=False):
     payloads_by_bucket = {}
     for entry in entries:
         key = (_partition_key(entry.partition), entry.bucket)
@@ -134,38 +140,10 @@ def _bucket_splits(source_splits, entries, snapshot_id=None):
     for split in combined.values():
         active = {data_file.file_name: data_file for data_file in split.files
                   if _should_read_source(data_file)}
-        sources_by_level = {}
-        for data_file in active.values():
-            sources_by_level.setdefault(data_file.level, []).append(
-                (data_file.file_name, data_file.row_count))
-        for sources in sources_by_level.values():
-            sources.sort(key=lambda source: source[0])
-        payloads_by_level = {}
-        for payload in payloads_by_bucket.get(
-                (_partition_key(split.partition), split.bucket), []):
-            try:
-                source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-                sources = [(source.file_name, source.row_count)
-                           for source in source_meta.source_files]
-                source_row_count = sum(source.row_count
-                                       for source in source_meta.source_files)
-                global_meta = payload.global_index_meta
-                if (payload.row_count == source_row_count
-                        and global_meta.row_range_start == 0
-                        and global_meta.row_range_end == source_row_count - 1
-                        and sources_by_level.get(source_meta.data_level) == sources):
-                    payloads_by_level.setdefault(
-                        source_meta.data_level, []).append(payload)
-            except (ValueError, OverflowError, TypeError, AttributeError):
-                pass
-        current = []
-        covered = set()
-        for level in sorted(payloads_by_level):
-            level_payloads = payloads_by_level[level]
-            if len(level_payloads) != 1:
-                continue
-            current.append(level_payloads[0])
-            covered.update(name for name, _ in sources_by_level[level])
+        bucket_payloads = payloads_by_bucket.get(
+            (_partition_key(split.partition), split.bucket), ())
+        current, covered = _select_bucket_payloads(
+            split, active, bucket_payloads, allow_pruned_sources)
         key = (_partition_key(split.partition), split.bucket)
         result.append(PrimaryKeyVectorSearchSplit(
             split, tuple(current), tuple(name for name in active if name not in covered),
@@ -173,8 +151,107 @@ def _bucket_splits(source_splits, entries, snapshot_id=None):
     return result
 
 
+_SelectedPayload = namedtuple(
+    "_SelectedPayload", ("level", "payload", "exact_match", "source_names"))
+
+
+def _unique_exact_payload(candidates):
+    exact = [candidate for candidate in candidates if candidate.exact_match]
+    return exact[0] if len(exact) == 1 else None
+
+
+def _select_bucket_payloads(split, active, payloads, allow_pruned_sources):
+    active_level_by_file = (
+        {data_file.file_name: data_file.level for data_file in split.files}
+        if allow_pruned_sources else None)
+    sources_by_level = {}
+    for data_file in active.values():
+        sources_by_level.setdefault(data_file.level, []).append(
+            (data_file.file_name, data_file.row_count))
+    for sources in sources_by_level.values():
+        sources.sort(key=lambda source: source[0])
+
+    payloads_by_level = {}
+    for payload in payloads:
+        try:
+            source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
+            sources = [(source.file_name, source.row_count)
+                       for source in source_meta.source_files]
+            source_row_count = sum(source.row_count
+                                   for source in source_meta.source_files)
+            global_meta = payload.global_index_meta
+            desired = sources_by_level.get(source_meta.data_level)
+            if not desired:
+                continue
+            exact_match = desired == sources
+            subset_match = False
+            if not exact_match and allow_pruned_sources:
+                has_cross_level_active = any(
+                    name in active_level_by_file
+                    and active_level_by_file[name] != source_meta.data_level
+                    for name, _ in sources)
+                is_ordered = all(
+                    sources[i - 1][0] < sources[i][0]
+                    for i in range(1, len(sources)))
+                subset_match = (not has_cross_level_active
+                                and is_ordered
+                                and len(sources) > len(desired)
+                                and set(desired).issubset(sources))
+            if (payload.row_count == source_row_count
+                    and global_meta.row_range_start == 0
+                    and global_meta.row_range_end == source_row_count - 1
+                    and (exact_match or subset_match)):
+                candidate = _SelectedPayload(
+                    source_meta.data_level,
+                    payload,
+                    exact_match,
+                    tuple(name for name, _ in sources),
+                )
+                payloads_by_level.setdefault(
+                    source_meta.data_level, []).append(candidate)
+        except (ValueError, OverflowError, TypeError, AttributeError):
+            pass
+
+    selected = []
+    has_subset_selected = False
+    for level in sorted(payloads_by_level):
+        level_payloads = payloads_by_level[level]
+        winner = (
+            level_payloads[0] if len(level_payloads) == 1
+            else (_unique_exact_payload(level_payloads)
+                  if allow_pruned_sources else None))
+        if winner is not None:
+            selected.append(winner)
+            if not winner.exact_match:
+                has_subset_selected = True
+
+    conflicted = set()
+    if has_subset_selected:
+        selected_by_source = {}
+        for index, candidate in enumerate(selected):
+            for name in candidate.source_names:
+                selected_by_source.setdefault(name, []).append(index)
+        for group in selected_by_source.values():
+            if len(group) <= 1:
+                continue
+            winner = _unique_exact_payload([selected[idx] for idx in group])
+            for idx in group:
+                if selected[idx] is not winner:
+                    conflicted.add(idx)
+
+    current = []
+    covered = set()
+    for index, candidate in enumerate(selected):
+        if index in conflicted:
+            continue
+        current.append(candidate.payload)
+        covered.update(name for name, _ in sources_by_level[candidate.level])
+    return current, covered
+
+
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
+    from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
     from pypaimon.read.push_down_utils import (
         predicate_field_names, rewrite_predicate_indices)
 
@@ -188,36 +265,37 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
     result = {}
     deletions = split.data_deletion_files or []
     for index, data_file in enumerate(split.files):
-        ranges = candidate_ranges.get(data_file.file_name)
-        if ranges is not None:
-            ranges = tuple(Range.sort_and_merge_overlap(list(ranges), True))
-            if not ranges:
-                result[data_file.file_name] = tuple()
-                continue
+        result[data_file.file_name] = ()
         deletion_file = deletions[index] if index < len(deletions) else None
-        deleted = set()
-        if deletion_file is not None:
-            deleted = set(DeletionVector.read(
-                table.file_io, deletion_file).bit_map())
+        if data_file.row_count == 0 or (
+                deletion_file is not None and deletion_file.cardinality == data_file.row_count):
+            continue
 
-        def physical_positions():
-            range_index = 0
-            for position in range(data_file.row_count):
-                while (ranges is not None and range_index < len(ranges)
-                       and ranges[range_index].to < position):
-                    range_index += 1
-                if position in deleted:
-                    continue
-                if (ranges is None or (range_index < len(ranges)
-                                       and ranges[range_index].contains(position))):
-                    yield position
+        ranges = candidate_ranges.get(data_file.file_name)
+        selected = [Range(0, data_file.row_count - 1)]
+        if ranges is not None:
+            selected = Range.sort_and_merge_overlap(Range.and_(selected, ranges))
+            if not selected:
+                continue
 
-        single = DataSplit(
-            [data_file], split.partition, split.bucket, True,
-            [deletion_file] if deletion_file is not None else None)
-        read_split = IndexedSplit(single, list(ranges), None) \
-            if ranges is not None else single
-        positions = physical_positions()
+        if deletion_file is not None and deletion_file.cardinality != 0:
+            # Use the same deletion vector for the predicate reader and the
+            # physical positions of the rows it returns, in file order.
+            vector = DeletionVector.read(table.file_io, deletion_file)
+            candidates = RoaringBitmap()
+            for r in selected:
+                candidates.add_range(r.from_, r.to)
+            live = RoaringBitmap.remove_all(candidates, vector.bit_map())
+            if live.is_empty():
+                continue
+            positions = iter(live)
+            single = _PreloadedDeletionVectorSplit(
+                data_file, split.partition, split.bucket, deletion_file, vector)
+        else:
+            positions = (pos for r in selected for pos in range(r.from_, r.to + 1))
+            single = DataSplit([data_file], split.partition, split.bucket, True)
+
+        read_split = IndexedSplit(single, selected, None) if ranges is not None else single
         matched = []
         for batch in reader.to_arrow([read_split]).to_batches():
             for row in batch.to_pylist():

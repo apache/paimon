@@ -89,6 +89,50 @@ for how byte, row, and file thresholds are applied.
 
 <ConfigTable html={sparkConnectorConfigurationHtml} />
 
+`scan.parallelism` — For regular batch scans, a positive value sets the target number of input partitions.
+If the option is unset, Paimon uses size-based split packing. Zero and negative values are invalid.
+Supports table, session and DataSource read options with the standard option precedence.
+
+`sink.parallelism` — For fixed-bucket tables, a positive value sets the number of shuffle partitions for the write.
+If the option is unset, zero, or negative, Spark determines the write shuffle parallelism for
+each statement using its usual planning rules. Supports table, session and DataSource write
+options with the standard option precedence.
+
+## Batch scan sizing
+
+When `spark.paimon.source.split.target-size-with-column-pruning=true`, split packing
+uses the projected data size for both the bytes per file and the target bytes per task.
+File open costs and deletion files are charged in full. Compare task counts and task
+duration on narrow projections before enabling this option.
+
+## Prefetching Parquet files
+
+For an ordinary append table on high-latency storage, a task can read ahead while
+it processes its current file. Set `spark.paimon.read.parquet.prefetch` to the number
+of subsequent files to prefetch in the same task. The default is 0 (disabled).
+Negative values are invalid and values above 3 are capped at 3.
+
+```sql
+SET spark.paimon.read.parquet.prefetch=2;
+-- Run the query here.
+RESET spark.paimon.read.parquet.prefetch;
+```
+
+The task opens the first file itself. Background threads open later files and
+read their first batches. Tasks consume files in order and keep their original
+partition boundaries. Only plain Parquet files qualify. Grouped bucket scans,
+primary keys, row tracking, data evolution, deletion vectors, query authorization,
+metadata columns, pushed limits and top-N keep the regular reader.
+
+Set `--conf spark.paimon.read.parquet.prefetch-threads=8` at application startup
+to change the shared pool size (default 32 per executor, minimum 1). The pool
+limits concurrent background reads. Completed reads can still retain open
+streams, decoded batches and the projected column chunks of a Parquet row group.
+Memory use grows with task concurrency, prefetch depth and projection width.
+Start with depth 1 for wide scans and check executor memory and storage requests.
+If a task exits early, an in-flight read releases its resources when it finishes.
+Background I/O may fall outside the CPU and byte counters of the Spark task thread.
+
 ## Shared Paimon Options
 
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and

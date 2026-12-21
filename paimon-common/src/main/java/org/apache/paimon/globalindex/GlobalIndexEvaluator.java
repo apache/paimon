@@ -18,14 +18,21 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.BBoxIntersects;
+import org.apache.paimon.predicate.CompoundFunction;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Equal;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
 import org.apache.paimon.predicate.GreaterOrEqual;
 import org.apache.paimon.predicate.GreaterThan;
+import org.apache.paimon.predicate.In;
 import org.apache.paimon.predicate.IsNaN;
 import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.LeafBinaryFunction;
@@ -35,18 +42,22 @@ import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.LeafTernaryFunction;
 import org.apache.paimon.predicate.LessOrEqual;
 import org.apache.paimon.predicate.LessThan;
+import org.apache.paimon.predicate.NotEqual;
+import org.apache.paimon.predicate.NotIn;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
 import java.io.Closeable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
@@ -58,7 +69,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -71,11 +81,20 @@ public class GlobalIndexEvaluator implements Closeable {
     private final IntFunction<Collection<GlobalIndexReader>> readersFunction;
     private final Map<Integer, Collection<GlobalIndexReader>> indexReadersCache;
     private final ContainsRefinementEvaluator containsRefinementEvaluator;
+    @Nullable private final GlobalIndexResult eligibleRows;
 
     public GlobalIndexEvaluator(
             RowType rowType, IntFunction<Collection<GlobalIndexReader>> readersFunction) {
+        this(rowType, readersFunction, null);
+    }
+
+    private GlobalIndexEvaluator(
+            RowType rowType,
+            IntFunction<Collection<GlobalIndexReader>> readersFunction,
+            @Nullable GlobalIndexResult eligibleRows) {
         this.rowType = rowType;
         this.readersFunction = readersFunction;
+        this.eligibleRows = eligibleRows;
         this.indexReadersCache = new ConcurrentHashMap<>();
         this.containsRefinementEvaluator =
                 new ContainsRefinementEvaluator(
@@ -109,6 +128,17 @@ public class GlobalIndexEvaluator implements Closeable {
         return await(visitAsync(predicate));
     }
 
+    /** Evaluate branch proofs only within the rows eligible for ranking. */
+    public Optional<Evaluation> evaluateWithContributingFields(
+            @Nullable Predicate predicate, RoaringNavigableMap64 eligibleRows) {
+        return new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId ->
+                                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply),
+                        GlobalIndexResult.create(eligibleRows))
+                .evaluateWithContributingFields(predicate);
+    }
+
     public Optional<GlobalIndexResult> evaluateTopN(TopN topN) {
         FieldRef fieldRef = topN.orders().get(0).field();
         int fieldId = rowType.getField(fieldRef.name()).id();
@@ -140,21 +170,48 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     private CompletableFuture<Optional<Evaluation>> visitAsync(Predicate predicate) {
-        if (predicate instanceof LeafPredicate) {
-            return visitLeafAsync((LeafPredicate) predicate);
-        }
-        return visitCompoundAsync((CompoundPredicate) predicate);
+        CompletableFuture<Optional<Evaluation>> result =
+                predicate instanceof LeafPredicate
+                        ? visitLeafAsync((LeafPredicate) predicate)
+                        : visitCompoundAsync((CompoundPredicate) predicate);
+        return eligibleRows == null
+                ? result
+                : result.thenApply(value -> value.map(this::restrictToEligibleRows));
+    }
+
+    private Evaluation restrictToEligibleRows(Evaluation evaluation) {
+        GlobalIndexResult matches = evaluation.result().and(eligibleRows);
+        boolean empty = matches.results().isEmpty();
+        return new Evaluation(
+                matches,
+                evaluation.contributingFieldIds(),
+                evaluation.coveredRanges(),
+                empty || evaluation.allPredicatesEvaluated(),
+                empty ? Collections.emptyList() : evaluation.evaluatedPredicates());
     }
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
         LeafPredicate lookup = indexLookup(predicate);
-        Optional<FieldRef> fieldRefOptional = lookup.fieldRefOptional();
+        Optional<FieldRef> fieldRefOptional = indexField(lookup);
         if (!fieldRefOptional.isPresent()) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         FieldRef fieldRef = fieldRefOptional.get();
-        return visitFieldAsync(
-                fieldRef, reader -> lookup.function().visit(reader, fieldRef, lookup.literals()));
+        int fieldId = rowType.getField(fieldRef.name()).id();
+        Collection<GlobalIndexReader> readers =
+                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply);
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
+                new ArrayList<>(readers.size());
+        for (GlobalIndexReader reader : readers) {
+            futures.add(lookup.visit(reader));
+        }
+        return combineFieldResults(predicate, fieldId, futures);
+    }
+
+    static Optional<FieldRef> indexField(LeafPredicate leaf) {
+        return leaf.transform() instanceof ArrayFieldTransform
+                ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
+                : leaf.fieldRefOptional();
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf) {
@@ -166,19 +223,10 @@ public class GlobalIndexEvaluator implements Closeable {
         return leaf;
     }
 
-    private CompletableFuture<Optional<Evaluation>> visitFieldAsync(
-            FieldRef fieldRef,
-            Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> visitor) {
-        int fieldId = rowType.getField(fieldRef.name()).id();
-        Collection<GlobalIndexReader> readers =
-                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply);
-
-        List<CompletableFuture<Optional<GlobalIndexResult>>> readerFutures =
-                new ArrayList<>(readers.size());
-        for (GlobalIndexReader reader : readers) {
-            readerFutures.add(visitor.apply(reader));
-        }
-
+    private static CompletableFuture<Optional<Evaluation>> combineFieldResults(
+            Predicate predicate,
+            int fieldId,
+            List<CompletableFuture<Optional<GlobalIndexResult>>> readerFutures) {
         return CompletableFuture.allOf(readerFutures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         v -> {
@@ -202,8 +250,66 @@ public class GlobalIndexEvaluator implements Closeable {
                             return compoundResult.map(
                                     result ->
                                             new Evaluation(
-                                                    result, Collections.singleton(fieldId), null));
+                                                    result,
+                                                    Collections.singleton(fieldId),
+                                                    null,
+                                                    true,
+                                                    result.results().isEmpty()
+                                                            ? Collections.emptyList()
+                                                            : Collections.singletonList(
+                                                                    predicate)));
                         });
+    }
+
+    /** Combine adjacent comparisons in a flattened list when the reader supports IN and NOT IN. */
+    public static void combineInPredicates(
+            CompoundFunction function,
+            List<Predicate> children,
+            java.util.function.Predicate<FieldRef> supported) {
+        for (int i = 0; i < children.size(); i++) {
+            LeafPredicate in = sameColumnIn(function, children, i);
+            if (in == null) {
+                continue;
+            }
+            if (supported.test(in.fieldRefOptional().get())) {
+                children.set(i, in);
+                children.subList(i + 1, i + in.literals().size()).clear();
+            } else {
+                i += in.literals().size() - 1;
+            }
+        }
+    }
+
+    /** Recover a run of same-field comparisons expanded from IN or NOT IN by PredicateBuilder. */
+    @Nullable
+    public static LeafPredicate sameColumnIn(
+            CompoundFunction function, List<Predicate> children, int start) {
+        if (start + 1 >= children.size() || !(children.get(start) instanceof LeafPredicate)) {
+            return null;
+        }
+        boolean negated = function instanceof And;
+        LeafFunction comparison = negated ? NotEqual.INSTANCE : Equal.INSTANCE;
+        LeafPredicate first = (LeafPredicate) children.get(start);
+        Optional<FieldRef> field = first.fieldRefOptional();
+        if (!comparison.equals(first.function()) || !field.isPresent()) {
+            return null;
+        }
+        List<Object> literals = new ArrayList<>();
+        literals.add(first.literals().get(0));
+        for (int i = start + 1; i < children.size(); i++) {
+            if (!(children.get(i) instanceof LeafPredicate)) {
+                break;
+            }
+            LeafPredicate leaf = (LeafPredicate) children.get(i);
+            if (!comparison.equals(leaf.function()) || !field.equals(leaf.fieldRefOptional())) {
+                break;
+            }
+            literals.add(leaf.literals().get(0));
+        }
+        return literals.size() == 1
+                ? null
+                : LeafPredicate.of(
+                        first.transform(), negated ? NotIn.INSTANCE : In.INSTANCE, literals);
     }
 
     private CompletableFuture<Optional<Evaluation>> visitCompoundAsync(
@@ -217,6 +323,14 @@ public class GlobalIndexEvaluator implements Closeable {
         List<CompletableFuture<Optional<Evaluation>>> childFutures =
                 new ArrayList<>(children.size());
         for (int i = 0; i < children.size(); i++) {
+            LeafPredicate in = sameColumnIn(predicate.function(), children, i);
+            if (in != null) {
+                int end = i + in.literals().size();
+                childFutures.add(
+                        visitInAsync(in, new ArrayList<>(children.subList(i, end)), predicate));
+                i = end - 1;
+                continue;
+            }
             Predicate child = children.get(i);
             CompletableFuture<Optional<Evaluation>> range = null;
             if (predicate.function() instanceof And && isRangeBound(child)) {
@@ -235,24 +349,37 @@ public class GlobalIndexEvaluator implements Closeable {
                     }
                     LeafPredicate lower = isLowerBound(first) ? first : second;
                     LeafPredicate upper = isLowerBound(first) ? second : first;
-                    FieldRef field = first.fieldRefOptional().get();
-                    range =
-                            visitFieldAsync(
-                                    field,
-                                    reader ->
-                                            reader.visitRange(
-                                                    field,
-                                                    lower.literals().get(0),
-                                                    upper.literals().get(0),
-                                                    lower.function() instanceof GreaterOrEqual,
-                                                    upper.function() instanceof LessOrEqual));
+                    range = visitRangeAsync(lower, upper);
                     children.remove(j);
                     break;
                 }
             }
             childFutures.add(range == null ? visitAsync(child) : range);
         }
+        return combineAsync(childFutures, predicate);
+    }
 
+    private CompletableFuture<Optional<Evaluation>> visitInAsync(
+            LeafPredicate in, List<Predicate> comparisons, CompoundPredicate parent) {
+        // Submit fallback tasks outside the completing reader's executor, which may have only
+        // one permit. Some indexes only support individual comparisons.
+        return visitAsync(in)
+                .thenComposeAsync(
+                        result -> {
+                            if (result.isPresent()) {
+                                return CompletableFuture.completedFuture(result);
+                            }
+                            return combineAsync(
+                                    comparisons.stream()
+                                            .map(this::visitAsync)
+                                            .collect(Collectors.toList()),
+                                    parent);
+                        });
+    }
+
+    private CompletableFuture<Optional<Evaluation>> combineAsync(
+            List<CompletableFuture<Optional<Evaluation>>> childFutures,
+            CompoundPredicate predicate) {
         return CompletableFuture.allOf(childFutures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         v -> {
@@ -264,7 +391,66 @@ public class GlobalIndexEvaluator implements Closeable {
                         });
     }
 
-    static boolean isRangeBound(Predicate predicate) {
+    private CompletableFuture<Optional<Evaluation>> visitRangeAsync(
+            LeafPredicate lower, LeafPredicate upper) {
+        CompoundPredicate range = new CompoundPredicate(And.INSTANCE, Arrays.asList(lower, upper));
+        int fieldId = rowType.getField(lower.fieldRefOptional().get().name()).id();
+        Collection<GlobalIndexReader> readers =
+                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply);
+        List<GlobalIndexReader> fallbackReaders = new ArrayList<>(readers.size());
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
+                new ArrayList<>(readers.size());
+        for (GlobalIndexReader reader : readers) {
+            Optional<RangeScan> scan = planRange(reader, range);
+            if (scan.isPresent()) {
+                fallbackReaders.add(reader);
+                futures.add(scan.get().execute());
+            }
+        }
+        if (futures.isEmpty()) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        return combineFieldResults(range, fieldId, futures)
+                .thenComposeAsync(
+                        result -> {
+                            if (result.isPresent()) {
+                                return CompletableFuture.completedFuture(
+                                        eligibleRows == null
+                                                ? result
+                                                : result.map(this::restrictToEligibleRows));
+                            }
+                            return evaluateBounds(rowType, fallbackReaders, range, eligibleRows);
+                        });
+    }
+
+    static Optional<RangeScan> planRange(GlobalIndexReader reader, CompoundPredicate range) {
+        LeafPredicate lower = (LeafPredicate) range.children().get(0);
+        LeafPredicate upper = (LeafPredicate) range.children().get(1);
+        return RangePlanningGlobalIndexReader.planRange(
+                reader,
+                lower.fieldRefOptional().get(),
+                lower.literals().get(0),
+                upper.literals().get(0),
+                lower.function() instanceof GreaterOrEqual,
+                upper.function() instanceof LessOrEqual);
+    }
+
+    /** Retry only the individual bounds on readers that may still evaluate them. */
+    static CompletableFuture<Optional<Evaluation>> evaluateBounds(
+            RowType rowType,
+            Collection<GlobalIndexReader> readers,
+            CompoundPredicate range,
+            @Nullable GlobalIndexResult eligibleRows) {
+        GlobalIndexEvaluator fallback =
+                new GlobalIndexEvaluator(rowType, id -> readers, eligibleRows);
+        return fallback.visitAsync(range.children().get(0))
+                .thenCombine(
+                        fallback.visitAsync(range.children().get(1)),
+                        (left, right) ->
+                                fallback.combineResults(Arrays.asList(left, right), range));
+    }
+
+    public static boolean isRangeBound(Predicate predicate) {
         if (!(predicate instanceof LeafPredicate)) {
             return false;
         }
@@ -276,13 +462,15 @@ public class GlobalIndexEvaluator implements Closeable {
                 && leaf.literals().get(0) != null;
     }
 
-    static boolean isLowerBound(LeafPredicate leaf) {
+    public static boolean isLowerBound(LeafPredicate leaf) {
         return leaf.function() instanceof GreaterThan || leaf.function() instanceof GreaterOrEqual;
     }
 
     private Optional<Evaluation> combineResults(
             List<Optional<Evaluation>> results, CompoundPredicate predicate) {
         Set<Integer> contributingFieldIds = new HashSet<>();
+        List<Predicate> evaluatedPredicates = new ArrayList<>();
+        boolean allPredicatesEvaluated = true;
         if (predicate.function() instanceof Or) {
             GlobalIndexResult compoundResult = GlobalIndexResult.createEmpty();
             for (Optional<Evaluation> child : results) {
@@ -291,8 +479,18 @@ public class GlobalIndexEvaluator implements Closeable {
                 }
                 compoundResult = compoundResult.or(child.get().result());
                 contributingFieldIds.addAll(child.get().contributingFieldIds());
+                if (!child.get().result().results().isEmpty()) {
+                    evaluatedPredicates.addAll(child.get().evaluatedPredicates());
+                }
+                allPredicatesEvaluated &= child.get().allPredicatesEvaluated();
             }
-            return Optional.of(new Evaluation(compoundResult, contributingFieldIds, null));
+            return Optional.of(
+                    new Evaluation(
+                            compoundResult,
+                            contributingFieldIds,
+                            null,
+                            allPredicatesEvaluated,
+                            evaluatedPredicates));
         } else {
             Optional<GlobalIndexResult> compoundResult = Optional.empty();
             for (Optional<Evaluation> child : results) {
@@ -304,29 +502,49 @@ public class GlobalIndexEvaluator implements Closeable {
                         compoundResult = Optional.of(child.get().result());
                     }
                     contributingFieldIds.addAll(child.get().contributingFieldIds());
+                    evaluatedPredicates.addAll(child.get().evaluatedPredicates());
+                    allPredicatesEvaluated &= child.get().allPredicatesEvaluated();
+                } else {
+                    allPredicatesEvaluated = false;
                 }
                 if (compoundResult.isPresent() && compoundResult.get().results().isEmpty()) {
+                    // An empty intersection decides this branch regardless of later conjuncts.
+                    allPredicatesEvaluated = true;
+                    evaluatedPredicates.clear();
                     break;
                 }
             }
-            return compoundResult.map(result -> new Evaluation(result, contributingFieldIds, null));
+            final boolean complete = allPredicatesEvaluated;
+            return compoundResult.map(
+                    result ->
+                            new Evaluation(
+                                    result,
+                                    contributingFieldIds,
+                                    null,
+                                    complete,
+                                    evaluatedPredicates));
         }
     }
 
-    /**
-     * Matches and fields whose supported index results contributed; discarded branches excluded.
-     */
+    /** Matches, coverage and conditions supporting the remaining candidates. */
     public static final class Evaluation {
 
         private final GlobalIndexResult result;
         private final Set<Integer> contributingFieldIds;
         @Nullable private final List<Range> coveredRanges;
+        private final boolean allPredicatesEvaluated;
+        private final List<Predicate> evaluatedPredicates;
 
         Evaluation(
                 GlobalIndexResult result,
                 Collection<Integer> contributingFieldIds,
-                @Nullable List<Range> coveredRanges) {
+                @Nullable List<Range> coveredRanges,
+                boolean allPredicatesEvaluated,
+                Collection<Predicate> evaluatedPredicates) {
             this.result = result;
+            this.allPredicatesEvaluated = allPredicatesEvaluated;
+            this.evaluatedPredicates =
+                    Collections.unmodifiableList(new ArrayList<>(evaluatedPredicates));
             this.coveredRanges =
                     coveredRanges == null
                             ? null
@@ -344,8 +562,21 @@ public class GlobalIndexEvaluator implements Closeable {
             return coveredRanges;
         }
 
+        /**
+         * Whether every condition was evaluated or an AND was proven empty in the covered ranges.
+         * This does not guarantee exact index matches.
+         */
+        public boolean allPredicatesEvaluated() {
+            return allPredicatesEvaluated;
+        }
+
         public Set<Integer> contributingFieldIds() {
             return contributingFieldIds;
+        }
+
+        /** Conditions contributing candidates; proven-empty branches are excluded. */
+        public List<Predicate> evaluatedPredicates() {
+            return evaluatedPredicates;
         }
     }
 
@@ -376,37 +607,62 @@ public class GlobalIndexEvaluator implements Closeable {
 
     private static List<Predicate> pruneRedundantIsNotNullForAnd(
             List<Predicate> children, CompoundPredicate predicate) {
-        if (predicate.function() instanceof Or) {
+        if (predicate.function() instanceof Or
+                || children.stream().noneMatch(GlobalIndexEvaluator::isIsNotNull)) {
             return children;
         }
 
-        // Only a null-rejecting sibling makes "f IS NOT NULL" redundant. A predicate such as
-        // "f IS NULL" must NOT count here: pruning IS NOT NULL from "f IS NULL AND f IS NOT NULL"
-        // would turn the empty result into the set of null rows. So we whitelist explicitly
-        // null-rejecting predicates instead of treating every non-IsNotNull leaf as constraining.
-        Set<String> constrainedFields = new HashSet<>();
+        Set<String> required = new HashSet<>();
         for (Predicate child : children) {
-            if (!isNullRejecting(child)) {
-                continue;
-            }
-            Optional<FieldRef> fieldRef = ((LeafPredicate) child).fieldRefOptional();
-            fieldRef.ifPresent(ref -> constrainedFields.add(ref.name()));
+            required.addAll(requiredNonNullFields(child));
         }
-        if (constrainedFields.isEmpty()) {
-            return children;
-        }
+        children.removeIf(
+                child ->
+                        isIsNotNull(child)
+                                && nullCheckField((LeafPredicate) child)
+                                        .map(required::contains)
+                                        .orElse(false));
+        return children;
+    }
 
-        List<Predicate> pruned = new ArrayList<>(children.size());
-        for (Predicate child : children) {
-            if (isIsNotNull(child)) {
-                Optional<FieldRef> fieldRef = ((LeafPredicate) child).fieldRefOptional();
-                if (fieldRef.isPresent() && constrainedFields.contains(fieldRef.get().name())) {
-                    continue;
+    // A matching AND requires every term. An OR only guarantees fields required by every arm.
+    private static Set<String> requiredNonNullFields(Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            CompoundPredicate compound = (CompoundPredicate) predicate;
+            boolean isOr = compound.function() instanceof Or;
+            Set<String> fields = new HashSet<>();
+            boolean first = true;
+            for (Predicate child : flattenChildren(compound)) {
+                Set<String> required = requiredNonNullFields(child);
+                if (isOr && !first) {
+                    fields.retainAll(required);
+                } else {
+                    fields.addAll(required);
                 }
+                if (isOr && fields.isEmpty()) {
+                    break;
+                }
+                first = false;
             }
-            pruned.add(child);
+            return fields;
         }
-        return pruned;
+        // IS NULL must never justify removing IS NOT NULL, nor can a guard justify itself.
+        return isNullRejecting(predicate)
+                ? nullCheckField((LeafPredicate) predicate)
+                        .map(Collections::singleton)
+                        .orElse(Collections.emptySet())
+                : Collections.emptySet();
+    }
+
+    private static Optional<String> nullCheckField(LeafPredicate leaf) {
+        if (leaf.transform() instanceof ArrayFieldTransform
+                && (leaf.function() instanceof IsNotNull
+                        || leaf.function() instanceof ArrayContains
+                        || leaf.function() instanceof ArraysOverlap
+                        || leaf.function() instanceof ArrayContainsAll)) {
+            return Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef().name());
+        }
+        return leaf.fieldRefOptional().map(FieldRef::name);
     }
 
     private static boolean isIsNotNull(Predicate predicate) {

@@ -25,6 +25,7 @@ import org.apache.paimon.memory.HeapMemorySegmentPool;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.memory.MemorySegmentPool;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.IOUtils;
 
 import org.apache.flink.runtime.memory.MemoryManager;
 import org.apache.flink.streaming.api.graph.StreamConfig;
@@ -108,6 +109,15 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
         super.close();
         if (memoryAllocator != null) {
             memoryAllocator.release();
+        }
+    }
+
+    protected void closeWrite(StoreSinkWrite write) throws Exception {
+        StreamTask<?, ?> task = getContainingTask();
+        if (task != null && (task.isFailing() || task.isCanceled())) {
+            IOUtils.closeQuietly(write::close);
+        } else {
+            write.close();
         }
     }
 

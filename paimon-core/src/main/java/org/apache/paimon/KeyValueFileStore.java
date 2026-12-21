@@ -18,6 +18,7 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.RecordEqualiser;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
@@ -73,9 +74,16 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
             RowType valueType,
             KeyValueFieldsExtractor keyValueFieldsExtractor,
             MergeFunctionFactory<KeyValue> mfFactory,
-            String tableName,
+            Identifier tableIdentifier,
             CatalogEnvironment catalogEnvironment) {
-        super(fileIO, schemaManager, schema, tableName, options, partitionType, catalogEnvironment);
+        super(
+                fileIO,
+                schemaManager,
+                schema,
+                tableIdentifier,
+                options,
+                partitionType,
+                catalogEnvironment);
         this.crossPartitionUpdate = crossPartitionUpdate;
         this.keyType = keyType;
         this.valueType = valueType;
@@ -116,30 +124,32 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
 
     public RawFileSplitRead newBatchRawFileRead() {
         return new RawFileSplitRead(
-                fileIO,
-                schemaManager,
-                schema,
-                valueType,
-                dataSchema ->
-                        KeyValue.createKeyValueFields(
-                                keyValueFieldsExtractor.keyFields(dataSchema),
-                                keyValueFieldsExtractor.valueFields(dataSchema)),
-                FileFormatDiscover.of(options),
-                pathFactory(),
-                options);
+                        fileIO,
+                        schemaManager,
+                        schema,
+                        valueType,
+                        dataSchema ->
+                                KeyValue.createKeyValueFields(
+                                        keyValueFieldsExtractor.keyFields(dataSchema),
+                                        keyValueFieldsExtractor.valueFields(dataSchema)),
+                        FileFormatDiscover.of(options),
+                        pathFactory(),
+                        options)
+                .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     public KeyValueFileReaderFactory.Builder newReaderFactoryBuilder() {
         return KeyValueFileReaderFactory.builder(
-                fileIO,
-                schemaManager,
-                schema,
-                keyType,
-                valueType,
-                FileFormatDiscover.of(options),
-                pathFactory(),
-                keyValueFieldsExtractor,
-                options);
+                        fileIO,
+                        schemaManager,
+                        schema,
+                        keyType,
+                        valueType,
+                        FileFormatDiscover.of(options),
+                        pathFactory(),
+                        keyValueFieldsExtractor,
+                        options)
+                .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     @Override
@@ -164,7 +174,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                     snapshotManager(),
                     newScan(),
                     options,
-                    tableName,
+                    tableIdentifier,
                     writeId);
         }
         return newFixedBucketWrite(commitUser, options);
@@ -188,7 +198,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
             dvMaintainerFactory = BucketedDvMaintainer.factory(newIndexFileHandler());
         }
         BucketedPrimaryKeyIndexMaintainer.Factory primaryKeyIndexMaintainerFactory = null;
-        if (writeOptions.primaryKeyIndexEnabled()) {
+        if (!writeOptions.writeOnly() && writeOptions.primaryKeyIndexEnabled()) {
             primaryKeyIndexMaintainerFactory =
                     BucketedPrimaryKeyIndexMaintainer.Factory.create(
                             newIndexFileHandler(), newReaderFactoryBuilder(), schema);
@@ -214,7 +224,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 primaryKeyIndexMaintainerFactory,
                 writeOptions,
                 keyValueFieldsExtractor,
-                tableName);
+                tableIdentifier);
     }
 
     @Override

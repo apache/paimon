@@ -19,34 +19,43 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.fmindex.FMGlobalIndexOptions;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexReader;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -62,6 +71,7 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -323,6 +333,431 @@ public class FullTextSearchBuilderTest extends TableTestBase {
 
         GlobalIndexResult result = builder.newFullTextRead().read(plan);
         assertThat(result.results()).containsExactlyInAnyOrder(0L, 1L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testExpiredTaggedSnapshotFallback(String mode) throws Exception {
+        FileStoreTable table =
+                createTable("tagged_fallback", mode)
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), mode));
+        writeDocuments(table, new String[] {"paimon", "paimon"});
+        buildAndCommitIndexRange(
+                table,
+                new String[] {"paimon"},
+                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                0);
+        long snapshotId = table.latestSnapshot().get().id();
+        table.createTag("saved", snapshotId);
+        writeDocuments(table, new String[] {"paimon"});
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(snapshotId)).isFalse();
+
+        FullTextSearchBuilder builder =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "saved"))
+                        .newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .withFilter(new PredicateBuilder(table.rowType()).equal(0, 1))
+                        .withLimit(2);
+        FullTextScan.Plan plan = builder.newFullTextScan().scan();
+        assertThat(plan.splits()).anyMatch(RawFullTextSearchSplit.class::isInstance);
+        FullTextRead read = builder.newFullTextRead();
+        assertThat(read.read(plan.splits()).results()).containsExactly(1L);
+        assertThat(read.read(plan).results()).containsExactly(1L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.fallback-branch,false",
+        "scan.fallback-branch,true",
+        "scan.primary-branch,false",
+        "scan.primary-branch,true"
+    })
+    void testBranchFallback(String option, boolean indexed) throws Exception {
+        FileStoreTable table = createTable("branch_fallback", "full");
+        table.createBranch("other");
+        write(
+                table.switchToBranch("other"),
+                GenericRow.of(1, BinaryString.fromString("paimon")),
+                GenericRow.of(0, BinaryString.fromString("other")));
+        writeDocuments(table, new String[] {"paimon", "paimon"});
+        buildAndCommitIndexRange(
+                table,
+                indexed ? new String[] {"paimon", "paimon"} : new String[] {"paimon"},
+                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                0);
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(option, "other");
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
+        if (!indexed) {
+            TableScan.Plan raw =
+                    RawFullTextReadImpl.planRowRanges(
+                            routed,
+                            null,
+                            null,
+                            routed.rowType(),
+                            Collections.singletonList(new Range(1, 1)));
+            List<Integer> ids = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = routed.newRead().createReader(raw)) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+            assertThat(ids)
+                    .containsExactly(option.equals(CoreOptions.SCAN_PRIMARY_BRANCH.key()) ? 0 : 1);
+        }
+        Predicate filter = indexed ? new PredicateBuilder(routed.rowType()).equal(0, 1) : null;
+        RoaringNavigableMap64 rows = searchWithFilter(routed, filter, 2).results();
+        if (option.equals(CoreOptions.SCAN_PRIMARY_BRANCH.key())) {
+            assertThat(rows).containsExactly(0L);
+        } else if (indexed) {
+            assertThat(rows).containsExactly(1L);
+        } else {
+            assertThat(rows).containsExactly(0L, 1L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"empty", "scan.timestamp-millis", "scan.watermark"})
+    void testIndexOnlySearchWithoutFallbackSnapshot(String selector) throws Exception {
+        FileStoreTable table = createTable("index_only", "fast", false);
+        table.createBranch("other");
+        String[] documents = {"paimon", "paimon"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        long timestamp = table.latestSnapshot().get().timeMillis();
+        boolean watermark = selector.equals(CoreOptions.SCAN_WATERMARK.key());
+        boolean laterCommit = !selector.equals("empty");
+        if (laterCommit) {
+            FileStoreTable other = table.switchToBranch("other");
+            writeDocuments(other, documents);
+            if (watermark) {
+                other.schemaManager().commitChanges(SchemaChange.setOption(selector, "123"));
+            }
+            assertThat(other.latestSnapshot().get().timeMillis()).isGreaterThan(timestamp);
+        }
+
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(CoreOptions.SCAN_FALLBACK_BRANCH, "other");
+        if (watermark) {
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.setOption(
+                                    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
+                                    String.valueOf(timestamp)));
+        } else {
+            options.set(CoreOptions.SCAN_TIMESTAMP_MILLIS, timestamp);
+        }
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "fast");
+        FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
+        assertThat(searchWithFilter(routed, null, 2).results()).containsExactly(0L, 1L);
+        Predicate filter = new PredicateBuilder(routed.rowType()).equal(0, 1);
+        for (String mode : Arrays.asList("fast", "full", "detail")) {
+            FileStoreTable configured =
+                    routed.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), mode));
+            assertThat(searchWithFilter(configured, filter, 2).results()).containsExactly(1L);
+        }
+        FileStoreTable refine =
+                routed.copy(
+                        Collections.singletonMap(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "true"));
+        assertThat(searchWithFilter(refine, filter, 2).results()).containsExactly(1L);
+
+        FullTextSearchBuilder search =
+                routed.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        "full"))
+                        .newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .withFilter(
+                                new PredicateBuilder(routed.rowType())
+                                        .equal(1, BinaryString.fromString("paimon")))
+                        .withLimit(2);
+        FullTextScan.Plan plan = search.newFullTextScan().scan();
+        if (laterCommit) {
+            assertThatThrownBy(() -> search.newFullTextRead().read(plan))
+                    .isInstanceOf(
+                            watermark ? RuntimeException.class : IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            watermark
+                                    ? "watermark[123]"
+                                    : "no snapshot earlier than or equal to timestamp");
+        } else {
+            assertThat(search.newFullTextRead().read(plan).results()).containsExactly(0L, 1L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFirstBranchCommitAfterPlanning(boolean allowEarliest) throws Exception {
+        FileStoreTable table = createTable("first_commit", "full");
+        table.createBranch("other");
+        writeDocuments(table, new String[] {"paimon", "other"});
+        buildAndCommitIndexRange(
+                table,
+                new String[] {"other"},
+                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                1);
+
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(CoreOptions.SCAN_PRIMARY_BRANCH, "other");
+        options.set(CoreOptions.SCAN_FALLBACK_BRANCH_ALLOW_EARLIEST_SNAPSHOT, allowEarliest);
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        FullTextSearchBuilder search =
+                FileStoreTableFactory.create(table.fileIO(), options)
+                        .newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .withLimit(2);
+        FullTextScan.Plan plan = search.newFullTextScan().scan();
+        FullTextRead read = search.newFullTextRead();
+        assertThat(read.read(plan).results()).containsExactly(0L);
+
+        writeDocuments(table.switchToBranch("other"), new String[] {"other", "other"});
+        assertThat(read.read(plan).results()).containsExactly(0L);
+        if (allowEarliest) {
+            assertThat(search.executeLocal().results()).isEmpty();
+        } else {
+            assertThatThrownBy(search::executeLocal)
+                    .hasMessageContaining("is later than the requested snapshot");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.primary-branch,,saved,false",
+        "scan.primary-branch,scan.tag-name,saved,false",
+        "scan.primary-branch,scan.version,saved,false",
+        "scan.fallback-branch,scan.tag-name,saved,false",
+        "scan.fallback-branch,scan.version,saved,false",
+        "scan.primary-branch,scan.version,123,false",
+        "scan.primary-branch,scan.version,123,true",
+        "scan.primary-branch,scan.version,2,false",
+        "scan.primary-branch,scan.version,2,true",
+        "scan.primary-branch,scan.tag-name,2,false"
+    })
+    void testTagOnlyOnCurrentBranch(String option, String selector, String tag, boolean indexed)
+            throws Exception {
+        FileStoreTable table = createTable("local_tag", "full", false, true);
+        table.createBranch("other");
+        FileStoreTable other = table.switchToBranch("other");
+        writeDocuments(other, new String[] {"paimon", "other"});
+        boolean primary = option.equals(CoreOptions.SCAN_PRIMARY_BRANCH.key());
+        writeDocuments(table, new String[] {primary && !indexed ? "other" : "paimon", "other"});
+        if (indexed) {
+            buildAndCommitIndex(table, new String[] {"paimon", "other"});
+        } else {
+            buildAndCommitIndexRange(
+                    table,
+                    new String[] {"other"},
+                    Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                    1);
+        }
+        table.createTag(tag, table.latestSnapshot().get().id());
+
+        // The latest snapshot on the other branch no longer contains the matching row.
+        commitDeletionVectors(other, 0L);
+
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(option, "other");
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        options.set(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), "full");
+        if (selector == null) {
+            table.schemaManager()
+                    .commitChanges(SchemaChange.setOption(CoreOptions.SCAN_TAG_NAME.key(), tag));
+        } else {
+            options.set(selector, tag);
+        }
+        FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
+        Predicate filter = indexed ? new PredicateBuilder(routed.rowType()).equal(0, 0) : null;
+        assertThat(searchWithFilter(routed, filter, 2).results()).containsExactly(0L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.fallback-branch,scan.timestamp-millis,false",
+        "scan.fallback-branch,scan.timestamp-millis,true",
+        "scan.primary-branch,scan.timestamp-millis,false",
+        "scan.primary-branch,scan.timestamp-millis,true",
+        "scan.fallback-branch,scan.tag-name,false",
+        "scan.primary-branch,scan.tag-name,false",
+        "scan.fallback-branch,scan.version,true",
+        "scan.primary-branch,scan.version,true"
+    })
+    void testHistoricalReadWithEmptyBranch(String option, String selector, boolean indexed)
+            throws Exception {
+        FileStoreTable table = createTable("empty_branch", "full");
+        table.createBranch("other");
+        writeDocuments(table, new String[] {"paimon", "other"});
+        if (indexed) {
+            buildAndCommitIndex(table, new String[] {"paimon", "other"});
+        } else {
+            buildAndCommitIndexRange(
+                    table,
+                    new String[] {"other"},
+                    Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                    1);
+        }
+
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(option, "other");
+        boolean byTime = selector.equals(CoreOptions.SCAN_TIMESTAMP_MILLIS.key());
+        if (byTime) {
+            table.switchToBranch("other")
+                    .schemaManager()
+                    .commitChanges(SchemaChange.addColumn("extra", DataTypes.STRING()));
+            options.set(CoreOptions.SCAN_TIMESTAMP_MILLIS, System.currentTimeMillis() + 60000L);
+        } else {
+            table.createTag("saved", table.latestSnapshot().get().id());
+            options.set(selector, "saved");
+        }
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        options.set(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), "full");
+        FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
+        FullTextSearchBuilder search =
+                routed.newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .withLimit(2);
+        if (indexed) {
+            search.withFilter(new PredicateBuilder(routed.rowType()).equal(0, 0));
+        }
+        FullTextScan.Plan plan = search.newFullTextScan().scan();
+        assertThat(search.newFullTextRead().read(plan).results()).containsExactly(0L);
+        if (byTime) {
+            write(
+                    table.switchToBranch("other"),
+                    GenericRow.of(0, BinaryString.fromString("other"), null));
+            assertThat(search.newFullTextRead().read(plan).results()).containsExactly(0L);
+            FullTextScan.Plan updated = search.newFullTextScan().scan();
+            assertThatThrownBy(() -> search.newFullTextRead().read(updated))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("does not have the same row type");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.fallback-branch,scan.tag-name",
+        "scan.primary-branch,scan.tag-name",
+        "scan.fallback-branch,scan.timestamp-millis",
+        "scan.primary-branch,scan.timestamp-millis"
+    })
+    void testBranchPlanPinsSnapshots(String option, String selector) throws Exception {
+        FileStoreTable table = createTable("branch_snapshots", "full", false, true);
+        table.createBranch("other");
+        FileStoreTable other = table.switchToBranch("other");
+        writeDocuments(other, new String[] {"paimon", "paimon"});
+        writeDocuments(table, new String[] {"paimon", "paimon"});
+        buildAndCommitIndexRange(
+                table,
+                new String[] {"paimon"},
+                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                0);
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(option, "other");
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        boolean byTag = selector.equals(CoreOptions.SCAN_TAG_NAME.key());
+        if (byTag) {
+            for (FileStoreTable branch : Arrays.asList(table, other)) {
+                branch.createTag("saved", branch.latestSnapshot().get().id());
+            }
+            options.set(CoreOptions.SCAN_TAG_NAME, "saved");
+        } else {
+            // Both the original and the subsequent delete commit precede this timestamp.
+            options.set(CoreOptions.SCAN_TIMESTAMP_MILLIS, System.currentTimeMillis() + 60000L);
+        }
+        FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
+        FullTextSearchBuilder builder =
+                routed.newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .withFilter(new PredicateBuilder(routed.rowType()).greaterOrEqual(0, 0))
+                        .withLimit(2);
+        FullTextScan.Plan plan = builder.newFullTextScan().scan();
+        FullTextRead read = builder.newFullTextRead();
+        assertThat(read.read(plan).results()).containsExactly(0L, 1L);
+        FileStoreTable selected =
+                option.equals(CoreOptions.SCAN_PRIMARY_BRANCH.key()) ? other : table;
+        commitDeletionVectors(selected, 0L, 1L);
+        if (byTag) {
+            selected.replaceTag("saved", selected.latestSnapshot().get().id(), null);
+        }
+        assertThat(read.read(plan).results()).containsExactly(0L, 1L);
+        assertThat(builder.executeLocal().results()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "scan.fallback-branch,scan.timestamp-millis,scan.snapshot-id",
+        "scan.primary-branch,scan.timestamp-millis,scan.snapshot-id",
+        "scan.primary-branch,,scan.snapshot-id",
+        "scan.primary-branch,,scan.tag-name",
+        "scan.primary-branch,,scan.timestamp-millis",
+        "scan.primary-branch,scan.tag-name,scan.snapshot-id",
+        "scan.primary-branch,scan.tag-name,scan.tag-name",
+        "scan.primary-branch,scan.tag-name,scan.timestamp-millis"
+    })
+    void testBranchPlanWithIndependentSelectors(
+            String option, String selector, String otherSelector) throws Exception {
+        FileStoreTable table = createTable("independent_selectors", "full", false, true);
+        table.createBranch("other");
+        FileStoreTable other = table.switchToBranch("other");
+        writeDocuments(other, new String[] {"paimon", "other"});
+        Snapshot saved = other.latestSnapshot().get();
+        String value = String.valueOf(saved.id());
+        if (otherSelector.equals(CoreOptions.SCAN_TAG_NAME.key())) {
+            value = "other_saved";
+            other.createTag(value, saved.id());
+        } else if (otherSelector.equals(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())) {
+            value = String.valueOf(saved.timeMillis());
+        }
+        commitDeletionVectors(other, 0L);
+        other.schemaManager().commitChanges(SchemaChange.setOption(otherSelector, value));
+
+        writeDocuments(table, new String[] {"paimon", "other"});
+        buildAndCommitIndexRange(
+                table,
+                new String[] {"other"},
+                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                1);
+        if (selector != null) {
+            String currentValue = String.valueOf(System.currentTimeMillis() + 60000L);
+            if (selector.equals(CoreOptions.SCAN_TAG_NAME.key())) {
+                // Use the same number as the independent snapshot ID on the other branch.
+                currentValue = String.valueOf(saved.id());
+                table.createTag(currentValue, table.latestSnapshot().get().id());
+            }
+            table.schemaManager().commitChanges(SchemaChange.setOption(selector, currentValue));
+        }
+
+        Options options = new Options();
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(option, "other");
+        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        FullTextSearchBuilder builder =
+                FileStoreTableFactory.create(table.fileIO(), options)
+                        .newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .withLimit(2);
+        FullTextScan.Plan plan = builder.newFullTextScan().scan();
+        FullTextRead read = builder.newFullTextRead();
+        assertThat(read.read(plan).results()).containsExactly(0L);
+        commitDeletionVectors(table, 0L);
+        assertThat(read.read(plan).results()).containsExactly(0L);
+        if (option.equals(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
+            assertThat(builder.executeLocal().results()).isEmpty();
+        }
     }
 
     @Test
@@ -954,6 +1389,111 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                 .containsExactly(5L);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testFullTextSearchWithExactFMContains(String scalarMode) throws Exception {
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1);
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        FileStoreTable table =
+                createTable("full_text_fm_" + scalarMode, scalarMode, false).copy(options.toMap());
+        writeDocuments(table, RANKED_DOCUMENTS);
+        buildAndCommitIndex(table, RANKED_DOCUMENTS);
+        buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitIdBTreeIndex(table, RANKED_DOCUMENTS.length);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate contains = builder.contains(1, BinaryString.fromString("zeta"));
+        Predicate filter = PredicateBuilder.and(builder.greaterOrEqual(0, 0), contains);
+        assertThat(searchWithFilter(table, contains, 1).results()).containsExactly(5L);
+        assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(5L);
+
+        // A union with BTree candidates on the same column still requires refinement.
+        buildAndCommitBTreeIndex(table, RANKED_DOCUMENTS);
+        assertThat(searchWithFilter(table, contains, 1).results()).isEmpty();
+    }
+
+    @Test
+    void testFastFullTextSearchKeepsExactOrMatchWithArrayFieldFilter() throws Exception {
+        String name = "full_text_fm_array_field_filter";
+        Identifier identifier = identifier(name);
+        FileStoreTable table =
+                createTable(name, "fast", false)
+                        .copy(
+                                Collections.singletonMap(
+                                        FMGlobalIndexOptions.PARTITION_ROW_COUNT.key(), "1"));
+        String[] documents = {"paimon lake aaaa", "paimon lake bbbb"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitTextColumnIndex(table, documents, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        catalog.alterTable(
+                identifier,
+                SchemaChange.addColumn(
+                        "tags",
+                        DataTypes.ARRAY(RowType.of(new DataField(10, "key", DataTypes.INT())))),
+                false);
+        table = getTable(identifier);
+        table.setGlobalIndexCache(new GlobalIndexCache(1 << 20, 1 << 20));
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate left = builder.contains(1, BinaryString.fromString("aaaa"));
+        Predicate right = builder.contains(1, BinaryString.fromString("bbbb"));
+        Predicate exact = builder.equal(0, 0);
+        // Each FM partition proves one substring is absent before attempting to locate matches.
+        Predicate array = builder.arrayContains("tags.key", 1);
+        Predicate filter = PredicateBuilder.or(PredicateBuilder.and(left, right, array), exact);
+        assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(0L);
+    }
+
+    @Test
+    public void testFullTextSearchWithExactBitmapStringPredicates() throws Exception {
+        FileStoreTable table = createTable("full_text_bitmap", "fast", false);
+        String[] documents = {"paimon alpha", "paimon zeta"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitTextColumnIndex(table, documents, BitmapGlobalIndexerFactory.IDENTIFIER);
+        // A BTree whose schema is unavailable cannot participate in the union.
+        buildAndCommitTextColumnIndex(
+                table,
+                documents,
+                BTreeGlobalIndexerFactory.IDENTIFIER,
+                new DataEvolutionIndexSourceMeta(1, Long.MAX_VALUE).serialize());
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.contains(1, BinaryString.fromString("zet")),
+                        builder.endsWith(1, BinaryString.fromString("zeta")),
+                        builder.like(1, BinaryString.fromString("%z_ta")))) {
+            assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(1L);
+        }
+
+        Predicate withNull =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("zet")),
+                        builder.contains(1, null));
+        assertThat(searchWithFilter(table, withNull, 1).results()).isEmpty();
+    }
+
+    @Test
+    public void testFullTextSearchWithDisabledContentCache() throws Exception {
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1);
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        FileStoreTable table =
+                createTable("full_text_fm_no_cache", "full", false).copy(options.toMap());
+        table.setGlobalIndexCache(new GlobalIndexCache(1 << 20, 0));
+        writeDocuments(table, RANKED_DOCUMENTS);
+        buildAndCommitIndex(table, RANKED_DOCUMENTS);
+        buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+
+        // Disabling FM locate leaves full mode to evaluate the filter on the data.
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).contains(1, BinaryString.fromString("zeta"));
+        assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(5L);
+    }
+
     @ParameterizedTest(name = "scalar-index.search-mode={0}")
     @CsvSource({"fast", "full", "detail"})
     public void testFullTextSearchReadsFilterColumnsWhenScalarIndexDeclinesFilter(String scalarMode)
@@ -963,7 +1503,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         FileStoreTable table = createTable("full_text_declined_" + scalarMode, scalarMode, false);
         writeDocuments(table, RANKED_DOCUMENTS);
         buildAndCommitIndex(table, RANKED_DOCUMENTS);
-        buildAndCommitBTreeIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
 
         Predicate filter =
                 new PredicateBuilder(table.rowType())
@@ -1005,6 +1545,186 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testEmptyScalarBranchDoesNotExcludeExactOrMatches(String mode) throws Exception {
+        FileStoreTable table = createTable("scalar_empty_or_" + mode, mode, false);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        buildAndCommitBTreeIndex(table, documents);
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate empty = b.equal(0, 8);
+        Predicate exact = b.equal(0, 0);
+        for (Predicate sibling :
+                Arrays.asList(
+                        b.equal(1, BinaryString.fromString(documents[1])),
+                        b.contains(1, BinaryString.fromString("beta")),
+                        b.endsWith(1, BinaryString.fromString("beta")),
+                        b.like(1, BinaryString.fromString("%beta")))) {
+            for (Predicate dead :
+                    Arrays.asList(
+                            PredicateBuilder.and(empty, sibling),
+                            PredicateBuilder.and(sibling, empty))) {
+                for (Predicate filter :
+                        Arrays.asList(
+                                PredicateBuilder.or(dead, exact),
+                                PredicateBuilder.or(exact, dead))) {
+                    assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(0L);
+                }
+            }
+        }
+        Predicate candidate = b.contains(1, BinaryString.fromString("beta"));
+        Predicate live =
+                PredicateBuilder.or(PredicateBuilder.and(b.greaterOrEqual(0, 0), candidate), empty);
+        FileStoreTable refined =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "true"));
+        for (Predicate needsRefinement :
+                Arrays.asList(
+                        live,
+                        PredicateBuilder.and(
+                                b.greaterOrEqual(1, BinaryString.fromString("a")),
+                                b.contains(1, BinaryString.fromString("alpha")).negate().get()))) {
+            assertThat(searchWithFilter(table, needsRefinement, 1).results()).isEmpty();
+            assertThat(searchWithFilter(refined, needsRefinement, 1).results()).containsExactly(1L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testDeclinedRangeBoundIsRefinedBeforeRanking(String mode) throws Exception {
+        FileStoreTable table = createTable("scalar_range_bound_" + mode, mode, true);
+        String[] documents = {"paimon lake paimon lake", "paimon beta", "paimon gamma"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitBTreeIndex(table, documents);
+        long budget = buildAndCommitIdBitmapIndex(table);
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", budget + " b"));
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate range = PredicateBuilder.and(b.greaterOrEqual(0, 1), b.lessOrEqual(0, 1));
+        Predicate empty =
+                PredicateBuilder.and(b.equal(0, 8), b.contains(1, BinaryString.fromString("beta")));
+        assertThat(searchWithFilter(table, PredicateBuilder.or(range, empty), 1).results())
+                .containsExactly(1L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testOrBranchOutsideRankingRange(String mode) throws Exception {
+        FileStoreTable table = createTable("scalar_or_outside_" + mode, mode, false);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        writeDocuments(table, documents);
+        buildAndCommitIndexRange(
+                table,
+                new String[] {documents[0]},
+                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                0);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        buildAndCommitBTreeIndex(table, documents);
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate outside =
+                PredicateBuilder.and(b.equal(0, 1), b.contains(1, BinaryString.fromString("beta")));
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.or(outside, b.equal(0, 0)),
+                        PredicateBuilder.or(b.equal(0, 0), outside))) {
+            assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(0L);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "full,false",
+        "detail,false",
+        "fast,true",
+        "full,true",
+        "detail,true"
+    })
+    void testDeclinedIndexOutsideRankingRowsDoesNotExcludeExactMatch(String mode, boolean deleted)
+            throws Exception {
+        FileStoreTable table = createTable("outside_declined_" + mode + deleted, mode, false, true);
+        String[] documents = {"paimon alpha", "paimon beta", "paimon gamma"};
+        writeDocuments(table, documents);
+        if (deleted) {
+            buildAndCommitIndex(table, documents);
+        } else {
+            buildAndCommitIndexRange(
+                    table,
+                    new String[] {documents[0]},
+                    Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
+                    0);
+        }
+        DataField id = table.rowType().getField("id");
+        List<IndexFileMeta> files = new ArrayList<>();
+        for (int row : new int[] {0, 1, 2}) {
+            String type = row == 0 ? "btree" : "bitmap";
+            Range range = row == 0 ? new Range(0, 0) : new Range(1, 2);
+            GlobalIndexSingleColumnWriter writer =
+                    (GlobalIndexSingleColumnWriter)
+                            GlobalIndexBuilderUtils.createIndexWriter(
+                                    table,
+                                    type,
+                                    Collections.singletonList(id),
+                                    table.coreOptions().toConfiguration());
+            writer.write(row, row - range.from);
+            files.addAll(
+                    GlobalIndexBuilderUtils.toIndexFileMetas(
+                            table.fileIO(),
+                            table.coreOptions(),
+                            range,
+                            id.id(),
+                            type,
+                            writer.finish()));
+        }
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(files),
+                                    CompactIncrement.emptyIncrement())));
+        }
+        table = table.copy(Collections.singletonMap("bitmap-index.fallback-scan-max-size", "0 b"));
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                                table,
+                                table.latestSnapshot().get(),
+                                null,
+                                files,
+                                table.coreOptions().scalarPrefilterSearchMode())
+                        .get()) {
+            assertThat(scanner.scanWithCoverage(b.equal(0, 2)).get().result().results())
+                    .containsExactly(2L);
+            for (int row : new int[] {0, 1, 2, 0}) {
+                RoaringNavigableMap64 mask =
+                        GlobalIndexResult.fromRange(new Range(row, row)).results();
+                assertThat(scanner.scanWithCoverage(b.equal(0, row), mask).get().result().results())
+                        .containsExactly((long) row);
+            }
+        }
+        if (deleted) {
+            commitDeletionVectors(table, 1L, 2L);
+        }
+        Predicate exact = b.equal(0, 0);
+        Predicate range = PredicateBuilder.and(b.greaterOrEqual(0, 1), b.lessOrEqual(0, 1));
+        assertThat(searchWithFilter(table, exact, 1).results()).containsExactly(0L);
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.or(range, exact), PredicateBuilder.or(exact, range))) {
+            assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(0L);
+        }
+    }
+
     private GlobalIndexResult searchWithFilter(
             FileStoreTable table, @Nullable Predicate filter, int limit) {
         FullTextSearchBuilder builder =
@@ -1023,6 +1743,12 @@ public class FullTextSearchBuilderTest extends TableTestBase {
 
     private FileStoreTable createTable(String name, String scalarSearchMode, boolean refine)
             throws Exception {
+        return createTable(name, scalarSearchMode, refine, false);
+    }
+
+    private FileStoreTable createTable(
+            String name, String scalarSearchMode, boolean refine, boolean deletionVectors)
+            throws Exception {
         Identifier identifier = identifier(name);
         Schema schema =
                 Schema.newBuilder()
@@ -1031,6 +1757,9 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         .option(CoreOptions.BUCKET.key(), "-1")
                         .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(
+                                CoreOptions.DELETION_VECTORS_ENABLED.key(),
+                                Boolean.toString(deletionVectors))
                         .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), scalarSearchMode)
                         .option(
                                 CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
@@ -1959,6 +2688,47 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         }
     }
 
+    private long buildAndCommitIdBitmapIndex(FileStoreTable table) throws Exception {
+        DataField field = table.rowType().getField("id");
+        List<IndexFileMeta> files = new ArrayList<>();
+        long firstFileSize = 0;
+        for (int[] values : new int[][] {{0, 1}, {2}}) {
+            GlobalIndexSingleColumnWriter writer =
+                    (GlobalIndexSingleColumnWriter)
+                            GlobalIndexBuilderUtils.createIndexWriter(
+                                    table,
+                                    "bitmap",
+                                    Collections.singletonList(field),
+                                    table.coreOptions().toConfiguration());
+            for (int value : values) {
+                writer.write(value, value);
+            }
+            List<IndexFileMeta> part =
+                    GlobalIndexBuilderUtils.toIndexFileMetas(
+                            table.fileIO(),
+                            table.coreOptions(),
+                            new Range(0, 2),
+                            field.id(),
+                            "bitmap",
+                            writer.finish());
+            if (files.isEmpty()) {
+                firstFileSize = part.get(0).fileSize();
+            }
+            files.addAll(part);
+        }
+        CommitMessage message =
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        null,
+                        DataIncrement.indexIncrement(files),
+                        CompactIncrement.emptyIncrement());
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(message));
+        }
+        return firstFileSize;
+    }
+
     private void buildAndCommitIdBTreeIndex(FileStoreTable table, int rowCount) throws Exception {
         buildAndCommitIdBTreeIndexRange(table, new Range(0, rowCount - 1));
     }
@@ -2004,11 +2774,17 @@ public class FullTextSearchBuilderTest extends TableTestBase {
 
     private void buildAndCommitBTreeIndex(FileStoreTable table, String[] documents)
             throws Exception {
-        buildAndCommitBTreeIndex(table, documents, BTreeGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitTextColumnIndex(table, documents, BTreeGlobalIndexerFactory.IDENTIFIER);
     }
 
-    private void buildAndCommitBTreeIndex(
+    private void buildAndCommitTextColumnIndex(
             FileStoreTable table, String[] documents, String indexType) throws Exception {
+        buildAndCommitTextColumnIndex(table, documents, indexType, null);
+    }
+
+    private void buildAndCommitTextColumnIndex(
+            FileStoreTable table, String[] documents, String indexType, @Nullable byte[] sourceMeta)
+            throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField textField = table.rowType().getField(TEXT_FIELD_NAME);
 
@@ -2027,9 +2803,10 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         table.fileIO(),
                         table.coreOptions(),
                         rowRange,
-                        textField.id(),
+                        Collections.singletonList(textField),
                         indexType,
-                        entries);
+                        entries,
+                        sourceMeta);
 
         DataIncrement dataIncrement = DataIncrement.indexIncrement(indexFiles);
         CommitMessage message =

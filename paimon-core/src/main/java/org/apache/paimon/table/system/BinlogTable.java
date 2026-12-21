@@ -21,8 +21,10 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.PackChangelogReader;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.Table;
@@ -39,6 +41,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.IntStream;
 
 import static org.apache.paimon.CoreOptions.TABLE_READ_SEQUENCE_NUMBER_ENABLED;
@@ -77,6 +80,11 @@ public class BinlogTable extends AuditLogTable {
     }
 
     @Override
+    public DataTable switchToBranch(String branchName) {
+        return new BinlogTable(wrapped.switchToBranch(branchName));
+    }
+
+    @Override
     public InnerTableRead newRead() {
         return new BinlogRead(wrapped.newRead());
     }
@@ -91,6 +99,12 @@ public class BinlogTable extends AuditLogTable {
         return new BinlogTable(wrapped.copy(dynamicOptions));
     }
 
+    @Override
+    Optional<Predicate> convert(Predicate predicate) {
+        // Data columns become arrays only after the change records have been packed.
+        return Optional.empty();
+    }
+
     private class BinlogRead extends AuditLogRead {
 
         private RowType wrappedReadType = wrapped.rowType();
@@ -100,7 +114,7 @@ public class BinlogTable extends AuditLogTable {
         }
 
         @Override
-        public InnerTableRead withReadType(RowType readType) {
+        protected void applyReadType(RowType readType) {
             List<DataField> fields = new ArrayList<>();
             List<DataField> wrappedReadFields = new ArrayList<>();
             for (DataField field : readType.getFields()) {
@@ -113,11 +127,12 @@ public class BinlogTable extends AuditLogTable {
                 }
             }
             this.wrappedReadType = this.wrappedReadType.copy(wrappedReadFields);
-            return super.withReadType(readType.copy(fields));
+            super.applyReadType(readType.copy(fields));
         }
 
         @Override
-        public RecordReader<InternalRow> createReader(Split split) throws IOException {
+        protected RecordReader<InternalRow> createLogReader(Split split, int[] readProjection)
+                throws IOException {
             DataSplit dataSplit = (DataSplit) split;
             // When sequence number is enabled, the underlying data layout is:
             // [_SEQUENCE_NUMBER, pk, pt, col1, ...]
