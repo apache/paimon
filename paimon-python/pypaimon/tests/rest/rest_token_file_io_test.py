@@ -16,6 +16,7 @@
 # under the License.
 
 import gc
+import io
 import os
 import pickle
 import signal
@@ -24,20 +25,28 @@ import threading
 import time
 import types
 import unittest
+import uuid
 import warnings
 import weakref
 from datetime import timedelta
-from unittest.mock import patch, MagicMock
+from pathlib import Path
+from unittest.mock import patch, MagicMock, Mock
+from urllib.parse import urlparse
 
 from cachetools import TTLCache
 
 from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.catalog.rest.rest_token import RESTToken
+from pypaimon.api.auth.bearer import BearTokenAuthProvider
 
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions
 from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+from pypaimon.resource.resource import Resource
+from pypaimon.resource.resource_type import ResourceType
+from pypaimon.resource.resource_version import ResourceVersion
 from pypaimon.table.row.blob import BlobDescriptor
 
 _FILE_IO_GET = 'pypaimon.catalog.rest.rest_token_file_io.FileIO.get'
@@ -70,6 +79,184 @@ class _FakeFileIO:
 
 class RESTTokenFileIOTest(unittest.TestCase):
     """Test cases for RESTTokenFileIO."""
+
+    def test_table_keeps_separate_backends_for_different_locations(self):
+        cache = RESTTokenFileIO._FILE_IO_CACHE
+        cache.clear()
+        self.addCleanup(cache.clear)
+        token = RESTToken({'test-id': str(uuid.uuid4())}, int(time.time() * 1000) + 7_200_000)
+        first = RESTTokenFileIO(self.identifier, 'hdfs://one/table', Options({'uri': 'http://one'}))
+        other = RESTTokenFileIO(self.identifier, 'hdfs://two/table', Options({'uri': 'http://two'}))
+        first.token = other.token = token
+        api = Mock()
+        api.rest_auth_function.auth_provider = BearTokenAuthProvider('test')
+        first.api_instance = other.api_instance = api
+        self.assertEqual(first._build_cache_key(), other._build_cache_key())
+        with patch.object(RESTTokenFileIO, 'try_to_refresh_token'), patch(
+                'pypaimon.common.file_io.FileIO.get', side_effect=[Mock(), Mock()]) as factory:
+            self.assertIsNot(first.file_io(), other.file_io())
+            self.assertEqual(2, factory.call_count)
+
+    def test_resource_token_cache_and_locks_stay_bounded_across_file_uris(self):
+        clock = [0]
+        cache = TTLCache(maxsize=3, ttl=10, timer=lambda: clock[0])
+        expiry = int(time.time() * 1000) + 7_200_000
+        api = Mock()
+        api.rest_auth_function.auth_provider = BearTokenAuthProvider('bounded-cache-test')
+        api.load_resource_token.return_value = Mock(token={}, expires_at_millis=expiry)
+        scope = uuid.uuid4()
+        table_tokens = dict(RESTTokenFileIO._TOKEN_CACHE)
+        table_locks = dict(RESTTokenFileIO._TOKEN_LOCKS)
+        locks = RESTTokenFileIO._RESOURCE_TOKEN_LOCKS
+
+        def read_token(number):
+            result = RESTTokenFileIO(self.identifier, f'oss://bucket/prefix/{number}.bin',
+                                     self.catalog_options, resource_scope=scope)
+            result.api_instance = api
+            result.try_to_refresh_token()
+            return result
+
+        with patch.object(RESTTokenFileIO, '_RESOURCE_TOKEN_CACHE', cache):
+            first = read_token(0)
+            lock = first._get_global_token_lock(first._build_cache_key())
+            for number in range(1, 100):
+                read_token(number)
+                self.assertLessEqual(len(cache), 3)
+            self.assertEqual(100, api.load_resource_token.call_count)
+            self.assertIs(lock, first._get_global_token_lock(first._build_cache_key()))
+            read_token(99)
+            self.assertEqual(100, api.load_resource_token.call_count)
+            read_token(0)
+            self.assertEqual(101, api.load_resource_token.call_count)
+            clock[0] = 11
+            read_token(99)
+            self.assertEqual(102, api.load_resource_token.call_count)
+            self.assertEqual(1, len(cache))
+        self.assertIs(locks, RESTTokenFileIO._RESOURCE_TOKEN_LOCKS)
+        self.assertEqual(64, len(locks))
+        self.assertEqual(table_tokens, RESTTokenFileIO._TOKEN_CACHE)
+        self.assertEqual(table_locks, RESTTokenFileIO._TOKEN_LOCKS)
+
+    def test_resource_token_cache_separates_catalogs(self):
+        RESTTokenFileIO._RESOURCE_TOKEN_CACHE.clear()
+        self.addCleanup(RESTTokenFileIO._RESOURCE_TOKEN_CACHE.clear)
+        expiry = int(time.time() * 1000) + 7_200_000
+        for changed in ({'uri': 'http://service-b'}, {'prefix': 'catalog-b'}, {'warehouse': 'warehouse-b'}):
+            with self.subTest(changed=changed):
+                properties = {'uri': 'http://service-a', 'prefix': 'catalog-a', 'warehouse': 'warehouse-a'}
+                caller = str(uuid.uuid4())
+                shared_scope = uuid.uuid4()
+
+                def file_io(options, scope, resource_scope):
+                    result = RESTTokenFileIO(
+                        self.identifier, self.warehouse_path, Options(options), resource_scope=resource_scope)
+                    api = MagicMock()
+                    api.rest_auth_function.auth_provider = BearTokenAuthProvider(caller)
+                    api.load_resource_token.return_value = Mock(token={'scope': scope}, expires_at_millis=expiry)
+                    result.api_instance = api
+                    return result, api
+
+                first, first_api = file_io(properties, 'a', shared_scope)
+                other, other_api = file_io(dict(properties, **changed), 'b', uuid.uuid4())
+                reused, reused_api = file_io(dict(properties), 'unused', shared_scope)
+                first.try_to_refresh_token()
+                other.try_to_refresh_token()
+                reused.try_to_refresh_token()
+                self.assertEqual({'scope': 'a'}, first.token.token)
+                self.assertEqual({'scope': 'b'}, other.token.token)
+                self.assertIs(first.token, reused.token)
+                first_api.load_resource_token.assert_called_once_with(self.identifier)
+                other_api.load_resource_token.assert_called_once_with(self.identifier)
+                reused_api.load_resource_token.assert_not_called()
+
+    def test_file_io_cache_keeps_catalog_backend_options(self):
+        cache = RESTTokenFileIO._FILE_IO_CACHE
+        cache.clear()
+        self.addCleanup(cache.clear)
+        token = RESTToken({'test-id': str(uuid.uuid4())}, int(time.time() * 1000) + 7_200_000)
+        local_options = Options({'resolving-file-io.enabled': 'false'})
+        resolving_options = Options({'resolving-file-io.enabled': 'true'})
+        local_scope = uuid.uuid4()
+        local = RESTTokenFileIO(self.identifier, self.warehouse_path, local_options, resource_scope=local_scope)
+        resolving = RESTTokenFileIO(
+            self.identifier, self.warehouse_path, resolving_options, resource_scope=uuid.uuid4())
+        again = RESTTokenFileIO(
+            self.identifier, self.warehouse_path + '/other', local_options, resource_scope=local_scope)
+        for item in (local, resolving, again):
+            item.token = token
+        with patch.object(RESTTokenFileIO, 'try_to_refresh_token'):
+            first = local.file_io()
+            second = resolving.file_io()
+            self.assertIsInstance(first, LocalFileIO)
+            self.assertIsInstance(second, ResolvingFileIO)
+            self.assertIsNot(first, second)
+            self.assertIs(first, again.file_io())
+
+    def test_version_files_use_their_own_bucket_and_reuse_same_bucket_io(self):
+        identifier = Identifier.create("demo", "weights.bin")
+        token = RESTToken({}, int(time.time() * 1000) + 7_200_000)
+        cases = [
+            ("oss://bucket-a/key.bin", "oss://bucket-b/key.bin", 2),
+            ("oss://ak:sk@endpoint/bucket-a/key.bin",
+             "oss://ak:sk@endpoint/bucket-b/key.bin", 2),
+            ("oss://bucket-a/a.bin", "oss://bucket-a/b.bin", 1),
+        ]
+        cache = RESTTokenFileIO._FILE_IO_CACHE
+        catalog_options = Options({})
+        catalog_scope = uuid.uuid4()
+        self.addCleanup(cache.clear)
+        for first, second, expected_instances in cases:
+            with self.subTest(first=first, second=second):
+                cache.clear()
+
+                def create_file_io(uri, options):
+                    parsed = urlparse(uri)
+                    bucket = (parsed.path.lstrip('/').split('/', 1)[0]
+                              if '@' in parsed.netloc else parsed.netloc)
+                    result = MagicMock()
+
+                    def open_file(path):
+                        name = urlparse(path).path.rsplit('/', 1)[-1]
+                        content = b'B' if bucket == 'bucket-b' or name == 'b.bin' else b'A'
+                        return io.BytesIO(content)
+                    result.new_input_stream.side_effect = open_file
+                    return result
+
+                with patch.object(RESTTokenFileIO, 'try_to_refresh_token'), patch(
+                        'pypaimon.catalog.rest.rest_token_file_io.FileIO.get',
+                        side_effect=create_file_io) as factory:
+                    contents = []
+                    for number, uri in enumerate((first, second)):
+                        file_io = RESTTokenFileIO(identifier, uri, catalog_options, resource_scope=catalog_scope)
+                        file_io.token = token
+                        resource = Resource.to_resource(ResourceType.FILE, identifier, None, uri, 1, 1, file_io)
+                        contents.append(ResourceVersion(identifier, number, None, resource).to_bytes())
+                    self.assertEqual([b'A', b'B'], contents)
+                    self.assertEqual(expected_instances, factory.call_count)
+
+    def test_token_keeps_local_file_backend(self):
+        path = Path(self.temp_dir) / 'token file.bin'
+        path.write_bytes(b'local token bytes')
+        file_io = RESTTokenFileIO(
+            self.identifier, path.as_uri(), self.catalog_options, resource_scope=uuid.uuid4())
+        file_io.token = RESTToken({'test-case': str(uuid.uuid4())}, int(time.time() * 1000) + 7_200_000)
+        with patch.object(file_io, 'try_to_refresh_token'):
+            self.assertIsInstance(file_io.file_io(), LocalFileIO)
+            resource = Resource.to_resource(ResourceType.FILE, self.identifier, None, path.as_uri(), 17, 0, file_io)
+            self.assertEqual(b'local token bytes', resource.to_bytes())
+
+    def test_token_preserves_configured_backend_selection(self):
+        options = Options({'hdfs.client.impl': 'native'})
+        file_io = RESTTokenFileIO(
+            self.identifier, 'hdfs://namenode/weights.bin', options, resource_scope=uuid.uuid4())
+        file_io.token = RESTToken({'test-case': str(uuid.uuid4())}, int(time.time() * 1000) + 7_200_000)
+        backend = Mock()
+        with patch.object(file_io, 'try_to_refresh_token'), patch(
+                'pypaimon.catalog.rest.rest_token_file_io.FileIO.get', return_value=backend) as factory:
+            self.assertIs(backend, file_io.file_io())
+            uri, merged = factory.call_args.args
+            self.assertEqual('hdfs://namenode/weights.bin', uri)
+            self.assertEqual('native', merged.to_map()['hdfs.client.impl'])
 
     def setUp(self):
         """Set up test fixtures."""

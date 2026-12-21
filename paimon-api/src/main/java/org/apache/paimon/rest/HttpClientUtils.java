@@ -68,7 +68,7 @@ public class HttpClientUtils {
     private static final int MAX_BODY_RESUME_ATTEMPTS = 5;
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)", Pattern.CASE_INSENSITIVE);
-    private static final RequestConfig DEFAULT_REQUEST_CONFIG =
+    static final RequestConfig DEFAULT_REQUEST_CONFIG =
             RequestConfig.custom()
                     .setConnectionRequestTimeout(Timeout.ofMinutes(3))
                     .setResponseTimeout(Timeout.ofMinutes(3))

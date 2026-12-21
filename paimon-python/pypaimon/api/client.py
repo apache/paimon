@@ -150,6 +150,24 @@ class DefaultErrorHandler(ErrorHandler):
         raise RESTException("Unable to process: %s", message)
 
 
+def _copy_request_state(value):
+    """Snapshot transport state without invoking pickle hooks or constructors."""
+    result = object.__new__(type(value))
+    result.__dict__.update(value.__dict__)
+    for cls in type(value).__mro__:
+        slots = cls.__dict__.get('__slots__', ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for name in slots:
+            if name in ('__dict__', '__weakref__'):
+                continue
+            if name.startswith('__') and not name.endswith('__'):
+                name = '_' + cls.__name__.lstrip('_') + name
+            if hasattr(value, name):
+                setattr(result, name, getattr(value, name))
+    return result
+
+
 class ExponentialRetry:
 
     adapter: HTTPAdapter
@@ -342,7 +360,8 @@ class HttpClient(RESTClient):
 
     def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
                                 rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
-                                *, preserve_encoded_dots: bool = False,
+                                *, allow_replay: bool = True,
+                                preserve_encoded_dots: bool = False,
                                 expected_status: Optional[int] = None,
                                 deadline: Optional[float] = None) -> T:
         def send():
@@ -354,7 +373,7 @@ class HttpClient(RESTClient):
                 auth_headers["Content-Type"] = "application/json"
             url = self._get_request_url(path, None)
             return self._execute_request("POST", url, data=body_str, headers=auth_headers,
-                                         response_type=response_type,
+                                         response_type=response_type, allow_replay=allow_replay,
                                          encoded_dot_path=path if preserve_encoded_dots else None,
                                          expected_status=expected_status, deadline=deadline)
 
@@ -366,6 +385,12 @@ class HttpClient(RESTClient):
             raise
         except Exception as e:
             raise RESTException("build request failed.", cause=e)
+
+    def post_without_retry(self, path: str, body: RESTRequest,
+                           rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+                           response_type: Optional[Type[T]] = None) -> T:
+        return self.post_with_response_type(path, body, response_type, rest_auth_function,
+                                            allow_replay=False)
 
     @staticmethod
     def _send_before_deadline(send, deadline):
@@ -396,6 +421,12 @@ class HttpClient(RESTClient):
         return self._execute_request("DELETE", url, headers=auth_headers,
                                      encoded_dot_path=path if preserve_encoded_dots else None,
                                      expected_status=expected_status)
+
+    def delete_without_retry(self, path: str,
+                             rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+        auth_headers = _get_headers(path, "DELETE", None, "", rest_auth_function)
+        url = self._get_request_url(path, None)
+        return self._execute_request("DELETE", url, headers=auth_headers, allow_replay=False)
 
     def delete_with_body(self, path: str, body: RESTRequest,
                          rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
@@ -444,12 +475,24 @@ class HttpClient(RESTClient):
                          encoded_dot_path: Optional[str] = None,
                          expected_status: Optional[int] = None,
                          headers_factory: Optional[Callable[[], Dict[str, str]]] = None,
-                         *, deadline: Optional[float] = None) -> T:
+                         *, allow_replay: bool = True, deadline: Optional[float] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
+            session = self.session
+            if not allow_replay:
+                # Keep the mounted transports and pools; only this request disables retries.
+                session = _copy_request_state(self.session)
+
+                def get_adapter(url):
+                    adapter = _copy_request_state(self.session.get_adapter(url))
+                    adapter.max_retries = Retry(total=0)
+                    return adapter
+
+                # Session.send supplies the prepared URL; unrelated mounts are never copied.
+                session.get_adapter = get_adapter
             payload = data.encode('utf-8') if data else None
             # Check the original response when the operation requires a specific status.
-            allow_redirects = expected_status is None and deadline is None
+            allow_redirects = allow_replay and expected_status is None and deadline is None
             stream = method == "GET" or deadline is not None
             encoded_dot_segments = None
             if encoded_dot_path is not None:
@@ -479,7 +522,7 @@ class HttpClient(RESTClient):
                             raise TimeoutError("REST request deadline exceeded")
                         timeout = Timeout(total=remaining, connect=self._timeout[0], read=self._timeout[1])
                     if encoded_dot_segments:
-                        prepared = self.session.prepare_request(
+                        prepared = session.prepare_request(
                             requests.Request(method, url, headers=headers, data=payload))
                         prepared_url = urllib.parse.urlsplit(prepared.url)
                         segments = prepared_url.path.split('/')
@@ -488,14 +531,14 @@ class HttpClient(RESTClient):
                         for offset, segment in encoded_dot_segments.items():
                             segments[-offset] = segment
                         prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
-                        settings = self.session.merge_environment_settings(
+                        settings = session.merge_environment_settings(
                             prepared.url, {}, stream, None, None)
-                        response = self.session.send(prepared, timeout=timeout,
-                                                     allow_redirects=allow_redirects, **settings)
+                        response = session.send(prepared, timeout=timeout,
+                                                allow_redirects=allow_redirects, **settings)
                     else:
-                        response = self.session.request(method=method, url=url, data=payload, headers=headers,
-                                                        timeout=timeout, allow_redirects=allow_redirects,
-                                                        stream=stream)
+                        response = session.request(method=method, url=url, data=payload, headers=headers,
+                                                   timeout=timeout, allow_redirects=allow_redirects,
+                                                   stream=stream)
                     if stream and response.raw is not None:
                         # urllib3 1.x otherwise accepts a truncated Content-Length body.
                         response.raw.enforce_content_length = True
@@ -567,7 +610,7 @@ class HttpClient(RESTClient):
             if deadline is None:
                 response_body_str = response.text if response_body_complete and response.text else None
 
-            if not response.ok:
+            if not response.ok or (not allow_replay and 300 <= response.status_code < 400):
                 error = _parse_error_response(response_body_str, response.status_code)
                 request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
                 self.error_handler.accept(error, request_id)

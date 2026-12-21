@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Dict, Generic, List, Optional
 
 from pypaimon.api.api_request import RESTRequest
+from pypaimon.api.rest_util import RESTUtil
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import T, json_field, optional_json_field
 from pypaimon.common.options import Options
@@ -46,6 +47,9 @@ class RESTResponse(ABC):
 @dataclass
 class ErrorResponse(RESTResponse):
     """Error response"""
+    RESOURCE_TYPE_RESOURCE = "RESOURCE"
+    RESOURCE_TYPE_RESOURCE_VERSION = "RESOURCE_VERSION"
+    RESOURCE_TYPE_RESOURCE_FILE = "RESOURCE_FILE"
     RESOURCE_TYPE_DATABASE = "DATABASE"
     RESOURCE_TYPE_TABLE = "TABLE"
     RESOURCE_TYPE_VIEW = "VIEW"
@@ -637,6 +641,292 @@ class ListFunctionsGloballyResponse(PagedResponse[Identifier]):
             result["functions"] = None
         result["nextPageToken"] = self.next_page_token
         return result
+
+
+@dataclass
+class GetResourceResponse(AuditRESTResponse):
+    """Response for getting a resource."""
+    FIELD_NAME = "name"
+    FIELD_COMMENT = "comment"
+    FIELD_URI = "uri"
+    FIELD_SIZE = "size"
+    FIELD_LAST_MODIFIED_TIME = "lastModifiedTime"
+    FIELD_RESOURCE_TYPE = "resourceType"
+
+    name: Optional[str] = json_field(FIELD_NAME, default=None)
+    comment: Optional[str] = json_field(FIELD_COMMENT, default=None)
+    uri: Optional[str] = json_field(FIELD_URI, default=None)
+    size: int = json_field(FIELD_SIZE, default=0)
+    last_modified_time: int = json_field(FIELD_LAST_MODIFIED_TIME, default=0)
+    resource_type: Optional[str] = json_field(FIELD_RESOURCE_TYPE, default=None)
+
+    def __init__(
+        self,
+        name: Optional[str] = None,
+        comment: Optional[str] = None,
+        uri: Optional[str] = None,
+        size: int = 0,
+        last_modified_time: int = 0,
+        resource_type: Optional[str] = None,
+        owner: Optional[str] = None,
+        created_at: Optional[int] = None,
+        created_by: Optional[str] = None,
+        updated_at: Optional[int] = None,
+        updated_by: Optional[str] = None,
+    ):
+        super().__init__(owner, created_at, created_by, updated_at, updated_by)
+        self.name = name
+        self.comment = comment
+        self.uri = uri
+        self.size = size
+        self.last_modified_time = last_modified_time
+        self.resource_type = resource_type
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "GetResourceResponse":
+        from pypaimon.resource.resource_type import ResourceType
+        from pypaimon.resource.resource_version import ResourceFileSpec
+
+        ResourceFileSpec(data.get("uri"), data.get("size"), data.get("lastModifiedTime"))
+        name = data.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Resource response requires a name")
+        RESTUtil.validate_resource_name(name)
+        ResourceType.from_value(data.get("resourceType")).validate_name(name)
+        return cls(
+            name=data.get("name"),
+            comment=data.get("comment"),
+            uri=data.get("uri"),
+            size=data["size"],
+            last_modified_time=data["lastModifiedTime"],
+            resource_type=data.get("resourceType"),
+            owner=data.get("owner"),
+            created_at=data.get("createdAt"),
+            created_by=data.get("createdBy"),
+            updated_at=data.get("updatedAt"),
+            updated_by=data.get("updatedBy"),
+        )
+
+    def to_dict(self) -> Dict:
+        result = {
+            "name": self.name,
+            "comment": self.comment,
+            "uri": self.uri,
+            "size": self.size,
+            "lastModifiedTime": self.last_modified_time,
+            "resourceType": self.resource_type,
+        }
+        if self.owner is not None:
+            result["owner"] = self.owner
+        if self.created_at is not None:
+            result["createdAt"] = self.created_at
+        if self.created_by is not None:
+            result["createdBy"] = self.created_by
+        if self.updated_at is not None:
+            result["updatedAt"] = self.updated_at
+        if self.updated_by is not None:
+            result["updatedBy"] = self.updated_by
+        return result
+
+
+@dataclass
+class ListResourcesResponse(PagedResponse[str]):
+    """Response for listing resources."""
+    FIELD_RESOURCES = "resources"
+
+    resources: Optional[List[str]] = json_field(FIELD_RESOURCES, default=None)
+    next_page_token: Optional[str] = json_field(
+        PagedResponse.FIELD_NEXT_PAGE_TOKEN, default=None)
+
+    def data(self) -> Optional[List[str]]:
+        return self.resources
+
+    def get_next_page_token(self) -> Optional[str]:
+        return self.next_page_token
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "ListResourcesResponse":
+        if not isinstance(data, dict):
+            raise ValueError("ListResourcesResponse must be a JSON object")
+        resources = data.get("resources")
+        if resources is not None:
+            if not isinstance(resources, list):
+                raise ValueError("Resource list field 'resources' must be a list")
+            for item in resources:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError("Resource list elements must be non-empty strings")
+                RESTUtil.validate_resource_name(item)
+        return cls(
+            resources=resources,
+            next_page_token=data.get("nextPageToken"),
+        )
+
+
+@dataclass
+class ListResourceDetailsResponse(PagedResponse['GetResourceResponse']):
+    """Response for listing resource details."""
+    FIELD_RESOURCES = "resources"
+
+    resources: Optional[List[GetResourceResponse]] = json_field(
+        FIELD_RESOURCES, default=None)
+    next_page_token: Optional[str] = json_field(
+        PagedResponse.FIELD_NEXT_PAGE_TOKEN, default=None)
+
+    def data(self) -> Optional[List[GetResourceResponse]]:
+        return self.resources
+
+    def get_next_page_token(self) -> Optional[str]:
+        return self.next_page_token
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "ListResourceDetailsResponse":
+        if not isinstance(data, dict):
+            raise ValueError("ListResourceDetailsResponse must be a JSON object")
+        resources = data.get("resources")
+        if resources is not None:
+            if not isinstance(resources, list):
+                raise ValueError("Resource details field 'resources' must be a list")
+            parsed = []
+            for item in resources:
+                if not isinstance(item, dict):
+                    raise ValueError("Resource detail elements must be JSON objects")
+                parsed.append(GetResourceResponse.from_dict(item))
+            resources = parsed
+        return cls(
+            resources=resources,
+            next_page_token=data.get("nextPageToken"),
+        )
+
+    def to_dict(self) -> Dict:
+        result = {}
+        if self.resources is not None:
+            result["resources"] = [d.to_dict() for d in self.resources]
+        else:
+            result["resources"] = None
+        result["nextPageToken"] = self.next_page_token
+        return result
+
+
+@dataclass
+class ListResourcesGloballyResponse(PagedResponse[Identifier]):
+    """Response for listing resources globally across databases."""
+    FIELD_RESOURCES = "resources"
+
+    resources: Optional[List[Identifier]] = json_field(FIELD_RESOURCES, default=None)
+    next_page_token: Optional[str] = json_field(
+        PagedResponse.FIELD_NEXT_PAGE_TOKEN, default=None)
+
+    def data(self) -> Optional[List[Identifier]]:
+        return self.resources
+
+    def get_next_page_token(self) -> Optional[str]:
+        return self.next_page_token
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "ListResourcesGloballyResponse":
+        if not isinstance(data, dict):
+            raise ValueError("ListResourcesGloballyResponse must be a JSON object")
+        resources = data.get("resources")
+        if resources is not None:
+            if not isinstance(resources, list):
+                raise ValueError("Global resource list field 'resources' must be a list")
+            identifiers = []
+            for resource in resources:
+                if isinstance(resource, str):
+                    identifier = Identifier.from_string(resource)
+                elif isinstance(resource, dict):
+                    database = resource.get("database")
+                    obj = resource.get("object")
+                    if not isinstance(database, str) or not isinstance(obj, str):
+                        raise ValueError("Global resource identifier requires non-empty database and object")
+                    identifier = Identifier.create(database, obj)
+                elif isinstance(resource, Identifier):
+                    identifier = resource
+                else:
+                    raise ValueError("Global resource identifier must be a string or object")
+                database = identifier.get_database_name()
+                obj = identifier.get_object_name()
+                if (not isinstance(database, str) or not database.strip()
+                        or not isinstance(obj, str) or not obj.strip()):
+                    raise ValueError("Global resource identifier requires non-empty database and object")
+                RESTUtil.validate_resource_name(obj)
+                identifiers.append(identifier)
+            resources = identifiers
+        return cls(
+            resources=resources,
+            next_page_token=data.get("nextPageToken"),
+        )
+
+    def to_dict(self) -> Dict:
+        result = {}
+        if self.resources is not None:
+            result["resources"] = [
+                {"database": f.get_database_name(), "object": f.get_object_name()}
+                for f in self.resources
+            ]
+        else:
+            result["resources"] = None
+        result["nextPageToken"] = self.next_page_token
+        return result
+
+
+@dataclass
+class GetResourceVersionResponse(GetResourceResponse):
+    version: int = json_field("version", default=0)
+    alias: Optional[str] = json_field("alias", default=None)
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("GetResourceVersionResponse must be a JSON object")
+        version = data.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or not 0 <= version <= 2**31 - 1:
+            raise ValueError("Resource version must be a non-negative 32-bit integer")
+        file = GetResourceResponse.from_dict(data)
+        alias = data.get("alias")
+        if alias is not None:
+            if not isinstance(alias, str):
+                raise ValueError("Resource version alias must be a string or None")
+            RESTUtil.validate_resource_version_alias(alias)
+        return cls(**vars(file), version=version, alias=alias)
+
+    def to_dict(self):
+        result = super().to_dict()
+        result.update({"version": self.version, "alias": self.alias})
+        return result
+
+
+@dataclass
+class ListResourceVersionsResponse(PagedResponse[GetResourceVersionResponse]):
+    versions: List[GetResourceVersionResponse] = json_field("versions")
+    next_page_token: Optional[str] = json_field("nextPageToken", default=None)
+
+    def data(self):
+        return self.versions
+
+    def get_next_page_token(self):
+        return self.next_page_token
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("ListResourceVersionsResponse must be a JSON object")
+        raw_versions = data.get("versions")
+        if raw_versions is None:
+            versions = []
+        elif isinstance(raw_versions, list):
+            versions = []
+            for item in raw_versions:
+                if not isinstance(item, dict):
+                    raise ValueError("Resource version list elements must be JSON objects")
+                versions.append(GetResourceVersionResponse.from_dict(item))
+        else:
+            raise ValueError("Resource versions response field 'versions' must be a list")
+        return cls(versions, data.get("nextPageToken"))
+
+    def to_dict(self):
+        return {"versions": [v.to_dict() for v in self.versions],
+                "nextPageToken": self.next_page_token}
 
 
 @dataclass

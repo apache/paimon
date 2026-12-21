@@ -84,7 +84,7 @@ class ExponentialHttpRequestRetryStrategy implements HttpRequestRetryStrategy {
     @Override
     public boolean retryRequest(
             HttpRequest request, IOException exception, int execCount, HttpContext context) {
-        if (execCount > maxRetries) {
+        if (execCount > maxRetries || isRetryUnsafe(context)) {
             // Do not retry if over max retries
             return false;
         }

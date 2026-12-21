@@ -57,7 +57,10 @@ from pypaimon.api.api_response import (ConfigResponse, CreatePartitionsResponse,
                                        ListPoliciesResponse, ListTablesResponse,
                                        ListTagsResponse,
                                        PagedList, Partition,
-                                       RESTResponse, ErrorResponse)
+                                       RESTResponse, ErrorResponse,
+                                       ListResourcesResponse,
+                                       ListResourceDetailsResponse,
+                                       ListResourcesGloballyResponse)
 from pypaimon.api.model import (CreateModelRequest, GetModelResponse,
                                 ListModelsResponse)
 from pypaimon.api.resource_paths import ResourcePaths
@@ -78,7 +81,9 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 DefinitionAlreadyExistException,
                                                 DefinitionNotExistException,
                                                 TagNotExistException,
-                                                TagAlreadyExistException)
+                                                TagAlreadyExistException,
+                                                ResourceNotExistException,
+                                                ResourceAlreadyExistException)
 from pypaimon.schema import data_type_casts as casts
 from pypaimon.catalog.rest.table_metadata import TableMetadata
 from pypaimon.common.identifier import Identifier
@@ -97,6 +102,17 @@ from pypaimon.management.permission_assignment import (PermissionAssignment, _IN
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.resource_type import ResourceType
+from dataclasses import replace
+from pypaimon.api.api_response import GetResourceVersionResponse, ListResourceVersionsResponse
+from pypaimon.catalog.catalog_exception import (
+    ResourceVersionNotExistException,
+    ResourceVersionAlreadyExistException,
+    ResourceFileNotAvailableException,
+)
+from pypaimon.api.api_request import (
+    CreateResourceRequest, CreateResourceVersionRequest, SetResourceVersionAliasRequest)
+from pypaimon.resource.resource_type import ResourceType as FileResourceType
+from pypaimon.resource.resource_version import ResourceFileSpec
 from pypaimon.management.row_filter import RowFilter
 from pypaimon import Schema
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataType, DataTypeParser, MapType,
@@ -115,6 +131,7 @@ TABLE_NAME_PATTERN = "tableNamePattern"
 TABLE_TYPE = "tableType"
 VIEW_NAME_PATTERN = "viewNamePattern"
 FUNCTION_NAME_PATTERN = "functionNamePattern"
+RESOURCE_NAME_PATTERN = "resourceNamePattern"
 PARTITION_NAME_PATTERN = "partitionNamePattern"
 TAG_NAME_PREFIX = "tagNamePrefix"
 MAX_RESULTS = "maxResults"
@@ -911,6 +928,9 @@ class RESTCatalogServer:
         self.table_latest_snapshot_store: Dict[str, str] = {}
         self.table_partitions_store: Dict[str, List] = {}
         self.function_store: Dict[str, Dict] = {}  # key: "db.func_name", value: GetFunctionResponse-like dict
+        self.resource_store: Dict[str, CreateResourceRequest] = {}  # key: "db.resource_name"
+        self.resource_versions = {}
+
         self.model_store: Dict[str, GetModelResponse] = {}
         # Branch store: key = full table name, value = set of branch names.
         self.branch_store: Dict[str, set] = {}
@@ -1106,6 +1126,10 @@ class RESTCatalogServer:
             if resource_path == self.resource_paths.functions() and method == "GET":
                 return self._functions_globally_handle(parameters)
 
+            # Global resources endpoint (catalog-scoped)
+            if resource_path == self.resource_paths.resources_globally() and method == "GET":
+                return self._resources_globally_handle(parameters)
+
             if resource_path in (self.resource_paths.permissions(),
                                  self.resource_paths.grant_permission(),
                                  self.resource_paths.revoke_permission()):
@@ -1152,6 +1176,10 @@ class RESTCatalogServer:
                         return self._models_handle(method, data, database_name, parameters)
                     elif resource_type == ResourcePaths.FUNCTION_DETAILS:
                         return self._function_details_handle(database_name, parameters)
+                    elif resource_type == ResourcePaths.RESOURCES:
+                        return self._resources_handle(method, data, database_name, parameters)
+                    elif resource_type == ResourcePaths.RESOURCE_DETAILS:
+                        return self._resource_details_handle(database_name, parameters)
 
                 elif len(path_parts) >= 3:
                     # Individual resource operations
@@ -1165,6 +1193,10 @@ class RESTCatalogServer:
                         return self._table_partitions_handle(method, data, identifier, parameters)
                     elif resource_type == ResourcePaths.FUNCTIONS:
                         return self._function_handle(method, data, identifier)
+                    elif resource_type == ResourcePaths.RESOURCES:
+                        if len(path_parts) >= 4 and path_parts[3] in ("versions", "aliases"):
+                            return self._resource_versions_handle(method, data, identifier, path_parts, parameters)
+                        return self._resource_handle(method, data, identifier)
                     elif resource_type == ResourcePaths.MODELS:
                         return self._model_handle(method, identifier)
 
@@ -1210,6 +1242,27 @@ class RESTCatalogServer:
         except FunctionAlreadyExistException as e:
             response = ErrorResponse(
                 ErrorResponse.RESOURCE_TYPE_FUNCTION, e.identifier.get_full_name(), str(e), 409
+            )
+            return self._mock_response(response, 409)
+        except ResourceVersionNotExistException as e:
+            return self._mock_response(ErrorResponse(ErrorResponse.RESOURCE_TYPE_RESOURCE_VERSION,
+                                                     str(e.version_or_alias), str(e), 404), 404)
+        except ResourceVersionAlreadyExistException as e:
+            return self._mock_response(ErrorResponse(ErrorResponse.RESOURCE_TYPE_RESOURCE_VERSION,
+                                                     e.alias, str(e), 409), 409)
+        except ResourceFileNotAvailableException as e:
+            return self._mock_response(ErrorResponse(ErrorResponse.RESOURCE_TYPE_RESOURCE_FILE,
+                                                     e.identifier.get_object_name(), str(e), 404), 404)
+        except ValueError as e:
+            return self._mock_response(ErrorResponse(None, None, str(e), 400), 400)
+        except ResourceNotExistException as e:
+            response = ErrorResponse(
+                "RESOURCE", e.identifier.get_object_name(), str(e), 404
+            )
+            return self._mock_response(response, 404)
+        except ResourceAlreadyExistException as e:
+            response = ErrorResponse(
+                "RESOURCE", e.identifier.get_full_name(), str(e), 409
             )
             return self._mock_response(response, 409)
         except ModelNotExistException as e:
@@ -1815,6 +1868,235 @@ class RESTCatalogServer:
             response = ListFunctionsGloballyResponse(functions=[], next_page_token=None)
         return self._mock_response(response, 200)
 
+    # ======================= Resource Handlers ===============================
+
+    def _resources_handle(self, method: str, data: str, database_name: str,
+                          parameters: Dict[str, str]) -> Tuple[str, int]:
+        """Handle database-scoped resource list / create."""
+        if method == "GET":
+            resource_name_pattern = parameters.get(RESOURCE_NAME_PATTERN)
+            resources = [
+                key.split(".", 1)[1]
+                for key in self.resource_store.keys()
+                if key.startswith(database_name + ".")
+                and (not resource_name_pattern
+                     or self._match_name_pattern(key.split(".", 1)[1], resource_name_pattern))
+            ]
+            return self._generate_final_list_resources_response(parameters, resources)
+        elif method == "POST":
+            import json as json_module
+            request_dict = json_module.loads(data)
+            resource_name = request_dict.get("name")
+            key = f"{database_name}.{resource_name}"
+            if key in self.resource_store:
+                raise ResourceAlreadyExistException(Identifier.create(database_name, resource_name))
+            if key in self.table_metadata_store:
+                raise TableAlreadyExistException(Identifier.create(database_name, resource_name))
+            FileResourceType.from_value(request_dict["resourceType"]).validate_name(resource_name)
+            self.resource_store[key] = CreateResourceRequest(
+                name=resource_name, comment=request_dict.get("comment"),
+                resource_type=request_dict["resourceType"])
+            self.resource_versions[key] = {}
+            return self._mock_response("", 200)
+        return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
+
+    def _resource_handle(self, method: str, data: str, identifier: Identifier) -> Tuple[str, int]:
+        """Handle individual resource operations (GET, POST alter, DELETE)."""
+        key = identifier.get_full_name()
+        if method == "GET":
+            if key not in self.resource_store:
+                raise ResourceNotExistException(identifier)
+            return self._mock_response(self._latest_resource_version(identifier), 200)
+        elif method == "POST":
+            if key not in self.resource_store:
+                raise ResourceNotExistException(identifier)
+            import json as json_module
+            request_dict = json_module.loads(data)
+            changes = request_dict.get("changes", [])
+            self._apply_resource_changes(identifier, changes)
+            return self._mock_response("", 200)
+        elif method == "DELETE":
+            if key not in self.resource_store:
+                raise ResourceNotExistException(identifier)
+            del self.resource_store[key]
+            self.resource_versions.pop(key, None)
+            return self._mock_response("", 200)
+        return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
+
+    def _resource_details_handle(self, database_name: str,
+                                 parameters: Dict[str, str]) -> Tuple[str, int]:
+        """Handle resource details listing."""
+        resource_name_pattern = parameters.get(RESOURCE_NAME_PATTERN)
+        details = []
+        for key in self.resource_store:
+            if key.startswith(database_name + "."):
+                resource_name = key.split(".", 1)[1]
+                if not resource_name_pattern or self._match_name_pattern(resource_name, resource_name_pattern):
+                    if self.resource_versions[key]:
+                        details.append(self._latest_resource_version(Identifier.from_string(key)))
+        return self._generate_final_list_resource_details_response(parameters, details)
+
+    def _resources_globally_handle(self, parameters: Dict[str, str]) -> Tuple[str, int]:
+        """Handle catalog-scoped resource listing."""
+        database_name_pattern = parameters.get(DATABASE_NAME_PATTERN)
+        resource_name_pattern = parameters.get(RESOURCE_NAME_PATTERN)
+        identifiers = []
+        for key in self.resource_store.keys():
+            db_name, resource_name = key.split(".", 1)
+            if database_name_pattern and not self._match_name_pattern(db_name, database_name_pattern):
+                continue
+            if resource_name_pattern and not self._match_name_pattern(resource_name, resource_name_pattern):
+                continue
+            identifiers.append(Identifier.create(db_name, resource_name))
+        return self._generate_final_list_resources_globally_response(parameters, identifiers)
+
+    def _allocate_resource_version(self, key):
+        # Test fixture only; allocation and number reuse belong to the production service.
+        return max(self.resource_versions.get(key, {}), default=-1) + 1
+
+    def _latest_resource_version(self, identifier):
+        versions = self.resource_versions[identifier.get_full_name()]
+        if not versions:
+            raise ResourceFileNotAvailableException(identifier)
+        return versions[max(versions)]
+
+    def _resource_versions_handle(self, method, data, identifier, paths, parameters):
+        import json
+        key = identifier.get_full_name()
+        if key not in self.resource_store:
+            raise ResourceNotExistException(identifier)
+        versions = self.resource_versions[key]
+        if len(paths) == 4:
+            if method == "GET":
+                after = int(parameters.get(PAGE_TOKEN) or -1)
+                max_results = int(parameters.get(MAX_RESULTS) or 2)
+                if max_results <= 0:
+                    raise ValueError("maxResults must be positive")
+                remaining = [versions[n] for n in sorted(versions) if n > after]
+                page = remaining[:max_results]
+                token = str(page[-1].version) if len(remaining) > len(page) else None
+                return self._mock_response(ListResourceVersionsResponse(page, token), 200)
+            if method == "POST":
+                body = json.loads(data)
+                if any(field not in body for field in ("uri", "size", "lastModifiedTime")):
+                    raise ValueError("Version file uri, size and lastModifiedTime are required")
+                version = body.get("version")
+                if version is not None and (type(version) is not int or version != 0):
+                    raise ValueError("Omit version or use legacy integer 0")
+                spec = CreateResourceVersionRequest(
+                    uri=body.get("uri"), size=body.get("size", -1),
+                    last_modified_time=body.get("lastModifiedTime", -1),
+                    alias=body.get("alias"))
+                if spec.alias is not None and any(v.alias == spec.alias for v in versions.values()):
+                    raise ResourceVersionAlreadyExistException(identifier, spec.alias)
+                number = self._allocate_resource_version(key)
+                logical = self.resource_store[key]
+                versions[number] = GetResourceVersionResponse(
+                    name=logical.name, comment=logical.comment, resource_type=logical.resource_type,
+                    uri=spec.uri, size=spec.size, last_modified_time=spec.last_modified_time,
+                    version=number, alias=spec.alias)
+                return self._mock_response("", 200)
+        if len(paths) == 5 and paths[3] == "aliases":
+            alias = RESTUtil.decode_string(paths[4])
+            for version in versions.values():
+                if version.alias == alias:
+                    if method == "GET":
+                        return self._mock_response(version, 200)
+                    if method == "DELETE":
+                        versions[version.version] = replace(version, alias=None)
+                        return self._mock_response("", 200)
+                    return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
+            raise ResourceVersionNotExistException(identifier, alias)
+        if len(paths) == 5 or (len(paths) == 6 and paths[5] in ("resource", "aliases")):
+            number = int(paths[4])
+            if number not in versions:
+                raise ResourceVersionNotExistException(identifier, number)
+            if len(paths) == 5 and method == "GET":
+                return self._mock_response(versions[number], 200)
+            if len(paths) == 5 and method == "DELETE":
+                del versions[number]
+                return self._mock_response("", 200)
+            if len(paths) == 6 and paths[5] == "aliases" and method == "POST":
+                request = SetResourceVersionAliasRequest(json.loads(data).get("alias"))
+                alias = request.alias
+                if any(v.version != number and v.alias == alias for v in versions.values()):
+                    raise ResourceVersionAlreadyExistException(identifier, alias)
+                versions[number] = replace(versions[number], alias=alias)
+                return self._mock_response("", 200)
+            if len(paths) == 6 and method == "POST":
+                body = json.loads(data)
+                if any(field not in body for field in ("uri", "size", "lastModifiedTime")):
+                    raise ValueError("Version file uri, size and lastModifiedTime are required")
+                file = ResourceFileSpec(body["uri"], body["size"], body["lastModifiedTime"])
+                result = replace(versions[number], uri=file.uri, size=file.size,
+                                 last_modified_time=file.last_modified_time)
+                versions[number] = result
+                return self._mock_response(result, 200)
+        return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
+
+    def _apply_resource_changes(self, identifier: Identifier, changes: List[Dict]) -> None:
+        from pypaimon.resource.resource_change import Actions
+        key = identifier.get_full_name()
+        logical = self.resource_store[key]
+        comment = logical.comment
+        target = None
+        uri = None
+        for change in changes:
+            action = change.get(Actions.FIELD_TYPE)
+            if action == Actions.UPDATE_COMMENT_ACTION:
+                comment = change.get("comment")
+            elif action == Actions.UPDATE_URI_ACTION:
+                target = self._latest_resource_version(identifier)
+                uri = change.get("uri")
+                ResourceFileSpec(uri, target.size, target.last_modified_time)
+        self.resource_store[key] = replace(logical, comment=comment)
+        for number, previous in self.resource_versions[key].items():
+            self.resource_versions[key][number] = replace(
+                previous, comment=comment,
+                uri=uri if target is not None and number == target.version else previous.uri)
+
+    def _generate_final_list_resources_response(self, parameters: Dict[str, str],
+                                                resources: List[str]) -> Tuple[str, int]:
+        if resources:
+            max_results = self._get_max_results(parameters)
+            page_token = parameters.get(PAGE_TOKEN)
+            paged = self._build_paged_entities(resources, max_results, page_token)
+            response = ListResourcesResponse(
+                resources=paged.elements,
+                next_page_token=paged.next_page_token
+            )
+        else:
+            response = ListResourcesResponse(resources=[], next_page_token=None)
+        return self._mock_response(response, 200)
+
+    def _generate_final_list_resource_details_response(self, parameters: Dict[str, str],
+                                                       details: List) -> Tuple[str, int]:
+        if details:
+            max_results = self._get_max_results(parameters)
+            page_token = parameters.get(PAGE_TOKEN)
+            paged = self._build_paged_entities(details, max_results, page_token)
+            response = ListResourceDetailsResponse(
+                resources=paged.elements,
+                next_page_token=paged.next_page_token,
+            )
+        else:
+            response = ListResourceDetailsResponse(resources=[], next_page_token=None)
+        return self._mock_response(response, 200)
+
+    def _generate_final_list_resources_globally_response(self, parameters: Dict[str, str],
+                                                         identifiers: List) -> Tuple[str, int]:
+        if identifiers:
+            max_results = self._get_max_results(parameters)
+            page_token = parameters.get(PAGE_TOKEN)
+            paged = self._build_paged_entities(identifiers, max_results, page_token)
+            response = ListResourcesGloballyResponse(
+                resources=paged.elements,
+                next_page_token=paged.next_page_token,
+            )
+        else:
+            response = ListResourcesGloballyResponse(resources=[], next_page_token=None)
+        return self._mock_response(response, 200)
+
     def _table_partitions_handle(
             self, method: str, data: str, identifier: Identifier,
             parameters: Dict[str, str]) -> Tuple[str, int]:
@@ -2072,6 +2354,8 @@ class RESTCatalogServer:
                 create_table = JSON.from_json(data, CreateTableRequest)
                 if create_table.identifier.get_full_name() in self.table_metadata_store:
                     raise TableAlreadyExistException(create_table.identifier)
+                if create_table.identifier.get_full_name() in self.resource_store:
+                    raise ResourceAlreadyExistException(create_table.identifier)
                 options = create_table.schema.options
                 external = PATH in options and options.get(TYPE, 'table').strip().lower() == 'table'
                 schema_id = 0

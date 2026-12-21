@@ -55,6 +55,7 @@ payloads, and error responses are defined in the OpenAPI specification.
 | Branches and tags | Manage named histories and retained snapshots. | Table-scoped `branches` and `tags`. |
 | Consumers | List and reset streaming consumer progress. | Table-scoped `consumers`. |
 | Views and functions | Manage reusable SQL and function definitions. | Database- and catalog-scoped `views` and `functions`. |
+| [Resources](../resources) | Register files, manage versions and aliases, and retrieve file metadata. | Catalog- and database-scoped `resources`, database-scoped `resource-details`, and resource-scoped `versions` and `aliases`. |
 
 In this table, **table-scoped** means
 `/v1/{prefix}/databases/{database}/tables/{table}`. Catalog-wide listing and detail-listing

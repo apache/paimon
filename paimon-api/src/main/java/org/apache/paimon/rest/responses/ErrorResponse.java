@@ -31,6 +31,10 @@ import javax.annotation.Nullable;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class ErrorResponse implements RESTResponse {
 
+    public static final String RESOURCE_TYPE_RESOURCE = "RESOURCE";
+    public static final String RESOURCE_TYPE_RESOURCE_VERSION = "RESOURCE_VERSION";
+    public static final String RESOURCE_TYPE_RESOURCE_FILE = "RESOURCE_FILE";
+
     public static final String RESOURCE_TYPE_DATABASE = "DATABASE";
 
     public static final String RESOURCE_TYPE_TABLE = "TABLE";

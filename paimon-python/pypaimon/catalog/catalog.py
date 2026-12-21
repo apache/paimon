@@ -23,6 +23,7 @@ from pypaimon.catalog.database import Database
 from pypaimon.catalog.rest.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
+from pypaimon.resource.resource_type import ResourceType
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
@@ -466,6 +467,70 @@ class Catalog(ABC):
         raise NotImplementedError(
             "list_tags_paged is not supported by this catalog."
         )
+
+    def list_resources(self, database_name: str) -> List[str]:
+        raise NotImplementedError("list_resources is not supported by this catalog")
+
+    def list_resources_paged(self, database_name: str, max_results=None,
+                             page_token=None, resource_name_pattern=None) -> PagedList[str]:
+        return PagedList(self.list_resources(database_name), None)
+
+    def list_resources_paged_globally(self, database_name_pattern=None,
+                                      resource_name_pattern=None, max_results=None,
+                                      page_token=None) -> PagedList[Identifier]:
+        raise NotImplementedError("list_resources_paged_globally is not supported by this catalog")
+
+    def list_resource_details_paged(self, database_name: str, max_results=None,
+                                    page_token=None, resource_name_pattern=None) -> PagedList:
+        """Compatibility default: an empty details page does not imply Resource support."""
+        return PagedList([], None)
+
+    def get_resource(self, identifier: Union[str, Identifier]):
+        raise NotImplementedError("get_resource is not supported by this catalog")
+
+    def drop_resource(self, identifier: Union[str, Identifier], ignore_if_not_exists=False):
+        raise NotImplementedError("drop_resource is not supported by this catalog")
+
+    def alter_resource(self, identifier: Union[str, Identifier], changes, ignore_if_not_exists=False):
+        raise NotImplementedError("alter_resource is not supported by this catalog")
+
+    def create_resource(self, identifier: Union[str, Identifier], resource_type: ResourceType,
+                        comment: Optional[str] = None, ignore_if_exists: bool = False) -> None:
+        """Create a logical resource without a file or version.
+
+        Register its first file and subsequent versions with create_resource_version().
+        ignore_if_exists skips an existing logical resource without changing its versions,
+        including when it has no versions.
+        """
+        raise NotImplementedError("Resource management is not supported by this catalog")
+
+    def create_resource_version(self, identifier, file_spec, alias=None):
+        """Register file metadata and an optional alias; the server allocates the number."""
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def get_resource_version(self, identifier, version):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def get_resource_version_by_alias(self, identifier, alias):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def list_resource_versions(self, identifier):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def list_resource_versions_paged(self, identifier, max_results=None, page_token=None):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def update_resource_version(self, identifier, version, spec):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def set_resource_version_alias(self, identifier, version, alias):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def delete_resource_version_alias(self, identifier, alias):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
+
+    def delete_resource_version(self, identifier, version):
+        raise NotImplementedError("Resource versions are not supported by this catalog")
 
     def rename_tag(
             self,

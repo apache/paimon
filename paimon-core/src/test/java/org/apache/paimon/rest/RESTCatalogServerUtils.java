@@ -28,10 +28,16 @@ import org.apache.paimon.management.ListPermissionsRequest;
 import org.apache.paimon.management.PermissionResource;
 import org.apache.paimon.management.ResourceType;
 import org.apache.paimon.management.RowFilter;
+import org.apache.paimon.partition.Partition;
+import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.rest.requests.DropPolicyRequest;
+import org.apache.paimon.rest.responses.GetFunctionResponse;
+import org.apache.paimon.rest.responses.GetResourceResponse;
+import org.apache.paimon.rest.responses.GetTableResponse;
+import org.apache.paimon.rest.responses.GetViewResponse;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -130,6 +136,55 @@ final class RESTCatalogServerUtils {
             current = cause;
         }
         return throwable.getClass().getSimpleName();
+    }
+
+    static int compareTo(Object o1, Object o2) {
+        String pagedKey1 = getPagedKey(o1);
+        String pagedKey2 = getPagedKey(o2);
+        if (Objects.isNull(pagedKey1) && Objects.nonNull(pagedKey2)) {
+            return 0;
+        } else if (Objects.isNull(pagedKey1)) {
+            return -1;
+        } else if (Objects.isNull(pagedKey2)) {
+            return 1;
+        } else {
+            return pagedKey1.compareTo(pagedKey2);
+        }
+    }
+
+    static <T> String getNextPageTokenForEntities(List<T> entities, Integer maxResults) {
+        if (entities == null
+                || entities.isEmpty()
+                || Objects.isNull(maxResults)
+                || entities.size() < maxResults) {
+            return null;
+        }
+        // return the last entity name
+        return getPagedKey(entities.get(entities.size() - 1));
+    }
+
+    static <T> String getPagedKey(T entity) {
+        if (Objects.isNull(entity)) {
+            return null;
+        } else if (entity instanceof String) {
+            return (String) entity;
+        } else if (entity instanceof GetTableResponse) {
+            return ((GetTableResponse) entity).getName();
+        } else if (entity instanceof GetViewResponse) {
+            return ((GetViewResponse) entity).getName();
+        } else if (entity instanceof Partition) {
+            return PartitionUtils.buildPartitionName(((Partition) entity).spec());
+        } else if (entity instanceof GetFunctionResponse) {
+            GetFunctionResponse functionResponse = (GetFunctionResponse) entity;
+            return functionResponse.name();
+        } else if (entity instanceof GetResourceResponse) {
+            return ((GetResourceResponse) entity).name();
+        } else if (entity instanceof Identifier) {
+            Identifier identifier = (Identifier) entity;
+            return identifier.getFullName();
+        } else {
+            return entity.toString();
+        }
     }
 
     static <T> PagedList<T> buildManagementPage(

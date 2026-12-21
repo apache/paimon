@@ -100,6 +100,17 @@ public class RequestJacksonCompatibilityTest {
                             "name",
                             "options"),
                     requestCase(
+                            CreateResourceRequest.class,
+                            "{\"name\":\"lib.jar\",\"comment\":\"library\",\"resourceType\":\"jar\"}",
+                            request -> {
+                                assertThat(request.name()).isEqualTo("lib.jar");
+                                assertThat(request.comment()).isEqualTo("library");
+                                assertThat(request.resourceType()).isEqualTo("jar");
+                            },
+                            "name",
+                            "comment",
+                            "resourceType"),
+                    requestCase(
                             CreateTagRequest.class,
                             "{\"tagName\":\"v2\",\"snapshotId\":42,\"timeRetained\":\"7 d\"}",
                             request -> {
@@ -210,6 +221,7 @@ public class RequestJacksonCompatibilityTest {
             Stream.<Class<? extends RESTRequest>>of(
                             UpsertSemanticViewRequest.class,
                             AlterFunctionRequest.class,
+                            AlterResourceRequest.class,
                             AlterTableRequest.class,
                             AlterViewRequest.class,
                             CommitTableRequest.class,

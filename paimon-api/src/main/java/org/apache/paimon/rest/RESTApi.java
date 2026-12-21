@@ -35,6 +35,9 @@ import org.apache.paimon.management.PolicyType;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.resource.ResourceChange;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceType;
 import org.apache.paimon.rest.auth.AuthProvider;
 import org.apache.paimon.rest.auth.RESTAuthFunction;
 import org.apache.paimon.rest.exceptions.AlreadyExistsException;
@@ -42,6 +45,7 @@ import org.apache.paimon.rest.exceptions.ForbiddenException;
 import org.apache.paimon.rest.exceptions.NoSuchResourceException;
 import org.apache.paimon.rest.requests.AlterDatabaseRequest;
 import org.apache.paimon.rest.requests.AlterFunctionRequest;
+import org.apache.paimon.rest.requests.AlterResourceRequest;
 import org.apache.paimon.rest.requests.AlterTableRequest;
 import org.apache.paimon.rest.requests.AlterViewRequest;
 import org.apache.paimon.rest.requests.AuthTableQueryRequest;
@@ -52,6 +56,8 @@ import org.apache.paimon.rest.requests.CreateDatabaseRequest;
 import org.apache.paimon.rest.requests.CreateFunctionRequest;
 import org.apache.paimon.rest.requests.CreateModelRequest;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
+import org.apache.paimon.rest.requests.CreateResourceRequest;
+import org.apache.paimon.rest.requests.CreateResourceVersionRequest;
 import org.apache.paimon.rest.requests.CreateTableRequest;
 import org.apache.paimon.rest.requests.CreateTagRequest;
 import org.apache.paimon.rest.requests.CreateViewRequest;
@@ -72,6 +78,8 @@ import org.apache.paimon.rest.requests.ResetConsumerRequest;
 import org.apache.paimon.rest.requests.RevokePermissionRequest;
 import org.apache.paimon.rest.requests.RollbackSchemaRequest;
 import org.apache.paimon.rest.requests.RollbackTableRequest;
+import org.apache.paimon.rest.requests.SetResourceVersionAliasRequest;
+import org.apache.paimon.rest.requests.UpdateResourceVersionRequest;
 import org.apache.paimon.rest.requests.UpsertLabelRequest;
 import org.apache.paimon.rest.requests.UpsertSemanticViewRequest;
 import org.apache.paimon.rest.responses.AlterDatabaseResponse;
@@ -86,6 +94,8 @@ import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
 import org.apache.paimon.rest.responses.GetLabelResponse;
 import org.apache.paimon.rest.responses.GetModelResponse;
+import org.apache.paimon.rest.responses.GetResourceResponse;
+import org.apache.paimon.rest.responses.GetResourceVersionResponse;
 import org.apache.paimon.rest.responses.GetSchemaResponse;
 import org.apache.paimon.rest.responses.GetSemanticViewResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
@@ -105,6 +115,10 @@ import org.apache.paimon.rest.responses.ListModelsResponse;
 import org.apache.paimon.rest.responses.ListPartitionsResponse;
 import org.apache.paimon.rest.responses.ListPermissionsResponse;
 import org.apache.paimon.rest.responses.ListPoliciesResponse;
+import org.apache.paimon.rest.responses.ListResourceDetailsResponse;
+import org.apache.paimon.rest.responses.ListResourceVersionsResponse;
+import org.apache.paimon.rest.responses.ListResourcesGloballyResponse;
+import org.apache.paimon.rest.responses.ListResourcesResponse;
 import org.apache.paimon.rest.responses.ListSchemasResponse;
 import org.apache.paimon.rest.responses.ListSemanticViewsResponse;
 import org.apache.paimon.rest.responses.ListSnapshotsResponse;
@@ -200,6 +214,7 @@ public class RESTApi {
     public static final String TABLE_TYPE = "tableType";
     public static final String VIEW_NAME_PATTERN = "viewNamePattern";
     public static final String FUNCTION_NAME_PATTERN = "functionNamePattern";
+    public static final String RESOURCE_NAME_PATTERN = "resourceNamePattern";
     public static final String PARTITION_NAME_PATTERN = "partitionNamePattern";
     public static final String TAG_NAME_PREFIX = "tagNamePrefix";
     public static final String ENTITY_TYPE = "entityType";
@@ -2040,6 +2055,267 @@ public class RESTApi {
                 restAuthFunction);
     }
 
+    // ==================== Resources ==========================
+
+    /**
+     * List resources for database.
+     *
+     * @param databaseName database name
+     * @return a list of resource names
+     */
+    public List<String> listResources(String databaseName) {
+        return listResourceDataFromPageApi(
+                queryParams ->
+                        client.get(
+                                resourcePaths.resources(databaseName),
+                                queryParams,
+                                ListResourcesResponse.class,
+                                restAuthFunction));
+    }
+
+    /**
+     * List resources by page.
+     *
+     * @param databaseName database name
+     * @param maxResults Optional maximum number of results.
+     * @param pageToken Optional next page token.
+     * @param resourceNamePattern A sql LIKE pattern (%) for resource names.
+     * @return {@link PagedList}: elements and nextPageToken.
+     * @throws NoSuchResourceException if the database does not exist
+     */
+    public PagedList<String> listResourcesPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern) {
+        ListResourcesResponse response =
+                client.get(
+                        resourcePaths.resources(databaseName),
+                        buildPagedQueryParams(
+                                maxResults,
+                                pageToken,
+                                Pair.of(RESOURCE_NAME_PATTERN, resourceNamePattern)),
+                        ListResourcesResponse.class,
+                        restAuthFunction);
+        List<String> resources = response.resources();
+        if (resources == null) {
+            return new PagedList<>(emptyList(), response.getNextPageToken());
+        }
+        return new PagedList<>(resources, response.getNextPageToken());
+    }
+
+    /**
+     * List resource details.
+     *
+     * @param databaseName database name
+     * @param maxResults Optional maximum number of results.
+     * @param pageToken Optional next page token.
+     * @param resourceNamePattern A sql LIKE pattern (%) for resource names.
+     * @return {@link PagedList}: elements and nextPageToken.
+     * @throws NoSuchResourceException if the database does not exist
+     */
+    public PagedList<GetResourceResponse> listResourceDetailsPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern) {
+        ListResourceDetailsResponse response =
+                client.get(
+                        resourcePaths.resourceDetails(databaseName),
+                        buildPagedQueryParams(
+                                maxResults,
+                                pageToken,
+                                Pair.of(RESOURCE_NAME_PATTERN, resourceNamePattern)),
+                        ListResourceDetailsResponse.class,
+                        restAuthFunction);
+        List<GetResourceResponse> resourceDetails = response.data();
+        if (resourceDetails == null) {
+            return new PagedList<>(emptyList(), response.getNextPageToken());
+        }
+        return new PagedList<>(resourceDetails, response.getNextPageToken());
+    }
+
+    /**
+     * Get a resource by identifier.
+     *
+     * @param identifier the identifier of the resource to retrieve
+     * @return the resource response object
+     * @throws NoSuchResourceException if the resource does not exist
+     */
+    public GetResourceResponse getResource(Identifier identifier) {
+        return client.get(
+                resourcePaths.resource(identifier.getDatabaseName(), identifier.getObjectName()),
+                GetResourceResponse.class,
+                restAuthFunction);
+    }
+
+    /**
+     * Create a resource.
+     *
+     * @param identifier database name and resource name.
+     * @param comment optional comment describing the resource
+     * @param resourceType the type of resource
+     * @throws AlreadyExistsException if a resource already exists
+     */
+    public void createResource(
+            Identifier identifier, @Nullable String comment, ResourceType resourceType) {
+        checkArgument(identifier != null, "Resource identifier must not be null.");
+        RESTUtil.validateResourceName(identifier.getObjectName());
+        checkArgument(resourceType != null, "Resource type must not be null.");
+        resourceType.validateName(identifier.getObjectName());
+        client.postWithoutRetry(
+                resourcePaths.resources(identifier.getDatabaseName()),
+                new CreateResourceRequest(
+                        identifier.getObjectName(), comment, resourceType.getValue()),
+                restAuthFunction);
+    }
+
+    public void createResourceVersion(
+            Identifier identifier, ResourceFileSpec fileSpec, @Nullable String alias) {
+        checkArgument(fileSpec != null, "Resource file metadata must not be null.");
+        CreateResourceVersionRequest request =
+                new CreateResourceVersionRequest(
+                        alias, fileSpec.uri(), fileSpec.size(), fileSpec.lastModifiedTime());
+        client.postWithoutRetry(
+                resourcePaths.resourceVersions(
+                        identifier.getDatabaseName(), identifier.getObjectName()),
+                request,
+                restAuthFunction);
+    }
+
+    public GetResourceVersionResponse getResourceVersion(Identifier identifier, int version) {
+        return client.get(
+                resourcePaths.resourceVersion(
+                        identifier.getDatabaseName(), identifier.getObjectName(), version),
+                GetResourceVersionResponse.class,
+                restAuthFunction);
+    }
+
+    public GetResourceVersionResponse getResourceVersionByAlias(
+            Identifier identifier, String alias) {
+        return client.get(
+                resourcePaths.resourceVersionByAlias(
+                        identifier.getDatabaseName(), identifier.getObjectName(), alias),
+                GetResourceVersionResponse.class,
+                restAuthFunction);
+    }
+
+    public List<GetResourceVersionResponse> listResourceVersions(Identifier identifier) {
+        return listResourceDataFromPageApi(
+                params ->
+                        client.get(
+                                resourcePaths.resourceVersions(
+                                        identifier.getDatabaseName(), identifier.getObjectName()),
+                                params,
+                                ListResourceVersionsResponse.class,
+                                restAuthFunction));
+    }
+
+    public PagedList<GetResourceVersionResponse> listResourceVersionsPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken) {
+        ListResourceVersionsResponse response =
+                client.get(
+                        resourcePaths.resourceVersions(
+                                identifier.getDatabaseName(), identifier.getObjectName()),
+                        buildPagedQueryParams(maxResults, pageToken),
+                        ListResourceVersionsResponse.class,
+                        restAuthFunction);
+        return new PagedList<>(
+                response.data() == null ? emptyList() : response.data(),
+                response.getNextPageToken());
+    }
+
+    public GetResourceVersionResponse updateResourceVersion(
+            Identifier identifier, int version, ResourceFileSpec spec) {
+        checkArgument(spec != null, "Resource file metadata must not be null.");
+        return client.postWithoutRetry(
+                resourcePaths.resourceVersionFile(
+                        identifier.getDatabaseName(), identifier.getObjectName(), version),
+                new UpdateResourceVersionRequest(spec.uri(), spec.size(), spec.lastModifiedTime()),
+                GetResourceVersionResponse.class,
+                restAuthFunction);
+    }
+
+    public void setResourceVersionAlias(Identifier identifier, int version, String alias) {
+        client.postWithoutRetry(
+                resourcePaths.resourceVersionAlias(
+                        identifier.getDatabaseName(), identifier.getObjectName(), version),
+                new SetResourceVersionAliasRequest(alias),
+                restAuthFunction);
+    }
+
+    public void deleteResourceVersionAlias(Identifier identifier, String alias) {
+        client.deleteWithoutRetry(
+                resourcePaths.resourceVersionByAlias(
+                        identifier.getDatabaseName(), identifier.getObjectName(), alias),
+                restAuthFunction);
+    }
+
+    public void deleteResourceVersion(Identifier identifier, int version) {
+        client.deleteWithoutRetry(
+                resourcePaths.resourceVersion(
+                        identifier.getDatabaseName(), identifier.getObjectName(), version),
+                restAuthFunction);
+    }
+
+    /**
+     * Drop a resource.
+     *
+     * @param identifier database name and resource name.
+     * @throws NoSuchResourceException if the resource does not exist
+     */
+    public void dropResource(Identifier identifier) {
+        client.deleteWithoutRetry(
+                resourcePaths.resource(identifier.getDatabaseName(), identifier.getObjectName()),
+                restAuthFunction);
+    }
+
+    /**
+     * Alter a resource.
+     *
+     * @param identifier database name and resource name.
+     * @param changes list of resource changes to apply
+     * @throws NoSuchResourceException if the resource does not exist
+     * @throws ForbiddenException if the user lacks permission to modify the resource
+     */
+    public void alterResource(Identifier identifier, List<ResourceChange> changes) {
+        client.postWithoutRetry(
+                resourcePaths.resource(identifier.getDatabaseName(), identifier.getObjectName()),
+                new AlterResourceRequest(changes),
+                restAuthFunction);
+    }
+
+    /**
+     * List resources for a catalog globally.
+     *
+     * @param databaseNamePattern A sql LIKE pattern (%) for database names.
+     * @param resourceNamePattern A sql LIKE pattern (%) for resource names.
+     * @param maxResults Optional maximum number of results.
+     * @param pageToken Optional next page token.
+     * @return {@link PagedList}: elements and nextPageToken.
+     */
+    public PagedList<Identifier> listResourcesPagedGlobally(
+            @Nullable String databaseNamePattern,
+            @Nullable String resourceNamePattern,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken) {
+        ListResourcesGloballyResponse response =
+                client.get(
+                        resourcePaths.resources(),
+                        buildPagedQueryParams(
+                                maxResults,
+                                pageToken,
+                                Pair.of(DATABASE_NAME_PATTERN, databaseNamePattern),
+                                Pair.of(RESOURCE_NAME_PATTERN, resourceNamePattern)),
+                        ListResourcesGloballyResponse.class,
+                        restAuthFunction);
+        List<Identifier> resources = response.data();
+        if (resources == null) {
+            return new PagedList<>(emptyList(), response.getNextPageToken());
+        }
+        return new PagedList<>(resources, response.getNextPageToken());
+    }
+
     /**
      * Load token for File System of this table.
      *
@@ -2084,6 +2360,26 @@ public class RESTApi {
             }
             if (pageToken == null) {
                 break;
+            }
+        } while (StringUtils.isNotEmpty(pageToken));
+        return results;
+    }
+
+    @VisibleForTesting
+    <T> List<T> listResourceDataFromPageApi(
+            Function<Map<String, String>, PagedResponse<T>> pageApi) {
+        List<T> results = new ArrayList<>();
+        Map<String, String> queryParams = Maps.newHashMap();
+        String pageToken = null;
+        do {
+            if (pageToken != null) {
+                queryParams.put(PAGE_TOKEN, pageToken);
+            }
+            PagedResponse<T> response = pageApi.apply(queryParams);
+            pageToken = response.getNextPageToken();
+            List<T> elements = response.data();
+            if (elements != null) {
+                results.addAll(elements);
             }
         } while (StringUtils.isNotEmpty(pageToken));
         return results;

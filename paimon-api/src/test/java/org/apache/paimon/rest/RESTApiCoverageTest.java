@@ -31,6 +31,7 @@ import org.apache.paimon.management.PermissionResource;
 import org.apache.paimon.management.ResourceType;
 import org.apache.paimon.management.RowFilter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.resource.ResourceFileSpec;
 import org.apache.paimon.rest.requests.CreateModelRequest;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.view.SemanticViewDefinition;
@@ -310,6 +311,7 @@ class RESTApiCoverageTest {
         PermissionResource table =
                 new PermissionResource(ResourceType.TABLE, "db", "t", null, null);
         Map<Class<?>, Object> arguments = new HashMap<>();
+        arguments.put(ResourceFileSpec.class, new ResourceFileSpec("file:///t", 1L, 0L));
         arguments.put(String.class, "SELECT");
         arguments.put(Integer.class, 1);
         arguments.put(int.class, 1);
