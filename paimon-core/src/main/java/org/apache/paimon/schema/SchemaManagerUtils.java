@@ -147,7 +147,7 @@ final class SchemaManagerUtils {
         List<DataField> newFields = new ArrayList<>(oldTableSchema.fields());
         AtomicInteger highestFieldId = new AtomicInteger(oldTableSchema.highestFieldId());
         String newComment = oldTableSchema.comment();
-        List<String> newPrimaryKeys = oldTableSchema.primaryKeys();
+        List<String> newPrimaryKeys = new ArrayList<>(oldTableSchema.primaryKeys());
         for (SchemaChange change : changes) {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
@@ -299,9 +299,14 @@ final class SchemaManagerUtils {
                         }
                     }
                 }.updateIntermediateColumn(newFields, 0);
+                // Later changes can refer to the new name or reuse the old one.
+                if (rename.fieldNames().length == 1) {
+                    Collections.replaceAll(
+                            newPrimaryKeys, rename.fieldNames()[0], rename.newName());
+                }
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
-                dropColumnValidation(oldTableSchema, drop);
+                dropColumnValidation(oldTableSchema, newPrimaryKeys, drop);
                 if (drop.fieldNames().length == 1) {
                     String dropName = drop.fieldNames()[0];
                     newFields.stream()
@@ -327,7 +332,7 @@ final class SchemaManagerUtils {
             } else if (change instanceof UpdateColumnType) {
                 UpdateColumnType update = (UpdateColumnType) change;
                 assertNotUpdatingPartitionKeys(oldTableSchema, update.fieldNames(), "update");
-                assertNotUpdatingPrimaryKeys(oldTableSchema, update.fieldNames(), "update");
+                assertNotUpdatingPrimaryKeys(newPrimaryKeys, update.fieldNames(), "update");
                 assertNotUpdatingPrimaryKeyIndexColumn(
                         oldTableSchema, update.fieldNames(), "update type of");
                 assertNotChangingBlobColumnType(
@@ -379,7 +384,7 @@ final class SchemaManagerUtils {
                 UpdateColumnNullability update = (UpdateColumnNullability) change;
                 if (update.newNullability()) {
                     assertNotUpdatingPrimaryKeys(
-                            oldTableSchema, update.fieldNames(), "change nullability of");
+                            newPrimaryKeys, update.fieldNames(), "change nullability of");
                 }
                 updateNestedColumn(
                         newFields,
@@ -451,7 +456,7 @@ final class SchemaManagerUtils {
                     throw new UnsupportedOperationException(
                             "Cannot drop primary keys on a non-empty table.");
                 }
-                newPrimaryKeys = Collections.emptyList();
+                newPrimaryKeys.clear();
             } else {
                 throw new UnsupportedOperationException("Unsupported change: " + change.getClass());
             }
@@ -463,8 +468,7 @@ final class SchemaManagerUtils {
                 new Schema(
                         newFields,
                         oldTableSchema.partitionKeys(),
-                        applyNotNestedColumnRename(
-                                newPrimaryKeys, Iterables.filter(changes, RenameColumn.class)),
+                        newPrimaryKeys,
                         applyRenameColumnsToOptions(newOptions, changes),
                         newComment);
 
@@ -674,22 +678,17 @@ final class SchemaManagerUtils {
 
         // case 1: the option key is fixed and only value may contain field names
 
-        // bucket key rename
-        String bucketKeysStr = options.get(BUCKET_KEY.key());
-        if (!StringUtils.isNullOrWhitespaceOnly(bucketKeysStr)) {
-            List<String> bucketColumns = Arrays.asList(bucketKeysStr.split(","));
-            List<String> newBucketColumns =
-                    applyNotNestedColumnRename(bucketColumns, renameMappings);
-            newOptions.put(BUCKET_KEY.key(), String.join(",", newBucketColumns));
-        }
-
-        // sequence field rename
-        String sequenceFieldsStr = options.get(SEQUENCE_FIELD.key());
-        if (!StringUtils.isNullOrWhitespaceOnly(sequenceFieldsStr)) {
-            List<String> sequenceFields = Arrays.asList(sequenceFieldsStr.split(","));
-            List<String> newSequenceFields =
-                    applyNotNestedColumnRename(sequenceFields, renameMappings);
-            newOptions.put(SEQUENCE_FIELD.key(), String.join(",", newSequenceFields));
+        for (String key : Arrays.asList(BUCKET_KEY.key(), SEQUENCE_FIELD.key())) {
+            String value = options.get(key);
+            if (!StringUtils.isNullOrWhitespaceOnly(value)) {
+                List<String> columns = Arrays.asList(value.split(",", -1));
+                for (RenameColumn rename : renameColumns) {
+                    String source = rename.fieldNames()[0];
+                    columns.replaceAll(
+                            column -> source.equals(column.trim()) ? rename.newName() : column);
+                }
+                newOptions.put(key, String.join(",", columns));
+            }
         }
 
         // case 2: the option key is composed of certain fixed prefixes, suffixes, and the field
@@ -788,23 +787,6 @@ final class SchemaManagerUtils {
         return newOptions;
     }
 
-    // Apply column rename changes on not nested columns to the list of column names, this will not
-    // change the order of the column names
-    static List<String> applyNotNestedColumnRename(
-            List<String> columns, Iterable<RenameColumn> renames) {
-        if (Iterables.isEmpty(renames)) {
-            return columns;
-        }
-
-        Map<String, String> columnNames = Maps.newHashMap();
-        for (RenameColumn renameColumn : renames) {
-            if (renameColumn.fieldNames().length == 1) {
-                columnNames.put(renameColumn.fieldNames()[0], renameColumn.newName());
-            }
-        }
-        return applyNotNestedColumnRename(columns, columnNames);
-    }
-
     static List<String> applyNotNestedColumnRename(
             List<String> columns, Map<String, String> renameMapping) {
 
@@ -814,14 +796,14 @@ final class SchemaManagerUtils {
                 .collect(Collectors.toList());
     }
 
-    static void dropColumnValidation(TableSchema schema, DropColumn change) {
+    static void dropColumnValidation(
+            TableSchema schema, List<String> primaryKeys, DropColumn change) {
         // primary keys and partition keys can't be nested columns
         if (change.fieldNames().length > 1) {
             return;
         }
         String columnToDrop = change.fieldNames()[0];
-        if (schema.partitionKeys().contains(columnToDrop)
-                || schema.primaryKeys().contains(columnToDrop)) {
+        if (schema.partitionKeys().contains(columnToDrop) || primaryKeys.contains(columnToDrop)) {
             throw new UnsupportedOperationException(
                     String.format("Cannot drop partition key or primary key: [%s]", columnToDrop));
         }
@@ -842,13 +824,13 @@ final class SchemaManagerUtils {
     }
 
     static void assertNotUpdatingPrimaryKeys(
-            TableSchema schema, String[] fieldNames, String operation) {
+            List<String> primaryKeys, String[] fieldNames, String operation) {
         // primary keys can't be nested columns
         if (fieldNames.length > 1) {
             return;
         }
         String fieldName = fieldNames[0];
-        if (schema.primaryKeys().contains(fieldName)) {
+        if (primaryKeys.contains(fieldName)) {
             throw new UnsupportedOperationException(
                     String.format("Cannot %s primary key", operation));
         }

@@ -941,6 +941,113 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testAlterRenamedPrimaryKey() throws Exception {
+        TableSchema original =
+                schemaManager.createTable(
+                        Schema.newBuilder()
+                                .column("shard", DataTypes.INT())
+                                .column("id", DataTypes.INT())
+                                .primaryKey("shard", "id")
+                                .option("bucket", "4")
+                                .option("bucket-key", "shard")
+                                .build());
+        SchemaChange rename = SchemaChange.renameColumn("id", "account");
+
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        rename,
+                                        SchemaChange.updateColumnType(
+                                                "account", DataTypes.BIGINT().notNull())))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot update primary key");
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        rename,
+                                        SchemaChange.updateColumnNullability("account", true)))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot change nullability of primary key");
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        rename,
+                                        SchemaChange.dropColumn("account"),
+                                        SchemaChange.addColumn("account", DataTypes.INT())))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot drop partition key or primary key: [account]");
+        assertThat(schemaManager.listAllIds()).containsExactly(original.id());
+    }
+
+    @Test
+    public void testReuseOldPrimaryKeyName() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder().column("id", DataTypes.INT()).primaryKey("id").build());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("id", "account"),
+                        SchemaChange.addColumn("id", DataTypes.INT()),
+                        SchemaChange.updateColumnType("id", DataTypes.BIGINT()));
+
+        assertThat(schema.primaryKeys()).containsExactly("account");
+        assertThat(schema.logicalRowType().getTypeAt(1)).isEqualTo(DataTypes.BIGINT());
+    }
+
+    @Test
+    public void testReuseIntermediatePrimaryKeyName() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("group_id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("bucket-key", "id")
+                        .build());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("id", "account"),
+                        SchemaChange.renameColumn("account", "customer"),
+                        SchemaChange.renameColumn("group_id", "account"));
+
+        assertThat(schema.primaryKeys()).containsExactly("customer");
+        assertThat(schema.bucketKeys()).containsExactly("customer");
+
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(11, 7));
+            write.write(GenericRow.of(22, 7));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+        assertThat(readRecords(table, null)).containsExactlyInAnyOrder("11, 7", "22, 7");
+    }
+
+    @Test
+    public void testSwapPrimaryKeyColumns() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("region", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .primaryKey("region", "id")
+                        .option("bucket", "4")
+                        .option("bucket-key", "id, region")
+                        .option("sequence.field", "id")
+                        .build());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("id", "tmp"),
+                        SchemaChange.renameColumn("region", "id"),
+                        SchemaChange.renameColumn("tmp", "region"));
+
+        assertThat(schema.primaryKeys()).containsExactly("id", "region");
+        assertThat(schema.bucketKeys()).containsExactly("region", "id");
+        assertThat(schema.options()).containsEntry("sequence.field", "region");
+    }
+
+    @Test
     public void testRenameBucketKeyColumn() throws Exception {
         Schema schema =
                 new Schema(
