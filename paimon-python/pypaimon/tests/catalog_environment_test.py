@@ -412,6 +412,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
     def test_filesystem_catalog_does_not_load_remote_catalogs(self):
         import subprocess
         import sys
+        from pathlib import Path
 
         subprocess.run([sys.executable, '-c', """
 import sys
@@ -424,7 +425,7 @@ assert 'rest' in CatalogFactory.CATALOG_REGISTRY
 assert 'jdbc' in CatalogFactory.CATALOG_REGISTRY
 for module in ('api.api_response', 'catalog.rest.rest_catalog', 'catalog.jdbc_catalog', 'api.rest_api'):
     assert 'pypaimon.' + module not in sys.modules, module
-"""], check=True)
+"""], cwd=str(Path(__file__).resolve().parents[2]), check=True)
 
     def test_catalog_registry_exposes_classes_and_respects_overrides(self):
         from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
@@ -440,6 +441,19 @@ for module in ('api.api_response', 'catalog.rest.rest_catalog', 'catalog.jdbc_ca
         with mock.patch.dict(registry, {"filesystem": replacement}):
             self.assertIs(CatalogFactory.create({}), replacement.return_value)
         self.assertIs(registry["filesystem"], FileSystemCatalog)
+
+    def test_catalog_registry_shallow_copy_is_independent(self):
+        from copy import copy
+
+        registry = CatalogFactory.CATALOG_REGISTRY
+        with mock.patch.dict(registry, {"custom": mock.sentinel.custom}):
+            copied = copy(registry)
+            self.assertIs(copied["custom"], mock.sentinel.custom)
+            copied["custom"] = mock.sentinel.replacement
+            del copied["jdbc"]
+
+            self.assertIs(registry["custom"], mock.sentinel.custom)
+            self.assertIn("jdbc", registry)
 
     def test_catalog_response_type_hints(self):
         from typing import get_type_hints

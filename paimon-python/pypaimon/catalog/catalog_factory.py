@@ -60,6 +60,8 @@ class _CatalogRegistry(MutableMapping):
     def copy(self):
         return dict(self)
 
+    __copy__ = copy
+
 
 class CatalogFactory:
 
