@@ -213,7 +213,7 @@ public class MultiTablesStoreCompactOperator
         super.close();
         if (writes != null) {
             for (StoreSinkWrite write : writes.values()) {
-                write.close();
+                closeWrite(write);
             }
         }
         if (catalog != null) {

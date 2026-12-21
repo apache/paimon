@@ -133,7 +133,7 @@ public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, C
     public void close() throws Exception {
         super.close();
         if (write != null) {
-            write.close();
+            closeWrite(write);
         }
     }
 
