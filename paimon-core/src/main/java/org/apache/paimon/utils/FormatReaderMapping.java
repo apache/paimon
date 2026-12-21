@@ -410,19 +410,21 @@ public class FormatReaderMapping {
                 if (MapSelectedKeysMetadataUtils.isMapSelectedKeysField(expectedField)
                         && tableField != null
                         && tableField.type() instanceof MapType) {
-                    checkArgument(
-                            options.mapStorageLayout(tableField.name())
-                                    == MapStorageLayout.SHARED_SHREDDING,
-                            "Selected-key MAP pushdown only supports top-level shared-shredding MAP field: %s.",
-                            tableField.name());
-                    validateSelectedKeyValueTypes(expectedField, tableField);
+                    validateSelectedKeys(options, expectedField, tableField);
                     selectedKeysFieldIds.add(expectedField.id());
                 }
             }
             return selectedKeysFieldIds;
         }
 
-        private void validateSelectedKeyValueTypes(DataField expectedField, DataField tableField) {
+        /** Also used when aggregation reads a complete MAP and extracts the keys after merging. */
+        public static void validateSelectedKeys(
+                CoreOptions options, DataField expectedField, DataField tableField) {
+            checkArgument(
+                    options.mapStorageLayout(tableField.name())
+                            == MapStorageLayout.SHARED_SHREDDING,
+                    "Selected-key MAP pushdown only supports top-level shared-shredding MAP field: %s.",
+                    tableField.name());
             RowType selectedKeysType = (RowType) expectedField.type();
             DataType mapValueType = ((MapType) tableField.type()).getValueType();
             for (DataField selectedKeyField : selectedKeysType.getFields()) {

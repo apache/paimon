@@ -67,6 +67,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -100,13 +101,14 @@ class NestedAggregationReadTest extends TableTestBase {
     @ParameterizedTest
     @ValueSource(strings = {"collect", "nested_update", "nested_partial_update"})
     void testProjectArrayAfterMerge(String function) throws Exception {
-        assertFullAndProjectedValues(createTable(function), 5, 5);
+        assertFullAndProjectedValues(createTable(function, 1), 5, 5);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"collect", "nested_update", "nested_partial_update"})
     void testProjectArrayAfterIncrementalDiff(String function) throws Exception {
-        assertFullAndProjectedValues(diffBetweenFirstTwoSnapshots(createTable(function)), 5);
+        // Disjoint keys keep the DIFF one-sided even when the planner retains overlapping files.
+        assertFullAndProjectedValues(diffBetweenFirstTwoSnapshots(createTable(function, 2)), 5);
     }
 
     @ParameterizedTest
@@ -197,6 +199,38 @@ class NestedAggregationReadTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @CsvSource({"collect, true", "collect, false", "nested_update, false"})
+    void testPruneOneSidedDiff(String function, boolean distinct) throws Exception {
+        Schema.Builder schema = aggregationSchema(payloadType(), function);
+        if ("collect".equals(function)) {
+            schema.option("fields.items.distinct", Boolean.toString(distinct));
+        }
+        FileStoreTable table = createTable(schema.build());
+        writePayload(table, new Random(42), 0, 1);
+        CountingFileIO io = new CountingFileIO();
+        FileStoreTable source = FileStoreTableFactory.create(io, table.location());
+        RowType element = elementType(table).project("k", "v");
+        RowType projection = itemsProjection(source, element);
+        // Even distinct collect can prune a single run. Overlapping runs without
+        // retracts can still prune when the aggregate only appends elements.
+        for (int runs = 1; runs <= (distinct ? 1 : 2); runs++) {
+            if (runs == 2) {
+                writePayload(table, new Random(43), 0, 2);
+            }
+            io.bytes = 0;
+            try (RecordReader<InternalRow> reader = readSnapshotOrDiff(source, projection, true)) {
+                assertThat(readValues(reader, element)).hasSize(64 * runs).containsOnly(5);
+            }
+            assertThat(io.bytes).isBetween(1L, 32L * 1024);
+        }
+    }
+
+    private static GenericRow sequencedItem(int id, int value, Object sequence) {
+        return GenericRow.of(
+                id, new GenericArray(new Object[] {GenericRow.of(1, value)}), sequence);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"y", "reorder", "lenient"})
     void testOneSidedDiffWithDifferentVariantPaths(String projection) throws Exception {
         boolean reorder = projection.equals("reorder");
@@ -253,6 +287,61 @@ class NestedAggregationReadTest extends TableTestBase {
                 .containsExactly(
                         reorder ? new Integer[] {99, 3} : new Integer[] {lenient ? 3 : 99});
         assertThat(io.bytes).isBetween(1L, 32L * 1024);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"collect", "nested_update", "nested_partial_update"})
+    void testOneSidedDiffExtractsVariantAfterAggregation(String function) throws Exception {
+        boolean collect = "collect".equals(function);
+        DataType element =
+                collect
+                        ? DataTypes.VARIANT()
+                        : DataTypes.ROW(
+                                DataTypes.FIELD(0, "k", DataTypes.INT()),
+                                DataTypes.FIELD(1, "doc", DataTypes.VARIANT()));
+        Schema.Builder schema = aggregationSchema(element, function);
+        if (collect) {
+            schema.option("fields.items.count-limit", "1");
+        } else {
+            schema.option("fields.items.nested-key", "k");
+        }
+        FileStoreTable table = createTable(schema.build());
+        GenericVariant good = GenericVariant.fromJson("{\"x\":2}");
+        GenericVariant bad = GenericVariant.fromJson("{\"x\":\"bad\"}");
+        write(table, items(0, collect ? good : GenericRow.of(1, good)));
+        // Limited collect keeps the first element. Both keyed updates keep the last.
+        write(table, items(1, collect ? good : GenericRow.of(1, bad)));
+        write(table, items(1, collect ? bad : GenericRow.of(1, good)));
+
+        RowType path = strictVariantPath();
+        RowType requested =
+                collect ? path : DataTypes.ROW(elementType(table).getField("doc").newType(path));
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readItems(diffFromFirstSnapshot(table, 3), requested)) {
+            reader.forEachRemaining(
+                    row -> {
+                        InternalRow value = row.getArray(0).getRow(0, 1);
+                        values.add(collect ? value.getInt(0) : value.getRow(0, 1).getInt(0));
+                    });
+        }
+        assertThat(values).containsExactly(2);
+    }
+
+    @Test
+    void testDiffSkipsVariantExtractionForDiscardedDelete() throws Exception {
+        FileStoreTable table = createCollectTable(DataTypes.VARIANT(), true);
+        write(table, items(1, GenericVariant.fromJson("{\"x\":\"bad\"}")));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().withOverwrite().newCommit()) {
+            commit.commit(Collections.emptyList());
+        }
+        assertThat(readValues(diffBetweenFirstTwoSnapshots(table), strictVariantPath())).isEmpty();
+    }
+
+    private static RowType strictVariantPath() {
+        return VariantMetadataUtils.VariantRowTypeBuilder.builder()
+                .field(DataTypes.INT(), "$.x", true, "UTC")
+                .build();
     }
 
     @Test
@@ -329,28 +418,179 @@ class NestedAggregationReadTest extends TableTestBase {
         assertThat(values).containsExactly(5, 5);
     }
 
-    @Test
-    void testDiffWithArrayAndSelectedMapKeys() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDiffPreservesParentRow(boolean savedLayout) throws Exception {
+        FileStoreTable table =
+                createTable(aggregationSchema(pair(), "collect").column("metric", pair()).build());
+        write(table, sequencedItem(1, 10, GenericRow.of(1, 20)));
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.addColumn(
+                                new String[] {"metric", "x"}, DataTypes.INT(), null, null),
+                        SchemaChange.dropColumn(new String[] {"metric", "k"}),
+                        SchemaChange.dropColumn(new String[] {"metric", "v"})),
+                false);
+        FileStoreTable current = getTable(identifier());
+        overwriteRow(current, sequencedItem(1, 10, null));
+
+        // The array did not change. The old metric is ROW(NULL), the new metric is NULL.
+        RowType element = elementType(current).project("v");
+        RowType projection =
+                DataTypes.ROW(
+                        itemsProjection(current, element).getField("items"),
+                        (savedLayout ? table : current).rowType().getField("metric"));
+        FileStoreTable diff = diffBetweenFirstTwoSnapshots(current);
+        Split split = diff.newReadBuilder().newScan().plan().splits().get(0);
+        try (RecordReader<InternalRow> reader =
+                        diff.newRead().withReadType(projection).createReader(split);
+                RecordReader<InternalRow> preset =
+                        projectedDiff(current, split, projection, projection)) {
+            List<Boolean> nulls = new ArrayList<>();
+            reader.forEachRemaining(row -> nulls.add(row.isNullAt(1)));
+            assertThat(nulls).containsExactly(true);
+            assertThat(readValues(preset, element)).containsExactly(10);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRejectSelectedKeysWithoutShredding(boolean diff) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "collect")
+                                .option("fields.items.distinct", "true")
+                                .column(
+                                        "metrics",
+                                        DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT()))
+                                .build());
+        for (int i = 0; i < 2; i++) {
+            write(table, sequencedItem(1, i, new GenericMap(Collections.singletonMap(i, 12))));
+        }
+        DataField selected =
+                MapSelectedKeysMetadataUtils.withSelectedKeys(
+                        table.rowType().getField("metrics"),
+                        DataTypes.ROW(DataTypes.FIELD(0, "0", DataTypes.INT())),
+                        Collections.singletonList("1"));
+        RowType projection =
+                DataTypes.ROW(
+                        itemsProjection(table, elementType(table).project("v")).getField("items"),
+                        selected);
+        FileStoreTable source = diff ? diffBetweenFirstTwoSnapshots(table) : table;
+        assertThatThrownBy(
+                        () -> {
+                            ReadBuilder read = source.newReadBuilder().withReadType(projection);
+                            try (RecordReader<InternalRow> reader =
+                                    read.newRead().createReader(read.newScan().plan())) {
+                                reader.forEachRemaining(row -> row.getRow(1, 1));
+                            }
+                        })
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("shared-shredding");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"snapshot", "insert", "overwrite"})
+    void testRejectChangedSelectedMapValue(String mode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "collect")
+                                .column(
+                                        "metrics",
+                                        DataTypes.MAP(DataTypes.STRING().notNull(), pair()))
+                                .option("fields.metrics.map.storage-layout", "shared-shredding")
+                                .option("fields.metrics.aggregate-function", "merge_map")
+                                .build());
+        DataField map = table.rowType().getField("metrics");
+        DataType value = ((MapType) map.type()).getValueType();
+        RowType projection =
+                DataTypes.ROW(
+                        MapSelectedKeysMetadataUtils.withSelectedKeys(
+                                map,
+                                DataTypes.ROW(DataTypes.FIELD(0, "0", value)),
+                                Collections.singletonList("visible")),
+                        itemsProjection(table, elementType(table).project("v")).getField("items"));
+        BinaryString key = BinaryString.fromString("visible");
+        write(
+                table,
+                sequencedItem(
+                        1, 7, new GenericMap(Collections.singletonMap(key, GenericRow.of(5, 1)))));
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.addColumn(
+                        new String[] {"metrics", "value", "extra"},
+                        DataTypes.INT(),
+                        null,
+                        SchemaChange.Move.first("extra")),
+                false);
+        FileStoreTable current = getTable(identifier());
+        GenericMap metrics =
+                new GenericMap(Collections.singletonMap(key, GenericRow.of(999, 20, 2)));
+        if ("overwrite".equals(mode)) {
+            overwriteRow(current, sequencedItem(1, 7, metrics));
+        } else {
+            write(current, sequencedItem("insert".equals(mode) ? 2 : 1, 7, metrics));
+        }
+        // Returning the complete value would interpret extra as k and k as v.
+        FileStoreTable source =
+                "snapshot".equals(mode) ? current : diffBetweenFirstTwoSnapshots(current);
+        ReadBuilder read = source.newReadBuilder().withReadType(projection);
+        assertThatThrownBy(
+                        () -> {
+                            try (RecordReader<InternalRow> reader =
+                                    read.newRead().createReader(read.newScan().plan())) {
+                                reader.forEachRemaining(row -> row.getRow(0, 1));
+                            }
+                        })
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not support pruning MAP value fields");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "last_value, overwrite",
+        "merge_map, insert",
+        "merge_map, merge",
+        "merge_map_with_keytime, insert",
+        "merge_map_with_keytime, merge"
+    })
+    void testDiffWithArrayAndSelectedMapKeys(String function, String operation) throws Exception {
+        boolean overwrite = "overwrite".equals(operation);
+        boolean merge = "merge".equals(operation);
+        boolean keyTime = "merge_map_with_keytime".equals(function);
         Schema schema =
                 aggregationSchema(pair(), "collect")
                         .column(
                                 "metrics",
-                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.BIGINT()))
+                                DataTypes.MAP(
+                                        DataTypes.STRING().notNull(),
+                                        keyTime ? pair() : DataTypes.BIGINT()))
                         .option("fields.metrics.map.storage-layout", "shared-shredding")
-                        .option("fields.metrics.aggregate-function", "last_value")
+                        .option("fields.metrics.aggregate-function", function)
                         .build();
         FileStoreTable table = createTable(schema);
-        Map<BinaryString, Long> metrics = new HashMap<>();
-        metrics.put(BinaryString.fromString("visible"), 5L);
-        metrics.put(BinaryString.fromString("hidden"), 10L);
+        Map<BinaryString, Object> metrics = new HashMap<>();
+        metrics.put(BinaryString.fromString("visible"), keyTime ? GenericRow.of(5, 1) : 5L);
+        metrics.put(BinaryString.fromString("hidden"), keyTime ? GenericRow.of(10, 1) : 10L);
         GenericArray items = new GenericArray(new Object[] {GenericRow.of(1, 7)});
         write(table, GenericRow.of(1, items, new GenericMap(metrics)));
-        metrics.put(BinaryString.fromString("hidden"), 20L);
-        overwriteRow(table, GenericRow.of(1, items, new GenericMap(metrics)));
+        metrics.put(BinaryString.fromString("hidden"), keyTime ? GenericRow.of(20, 1) : 20L);
+        if (overwrite) {
+            overwriteRow(table, GenericRow.of(1, items, new GenericMap(metrics)));
+        } else {
+            write(table, GenericRow.of(2, items, new GenericMap(metrics)));
+            if (merge) {
+                // The selected key only exists in the first file of the new key's section.
+                metrics.remove(BinaryString.fromString("visible"));
+                GenericArray next = new GenericArray(new Object[] {GenericRow.of(2, 8)});
+                write(table, GenericRow.of(2, next, new GenericMap(metrics)));
+            }
+        }
+        DataType valueType = ((MapType) table.rowType().getField("metrics").type()).getValueType();
         RowType keys =
                 DataTypes.ROW(
-                        DataTypes.FIELD(0, "0", DataTypes.BIGINT()),
-                        DataTypes.FIELD(1, "1", DataTypes.BIGINT()));
+                        DataTypes.FIELD(0, "0", valueType), DataTypes.FIELD(1, "1", valueType));
         RowType projection =
                 DataTypes.ROW(
                         MapSelectedKeysMetadataUtils.withSelectedKeys(
@@ -358,22 +598,30 @@ class NestedAggregationReadTest extends TableTestBase {
                                 keys,
                                 Arrays.asList("missing", "visible")),
                         itemsProjection(table, elementType(table).project("v")).getField("items"));
-        FileStoreTable diff = diffBetweenFirstTwoSnapshots(table);
+        FileStoreTable diff = diffFromFirstSnapshot(table, merge ? 3 : 2);
         ReadBuilder read = diff.newReadBuilder().withReadType(projection);
-        Split split = read.newScan().plan().splits().get(0);
-        assertSelectedMapKeys(read.newRead().createReader(split));
-        assertSelectedMapKeys(projectedDiff(diff, split, projection, projection));
+        IncrementalSplit split = (IncrementalSplit) read.newScan().plan().splits().get(0);
+        assertThat(split.beforeFiles()).hasSize(overwrite ? 1 : 0);
+        assertThat(split.afterFiles()).hasSize(merge ? 2 : 1);
+        assertSelectedMapKeys(read.newRead().createReader(split), merge, keyTime);
+        assertSelectedMapKeys(projectedDiff(diff, split, projection, projection), merge, keyTime);
     }
 
-    private static void assertSelectedMapKeys(RecordReader<InternalRow> reader) throws Exception {
+    private static void assertSelectedMapKeys(
+            RecordReader<InternalRow> reader, boolean merge, boolean keyTime) throws Exception {
         List<Long> values = new ArrayList<>();
         try (RecordReader<InternalRow> rows = reader) {
             rows.forEachRemaining(
                     row -> {
                         InternalRow selected = row.getRow(0, 2);
                         assertThat(selected.isNullAt(0)).isTrue();
-                        values.add(selected.getLong(1));
-                        assertThat(row.getArray(1).getRow(0, 1).getInt(0)).isEqualTo(7);
+                        values.add(keyTime ? selected.getRow(1, 2).getInt(0) : selected.getLong(1));
+                        InternalArray items = row.getArray(1);
+                        assertThat(items.size()).isEqualTo(merge ? 2 : 1);
+                        assertThat(items.getRow(0, 1).getInt(0)).isEqualTo(7);
+                        if (merge) {
+                            assertThat(items.getRow(1, 1).getInt(0)).isEqualTo(8);
+                        }
                     });
         }
         assertThat(values).containsExactly(5L);
@@ -401,6 +649,205 @@ class NestedAggregationReadTest extends TableTestBase {
         assertThat(values).containsExactly(expected);
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, 1", "false, 2", "true, 1"})
+    void testDiffWithRenamedTopLevelArray(boolean overwrite, int secondId) throws Exception {
+        FileStoreTable table = createCollectTable(pair(), false);
+        write(table, items(1, GenericRow.of(1, 10)));
+        RowType previous = itemsProjection(table, elementType(table).project("v"));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("items", "events"), false);
+        FileStoreTable current = getTable(identifier());
+        if (overwrite) {
+            overwriteRow(current, items(1, GenericRow.of(2, 20)));
+        } else {
+            write(current, items(secondId, GenericRow.of(2, 20)));
+        }
+
+        DataField events = current.rowType().getField("events");
+        assertThat(events.id()).isEqualTo(previous.getField("items").id());
+        RowType renamed = DataTypes.ROW(events.newType(previous.getTypeAt(0)));
+        FileStoreTable diff = diffBetweenFirstTwoSnapshots(current);
+        IncrementalSplit split =
+                (IncrementalSplit) diff.newReadBuilder().newScan().plan().splits().get(0);
+        // With same-key appends the planner may retain the shared file. Compare the same split.
+        RowType full = (RowType) ((ArrayType) events.type()).getElementType();
+        List<Integer> expected;
+        try (RecordReader<InternalRow> reader =
+                diff.newRead().withReadType(DataTypes.ROW(events)).createReader(split)) {
+            expected = readValues(reader, full);
+        }
+        assertThat(expected)
+                .containsExactly(
+                        split.afterFiles().size() == 2
+                                ? new Integer[] {10, 20}
+                                : new Integer[] {20});
+        RowType value = full.project("v");
+        for (RowType projection : Arrays.asList(renamed, previous)) {
+            try (RecordReader<InternalRow> reader =
+                            diff.newRead().withReadType(projection).createReader(split);
+                    RecordReader<InternalRow> projected =
+                            projectedDiff(current, split, previous, projection)) {
+                assertThat(readValues(reader, value)).isEqualTo(expected);
+                assertThat(readValues(projected, value)).isEqualTo(expected);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMergeWithRenamedTopLevelArray(boolean diff) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "collect")
+                                .column("events", DataTypes.INT())
+                                .build());
+        write(table, sequencedItem(1, 10, 7));
+        RowType value = elementType(table).project("v");
+        RowType previous =
+                DataTypes.ROW(
+                        itemsProjection(table, value).getField("items"),
+                        table.rowType().getField("events"));
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.renameColumn("events", "count"),
+                        SchemaChange.renameColumn("items", "events")),
+                false);
+        FileStoreTable current = getTable(identifier());
+        write(current, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(2, 20)}), 8));
+
+        try (RecordReader<InternalRow> reader = readSnapshotOrDiff(current, previous, diff)) {
+            List<Integer> values = new ArrayList<>();
+            reader.forEachRemaining(
+                    row -> {
+                        assertThat(row.getInt(1)).isEqualTo(8);
+                        InternalArray array = row.getArray(0);
+                        for (int i = 0; i < array.size(); i++) {
+                            values.add(array.getRow(i, 1).getInt(0));
+                        }
+                    });
+            assertThat(values).containsExactly(10, 20);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSavedArrayNameReusedForSequence(boolean diff) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "collect")
+                                .column("seq", DataTypes.INT())
+                                .option("sequence.field", "seq")
+                                .build());
+        write(table, sequencedItem(1, 10, 2));
+        RowType element = elementType(table).project("v");
+        RowType previous = itemsProjection(table, element);
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.renameColumn("items", "events"),
+                        SchemaChange.renameColumn("seq", "items")),
+                false);
+        FileStoreTable current = getTable(identifier());
+        write(current, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(2, 20)}), 1));
+        DataField events = current.rowType().getField("events");
+        RowType renamed = DataTypes.ROW(events.newType(previous.getTypeAt(0)));
+        for (RowType projection : Arrays.asList(renamed, previous)) {
+            try (RecordReader<InternalRow> reader = readSnapshotOrDiff(current, projection, diff)) {
+                assertThat(readValues(reader, element)).containsExactly(20, 10);
+            }
+        }
+    }
+
+    @Test
+    void testSavedProjectionReusesDroppedName() throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "collect")
+                                .column("a", DataTypes.INT())
+                                .column("b", DataTypes.INT())
+                                .build());
+        RowType projection =
+                DataTypes.ROW(
+                        itemsProjection(table, elementType(table).project("v")).getField("items"),
+                        table.rowType().getField("a"),
+                        table.rowType().getField("b"));
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(SchemaChange.dropColumn("b"), SchemaChange.renameColumn("a", "b")),
+                false);
+        FileStoreTable current = getTable(identifier());
+        write(current, sequencedItem(1, 7, 22));
+        write(current, sequencedItem(1, 8, 33));
+        try (RecordReader<InternalRow> reader = readSnapshotOrDiff(current, projection, false)) {
+            List<Integer> values = new ArrayList<>();
+            reader.forEachRemaining(
+                    row -> {
+                        values.add(row.getInt(1));
+                        assertThat(row.isNullAt(2)).isTrue();
+                    });
+            assertThat(values).containsExactly(33);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testProjectedSequenceDoesNotChangeWinner(boolean cast) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "nested_update")
+                                .option("fields.items.nested-key", "k")
+                                .column("seq", pair())
+                                .option("sequence.field", "seq")
+                                .build());
+        write(table, sequencedItem(1, 10, GenericRow.of(2, 1)));
+        write(table, sequencedItem(1, 20, GenericRow.of(1, 2)));
+        RowType element = elementType(table).project("v");
+        DataField seq = table.rowType().getField("seq");
+        DataField v = ((RowType) seq.type()).getField("v");
+        RowType projection =
+                DataTypes.ROW(
+                        itemsProjection(table, element).getField("items"),
+                        seq.newType(DataTypes.ROW(cast ? v.newType(DataTypes.FLOAT()) : v)));
+        try (RecordReader<InternalRow> reader = readSnapshotOrDiff(table, projection, false)) {
+            List<Integer> winners = new ArrayList<>();
+            reader.forEachRemaining(
+                    row -> {
+                        winners.add(row.getArray(0).getRow(0, 1).getInt(0));
+                        InternalRow order = row.getRow(1, 1);
+                        assertThat(cast ? order.getFloat(0) : order.getInt(0)).isEqualTo(1F);
+                    });
+            assertThat(winners).containsExactly(10);
+        }
+    }
+
+    @Test
+    void testOneSidedDiffKeepsArraySequenceWhenAggregateIsRenamed() throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "collect")
+                                .column("seq", DataTypes.ARRAY(pair()))
+                                .option("sequence.field", "seq")
+                                .build());
+        DataField seq = table.rowType().getField("seq");
+        RowType order = (RowType) ((ArrayType) seq.type()).getElementType();
+        RowType saved =
+                DataTypes.ROW(
+                        table.rowType().getField("items"),
+                        seq.newType(DataTypes.ARRAY(order.project("v"))));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("items", "events"), false);
+        FileStoreTable current = getTable(identifier());
+        write(current, sequencedItem(0, 0, new GenericArray(new Object[] {GenericRow.of(0, 0)})));
+        // Ordering by just seq.v would reverse the two elements.
+        write(current, sequencedItem(1, 10, new GenericArray(new Object[] {GenericRow.of(2, 1)})));
+        write(current, sequencedItem(1, 20, new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        ReadBuilder read = diffFromFirstSnapshot(current, 3).newReadBuilder().withReadType(saved);
+        try (RecordReader<InternalRow> reader =
+                read.newRead().createReader(read.newScan().plan())) {
+            assertThat(readValues(reader, elementType(table))).containsExactly(20, 10);
+        }
+    }
+
     @Test
     void testDiffWithRenamedArrayField() throws Exception {
         FileStoreTable table = createCollectTable(pair(), false);
@@ -411,7 +858,7 @@ class NestedAggregationReadTest extends TableTestBase {
                 SchemaChange.renameColumn(new String[] {"items", "element", "v"}, "val"),
                 false);
         FileStoreTable current = getTable(identifier());
-        write(current, items(1, GenericRow.of(2, 20)));
+        write(current, items(2, GenericRow.of(2, 20)));
 
         FileStoreTable diff = diffBetweenFirstTwoSnapshots(current);
         assertThat(readValues(diff, previous)).containsExactly(20);
@@ -443,8 +890,12 @@ class NestedAggregationReadTest extends TableTestBase {
     }
 
     private static FileStoreTable diffBetweenFirstTwoSnapshots(FileStoreTable table) {
+        return diffFromFirstSnapshot(table, 2);
+    }
+
+    private static FileStoreTable diffFromFirstSnapshot(FileStoreTable table, long end) {
         Map<String, String> options = new HashMap<>();
-        options.put("incremental-between", "1,2");
+        options.put("incremental-between", "1," + end);
         options.put("incremental-between-scan-mode", "diff");
         return table.copy(options);
     }
@@ -453,7 +904,7 @@ class NestedAggregationReadTest extends TableTestBase {
     void testDiffWithAddedChild() throws Exception {
         FileStoreTable table = createCollectTable(pair(), true);
         write(table, items(1, GenericRow.of(1, 10)));
-        write(table, items(1, GenericRow.of(2, 20)));
+        write(table, items(2, GenericRow.of(2, 20)));
         RowType requested = elementType(addElementField("extra")).project("extra");
         FileStoreTable diff = diffBetweenFirstTwoSnapshots(table);
         assertThat(readValues(diff, elementType(table))).containsExactly(20);
@@ -909,6 +1360,37 @@ class NestedAggregationReadTest extends TableTestBase {
     }
 
     @Test
+    void testReuseRenamedArrayAcrossDiffSplits() throws Exception {
+        FileStoreTable table =
+                createTable(aggregationSchema(pair(), "collect").option("bucket", "4").build());
+        RowType value = elementType(table).project("v");
+        RowType saved = itemsProjection(table, value);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("items", "events"), false);
+        FileStoreTable current = getTable(identifier());
+        write(current, items(1, GenericRow.of(1, 10)));
+        InternalRow[] rows = new InternalRow[32];
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] = items(i + 2, GenericRow.of(2, 20));
+        }
+        write(current, rows);
+        CountingFileIO io = new CountingFileIO();
+        FileStoreTable diff =
+                diffBetweenFirstTwoSnapshots(FileStoreTableFactory.create(io, current.location()));
+        List<Split> splits = diff.newReadBuilder().newScan().plan().splits();
+        assertThat(splits).hasSizeGreaterThan(1);
+        InnerTableRead read = diff.newRead().withReadType(saved);
+        List<Integer> values = new ArrayList<>();
+        io.schemaOpens = 0;
+        for (Split split : splits) {
+            try (RecordReader<InternalRow> reader = read.createReader(split)) {
+                values.addAll(readValues(reader, value));
+            }
+        }
+        assertThat(values).hasSize(rows.length).containsOnly(20);
+        assertThat(io.schemaOpens).isOne();
+    }
+
+    @Test
     void testReuseReadAcrossRenames() throws Exception {
         FileStoreTable table = createCollectTable(pair(), true);
         write(table, items(1, GenericRow.of(1, 10)));
@@ -1041,6 +1523,225 @@ class NestedAggregationReadTest extends TableTestBase {
         assertThat(keys).containsExactly(1, 2, 3);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCollectSavedMapValue(boolean diff) throws Exception {
+        FileStoreTable table = createCollectTable(DataTypes.MAP(DataTypes.INT(), pair()), true);
+        if (diff) {
+            // A disjoint first snapshot leaves both versions of key 1 on the after side.
+            write(table, items(0, mapItem(0, GenericRow.of(0, 0))));
+        }
+        write(table, items(1, mapItem(1, GenericRow.of(1, 10))));
+        DataType saved = ((ArrayType) table.rowType().getField("items").type()).getElementType();
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.dropColumn(new String[] {"items", "element", "value", "v"}),
+                false);
+        FileStoreTable current = getTable(identifier());
+        write(current, items(1, mapItem(2, GenericRow.of(2))));
+        List<Integer> values = new ArrayList<>();
+        RowType projection = itemsProjection(table, saved);
+        try (RecordReader<InternalRow> reader =
+                diff
+                        ? savedDiff(diffFromFirstSnapshot(current, 3), projection)
+                        : readItems(current, saved)) {
+            reader.forEachRemaining(
+                    row -> {
+                        InternalArray array = row.getArray(0);
+                        for (int i = 0; i < array.size(); i++) {
+                            InternalRow value = array.getMap(i).valueArray().getRow(0, 2);
+                            values.add(value.isNullAt(1) ? null : value.getInt(1));
+                        }
+                    });
+        }
+        assertThat(values).containsExactly(10, null);
+    }
+
+    @Test
+    void testDiffComparesSavedArrayChild() throws Exception {
+        FileStoreTable table = createCollectTable(pair(), true);
+        RowType saved = elementType(table);
+        write(table, items(1, GenericRow.of(1, 10)));
+        overwriteRow(table, items(1, GenericRow.of(1, 20)));
+        // The only change is in a field that still exists in both files.
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.dropColumn(new String[] {"items", "element", "v"}),
+                false);
+        FileStoreTable diff = diffBetweenFirstTwoSnapshots(getTable(identifier()));
+        try (RecordReader<InternalRow> reader = savedDiff(diff, itemsProjection(table, saved))) {
+            assertThat(readValues(reader, saved)).containsExactly(20);
+        }
+    }
+
+    private static RecordReader<InternalRow> savedDiff(FileStoreTable diff, RowType projection)
+            throws Exception {
+        Split split = diff.newReadBuilder().newScan().plan().splits().get(0);
+        return projectedDiff(diff, split, projection, projection);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void testDiffWithNullableCollectionKey(boolean multiset, boolean overwrite) throws Exception {
+        DataType key = pair().notNull();
+        FileStoreTable table =
+                createCollectTable(
+                        multiset ? DataTypes.MULTISET(key) : DataTypes.MAP(key, DataTypes.INT()),
+                        true);
+        write(table, items(1, new GenericMap(Collections.singletonMap(GenericRow.of(1, 10), 1))));
+        GenericRow second =
+                items(2, new GenericMap(Collections.singletonMap(GenericRow.of(2, 20), 3)));
+        if (overwrite) {
+            overwriteRow(table, second);
+        } else {
+            write(table, second);
+        }
+        DataType collection =
+                ((ArrayType) table.rowType().getField("items").type()).getElementType();
+        RowType element =
+                (RowType)
+                        (multiset
+                                ? ((MultisetType) collection).getElementType()
+                                : ((MapType) collection).getKeyType());
+        DataType value = element.project("v").nullable();
+        DataType projected =
+                multiset ? DataTypes.MULTISET(value) : DataTypes.MAP(value, DataTypes.INT());
+        try (RecordReader<InternalRow> reader =
+                readItems(diffBetweenFirstTwoSnapshots(table), projected)) {
+            List<Integer> values = new ArrayList<>();
+            reader.forEachRemaining(
+                    row -> {
+                        InternalMap result = row.getArray(0).getMap(0);
+                        assertThat(result.valueArray().getInt(0)).isEqualTo(3);
+                        values.add(result.keyArray().getRow(0, 1).getInt(0));
+                    });
+            assertThat(values).containsExactly(20);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"avro, false", "parquet, true", "orc, true", "avro, true"})
+    void testOneSidedDiffWithNestedCollectionKeys(String format, boolean multiset)
+            throws Exception {
+        DataType collection =
+                multiset ? DataTypes.MULTISET(pair()) : DataTypes.MAP(pair(), DataTypes.INT());
+        RowType element = DataTypes.ROW(DataTypes.FIELD(0, "m", collection));
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(element, "collect")
+                                .option("file.format", format)
+                                .option("fields.items.distinct", "true")
+                                .build());
+        write(
+                table,
+                items(
+                        1,
+                        GenericRow.of(
+                                new GenericMap(
+                                        Collections.singletonMap(GenericRow.of(1, 10), 1)))));
+        // Projecting the keys during decoding would collapse two entries into one.
+        Map<InternalRow, Integer> entries = new HashMap<>();
+        entries.put(GenericRow.of(2, 20), 3);
+        entries.put(GenericRow.of(3, 20), 1);
+        write(table, items(2, GenericRow.of(new GenericMap(entries))));
+        DataField m = elementType(table).getField("m");
+        RowType key =
+                (RowType)
+                        (multiset
+                                ? ((MultisetType) m.type()).getElementType()
+                                : ((MapType) m.type()).getKeyType());
+        RowType value = key.project("v");
+        DataType requested =
+                multiset ? DataTypes.MULTISET(value) : DataTypes.MAP(value, DataTypes.INT());
+        List<Integer> counts = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readItems(
+                        diffBetweenFirstTwoSnapshots(table), DataTypes.ROW(m.newType(requested)))) {
+            reader.forEachRemaining(
+                    row -> {
+                        InternalMap result = row.getArray(0).getRow(0, 1).getMap(0);
+                        for (int i = 0; i < result.size(); i++) {
+                            assertThat(result.keyArray().getRow(i, 1).getInt(0)).isEqualTo(20);
+                            counts.add(result.valueArray().getInt(i));
+                        }
+                    });
+        }
+        assertThat(counts).containsExactlyInAnyOrder(3, 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testOneSidedDiffPrunesUnrequestedColumns(boolean nested) throws Exception {
+        MapType map = DataTypes.MAP(DataTypes.INT(), pair());
+        DataType element =
+                nested
+                        ? DataTypes.ROW(
+                                DataTypes.FIELD(0, "m", map),
+                                DataTypes.FIELD(1, "payload", DataTypes.BYTES()))
+                        : map;
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(element, "collect")
+                                .column("payload", DataTypes.BYTES())
+                                .option("fields.items.distinct", "false")
+                                .build());
+        GenericMap entry = mapItem(1, GenericRow.of(2, 9));
+        byte[] payload = new byte[128 * 1024];
+        new Random(42).nextBytes(payload);
+        GenericArray items =
+                new GenericArray(new Object[] {nested ? GenericRow.of(entry, payload) : entry});
+        write(table, GenericRow.of(1, items, new byte[0]));
+        write(table, GenericRow.of(2, items, payload));
+        CountingFileIO io = new CountingFileIO();
+        FileStoreTable diff =
+                diffBetweenFirstTwoSnapshots(FileStoreTableFactory.create(io, table.location()));
+        DataType stored = ((ArrayType) table.rowType().getField("items").type()).getElementType();
+        DataType requested;
+        if (nested) {
+            requested = ((RowType) stored).project("m");
+        } else {
+            MapType original = (MapType) stored;
+            requested =
+                    original.newKeyValueType(
+                            original.getKeyType(),
+                            ((RowType) original.getValueType()).project("v"));
+        }
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                savedDiff(diff, itemsProjection(table, requested))) {
+            reader.forEachRemaining(
+                    row -> {
+                        InternalArray array = row.getArray(0);
+                        InternalMap result =
+                                nested ? array.getRow(0, 1).getMap(0) : array.getMap(0);
+                        values.add(
+                                result.valueArray()
+                                        .getRow(0, nested ? 2 : 1)
+                                        .getInt(nested ? 1 : 0));
+                    });
+        }
+        assertThat(values).containsExactly(9);
+        assertThat(io.bytes).isBetween(1L, 32L * 1024);
+    }
+
+    @Test
+    void testRejectMapKeyCastAfterCollect() throws Exception {
+        FileStoreTable table =
+                createCollectTable(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), true);
+        write(table, items(1, new GenericMap(Collections.singletonMap(37, 10))));
+        write(table, items(1, new GenericMap(Collections.singletonMap(38, 20))));
+        DataType requested = DataTypes.MAP(DataTypes.FLOAT(), DataTypes.INT());
+        assertThatThrownBy(
+                        () -> {
+                            try (RecordReader<InternalRow> reader = readItems(table, requested)) {
+                                reader.forEachRemaining(
+                                        row -> row.getArray(0).getMap(0).keyArray().getFloat(0));
+                            }
+                        })
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("different key types");
+    }
+
     private static GenericMap mapItem(int key, GenericRow value) {
         return new GenericMap(Collections.singletonMap(key, value));
     }
@@ -1122,17 +1823,141 @@ class NestedAggregationReadTest extends TableTestBase {
                 table,
                 evolve ? GenericRow.of(1, new GenericArray(new Object[] {3}), 99) : items(1, 3));
 
-        List<Long> values = new ArrayList<>();
-        try (RecordReader<InternalRow> reader = readItems(table, DataTypes.BIGINT())) {
+        assertThat(readNumbers(table, singleSplit(table), DataTypes.BIGINT()))
+                .containsExactly(1L, 2L, 3L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 1", "false, 2", "true, 1"})
+    void testDiffWithElementCast(boolean overwrite, int secondId) throws Exception {
+        FileStoreTable table = createCollectTable(DataTypes.INT(), false);
+        write(table, items(1, 1, 2));
+        if (overwrite) {
+            overwriteRow(table, items(1, 3));
+        } else {
+            write(table, items(secondId, 3));
+        }
+        FileStoreTable diff = diffBetweenFirstTwoSnapshots(table);
+        IncrementalSplit split =
+                (IncrementalSplit) diff.newReadBuilder().newScan().plan().splits().get(0);
+        List<Long> expected = readNumbers(diff, split, DataTypes.INT());
+        assertThat(expected)
+                .containsExactly(
+                        split.afterFiles().size() == 2 ? new Long[] {1L, 2L, 3L} : new Long[] {3L});
+        assertThat(readNumbers(diff, split, DataTypes.BIGINT())).isEqualTo(expected);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "collect, false",
+        "collect, true",
+        "nested_update, false",
+        "nested_partial_update, false"
+    })
+    void testAggregateBeforeCastingElements(String function, boolean diff) throws Exception {
+        FileStoreTable table =
+                "collect".equals(function)
+                        ? createCollectTable(pair(), true)
+                        : createTable(
+                                aggregationSchema(pair(), function)
+                                        .option("fields.items.nested-key", "v")
+                                        .build());
+        // Both integers round to the same FLOAT but must remain distinct during the merge.
+        write(table, items(1, GenericRow.of(1, 16_777_216)));
+        write(table, items(1, GenericRow.of(1, 16_777_217)));
+        RowType element =
+                DataTypes.ROW(elementType(table).getField("v").newType(DataTypes.FLOAT()));
+        RowType projection = itemsProjection(table, element);
+        List<Float> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = readSnapshotOrDiff(table, projection, diff)) {
             reader.forEachRemaining(
                     row -> {
                         InternalArray array = row.getArray(0);
                         for (int i = 0; i < array.size(); i++) {
-                            values.add(array.getLong(i));
+                            values.add(array.getRow(i, 1).getFloat(0));
                         }
                     });
         }
-        assertThat(values).containsExactly(1L, 2L, 3L);
+        assertThat(values).containsExactly(16_777_216F, 16_777_216F);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testNestedPartialUpdateBeforeCasting(boolean diff) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        aggregationSchema(pair(), "nested_partial_update")
+                                .option("fields.items.nested-key", "k")
+                                .build());
+        write(table, items(1, GenericRow.of(1, 10)));
+        write(table, items(1, GenericRow.of(1, 100)));
+        RowType element = elementType(table);
+        assertThat(readValues(table, element)).containsExactly(100);
+
+        // 100 overflows DECIMAL(2, 0). Converting before the update would retain 10.
+        RowType requested = DataTypes.ROW(element.getField("v").newType(DataTypes.DECIMAL(2, 0)));
+        List<Boolean> nulls = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readSnapshotOrDiff(table, itemsProjection(table, requested), diff)) {
+            reader.forEachRemaining(row -> nulls.add(row.getArray(0).getRow(0, 1).isNullAt(0)));
+        }
+        assertThat(nulls).containsExactly(true);
+    }
+
+    private static RecordReader<InternalRow> readSnapshotOrDiff(
+            FileStoreTable table, RowType projection, boolean diff) throws Exception {
+        DataSplit split = singleSplit(table);
+        if (!diff) {
+            return table.newRead().withReadType(projection).createReader(split);
+        }
+        IncrementalSplit afterOnly =
+                new IncrementalSplit(
+                        split.snapshotId(),
+                        split.partition(),
+                        split.bucket(),
+                        1,
+                        Collections.emptyList(),
+                        null,
+                        split.dataFiles(),
+                        null,
+                        false);
+        return projectedDiff(table, afterOnly, projection, projection);
+    }
+
+    @Test
+    void testDiffComparesBeforeCastingElements() throws Exception {
+        FileStoreTable table = createCollectTable(DataTypes.INT(), false);
+        // These distinct integers have the same FLOAT representation.
+        write(table, items(1, 16_777_216));
+        overwriteRow(table, items(1, 16_777_217));
+        FileStoreTable diff = diffBetweenFirstTwoSnapshots(table);
+        Split split = diff.newReadBuilder().newScan().plan().splits().get(0);
+        RowType projection = itemsProjection(table, DataTypes.FLOAT());
+        List<Float> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                projectedDiff(diff, split, projection, projection)) {
+            reader.forEachRemaining(row -> values.add(row.getArray(0).getFloat(0)));
+        }
+        assertThat(values).containsExactly(16_777_216F);
+    }
+
+    private static List<Long> readNumbers(FileStoreTable table, Split split, DataType element)
+            throws Exception {
+        List<Long> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                table.newRead().withReadType(itemsProjection(table, element)).createReader(split)) {
+            reader.forEachRemaining(
+                    row -> {
+                        InternalArray array = row.getArray(0);
+                        for (int i = 0; i < array.size(); i++) {
+                            values.add(
+                                    element.equals(DataTypes.INT())
+                                            ? array.getInt(i)
+                                            : array.getLong(i));
+                        }
+                    });
+        }
+        return values;
     }
 
     @ParameterizedTest
@@ -1323,7 +2148,7 @@ class NestedAggregationReadTest extends TableTestBase {
 
     @Test
     void testCloseReadersOnProjectionFailure() throws Exception {
-        FileStoreTable table = createTable("collect");
+        FileStoreTable table = createTable("collect", 1);
         RowType invalid = DataTypes.ROW(elementType(table).getField("v").newName("invalid"));
         // TableTestBase checks for leaked streams after projection setup fails.
         assertThatThrownBy(() -> readValues(table, invalid))
@@ -1822,7 +2647,7 @@ class NestedAggregationReadTest extends TableTestBase {
         return createTable(schema);
     }
 
-    private FileStoreTable createTable(String function) throws Exception {
+    private FileStoreTable createTable(String function, int secondId) throws Exception {
         Schema.Builder schema = aggregationSchema(pair(), function);
         if ("collect".equals(function)) {
             schema.option("fields.items.distinct", "true");
@@ -1830,9 +2655,8 @@ class NestedAggregationReadTest extends TableTestBase {
             schema.option("fields.items.nested-key", "k");
         }
         FileStoreTable table = createTable(schema.build());
-        for (int key = 1; key <= 2; key++) {
-            write(table, items(1, GenericRow.of(key, 5)));
-        }
+        write(table, items(1, GenericRow.of(1, 5)));
+        write(table, items(secondId, GenericRow.of(2, 5)));
         return table;
     }
 
@@ -1887,7 +2711,8 @@ class NestedAggregationReadTest extends TableTestBase {
                 row -> {
                     InternalArray array = row.getArray(0);
                     for (int i = 0; i < array.size(); i++) {
-                        values.add(array.getRow(i, element.getFieldCount()).getInt(index));
+                        InternalRow item = array.getRow(i, element.getFieldCount());
+                        values.add(item.isNullAt(index) ? null : item.getInt(index));
                     }
                 });
         return values;

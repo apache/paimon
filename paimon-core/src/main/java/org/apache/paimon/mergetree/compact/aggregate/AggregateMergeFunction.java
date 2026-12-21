@@ -171,13 +171,15 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
                     readType, rowType, options, this::aggregateFunction, false);
         }
 
-        /** Whether the projection changes the element layout of an aggregated array. */
+        /** Whether an aggregated array uses a different name or element layout. */
         public boolean hasNestedProjection(RowType projection) {
             for (DataField field : projection.getFields()) {
-                if (field.type() instanceof ArrayType
-                        && rowType.containsField(field.id())
-                        && !field.type().equals(rowType.getField(field.id()).type())
-                        && AggregateReadType.isArrayAggregate(aggregateFunction(field.name()))) {
+                if (!(field.type() instanceof ArrayType) || !rowType.containsField(field.id())) {
+                    continue;
+                }
+                DataField original = rowType.getField(field.id());
+                if ((!field.type().equals(original.type()) || !field.name().equals(original.name()))
+                        && AggregateReadType.isArrayAggregate(aggregateFunction(original.name()))) {
                     return true;
                 }
             }

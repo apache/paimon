@@ -19,16 +19,22 @@
 package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.casting.CastFieldGetter;
+import org.apache.paimon.casting.CastedRow;
 import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldCollectAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedPartialUpdateAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedUpdateAggFactory;
+import org.apache.paimon.schema.SchemaEvolutionUtil;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.FormatReaderMapping;
 
 import javax.annotation.Nullable;
 
@@ -39,6 +45,45 @@ import java.util.function.Function;
 /** Resolves the element layout needed to merge projected array fields. */
 public final class AggregateReadType {
     private AggregateReadType() {}
+
+    /** Bind by ID before adding sequence fields. A saved name may now identify another column. */
+    public static RowType bindFields(RowType projection, RowType original, CoreOptions options) {
+        List<String> sequenceFields = options.sequenceField();
+        List<DataField> fields = null;
+        for (int i = 0; i < projection.getFieldCount(); i++) {
+            DataField field = projection.getFields().get(i);
+            if (original.containsField(field.id())) {
+                DataField source = original.getField(field.id());
+                boolean selectedKeys = isMapExtraction(source, field);
+                if (selectedKeys) {
+                    FormatReaderMapping.Builder.validateSelectedKeys(options, field, source);
+                }
+                // Keep the complete sequence in its physical types until a winner is chosen.
+                if (!field.type().equals(source.type())
+                        && (sequenceFields.contains(source.name()) || selectedKeys)) {
+                    field = source.newType(completeElement(source.type(), field.type()));
+                } else if (!field.name().equals(source.name())) {
+                    field = field.newName(source.name());
+                } else {
+                    continue;
+                }
+            } else if (original.containsField(field.name())) {
+                field = withInternalName(field.copy(true), original, projection);
+            } else {
+                continue;
+            }
+            if (fields == null) {
+                fields = new ArrayList<>(projection.getFields());
+            }
+            fields.set(i, field);
+        }
+        return fields == null ? projection : projection.copy(fields);
+    }
+
+    private static boolean isMapExtraction(DataField source, DataField requested) {
+        return source.type() instanceof MapType
+                && MapSelectedKeysMetadataUtils.isMapSelectedKeysField(requested);
+    }
 
     /** Includes any nested fields needed by an aggregate before the final projection. */
     public static RowType adjust(
@@ -61,7 +106,8 @@ public final class AggregateReadType {
             if (!(field.type() instanceof ArrayType) || !rowType.containsField(field.id())) {
                 continue;
             }
-            DataType fullType = rowType.getField(field.id()).type();
+            DataField original = rowType.getField(field.id());
+            DataType fullType = original.type();
             if (!(fullType instanceof ArrayType) || field.type().equals(fullType)) {
                 continue;
             }
@@ -69,8 +115,8 @@ public final class AggregateReadType {
             DataType element =
                     requiredElementType(
                             options,
-                            functionForField.apply(field.name()),
-                            field.name(),
+                            functionForField.apply(original.name()),
+                            original.name(),
                             ((ArrayType) fullType).getElementType(),
                             requested.getElementType(),
                             mayHaveRetracts);
@@ -123,32 +169,141 @@ public final class AggregateReadType {
         return completeRow((RowType) full, (RowType) requested, required);
     }
 
-    /** Restores missing fields for DIFF while preserving leaf casts. */
-    public static RowType forComparison(RowType original, RowType projection) {
-        return completeRow(original, projection, null);
+    /** Compare complete rows on two sides. A single side still needs complete sequence fields. */
+    public static RowType forDiff(
+            RowType original, RowType projection, boolean compareValues, CoreOptions options) {
+        List<String> sequenceFields = options.sequenceField();
+        List<DataField> fields = new ArrayList<>();
+        for (DataField field : original.getFields()) {
+            if (!projection.containsField(field.id())) {
+                if (compareValues) {
+                    fields.add(field);
+                }
+                continue;
+            }
+            DataField projected = projection.getField(field.id());
+            if (isMapExtraction(field, projected)) {
+                FormatReaderMapping.Builder.validateSelectedKeys(options, projected, field);
+            }
+            DataType requested = projected.type();
+            if (field.type() instanceof ArrayType && !field.type().equals(requested)) {
+                boolean compare = compareValues || sequenceFields.contains(field.name());
+                field = field.newType(elementReadType(field.type(), requested, compare));
+            }
+            fields.add(field);
+        }
+        return original.copy(fields);
     }
 
-    // Restore missing fields for equality comparisons, preserving requested leaf casts.
-    private static DataType completeElement(DataType full, DataType requested) {
-        if (full.equals(requested)) {
-            return requested;
+    /** Align cast targets with the merge layout. Field selection happens after conversion. */
+    @Nullable
+    public static CastedRow outputCast(RowType input, RowType projection) {
+        RowType target = (RowType) castType(input, projection);
+        if (target == input) {
+            return null;
+        }
+        CastFieldGetter[] casts =
+                SchemaEvolutionUtil.createIndexCastMapping(target.getFields(), input.getFields())
+                        .getCastMapping();
+        return casts == null ? null : CastedRow.from(casts);
+    }
+
+    private static DataType castType(DataType full, DataType requested) {
+        if (requested.isPrunedFrom(full) || full.is(DataTypeRoot.VARIANT)) {
+            return full;
         }
         if (full instanceof RowType && requested instanceof RowType) {
-            return forComparison((RowType) full, (RowType) requested);
+            RowType input = (RowType) full;
+            RowType output = (RowType) requested;
+            List<DataField> fields = new ArrayList<>();
+            for (DataField field : input.getFields()) {
+                if (output.containsField(field.id())) {
+                    DataField target = output.getField(field.id());
+                    if (!isMapExtraction(field, target)) {
+                        field = field.newType(castType(field.type(), target.type()));
+                    }
+                }
+                fields.add(field);
+            }
+            return input.copy(fields);
         }
         if (full instanceof ArrayType && requested instanceof ArrayType) {
-            ArrayType array = (ArrayType) requested;
+            ArrayType array = (ArrayType) full;
             return array.newElementType(
-                    completeElement(((ArrayType) full).getElementType(), array.getElementType()));
+                    castType(array.getElementType(), ((ArrayType) requested).getElementType()));
         }
+        if (full instanceof MapType && requested instanceof MapType) {
+            MapType map = (MapType) full;
+            return map.newKeyValueType(
+                    castType(map.getKeyType(), ((MapType) requested).getKeyType()),
+                    castType(map.getValueType(), ((MapType) requested).getValueType()));
+        }
+        if (full instanceof MultisetType && requested instanceof MultisetType) {
+            return new MultisetType(
+                    full.isNullable(),
+                    castType(
+                            ((MultisetType) full).getElementType(),
+                            ((MultisetType) requested).getElementType()));
+        }
+        // A change in nullability alone requires no conversion of the stored value.
+        return full.equalsIgnoreNullable(requested) ? full : requested;
+    }
+
+    // Keep the snapshot's leaf types for equality, even if the output cast loses precision.
+    private static DataType completeElement(DataType full, DataType requested) {
+        return elementReadType(full, requested, true);
+    }
+
+    private static DataType elementReadType(
+            DataType full, DataType requested, boolean compareValues) {
+        if (full.equals(requested) || (compareValues && requested.isPrunedFrom(full))) {
+            return full;
+        }
+        if (full instanceof RowType && requested instanceof RowType) {
+            RowType original = (RowType) full;
+            RowType projection = (RowType) requested;
+            if (compareValues) {
+                // Keep requested historical children that may still exist in older files.
+                return completeRow(original, projection, null);
+            }
+            List<DataField> fields = new ArrayList<>();
+            for (DataField field : projection.getFields()) {
+                if (original.containsField(field.id())) {
+                    field =
+                            field.newType(
+                                    elementReadType(
+                                            original.getField(field.id()).type(),
+                                            field.type(),
+                                            false));
+                }
+                fields.add(field);
+            }
+            return projection.copy(fields);
+        }
+        if (full instanceof ArrayType && requested instanceof ArrayType) {
+            ArrayType original = (ArrayType) full;
+            ArrayType array = (ArrayType) requested;
+            return (compareValues ? original : array)
+                    .newElementType(
+                            elementReadType(
+                                    original.getElementType(),
+                                    array.getElementType(),
+                                    compareValues));
+        }
+        // Even on a single side, decoding pruned keys can collapse distinct entries.
+        // Only the keys need to stay intact. Keep pruning map values and sibling fields.
         if (full instanceof MapType && requested instanceof MapType) {
             MapType map = (MapType) requested;
             MapType original = (MapType) full;
-            return map.newKeyValueType(
-                    completeElement(original.getKeyType(), map.getKeyType()),
-                    completeElement(original.getValueType(), map.getValueType()));
+            return (compareValues ? original : map)
+                    .newKeyValueType(
+                            completeElement(original.getKeyType(), map.getKeyType()),
+                            elementReadType(
+                                    original.getValueType(), map.getValueType(), compareValues));
         }
-        return full.is(DataTypeRoot.VARIANT) ? full : requested;
+        // Even a single side can merge multiple runs. Converting a discarded value (for
+        // example, a strict VARIANT path) could fail before aggregation chooses the result.
+        return full;
     }
 
     private static RowType completeRow(
@@ -159,15 +314,14 @@ public final class AggregateReadType {
             boolean needsFullField = required == null || required.contains(field.name());
             if (projection.containsField(field.id())) {
                 DataField projected = projection.getField(field.id());
-                // A selected MAP key is represented as a ROW only in the output.
-                if (field.type() instanceof MapType
-                        && MapSelectedKeysMetadataUtils.isMapSelectedKeysField(projected)) {
-                    fields.add(field);
-                    continue;
-                }
+                // A cast can turn a non-null value into null before nested_partial_update.
                 DataType type = projected.type();
-                fields.add(
-                        field.newType(needsFullField ? completeElement(field.type(), type) : type));
+                if (needsFullField
+                        || !type.is(DataTypeFamily.CONSTRUCTED)
+                        || isMapExtraction(field, projected)) {
+                    type = completeElement(field.type(), type);
+                }
+                fields.add(field.newType(type));
             } else if (needsFullField) {
                 fields.add(field);
             }
@@ -178,18 +332,19 @@ public final class AggregateReadType {
             if (original.containsField(field.id())) {
                 continue;
             }
-            if (original.containsField(field.name())) {
-                field = withInternalName(field, original, projection);
-            }
-            fields.add(field);
+            // A file without this ID contributes NULL, including in spill buffers.
+            fields.add(withInternalName(field.copy(true), original, projection));
         }
-        return projection.copy(fields);
+        // Preserve the physical nullability, especially for ROWs used as MAP keys.
+        return original.copy(fields);
     }
 
     private static DataField withInternalName(
             DataField field, RowType original, RowType projection) {
         String name = "_merge_" + field.id();
-        while (original.containsField(name) || projection.containsField(name)) {
+        while (original.containsField(name)
+                || (projection.containsField(name)
+                        && projection.getField(name).id() != field.id())) {
             name = "_" + name;
         }
         return field.newName(name);

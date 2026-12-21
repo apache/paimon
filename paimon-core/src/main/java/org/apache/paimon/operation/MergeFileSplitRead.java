@@ -21,6 +21,7 @@ package org.apache.paimon.operation;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.KeyValueFileStore;
+import org.apache.paimon.casting.CastedRow;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.DeletionVector;
@@ -164,34 +165,33 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         return null;
     }
 
-    /** Keep both sides in the comparison layout without changing the caller's merge reader. */
+    /** Compare full rows for two sides, or push down the projection for a single side. */
     public MergeFileSplitRead forDiff(RowType projection, boolean compareValues) {
-        RowType input = actualReadType();
-        if (physicalValueType.equals(input) && outerReadType == null && readKeyType == null) {
-            return this;
+        // Validate aliases before a single run can push them down by ID.
+        if (!projection.isPrunedFrom(physicalValueType)) {
+            NestedProjectedRow.create(physicalValueType, projection, this::isKnownProjection);
         }
-
-        // A single side has no values to compare. Resolve the requested projection directly,
-        // since two VARIANT extractions may use the same field IDs for different paths.
-        RowType full =
-                compareValues
-                        ? AggregateReadType.forComparison(physicalValueType, input)
-                        : adjustReadType(projection);
+        RowType input =
+                AggregateReadType.forDiff(physicalValueType, projection, compareValues, options);
         MergeFileSplitRead copy =
                 new MergeFileSplitRead(
                         options,
                         tableSchema,
                         keyType,
-                        full,
+                        compareValues ? input : physicalValueType,
                         keyComparator,
                         mfFactory,
-                        readerFactoryBuilder.copyWithoutProjection().withReadValueType(full));
+                        readerFactoryBuilder.copyWithoutProjection().withReadValueType(input));
+        // The split reader must not reopen schema history for aliases already checked above.
+        copy.knownFieldNames.addAll(knownFieldNames);
         copy.filtersForKeys = filtersForKeys;
         copy.filtersForAll = filtersForAll;
         if (ioManager != null) {
             copy.withIOManager(ioManager);
         }
-        return copy;
+        // An existing ROW with only missing children must compare differently from NULL.
+        copy.readerFactoryBuilder.preserveRowStructure();
+        return compareValues ? copy : copy.withReadType(input);
     }
 
     public TableSchema tableSchema() {
@@ -246,6 +246,11 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     private RowType withSequenceFields(RowType readType) {
         List<DataField> fields = null;
+        MergeFunctionFactory<KeyValue> factory = unwrapLookup(mfFactory);
+        if (factory instanceof AggregateMergeFunction.Factory
+                && ((AggregateMergeFunction.Factory) factory).hasNestedProjection(readType)) {
+            readType = AggregateReadType.bindFields(readType, physicalValueType, options);
+        }
         for (String name : sequenceFields) {
             if (readType.getFieldIndex(name) < 0) {
                 if (fields == null) {
@@ -628,17 +633,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             RowType inputType,
             @Nullable RowType outputType) {
         MergeSorter sorter = sorterFor(inputType);
-        UserDefinedSeqComparator comparator =
-                UserDefinedSeqComparator.create(inputType, sequenceFields, sequenceOrder);
-        NestedProjectedRow projection =
-                outputType == null
-                        ? null
-                        : NestedProjectedRow.create(inputType, outputType, this::isKnownProjection);
+        UserDefinedSeqComparator comparator = createUdsComparator(inputType);
+        Function<KeyValue, KeyValue> projection = valueProjection(inputType, outputType);
         return section -> {
             RecordReader<KeyValue> reader =
                     MergeTreeReaders.readerForSection(
                             section, factory, keyComparator, comparator, mergeFunction, sorter);
-            return projection == null ? reader : projectValues(reader, projection);
+            return projection == null ? reader : reader.transform(projection);
         };
     }
 
@@ -736,7 +737,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         // Postpone records make real-file value filters unsafe before the final merge.
         RowType mergeType = canPrune ? readTypeWithoutRetracts : valueType;
         RecordReader<KeyValue> postponeReader =
-                canPrune ? projectValues(buffered, mergeType) : buffered;
+                canPrune ? projectValues(buffered, valueType, mergeType) : buffered;
         final RecordReader<KeyValue> realBucketReader;
         final MergeSorter sorter;
         try {
@@ -745,8 +746,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             }
             sorter = sorterFor(mergeType);
             if (canPrune) {
-                udsComparator =
-                        UserDefinedSeqComparator.create(mergeType, sequenceFields, sequenceOrder);
+                udsComparator = createUdsComparator(mergeType);
             }
             DeletionVector.Factory dvFactory =
                     DeletionVector.factory(
@@ -800,7 +800,8 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     private RecordReader<KeyValue> finishMergeReader(
             RecordReader<KeyValue> reader, boolean keepDelete) {
 
-        return projectValues(filterAndProjectKey(reader, keepDelete), outerReadType);
+        return projectValues(
+                filterAndProjectKey(reader, keepDelete), actualReadType(), outerReadType);
     }
 
     public RecordReader<KeyValue> createNoMergeReader(
@@ -862,29 +863,30 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     /** Projects the merged values after the last comparison. */
     public RecordReader<KeyValue> projectValues(
             RecordReader<KeyValue> reader, @Nullable RowType requested) {
-        return projectValues(reader, actualReadType(), requested);
+        return projectValues(
+                reader, outerReadType == null ? actualReadType() : outerReadType, requested);
     }
 
     private RecordReader<KeyValue> projectValues(
             RecordReader<KeyValue> reader, RowType inputType, @Nullable RowType outputType) {
-        if (outputType == null) {
-            return reader;
-        }
-        NestedProjectedRow projection;
+        Function<KeyValue, KeyValue> projection;
         try {
-            projection = NestedProjectedRow.create(inputType, outputType, this::isKnownProjection);
+            projection = valueProjection(inputType, outputType);
         } catch (RuntimeException e) {
             closeAndSuppress(reader, e);
             throw e;
         }
-        return projection == null ? reader : projectValues(reader, projection);
+        return projection == null ? reader : reader.transform(projection);
     }
 
     private boolean isKnownProjection(@Nullable DataField source, DataField field) {
-        // DIFF compares rows in the original layout. Only fields added in a later schema
-        // may be null-filled. A missing field in a narrower merge projection is an error.
+        // An existing ID under a different parent is not a missing historical child.
         if (source == null && field.id() <= tableSchema.highestFieldId()) {
-            return false;
+            Set<Integer> ids = new HashSet<>();
+            tableSchema.logicalRowType().collectFieldIds(ids);
+            if (ids.contains(field.id())) {
+                return false;
+            }
         }
         // DIFF can project a merge reader configured with an older field name.
         if (knownFieldNames.isEmpty()) {
@@ -918,14 +920,34 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         return true;
     }
 
-    private static RecordReader<KeyValue> projectValues(
-            RecordReader<KeyValue> reader, NestedProjectedRow projection) {
-        return reader.transform(kv -> kv.replaceValue(projection.replaceRow(kv.value())));
+    @Nullable
+    private Function<KeyValue, KeyValue> valueProjection(
+            RowType inputType, @Nullable RowType outputType) {
+        if (outputType == null) {
+            return null;
+        }
+        NestedProjectedRow projection =
+                NestedProjectedRow.create(inputType, outputType, this::isKnownProjection);
+        if (projection == null) {
+            return null;
+        }
+        CastedRow cast =
+                unwrapLookup(mfFactory) instanceof AggregateMergeFunction.Factory
+                        ? AggregateReadType.outputCast(inputType, outputType)
+                        : null;
+        return cast == null
+                ? kv -> kv.replaceValue(projection.replaceRow(kv.value()))
+                : kv -> kv.replaceValue(projection.replaceRow(cast.replaceRow(kv.value())));
     }
 
     @Nullable
     public UserDefinedSeqComparator createUdsComparator() {
-        return UserDefinedSeqComparator.create(actualReadType(), sequenceFields, sequenceOrder);
+        return createUdsComparator(actualReadType());
+    }
+
+    @Nullable
+    private UserDefinedSeqComparator createUdsComparator(RowType input) {
+        return UserDefinedSeqComparator.create(input, sequenceFields, sequenceOrder);
     }
 
     private static MergeFunctionFactory<KeyValue> unwrapLookup(
