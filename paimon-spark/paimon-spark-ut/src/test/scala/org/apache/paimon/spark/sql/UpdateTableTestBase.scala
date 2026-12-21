@@ -522,8 +522,11 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
       withSparkSQLConf("spark.paimon.postpone.merge-on-read" -> "true") {
         val updated = updateRows(update)
         assert(updated.queryExecution.sparkPlan.exists(_.isInstanceOf[PostponeMergeOnReadExec]))
-        assertThatThrownBy(() => updated.collect())
-          .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+        // PostponeMergeOnReadExec uses Spark 3.5 SQLMetrics APIs, so it can't execute on 3.3/3.4.
+        if (gteqSpark3_5) {
+          assertThatThrownBy(() => updated.collect())
+            .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+        }
       }
     }
   }
