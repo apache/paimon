@@ -1422,8 +1422,9 @@ class GlobalIndexQueryTest {
 
     @Test
     void testDedicatedLeadingIndexPreferredOnlyWithCompleteCoverage() {
-        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT());
-        Predicate predicate = new PredicateBuilder(rowType).equal(0, 7);
+        RowType rowType = RowType.of(DataTypes.STRING(), DataTypes.STRING());
+        Predicate predicate =
+                new PredicateBuilder(rowType).equal(0, BinaryString.fromString("lake"));
         IndexPathFactory paths = mock(IndexPathFactory.class);
         when(paths.toPath(any(IndexFileMeta.class)))
                 .thenAnswer(
@@ -1436,6 +1437,15 @@ class GlobalIndexQueryTest {
                 GlobalIndexQuery.create(
                         rowType, predicate, Arrays.asList(composite, first), paths, new Options());
         assertThat(partial.hasCompositeQuery()).isTrue();
+        GlobalIndexQuery withText =
+                GlobalIndexQuery.create(
+                        rowType,
+                        predicate,
+                        Arrays.asList(composite, first, textFile("terms", 0, 0, 99, SIMPLE)),
+                        paths,
+                        new Options());
+        assertThat(withText.hasCompositeQuery()).isTrue();
+        assertThat(withText.coveredRanges()).containsExactly(new Range(0, 99));
         GlobalIndexQuery complete =
                 GlobalIndexQuery.create(
                         rowType,

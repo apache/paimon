@@ -38,7 +38,9 @@ import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.FullTextSearch;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
@@ -127,6 +129,14 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         if (splits.isEmpty()) {
             return GlobalIndexResult.createEmpty();
         }
+        if (planSnapshot == null) {
+            planSnapshot = TimeTravelUtil.tryTravelOrLatest(table);
+            if (planSnapshot != null
+                    && readTable == table
+                    && table instanceof FallbackReadFileStoreTable) {
+                readTable = ((FallbackReadFileStoreTable) table).pinBranchSnapshots(planSnapshot);
+            }
+        }
 
         IndexPathFactory indexPathFactory = table.store().pathFactory().globalIndexFileFactory();
 
@@ -150,7 +160,7 @@ public class DataEvolutionFullTextRead implements FullTextRead {
 
         GlobalIndexFileReader indexFileReader = m -> table.fileIO().newInputStream(m.filePath());
         RoaringNavigableMap64 liveRows =
-                GlobalIndexLiveRowFilter.liveRows(table, planSnapshot, partitionFilter, null);
+                GlobalIndexLiveRowFilter.liveRows(readTable, planSnapshot, partitionFilter, null);
         RoaringNavigableMap64 matchedRows =
                 matchedRows(indexSplits, planSnapshot, liveRows, readTable);
         ScoredGlobalIndexResult result =
@@ -186,8 +196,8 @@ public class DataEvolutionFullTextRead implements FullTextRead {
      *       dropped, or a {@code contains} / {@code endsWith} / {@code like} leaf, which BTree
      *       answers with every non-null row), the candidates are refined by reading their filter
      *       columns if {@code global-index.filter.refine-from-data} allows it. Otherwise only
-     *       proven OR matches survive. When the indexes cannot evaluate the filter, {@code fast}
-     *       keeps only proven OR matches, while other modes read the filter columns.
+     *       proven matches survive. When the indexes cannot evaluate the filter, {@code fast} keeps
+     *       only proven OR matches, while other modes read the filter columns.
      *   <li>Rows whose filter columns are not covered follow {@code
      *       scalar-index.prefilter.search-mode}: excluded in {@code fast}, otherwise decided by
      *       reading their filter columns.
@@ -279,10 +289,11 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                             fromIndex = filterRows(readTable, planSnapshot, fromIndex);
                         } else {
                             RoaringNavigableMap64 exactMatches =
-                                    FilteredRowIdReader.exactOrMatches(
+                                    FilteredRowIdReader.exactMatches(
                                             scanner,
                                             table.rowType(),
                                             filter,
+                                            evaluation.get(),
                                             scalarIndexFiles,
                                             decidedByIndex,
                                             schema);

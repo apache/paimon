@@ -1405,6 +1405,30 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
     }
 
     @Test
+    void testExactBitmapHitsOutsideCandidateRanges() throws Exception {
+        FileStoreTable table = createTable("bitmap_exact_ranges", schemaBuilder(false));
+        String[] names = {"a lake", "brook", "lake", "river"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitNameIndex(table, names, new Range(0, 3), "bitmap");
+        buildAndCommitNameBTreeIndex(table, names, new Range(0, 1));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.contains(1, BinaryString.fromString("iver")),
+                        builder.endsWith(1, BinaryString.fromString("iver")),
+                        builder.like(1, BinaryString.fromString("%iver")))) {
+            assertThat(search(table, filter, 4)).as("%s", filter).containsExactly(3L);
+        }
+        Predicate and =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("ake")),
+                        builder.greaterOrEqual(1, BinaryString.fromString("a")));
+        assertThat(search(table, and, 4)).containsExactly(2L);
+    }
+
+    @Test
     public void testRefineDisabledExcludesEveryCandidateOnlyAnswer() throws Exception {
         FileStoreTable table = createTable("vector_refine_off", schemaBuilder(false));
         String[] names = {"alpha", "beta zeta", "gamma"};
@@ -1603,16 +1627,18 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
 
     private void buildAndCommitNameBTreeIndex(FileStoreTable table, String[] names, Range rowRange)
             throws Exception {
+        buildAndCommitNameIndex(table, names, rowRange, BTreeGlobalIndexerFactory.IDENTIFIER);
+    }
+
+    private void buildAndCommitNameIndex(
+            FileStoreTable table, String[] names, Range rowRange, String type) throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField nameField = table.rowType().getField("name");
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table,
-                                BTreeGlobalIndexerFactory.IDENTIFIER,
-                                Collections.singletonList(nameField),
-                                options);
-        // The btree writer needs sorted keys.
+                                table, type, Collections.singletonList(nameField), options);
+        // Both writers need sorted keys.
         Integer[] order = new Integer[(int) rowRange.count()];
         for (int i = 0; i < order.length; i++) {
             order[i] = (int) rowRange.from + i;
@@ -1628,7 +1654,7 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                         table.coreOptions(),
                         rowRange,
                         nameField.id(),
-                        BTreeGlobalIndexerFactory.IDENTIFIER,
+                        type,
                         writer.finish()));
     }
 

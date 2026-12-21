@@ -24,6 +24,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -97,6 +98,22 @@ class FilteredRowIdReader {
         this.filter = filter;
     }
 
+    /** Keep exact ranges and recover independent OR matches when refinement is disabled. */
+    static RoaringNavigableMap64 exactMatches(
+            DataEvolutionGlobalIndexScanner scanner,
+            RowType rowType,
+            Predicate filter,
+            GlobalIndexEvaluator.Evaluation evaluation,
+            Set<IndexFileMeta> indexFiles,
+            RoaringNavigableMap64 eligibleRows,
+            DataEvolutionIndexSchema schema) {
+        if (containsOr(filter)) {
+            return exactOrMatches(scanner, rowType, filter, indexFiles, eligibleRows, schema);
+        }
+        return RoaringNavigableMap64.and(
+                exactResultRows(rowType, filter, evaluation, indexFiles, schema), eligibleRows);
+    }
+
     /** Recover confirmed rows from an OR without treating unverified candidates as hits. */
     static RoaringNavigableMap64 exactOrMatches(
             DataEvolutionGlobalIndexScanner scanner,
@@ -125,8 +142,7 @@ class FilteredRowIdReader {
                         return new RoaringNavigableMap64();
                     }
                     return scanner.scanWithCoverage(term, eligibleRows)
-                            .filter(e -> isExact(rowType, term, e, indexFiles, schema))
-                            .map(e -> e.result().results())
+                            .map(e -> exactResultRows(rowType, term, e, indexFiles, schema))
                             .orElseGet(RoaringNavigableMap64::new);
                 };
 
@@ -328,8 +344,8 @@ class FilteredRowIdReader {
      * Whether a scalar global index evaluation of {@code filter} is an exact match set. The global
      * index contract only promises candidates: {@link GlobalIndexEvaluator} drops a conjunct no
      * index can evaluate, and BTree answers {@code contains} / {@code endsWith} / {@code like} with
-     * every non-null row. A search that ranks rows before the engine filters them must refine a
-     * non-exact answer through {@link #matchingRowIds} first.
+     * every non-null row. Before ranking, refine unverified candidates through {@link
+     * #matchingRowIds} or exclude them.
      */
     static boolean isExact(
             RowType rowType,
@@ -337,14 +353,28 @@ class FilteredRowIdReader {
             GlobalIndexEvaluator.Evaluation evaluation,
             Set<IndexFileMeta> indexFiles,
             DataEvolutionIndexSchema schema) {
-        // A proven-empty AND branch needs no other fields to decide its enclosing OR.
-        // Completeness accounts for that proof; contributing fields only describe index usage.
-        // Geometry predicates may have been lowered to bounding boxes during index planning.
+        RoaringNavigableMap64 matches = evaluation.result().results();
+        return evaluation.allPredicatesEvaluated()
+                && !hasSpatialFilter(filter)
+                && (matches.isEmpty()
+                        || exactResultRows(rowType, filter, evaluation, indexFiles, schema)
+                                .equals(matches));
+    }
+
+    private static RoaringNavigableMap64 exactResultRows(
+            RowType rowType,
+            Predicate filter,
+            GlobalIndexEvaluator.Evaluation evaluation,
+            Set<IndexFileMeta> indexFiles,
+            DataEvolutionIndexSchema schema) {
         if (!evaluation.allPredicatesEvaluated() || hasSpatialFilter(filter)) {
-            return false;
+            return new RoaringNavigableMap64();
         }
         RoaringNavigableMap64 matches = evaluation.result().results();
-        Map<Integer, Set<String>> indexTypes = new HashMap<>();
+        if (matches.isEmpty()) {
+            return new RoaringNavigableMap64();
+        }
+        Map<Integer, List<IndexFileMeta>> filesByField = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
             // Full-text indexes never serve candidate-only string or spatial predicates.
             if (TextMatch.INDEX_TYPE.equals(file.indexType())) {
@@ -356,13 +386,19 @@ class FilteredRowIdReader {
                     && (matches.contains(meta.rowRangeEnd())
                             || matches.intersects(meta.rowRangeStart(), meta.rowRangeEnd()))
                     && schema.isCompatible(file)) {
-                indexTypes
-                        .computeIfAbsent(meta.indexFieldId(), id -> new HashSet<>())
-                        .add(file.indexType());
+                filesByField
+                        .computeIfAbsent(meta.indexFieldId(), id -> new ArrayList<>())
+                        .add(file);
             }
         }
-        return evaluation.evaluatedPredicates().stream()
-                .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, indexTypes));
+        List<Range> exactRanges = matches.toRangeList();
+        for (Predicate evaluated : evaluation.evaluatedPredicates()) {
+            exactRanges = retainExactRanges(evaluated, rowType, filesByField, exactRanges);
+            if (exactRanges.isEmpty()) {
+                return new RoaringNavigableMap64();
+            }
+        }
+        return GlobalIndexResult.fromRanges(exactRanges).results();
     }
 
     /** An envelope can prune spatial matches, but exact geometry must decide ranked slots. */
@@ -379,44 +415,59 @@ class FilteredRowIdReader {
                 && ((LeafPredicate) predicate).transform() instanceof GeometryIntersectsTransform;
     }
 
-    private static boolean hasCandidateOnlyLeaf(
-            Predicate predicate, RowType rowType, Map<Integer, Set<String>> indexTypes) {
+    private static List<Range> retainExactRanges(
+            Predicate predicate,
+            RowType rowType,
+            Map<Integer, List<IndexFileMeta>> filesByField,
+            List<Range> ranges) {
         if (predicate instanceof CompoundPredicate) {
             for (Predicate child : ((CompoundPredicate) predicate).children()) {
-                if (hasCandidateOnlyLeaf(child, rowType, indexTypes)) {
-                    return true;
+                ranges = retainExactRanges(child, rowType, filesByField, ranges);
+                if (ranges.isEmpty()) {
+                    break;
                 }
             }
-            return false;
+            return ranges;
         }
-        if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf = (LeafPredicate) predicate;
-            LeafFunction function = leaf.function();
-            if (function instanceof Contains
-                    || function instanceof EndsWith
-                    || function instanceof Like) {
-                // Readers on the same field are unioned. One lossy reader makes the union lossy.
-                Set<String> types =
-                        leaf.fieldRefOptional()
-                                .map(ref -> indexTypes.get(rowType.getField(ref.name()).id()))
-                                .orElse(Collections.emptySet());
-                return types.isEmpty()
-                        || !types.stream().allMatch(type -> isExactStringMatch(type, function));
+        if (!(predicate instanceof LeafPredicate)) {
+            return ranges;
+        }
+        LeafPredicate leaf = (LeafPredicate) predicate;
+        if (leaf.transform() instanceof GeometryIntersectsTransform) {
+            return Collections.emptyList();
+        }
+        LeafFunction function = leaf.function();
+        List<Range> lossy = new ArrayList<>();
+        if (function instanceof Contains
+                || function instanceof EndsWith
+                || function instanceof Like) {
+            List<IndexFileMeta> files =
+                    leaf.fieldRefOptional()
+                            .map(ref -> filesByField.get(rowType.getField(ref.name()).id()))
+                            .orElse(Collections.emptyList());
+            List<Range> exact = new ArrayList<>();
+            for (IndexFileMeta file : files) {
+                (isExactStringMatch(file.indexType(), function) ? exact : lossy)
+                        .add(file.globalIndexMeta().rowRange());
             }
-            // A bbox on this field may have supplied candidates for a sibling geometry comparison.
-            if (leaf.transform() instanceof GeometryIntersectsTransform) {
-                return true;
-            }
+            ranges = Range.and(ranges, Range.sortAndMergeOverlap(exact, true));
+        } else {
             for (int id : collectFieldIds(rowType, leaf)) {
-                Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
-                if (types.contains(RTreeGlobalIndexerFactory.IDENTIFIER)
-                        && !RTreeGlobalIndexerFactory.canEvaluate(
-                                Collections.singletonList(rowType.getField(id)), leaf)) {
-                    return true;
+                for (IndexFileMeta file : filesByField.getOrDefault(id, Collections.emptyList())) {
+                    if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())
+                            && !RTreeGlobalIndexerFactory.canEvaluate(
+                                    Collections.singletonList(rowType.getField(id)), leaf)) {
+                        lossy.add(file.globalIndexMeta().rowRange());
+                    }
                 }
             }
         }
-        return false;
+        if (ranges.isEmpty() || lossy.isEmpty()) {
+            return ranges;
+        }
+        // Readers are unioned. Only rows overlapping a lossy reader lose their proof.
+        Range span = new Range(ranges.get(0).from, ranges.get(ranges.size() - 1).to);
+        return Range.and(ranges, span.exclude(Range.sortAndMergeOverlap(lossy, true)));
     }
 
     private static boolean isExactStringMatch(String type, LeafFunction function) {

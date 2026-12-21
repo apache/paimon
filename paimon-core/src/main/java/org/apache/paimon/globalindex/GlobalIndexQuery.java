@@ -402,7 +402,7 @@ class GlobalIndexQuery {
                     List<Range> scalarCoverage =
                             Range.sortAndMergeOverlap(
                                     groups.get(group.field.id()).stream()
-                                            .filter(other -> other.extraFields.isEmpty())
+                                            .filter(other -> supportsScalarGroup(other, covered))
                                             .map(other -> other.range)
                                             .collect(Collectors.toList()),
                                     true);
@@ -468,48 +468,46 @@ class GlobalIndexQuery {
         if (fieldGroups == null) {
             return null;
         }
-        boolean arrayFieldPredicate =
-                predicate instanceof LeafPredicate
-                        && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
-        boolean textMatch =
-                predicate instanceof LeafPredicate
-                        && ((LeafPredicate) predicate).function() instanceof TextMatch;
         GlobalIndexerFactory textFactory = null;
-        String textOptions =
-                textMatch ? ((LeafPredicate) predicate).literals().get(1).toString() : null;
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
-            // Child postings only cover supported membership predicates on the indexed child.
-            boolean arrayFieldIndex =
-                    DataEvolutionIndexSchema.isArrayFieldIndex(group.type, group.field.type());
-            if (arrayFieldIndex != arrayFieldPredicate
-                    || (arrayFieldPredicate
-                            && !MultiValueGlobalIndexerFactory.canEvaluateArrayField(
-                                    (LeafPredicate) predicate, group.files))) {
+            if (!supportsScalarGroup(group, predicate)) {
                 continue;
             }
-            // Scalar lookups use independent single-field index definitions.
-            if (group.extraFields.isEmpty()
-                    && textMatch == TextMatch.INDEX_TYPE.equals(group.type)
-                    && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
-                            || RTreeGlobalIndexerFactory.canEvaluate(
-                                    group.indexFields(), predicate))) {
-                if (textMatch) {
-                    if (textFactory == null) {
-                        textFactory = GlobalIndexerFactoryUtils.load(TextMatch.INDEX_TYPE);
-                    }
-                    if (!supportsTextMatch(textFactory, group.readerFiles(), textOptions)) {
-                        continue;
-                    }
+            if (TextMatch.INDEX_TYPE.equals(group.type)) {
+                if (textFactory == null) {
+                    textFactory = GlobalIndexerFactoryUtils.load(TextMatch.INDEX_TYPE);
                 }
-                selectedGroups.add(group.selectFiles(predicate));
+                String textOptions = ((LeafPredicate) predicate).literals().get(1).toString();
+                if (!supportsTextMatch(textFactory, group.readerFiles(), textOptions)) {
+                    continue;
+                }
             }
+            selectedGroups.add(group.selectFiles(predicate));
         }
         if (selectedGroups.isEmpty()) {
             return null;
         }
         return new GlobalIndexQuery(
                 predicate, false, Collections.emptyList(), selectedGroups, true);
+    }
+
+    private static boolean supportsScalarGroup(IndexGroup group, Predicate predicate) {
+        boolean arrayFieldPredicate =
+                predicate instanceof LeafPredicate
+                        && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
+        boolean textMatch =
+                predicate instanceof LeafPredicate
+                        && ((LeafPredicate) predicate).function() instanceof TextMatch;
+        return group.extraFields.isEmpty()
+                && DataEvolutionIndexSchema.isArrayFieldIndex(group.type, group.field.type())
+                        == arrayFieldPredicate
+                && (!arrayFieldPredicate
+                        || MultiValueGlobalIndexerFactory.canEvaluateArrayField(
+                                (LeafPredicate) predicate, group.files))
+                && textMatch == TextMatch.INDEX_TYPE.equals(group.type)
+                && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
+                        || RTreeGlobalIndexerFactory.canEvaluate(group.indexFields(), predicate));
     }
 
     private static boolean supportsTextMatch(
