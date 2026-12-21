@@ -82,4 +82,11 @@ public class SchemaChangeTest {
                 SchemaChange.updateColumnDefaultValue(fieldNames(), "1"),
                 SchemaChange.updateColumnDefaultValue(fieldNames(), "1"));
     }
+
+    @Test
+    void testUpdateColumnCommentEqualityWithNullComment() {
+        SchemaChange a = SchemaChange.updateColumnComment(fieldNames(), null);
+        SchemaChange b = SchemaChange.updateColumnComment(fieldNames(), null);
+        assertEqualHashCode(a, b);
+    }
 }

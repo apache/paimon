@@ -755,7 +755,7 @@ public interface SchemaChange extends Serializable {
             }
             UpdateColumnComment that = (UpdateColumnComment) o;
             return Arrays.equals(fieldNames, that.fieldNames)
-                    && newDescription.equals(that.newDescription);
+                    && Objects.equals(newDescription, that.newDescription);
         }
 
         @Override
