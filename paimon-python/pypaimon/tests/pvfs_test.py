@@ -20,8 +20,10 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas
+from parameterized import parameterized
 
 from pypaimon import PaimonVirtualFileSystem
 from pypaimon.api.api_response import ConfigResponse
@@ -135,6 +137,28 @@ class PVFSTest(unittest.TestCase):
         with self.assertRaises(AlreadyExistsException):
             self.pvfs.makedirs(path, exist_ok=False)
 
+    @parameterized.expand([(True,), (False,)])
+    def test_drop_table(self, cache_enabled):
+        options = dict(self.pvfs.options.to_map())
+        options['cache-enabled'] = cache_enabled
+        fs = PaimonVirtualFileSystem(options, skip_instance_cache=True)
+        database = f"pvfs://{self.catalog}/{self.database}"
+        path = f"{database}/{self.table}"
+        fs.mkdir(path)
+        self.assertTrue(fs.exists(path))
+        self.assertTrue(fs.rm(path, recursive=True))
+        self.assertNotIn(path, fs.ls(database, detail=False))
+        self.assertFalse(fs.exists(path))
+
+    def test_rmdir_empty_table(self):
+        path = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(path)
+        self.assertTrue(self.pvfs.exists(path))
+        # The test server creates a schema directory even for object tables.
+        with patch.object(self.pvfs, 'ls', return_value=[]):
+            self.assertTrue(self.pvfs.rmdir(path))
+        self.assertFalse(self.pvfs.exists(path))
+
     def test_api(self):
         nested_dir = self.temp_path / self.database / self.table
         nested_dir.mkdir(parents=True)
@@ -188,6 +212,7 @@ class PVFSTest(unittest.TestCase):
         self.assertTrue(self.pvfs.exists(mv_source_table_path))
         self.assertFalse(self.pvfs.exists(mv_des_table_path))
         self.pvfs.mv(mv_source_table_path, mv_des_table_path)
+        self.assertFalse(self.pvfs.exists(mv_source_table_path))
         self.assertTrue(self.pvfs.exists(mv_des_table_path))
 
         with self.pvfs.open(date_file_new_virtual_path, 'w') as w:
