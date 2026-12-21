@@ -42,6 +42,8 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -284,6 +286,53 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
             assertThat(result).hasSize(1);
             assertThat(result.get(0).getInt(0)).isEqualTo(1);
             assertThat(result.get(0).getString(1).toString()).isEqualTo("Alice");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRootNullLineIsAParseError(boolean ignoreParseErrors) throws IOException {
+        RowType rowType = DataTypes.ROW(DataTypes.INT(), DataTypes.STRING());
+
+        Options options = new Options();
+        options.set(JsonOptions.JSON_IGNORE_PARSE_ERRORS, ignoreParseErrors);
+        FileFormat format =
+                new JsonFileFormat(new FileFormatFactory.FormatContext(options, 1024, 1024));
+        assertThat(format.canSkipRecords()).isEqualTo(ignoreParseErrors);
+
+        Path testFile = new Path(parent, "test_root_null_" + UUID.randomUUID() + ".json");
+        try (PositionOutputStream out = fileIO.newOutputStream(testFile, false)) {
+            out.write("{\"f0\":1,\"f1\":\"a\"}\n".getBytes());
+            out.write("null\n".getBytes());
+            out.write("{\"f0\":3,\"f1\":null}\n".getBytes());
+        }
+
+        try (RecordReader<InternalRow> reader =
+                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReader(
+                                new FormatReaderContext(
+                                        fileIO,
+                                        testFile,
+                                        fileIO.getFileSize(testFile),
+                                        null,
+                                        null))) {
+            InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+            List<InternalRow> result = new ArrayList<>();
+            if (ignoreParseErrors) {
+                reader.forEachRemaining(row -> result.add(serializer.copy(row)));
+                assertThat(result).hasSize(2);
+                assertThat(result.get(0).getInt(0)).isEqualTo(1);
+                assertThat(result.get(1).getInt(0)).isEqualTo(3);
+                assertThat(result.get(1).isNullAt(1)).isTrue();
+            } else {
+                assertThatThrownBy(
+                                () ->
+                                        reader.forEachRemaining(
+                                                row -> result.add(serializer.copy(row))))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("null");
+                assertThat(result).hasSize(1);
+            }
         }
     }
 

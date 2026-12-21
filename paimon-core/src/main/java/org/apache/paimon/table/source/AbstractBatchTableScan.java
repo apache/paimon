@@ -21,6 +21,10 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.factories.FactoryException;
+import org.apache.paimon.format.FileFormatDiscover;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.SortValue;
@@ -225,8 +229,13 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
 
         LOG.info("Applying limit pushdown. Original splits count: {}", splits.size());
         List<Split> limitedSplits = new ArrayList<>();
+        FileFormatDiscover formatDiscover =
+                options().dataEvolutionEnabled() ? FileFormatDiscover.of(options()) : null;
         for (Split split : splits) {
-            OptionalLong mergedRowCount = split.mergedRowCount();
+            OptionalLong mergedRowCount =
+                    formatDiscover != null && mayReadFewerRows(split, formatDiscover)
+                            ? OptionalLong.empty()
+                            : split.mergedRowCount();
             if (mergedRowCount.isPresent()) {
                 limitedSplits.add(split);
                 long splitRowCount = mergedRowCount.getAsLong();
@@ -248,6 +257,32 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
             }
         }
         return Optional.of(result);
+    }
+
+    /**
+     * A Data Evolution split counts the row IDs its files cover. Rows are missing from the read
+     * when a file is ignored or its format drops malformed records, so the count is not a lower
+     * bound for the rows the split returns.
+     */
+    private boolean mayReadFewerRows(Split split, FileFormatDiscover formatDiscover) {
+        if (options().scanIgnoreLostFile() || options().scanIgnoreCorruptFile()) {
+            return true;
+        }
+        if (!(split instanceof DataSplit)) {
+            return false;
+        }
+        for (DataFileMeta file : ((DataSplit) split).dataFiles()) {
+            String identifier = DataFilePathFactory.formatIdentifier(file.fileName());
+            try {
+                if (formatDiscover.discover(identifier).canSkipRecords()) {
+                    return true;
+                }
+            } catch (FactoryException e) {
+                // Without the format plugin this client cannot read the file, so a read either
+                // never opens it or fails; it cannot return fewer rows.
+            }
+        }
+        return false;
     }
 
     private Optional<StartingScanner.Result> applyPushDownTopN() {

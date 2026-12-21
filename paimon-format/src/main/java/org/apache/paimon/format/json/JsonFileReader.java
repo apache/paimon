@@ -98,7 +98,11 @@ public class JsonFileReader extends AbstractTextFileReader {
     protected InternalRow parseLine(String line) throws IOException {
         try {
             JsonNode jsonNode = jsonReader.readTree(line);
-            return (InternalRow) convertJsonValue(jsonNode, rowType, options);
+            if (jsonNode == null) {
+                return handleParseError(new IllegalArgumentException("Empty JSON line"));
+            }
+            // A root null is not a row: in strict mode it must fail like any other non-object.
+            return convertJsonRow(jsonNode, rowType, options);
         } catch (JsonProcessingException e) {
             if (options.ignoreParseErrors()) {
                 return null;

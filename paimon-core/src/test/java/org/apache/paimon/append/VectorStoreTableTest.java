@@ -33,6 +33,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
+import org.apache.paimon.format.UnloadableFormatFactory;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -67,6 +68,7 @@ import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.BufferedReader;
@@ -1103,8 +1105,8 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                         "null@" + (base + 1));
         assertThat(opens.get(ignoredBlob)).isEqualTo(1);
 
-        // Aligning BLOB versions by row ID also handles projecting the BLOB column itself when a
-        // newer partial BLOB file is ignored and only emits synthetic gap rows.
+        // Projecting the BLOB column itself drops rows 1 and 2, whose newest version is in the
+        // ignored file, instead of reading the overwritten old1 and old2.
         RowType blobReadType =
                 RowType.of(
                         table.rowType().getField("b"),
@@ -1125,13 +1127,9 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                                 + row.getLong(1)
                                                 + "@"
                                                 + row.getLong(2)))
-                .containsExactly(
-                        "old0@0@" + (base + 2),
-                        "old1@1@" + (base + 2),
-                        "old2@2@" + (base + 1),
-                        "old3@3@" + (base + 1));
+                .containsExactly("old0@0@" + (base + 2), "old3@3@" + (base + 1));
 
-        // Projecting BLOB without _ROW_ID must also inject _ROW_ID internally for alignment.
+        // Projecting BLOB without _ROW_ID drops the same rows.
         ReadBuilder blobOnlyRead =
                 incrementalRead(tableWithFailure, base, base + 3)
                         .withReadType(RowType.of(table.rowType().getField("b")));
@@ -1139,9 +1137,10 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                         readProjected(
                                 blobOnlyRead,
                                 row -> new String(row.getBlob(0).toData(), StandardCharsets.UTF_8)))
-                .containsExactly("old0", "old1", "old2", "old3");
+                .containsExactly("old0", "old3");
 
-        // Also cover ignoring the older full-range BLOB file while the newer partial file survives.
+        // Ignoring the older full-range BLOB file drops rows 0 and 3, which only had a version
+        // there, while the newer partial file survives.
         String olderBlob =
                 ((DataSplit) splits.get(0))
                         .dataFiles().stream()
@@ -1170,11 +1169,46 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                                 + row.getLong(1)
                                                 + "@"
                                                 + row.getLong(2)))
-                .containsExactly(
-                        "null@0@" + (base + 2),
-                        "new1@1@" + (base + 3),
-                        "new2@2@" + (base + 3),
-                        "null@3@-1");
+                .containsExactly("new1@1@" + (base + 3), "new2@2@" + (base + 3));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testIgnoredRequiredBlobVersionDropsRows(boolean corrupt) throws Exception {
+        createTableWithBlobAndVector(false, true);
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("b"), blobs("old0", "old1", "old2", "old3"));
+        updateVectors(1, Collections.singletonList("b"), blobs("new1", "new2"));
+
+        RowType readType = RowType.of(table.rowType().getField("b"), SpecialFields.ROW_ID);
+        List<Split> splits =
+                incrementalRead(table, base, base + 2)
+                        .withReadType(readType)
+                        .newScan()
+                        .plan()
+                        .splits();
+        assertThat(splits).hasSize(1);
+        String olderBlob =
+                ((DataSplit) splits.get(0))
+                        .dataFiles().stream()
+                                .filter(file -> file.maxSequenceNumber() == base + 1)
+                                .findFirst()
+                                .get()
+                                .fileName();
+
+        // The missing NOT NULL values belong to the ignored file, so the rows are dropped.
+        FileStoreTable tableWithFailure =
+                withUnreadableFile(table, olderBlob, corrupt, new HashMap<>());
+        ReadBuilder read = incrementalRead(tableWithFailure, base, base + 2).withReadType(readType);
+        assertThat(
+                        readProjected(
+                                read,
+                                row ->
+                                        new String(row.getBlob(0).toData(), StandardCharsets.UTF_8)
+                                                + "@"
+                                                + row.getLong(1)))
+                .containsExactly("new1@1", "new2@2");
     }
 
     @ParameterizedTest
@@ -1296,6 +1330,116 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 .createReader(splits.get(0))
                 .forEachRemaining(row -> vectors.add(row.getVector(0).toFloatArray()[0]));
         assertThat(vectors).containsExactly(10F, 12F, 13F);
+    }
+
+    @Test
+    public void testLimitKeepsLaterSplitsWhenIgnoringLostVectorFile() throws Exception {
+        createTableWithBlobAndVector();
+        FileStoreTable writeTable = getTableDefault();
+        try (BatchTableWrite write =
+                        writeTable
+                                .newBatchWriteBuilder()
+                                .newWrite()
+                                .withWriteType(
+                                        writeTable
+                                                .rowType()
+                                                .project(Collections.singletonList("id")));
+                BatchTableCommit commit = writeTable.newBatchWriteBuilder().newCommit()) {
+            for (int i = 4; i < 7; i++) {
+                write.write(GenericRow.of(i));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.addColumn("v", DataTypes.VECTOR(2, DataTypes.FLOAT())),
+                false);
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(), "1 b"));
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 3));
+        updateVectors(1, Collections.singletonList("v"), vectors(21, 3));
+        updateVectors(4, Collections.singletonList("v"), vectors(24, 3));
+
+        RowType readType =
+                RowType.of(
+                        table.rowType().getField("u"),
+                        table.rowType().getField("v"),
+                        SpecialFields.ROW_ID);
+        ReadBuilder complete =
+                incrementalRead(table, base, base + 3).withReadType(readType).withLimit(4);
+        List<Split> completeSplits = complete.newScan().plan().splits();
+        assertThat(completeSplits).hasSize(1);
+        assertThat(readProjected(complete, row -> row.getLong(2))).containsExactly(0L, 1L, 2L, 3L);
+
+        String lostVector =
+                ((DataSplit) completeSplits.get(0))
+                        .dataFiles().stream()
+                                .filter(file -> file.maxSequenceNumber() == base + 1)
+                                .findFirst()
+                                .get()
+                                .fileName();
+        FileStoreTable tableWithLost =
+                withUnreadableFile(table, lostVector, false, new HashMap<>());
+        ReadBuilder read =
+                incrementalRead(tableWithLost, base, base + 3).withReadType(readType).withLimit(4);
+        assertThat(read.newScan().plan().splits()).hasSize(2);
+        assertThat(readProjected(read, row -> row.getLong(2))).containsExactly(3L, 4L, 5L, 6L);
+    }
+
+    @Test
+    public void testUnprojectedVectorFileFormatIsNotDiscovered() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("u", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(
+                                CoreOptions.VECTOR_FILE_FORMAT.key(),
+                                UnloadableFormatFactory.IDENTIFIER)
+                        .option(CoreOptions.FILE_COMPRESSION.key(), "none")
+                        .build(),
+                false);
+        FileStoreTable writeTable = getTableDefault();
+        try (BatchTableWrite write =
+                        writeTable
+                                .newBatchWriteBuilder()
+                                .newWrite()
+                                .withWriteType(
+                                        writeTable
+                                                .rowType()
+                                                .project(Collections.singletonList("id")));
+                BatchTableCommit commit = writeTable.newBatchWriteBuilder().newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(i));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+
+        FileStoreTable table = getTableDefault();
+        // The normal file supplies every row ID, so the vector file is not read.
+        RowType readType = RowType.of(SpecialFields.ROW_ID);
+        UnloadableFormatFactory.setLoadable(false);
+        try {
+            assertThat(
+                            readProjected(
+                                    table.newReadBuilder().withReadType(readType),
+                                    row -> row.getLong(0)))
+                    .containsExactly(0L, 1L, 2L, 3L);
+            assertThat(
+                            readProjected(
+                                    table.newReadBuilder().withReadType(readType).withLimit(2),
+                                    row -> row.getLong(0)))
+                    .startsWith(0L, 1L);
+        } finally {
+            UnloadableFormatFactory.setLoadable(true);
+        }
     }
 
     private static FileStoreTable withUnreadableFile(
@@ -1734,8 +1878,10 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 .hasMessageContaining("is not null but can't find any file contains it");
     }
 
-    @Test
-    public void testJsonIgnoreParseErrorsAlignsBlobAndVectorByRowId() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"{not-valid-json", "null"})
+    public void testJsonIgnoreParseErrorsAlignsBlobAndVectorByRowId(String badLine)
+            throws Exception {
         createTableWithBlobAndVector();
         FileStoreTable table = getTableDefault();
         long base = table.latestSnapshot().get().id();
@@ -1769,7 +1915,7 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
             }
         }
         assertThat(lines).hasSize(4);
-        lines.set(1, "{not-valid-json");
+        lines.set(1, badLine);
         table.fileIO().overwriteFileUtf8(vectorPath, String.join("\n", lines) + "\n");
 
         Map<String, String> options = new HashMap<>();
@@ -1816,6 +1962,11 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                         "null@10.0@" + (base + 1),
                         "b2@12.0@" + (base + 2),
                         "b3@13.0@" + (base + 2));
+
+        // Without json.ignore-parse-errors the line fails the read instead of shifting rows.
+        ReadBuilder strict = incrementalBlobAndVectorRead(table, base, base + 2);
+        assertThatThrownBy(() -> readProjected(strict, row -> row.getLong(2)))
+                .hasStackTraceContaining("JSON line: " + badLine);
     }
 
     @ParameterizedTest
@@ -1877,50 +2028,19 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testNormalGroupIgnoredBlobVersionsKeepColumnsAligned(boolean corrupt)
-            throws Exception {
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    public void testNormalGroupIgnoredBlobVersionsKeepColumnsAligned(
+            boolean corrupt, boolean separateCommits) throws Exception {
         createTableWithBlobAndVector();
         updateVectors(0, Collections.singletonList("b"), blobs("old0", "old1", "old2", "old3"));
-        // Commit [0, 1] and [2, 3] in the same snapshot so they share one max_seq group with no
-        // synthetic gap over [0, 1]. Losing both old [0, 3] and new [0, 1] then leaves the BLOB
-        // reader emitting only row IDs [2, 3] alongside the normal file's [0, 3].
-        FileStoreTable writeTable = getTableDefault();
-        BatchWriteBuilder builder = writeTable.newBatchWriteBuilder();
-        List<CommitMessage> sameSeqMessages = new ArrayList<>();
-        try (BatchTableWrite write1 =
-                        builder.newWrite()
-                                .withWriteType(
-                                        writeTable
-                                                .rowType()
-                                                .project(Collections.singletonList("b")));
-                BatchTableWrite write2 =
-                        builder.newWrite()
-                                .withWriteType(
-                                        writeTable
-                                                .rowType()
-                                                .project(Collections.singletonList("b")));
-                BatchTableCommit commit = builder.newCommit()) {
-            for (InternalRow row : blobs("new0", "new1")) {
-                write1.write(row);
-            }
-            for (InternalRow row : blobs("new2", "new3")) {
-                write2.write(row);
-            }
-            long readSnapshotId = writeTable.latestSnapshot().get().id();
-            List<CommitMessage> part1 = write1.prepareCommit();
-            List<CommitMessage> part2 = write2.prepareCommit();
-            setFirstRowId(part1, 0L);
-            setFirstRowId(part2, 2L);
-            sameSeqMessages.addAll(part1);
-            sameSeqMessages.addAll(part2);
-            commit.commit(
-                    sameSeqMessages.stream()
-                            .map(
-                                    message ->
-                                            ((CommitMessageImpl) message)
-                                                    .withCheckFromSnapshot(readSnapshotId))
-                            .collect(Collectors.toList()));
+        // Write new [0, 1] and [2, 3] in one snapshot (one max_seq group) or in two (where the
+        // newest group has a synthetic gap over [0, 1]). Losing both old [0, 3] and new [0, 1]
+        // drops rows 0 and 1 either way, leaving the normal file's rows 2 and 3.
+        if (separateCommits) {
+            updateVectors(0, Collections.singletonList("b"), blobs("new0", "new1"));
+            updateVectors(2, Collections.singletonList("b"), blobs("new2", "new3"));
+        } else {
+            writeNewBlobsInOneSnapshot();
         }
 
         FileStoreTable table = getTableDefault();
@@ -1989,6 +2109,46 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                                         row.getBlob(1).toData(),
                                                         StandardCharsets.UTF_8)))
                 .containsExactly("2@new2", "3@new3");
+    }
+
+    private void writeNewBlobsInOneSnapshot() throws Exception {
+        FileStoreTable writeTable = getTableDefault();
+        BatchWriteBuilder builder = writeTable.newBatchWriteBuilder();
+        List<CommitMessage> sameSeqMessages = new ArrayList<>();
+        try (BatchTableWrite write1 =
+                        builder.newWrite()
+                                .withWriteType(
+                                        writeTable
+                                                .rowType()
+                                                .project(Collections.singletonList("b")));
+                BatchTableWrite write2 =
+                        builder.newWrite()
+                                .withWriteType(
+                                        writeTable
+                                                .rowType()
+                                                .project(Collections.singletonList("b")));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (InternalRow row : blobs("new0", "new1")) {
+                write1.write(row);
+            }
+            for (InternalRow row : blobs("new2", "new3")) {
+                write2.write(row);
+            }
+            long readSnapshotId = writeTable.latestSnapshot().get().id();
+            List<CommitMessage> part1 = write1.prepareCommit();
+            List<CommitMessage> part2 = write2.prepareCommit();
+            setFirstRowId(part1, 0L);
+            setFirstRowId(part2, 2L);
+            sameSeqMessages.addAll(part1);
+            sameSeqMessages.addAll(part2);
+            commit.commit(
+                    sameSeqMessages.stream()
+                            .map(
+                                    message ->
+                                            ((CommitMessageImpl) message)
+                                                    .withCheckFromSnapshot(readSnapshotId))
+                            .collect(Collectors.toList()));
+        }
     }
 
     private static <T> List<T> readProjected(ReadBuilder builder, Function<InternalRow, T> project)

@@ -851,12 +851,6 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         int numBunches = fieldsFiles.size();
         int numReaders = sequenceReader == null ? numBunches : numBunches + 1;
         RecordReader<InternalRow>[] fileRecordReaders = new RecordReader[numReaders];
-        // An ignored projected file or record-skipping format can leave gaps before the next
-        // surviving row. Match surviving rows by ID while reading each projected column once.
-        boolean alignBlobVersions =
-                coreOptions.scanIgnoreCorruptFile() || coreOptions.scanIgnoreLostFile();
-        boolean alignRows = alignBlobVersions || anyBunchCanSkipRecords(fieldsFiles);
-        int[] rowIdOffsets = alignRows ? new int[numReaders] : null;
 
         TableSchema[] bunchDataSchemas = new TableSchema[numBunches];
         List<RowType> bunchAvailTypes = new ArrayList<>(numReaders);
@@ -871,10 +865,6 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (sequenceReader != null) {
             bunchAvailTypes.add(SEQUENCE_READ_TYPE);
             fileRecordReaders[numBunches] = sequenceReader;
-            if (rowIdOffsets != null) {
-                rowIdOffsets[numBunches] =
-                        SEQUENCE_READER_TYPE.getFieldIndex(SpecialFields.ROW_ID.name());
-            }
         }
         DataEvolutionReadPlanner.DataEvolutionReadPlan plan =
                 new DataEvolutionReadPlanner(readRowType, bunchAvailTypes, nestedFieldEnabled)
@@ -895,6 +885,18 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                     deletionVector,
                     groupSelection,
                     metadataCache);
+        }
+
+        // An ignored projected file or record-skipping format can leave gaps before the next
+        // surviving row. Match surviving rows by ID while reading each projected column once.
+        boolean alignBlobVersions =
+                coreOptions.scanIgnoreCorruptFile() || coreOptions.scanIgnoreLostFile();
+        boolean alignRows =
+                alignBlobVersions || anyReadBunchCanSkipRecords(fieldsFiles, plan.bunchReadFields);
+        int[] rowIdOffsets = alignRows ? new int[numReaders] : null;
+        if (rowIdOffsets != null && sequenceReader != null) {
+            rowIdOffsets[numBunches] =
+                    SEQUENCE_READER_TYPE.getFieldIndex(SpecialFields.ROW_ID.name());
         }
 
         // Build the per-bunch readers from the planned partial read row types.
@@ -2466,9 +2468,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         long last = selected.get(selected.size() - 1).to;
         DataFileMeta best = null;
         for (DataFileMeta file : files) {
-            if (!isVectorStoreFile(file.fileName())
-                    || file.rowCount() <= 0
-                    || canSkipRecords(file)) {
+            if (!isVectorStoreFile(file.fileName()) || file.rowCount() <= 0) {
                 continue;
             }
             Range range = file.nonNullRowIdRange();
@@ -2478,12 +2478,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 best = file;
             }
         }
-        return best;
+        return best == null || canSkipRecords(best) ? null : best;
     }
 
-    private boolean anyBunchCanSkipRecords(List<FieldBunch> fieldsFiles) {
-        for (FieldBunch bunch : fieldsFiles) {
-            for (DataFileMeta file : bunch.files()) {
+    private boolean anyReadBunchCanSkipRecords(
+            List<FieldBunch> fieldsFiles, List<List<DataField>> bunchReadFields) {
+        for (int i = 0; i < fieldsFiles.size(); i++) {
+            if (bunchReadFields.get(i).isEmpty()) {
+                continue;
+            }
+            for (DataFileMeta file : fieldsFiles.get(i).files()) {
                 if (canSkipRecords(file)) {
                     return true;
                 }
