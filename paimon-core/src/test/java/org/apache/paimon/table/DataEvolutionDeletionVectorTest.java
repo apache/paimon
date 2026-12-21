@@ -3037,13 +3037,12 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         writePartialBlobFile(table, 0L, 6, Collections.singletonMap(4, new byte[] {104}));
 
         // Delete row 2 (placeholder in both newer files!) and row 4 (updated in second partial).
-        // Use high deletion ratio (0.8) so the base blob file stays retained under incremental
-        // mode.
+        // Use a high delete ratio threshold to retain the base blob file in incremental mode.
         commitDeletionVectors(table, Collections.singletonList(new DvSpec(new Range(0, 5), 2, 4)));
 
         Map<String, String> dynamicOptions = new HashMap<>();
         dynamicOptions.put(CoreOptions.DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED.key(), "true");
-        dynamicOptions.put(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key(), "0.8");
+        dynamicOptions.put(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.8");
         compactDataEvolutionTable(table.copy(dynamicOptions), true);
 
         table = getTable(identifier(tableName)).copy(dynamicOptions);
@@ -3090,7 +3089,7 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
     }
 
     @Test
-    public void testBlobDvReclaimDisabledByDefault() throws Exception {
+    public void testBlobCompactionKeepsDeletedPayloadsByDefault() throws Exception {
         String singleTableName = "blob_dv_reclaim_disabled_single";
         Schema.Builder singleSchema = Schema.newBuilder();
         singleSchema.column("f0", DataTypes.INT());
@@ -3114,10 +3113,10 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
 
         Map<String, String> compactOptions =
                 Collections.singletonMap(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "100 KB");
-        // Default blob-compaction.dv-reclaim.enabled=false must skip single-file DV reclaim.
+        // By default, deletions alone do not trigger a single-file rewrite.
         assertThat(planAllCompactionTasks(singleTable.copy(compactOptions), true)).isEmpty();
 
-        // Multi-file merge with dv-reclaim disabled preserves legacy behavior (does not null rows).
+        // By default, merging multiple files keeps the payloads of deleted rows.
         String mergeTableName = "blob_dv_reclaim_disabled_merge";
         Schema.Builder mergeSchema = Schema.newBuilder();
         mergeSchema.column("f0", DataTypes.INT());
@@ -3144,9 +3143,9 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         assertThat(mergedBlob.deleteRowCount()).contains(0L);
         assertThat(readBlobFileMeta(mergeTable, mergedBlob).isNull(2)).isFalse();
 
-        // Enabling blob-compaction.dv-reclaim.enabled reclaims the deleted payloads.
+        // Enable payload removal to rewrite the single file and verify that it shrinks.
         Map<String, String> enableOptions = new HashMap<>(compactOptions);
-        enableOptions.put(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_ENABLED.key(), "true");
+        enableOptions.put(CoreOptions.BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS.key(), "true");
         compactDataEvolutionTable(singleTable.copy(enableOptions), true);
         singleTable = getTable(identifier(singleTableName)).copy(enableOptions);
         DataFileMeta reclaimedBlob = blobFiles(singleTable).get(0);
@@ -3254,8 +3253,8 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.BLOB_COMPACTION_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key(), "0.3");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS.key(), "true");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.3");
         catalog.createTable(identifier(tableName), schemaBuilder.build(), false);
 
         FileStoreTable table = getTable(identifier(tableName));
@@ -3358,8 +3357,8 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.BLOB_COMPACTION_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key(), "0.3");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS.key(), "true");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.3");
         schemaBuilder.option(CoreOptions.VIDEO_FRAME_FIELD.key(), "video");
         catalog.createTable(identifier(tableName), schemaBuilder.build(), false);
 
@@ -3465,8 +3464,8 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.BLOB_COMPACTION_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key(), "0.3");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS.key(), "true");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.3");
         catalog.createTable(identifier(tableName), schemaBuilder.build(), false);
 
         FileStoreTable table = getTable(identifier(tableName));
@@ -3587,8 +3586,8 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.BLOB_COMPACTION_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key(), "0.3");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS.key(), "true");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.3");
         catalog.createTable(identifier(tableName), schemaBuilder.build(), false);
         return getTable(identifier(tableName));
     }

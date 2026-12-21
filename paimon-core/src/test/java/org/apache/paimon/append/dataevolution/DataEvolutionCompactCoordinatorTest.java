@@ -1463,16 +1463,16 @@ public class DataEvolutionCompactCoordinatorTest {
 
     @ParameterizedTest
     @ValueSource(doubles = {0.0d, -0.1d, 1.1d, Double.NaN, Double.POSITIVE_INFINITY})
-    public void testBlobCompactionDvReclaimRatioValidation(double invalidRatio) {
-        Options defaultOptions = new Options();
-        assertThat(new CoreOptions(defaultOptions).blobCompactionDvReclaimEnabled()).isFalse();
-        assertThat(new CoreOptions(defaultOptions).blobCompactionDvReclaimRatio()).isEqualTo(0.3d);
+    public void testBlobCompactionDeleteRatioThresholdValidation(double invalidRatio) {
+        CoreOptions defaults = new CoreOptions(new Options());
+        assertThat(defaults.blobCompactionRemoveDeletedPayloads()).isFalse();
+        assertThat(defaults.blobCompactionDeleteRatioThreshold()).isEqualTo(0.3d);
 
         Options options = new Options();
-        options.set(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO, invalidRatio);
-        assertThatThrownBy(() -> new CoreOptions(options).blobCompactionDvReclaimRatio())
+        options.set(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD, invalidRatio);
+        assertThatThrownBy(() -> new CoreOptions(options).blobCompactionDeleteRatioThreshold())
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key());
+                .hasMessageContaining(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key());
     }
 
     @Test

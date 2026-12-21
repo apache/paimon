@@ -63,22 +63,22 @@ under the License.
             <td>Write blob field using blob descriptor rather than blob bytes.</td>
         </tr>
         <tr>
-            <td><h5>blob-compaction.dv-reclaim.enabled</h5></td>
-            <td style="word-wrap: break-word;">false</td>
-            <td>Boolean</td>
-            <td>Whether blob compaction reclaims deletion-vector-deleted blob payloads by replacing deleted rows with NULL placeholders while preserving row IDs and deletion vectors. Requires blob-compaction.enabled and deletion-vectors.enabled.</td>
-        </tr>
-        <tr>
-            <td><h5>blob-compaction.dv-reclaim.ratio</h5></td>
+            <td><h5>blob-compaction.delete-ratio-threshold</h5></td>
             <td style="word-wrap: break-word;">0.3</td>
             <td>Double</td>
-            <td>Minimum unpurged deletion-vector ratio of remaining live rows required to trigger single-file blob compaction when blob-compaction.dv-reclaim.enabled is true. Must be finite and in (0.0, 1.0].</td>
+            <td>Minimum fraction of deleted rows that triggers a single-file rewrite when blob-compaction.remove-deleted-payloads is enabled. The calculation excludes rows whose payloads were already removed. Multi-file merges remove deleted payloads even below this threshold. Must be finite and in (0.0, 1.0].</td>
         </tr>
         <tr>
             <td><h5>blob-compaction.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
             <td>Whether to compact blob files when compacting a data evolution table.</td>
+        </tr>
+        <tr>
+            <td><h5>blob-compaction.remove-deleted-payloads</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether blob compaction replaces the payloads of rows marked as deleted by deletion vectors with NULL placeholders, preserving row IDs and deletion vectors. Requires blob-compaction.enabled and deletion-vectors.enabled.</td>
         </tr>
         <tr>
             <td><h5>blob-descriptor-field</h5></td>

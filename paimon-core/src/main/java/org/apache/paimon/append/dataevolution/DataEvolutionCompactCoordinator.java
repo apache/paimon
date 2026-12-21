@@ -145,16 +145,16 @@ public class DataEvolutionCompactCoordinator {
                         ? DataEvolutionVectorCompactTask.fieldIds(
                                 fieldsInVectorFile(table.rowType(), options.withVectorFormat()))
                         : null;
-        boolean reclaimBlobDeletionVectors =
+        boolean removeDeletedBlobPayloads =
                 compactBlob
                         && options.deletionVectorsEnabled()
-                        && options.blobCompactionDvReclaimEnabled();
+                        && options.blobCompactionRemoveDeletedPayloads();
         Map<BinaryRow, Map<String, DeletionFile>> deletionFilesByPartition =
-                reclaimBlobDeletionVectors
+                removeDeletedBlobPayloads
                         ? scanDeletionFiles(
                                 table.store().newIndexFileHandler(), snapshot, partitionPredicate)
                         : Collections.emptyMap();
-        double blobDeletionRatio = options.blobCompactionDvReclaimRatio();
+        double blobDeletionRatio = options.blobCompactionDeleteRatioThreshold();
         DataEvolutionCompactRangePlanner.CandidateOptions candidateOptions =
                 new DataEvolutionCompactRangePlanner.CandidateOptions(
                         compactBlob,
