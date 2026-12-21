@@ -20,14 +20,23 @@ import os
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 
 
-@lru_cache(maxsize=1)
-def _idle_budget(pid):
-    # A forked worker needs its own permits and lock, even if the parent
-    # already has streams checked out or idle in another Dataset.
-    return threading.BoundedSemaphore(64)
+def _init_process_state():
+    global SESSION_INIT_LOCK, _idle_budget
+    SESSION_INIT_LOCK = threading.Lock()
+    _idle_budget = threading.BoundedSemaphore(64)
+
+
+# Module initialization runs once, even for concurrent first reads. A forked
+# worker must not inherit a held lock or permits consumed by its parent.
+_init_process_state()
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_init_process_state)
+elif hasattr(os, 'fork'):
+    # Python 3.6 DataLoader workers use multiprocessing's fork hooks.
+    from multiprocessing.util import register_after_fork
+    register_after_fork(_init_process_state, lambda init: init())
 
 
 class RangeReadSession:
@@ -37,7 +46,7 @@ class RangeReadSession:
         self.pid = os.getpid()
         self.executor = ThreadPoolExecutor(max_workers=capacity)
         self._lock = threading.Lock()
-        self._budget = _idle_budget(self.pid)
+        self._budget = _idle_budget
         self._idle = OrderedDict()
         self._capacity = capacity
         self._closed = False

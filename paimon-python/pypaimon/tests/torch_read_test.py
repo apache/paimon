@@ -717,6 +717,56 @@ class TorchReadTest(unittest.TestCase):
 
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
+    @parameterized.expand([(True,), (False,)])
+    def test_concurrent_first_range_reads(self, shared):
+        from concurrent.futures import ThreadPoolExecutor
+        from io import BytesIO
+        from threading import Barrier, Event
+
+        from pypaimon.common.options import Options
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.read.datasource.torch_dataset import TorchDataset
+
+        # Simulate a legacy pickle. Both readers must observe the missing
+        # session before either is allowed to finish its first lookup.
+        ready = Event()
+        start = Barrier(2, action=ready.set, timeout=10)
+
+        class ColdDataset(TorchDataset):
+            def __getattr__(self, name):
+                if name == '_io_session' and not ready.is_set():
+                    start.wait()
+                raise AttributeError(name)
+
+        first = ColdDataset.__new__(ColdDataset)
+        second = first if shared else ColdDataset.__new__(ColdDataset)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        io = LocalFileIO('file:///tmp', Options({}))
+        streams = {str(i): BytesIO(b'x') for i in range(128)}
+
+        def read(dataset, offset):
+            session = dataset._range_session()
+            ranges = [(str(i), 0, 1) for i in range(offset, offset + 64)]
+            self.assertEqual([b'x'] * 64, io.read_ranges_coalesced(ranges, 1, _session=session))
+            return session
+
+        with patch.object(io, 'new_input_stream', streams.__getitem__), ThreadPoolExecutor(2) as pool:
+            left = pool.submit(read, first, 0)
+            right = pool.submit(read, second, 64)
+            self.assertEqual(shared, left.result() is right.result())
+        self.assertEqual(64, sum(not stream.closed for stream in streams.values()))
+        first.close()
+        second.close()
+        self.assertTrue(all(stream.closed for stream in streams.values()))
+
+        # A new session must be able to retain all 64 streams again.
+        fresh = [BytesIO(b'y') for _ in range(64)]
+        session = first._range_session()
+        for i, stream in enumerate(fresh):
+            session.release(str(i), stream)
+        self.assertTrue(all(not stream.closed for stream in fresh))
+
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
