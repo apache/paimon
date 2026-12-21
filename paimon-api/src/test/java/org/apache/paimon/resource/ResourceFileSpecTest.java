@@ -24,6 +24,7 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Test;
 
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -118,6 +119,97 @@ class ResourceFileSpecTest {
                                         2L)
                                 .uri())
                 .isEqualTo("s3://bucket/cafe%CC%81%20100%25done%2520%E1%BF%AF%F0%9F%98%80");
+    }
+
+    @Test
+    void testObjectKeysMustSurvivePathNormalization() {
+        for (String uri :
+                new String[] {
+                    "s3://bucket/models//v1",
+                    "s3://bucket/models/./v1",
+                    "oss://bucket/models/tmp/../v1",
+                    "s3://user-marker:secret-marker@bucket//v1"
+                }) {
+            assertThatThrownBy(() -> new ResourceFileSpec(uri, 1L, 2L))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Resource URI path would change during normalization.")
+                    .hasNoCause();
+            assertThatThrownBy(
+                            () ->
+                                    JsonSerdeUtil.fromJson(
+                                            specJson(uri, 1L, 2L), ResourceFileSpec.class))
+                    .hasRootCauseMessage("Resource URI path would change during normalization.");
+        }
+
+        for (String uri :
+                new String[] {
+                    "s3://bucket/models/v1",
+                    "s3://bucket/../v1",
+                    "s3://bucket/models/%2E/%2e%2E/%2Fv1",
+                    "s3://bucket/models/file..name",
+                    "file://localhost/models//v1",
+                    "/models//v1",
+                    "./models/../v1"
+                }) {
+            assertThat(new ResourceFileSpec(uri, 1L, 2L).uri()).isEqualTo(uri);
+        }
+
+        Path normalized = new Path(URI.create("s3://bucket/models//v1"));
+        assertThat(ResourceFileSpec.fromPath(normalized, 1L, 2L).uri())
+                .isEqualTo("s3://bucket/models/v1");
+    }
+
+    @Test
+    void testLocalEscapesMustBeValidUtf8() {
+        for (String suffix :
+                new String[] {
+                    "%FF", "%80", "%C0%AF", "%E2%82", "%ED%A0%80", "%C3x%A9", "%20ok%FE"
+                }) {
+            String uri = "File://localhost/private-marker/" + suffix;
+            String message = "Local resource path contains invalid UTF-8.";
+            assertThatThrownBy(() -> new ResourceFileSpec(uri, 1L, 2L))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(message)
+                    .hasNoCause();
+            assertThatThrownBy(() -> ResourceFileSpec.fromPath(new Path(URI.create(uri)), 1L, 2L))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(message)
+                    .hasNoCause();
+            assertThatThrownBy(
+                            () ->
+                                    JsonSerdeUtil.fromJson(
+                                            specJson(uri, 1L, 2L), ResourceFileSpec.class))
+                    .hasRootCauseMessage(message);
+        }
+
+        for (String uri :
+                new String[] {
+                    "file:///a%EF%BF%BD", "file:///a%25FF", "file:///a%C3%A9%20b%2B", "s3://b/%FF"
+                }) {
+            ResourceFileSpec spec = new ResourceFileSpec(uri, 1L, 2L);
+            assertThat(spec.uri()).isEqualTo(uri);
+            assertThat(JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(spec), ResourceFileSpec.class))
+                    .isEqualTo(spec);
+        }
+    }
+
+    @Test
+    void testFileAuthorityIsAsciiAndCaseInsensitive() {
+        for (String authority : new String[] {"localho\u017Ft", "localho%C5%BFt"}) {
+            String uri = "file://" + authority + "/file";
+            String message = "Unsupported authority in resource file URI.";
+            assertRejectedAcrossAllEntries(uri, message);
+            assertThatThrownBy(() -> ResourceFileSpec.fromPath(new Path(URI.create(uri)), 0L, 0L))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(message)
+                    .hasNoCause();
+        }
+
+        String uri = "FILE://LoCaLhOsT/model%2520%20v1";
+        ResourceFileSpec spec = new ResourceFileSpec(uri, 1L, 2L);
+        assertThat(ResourceFileSpec.fromPath(new Path(URI.create(uri)), 1L, 2L)).isEqualTo(spec);
+        assertThat(JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(spec), ResourceFileSpec.class).uri())
+                .isEqualTo(uri);
     }
 
     @Test

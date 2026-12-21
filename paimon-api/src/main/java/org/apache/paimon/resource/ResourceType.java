@@ -18,16 +18,14 @@
 
 package org.apache.paimon.resource;
 
-import org.apache.paimon.annotation.Public;
-
-import static org.apache.paimon.utils.Preconditions.checkArgument;
+import org.apache.paimon.annotation.Experimental;
 
 /**
  * Enumeration of resource types supported by Paimon.
  *
  * @since 2.2.0
  */
-@Public
+@Experimental
 public enum ResourceType {
 
     /** A general file resource. */
@@ -50,19 +48,6 @@ public enum ResourceType {
 
     public String getValue() {
         return value;
-    }
-
-    /** Validates the name suffix required by this resource type. */
-    public void validateName(String name) {
-        checkArgument(name != null, "Resource name must not be null.");
-        if (this == JAR && !name.endsWith(".jar")) {
-            throw new IllegalArgumentException(
-                    "JAR resource name must end with '.jar', but got: " + name);
-        }
-        if (this == PY && !name.endsWith(".py")) {
-            throw new IllegalArgumentException(
-                    "PY resource name must end with '.py', but got: " + name);
-        }
     }
 
     /** Parse a string value to {@link ResourceType}, case-insensitive. */

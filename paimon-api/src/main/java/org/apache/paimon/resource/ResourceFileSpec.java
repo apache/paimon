@@ -18,8 +18,9 @@
 
 package org.apache.paimon.resource;
 
-import org.apache.paimon.annotation.Public;
+import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.ResourceUriUtils;
 import org.apache.paimon.utils.SensitiveConfigUtils;
 
 import org.apache.paimon.shade.guava30.com.google.common.net.PercentEscaper;
@@ -42,14 +43,20 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * example, {@code //host/path} is rejected). With or without a scheme, {@code %20} denotes a space
  * and {@code %2520} denotes a literal {@code %20}. Use {@link #fromPath} for a Paimon path.
  *
- * <p>For {@code file} URIs the authority must be empty or {@code localhost}. Use an explicit file
- * URI for Windows drive paths, such as {@code file:///C:/models/v1}.
+ * <p>For {@code file} URIs the authority must be empty or {@code localhost} (ASCII,
+ * case-insensitive). Escaped path bytes must be valid UTF-8. Use an explicit file URI for Windows
+ * drive paths, such as {@code file:///C:/models/v1}. For other explicit schemes the raw path must
+ * survive conversion to a Paimon {@link Path} unchanged. For example, collapsing {@code a//b} to
+ * {@code a/b} could select a different object.
+ *
+ * <p>Creating a file spec does not check existence or permissions.
  *
  * @since 2.2.0
  */
-@Public
-public class ResourceFileSpec implements Serializable {
+@Experimental
+public final class ResourceFileSpec implements Serializable {
     private static final long serialVersionUID = 1L;
+
     // Encode non-ASCII code points directly without URI.toASCIIString() NFC normalization;
     // keep '%' safe so existing %HH escapes already validated by URI.create are not double-encoded.
     private static final PercentEscaper NON_ASCII_ESCAPER =
@@ -58,12 +65,22 @@ public class ResourceFileSpec implements Serializable {
     private final long size;
     private final long lastModifiedTime;
 
-    /** Creates a file spec from the encoded URI of a path, preserving its scheme if present. */
+    /**
+     * Uses the encoded URI of the supplied path, preserving literal percent signs. Any components
+     * already normalized away when constructing the path cannot be recovered.
+     */
     public static ResourceFileSpec fromPath(Path path, long size, long lastModifiedTime) {
         checkArgument(path != null, "Resource path must not be null.");
         return new ResourceFileSpec(path.toUri().toString(), size, lastModifiedTime);
     }
 
+    /**
+     * @param uri the encoded URI or URI reference
+     * @param size the file size in bytes, or -1 if unknown
+     * @param lastModifiedTime the modification time in milliseconds since the epoch, or -1 if
+     *     unknown
+     * @throws IllegalArgumentException if the location, size or modification time is invalid
+     */
     public ResourceFileSpec(String uri, long size, long lastModifiedTime) {
         checkArgument(uri != null, "Resource URI must not be null.");
         URI parsed;
@@ -82,10 +99,14 @@ public class ResourceFileSpec implements Serializable {
                 parsed.getScheme() != null || parsed.getRawAuthority() == null,
                 "Resource URI without a scheme must not contain an authority.");
         if ("file".equalsIgnoreCase(parsed.getScheme())) {
-            String authority = parsed.getRawAuthority();
+            ResourceUriUtils.validateFileAuthority(parsed);
+            if (!ResourceUriUtils.hasUtf8Path(parsed)) {
+                throw ResourceUriUtils.invalidLocalPathEncoding();
+            }
+        } else if (parsed.getScheme() != null) {
             checkArgument(
-                    authority == null || "localhost".equalsIgnoreCase(authority),
-                    "Unsupported authority in resource file URI.");
+                    parsed.getRawPath().equals(new Path(parsed).toUri().getRawPath()),
+                    "Resource URI path would change during normalization.");
         }
         checkArgument(size >= -1, "Resource size must be non-negative or -1 (unknown).");
         checkArgument(
@@ -119,16 +140,19 @@ public class ResourceFileSpec implements Serializable {
                 uri.textValue(), size.longValue(), lastModifiedTime.longValue());
     }
 
+    /** Returns the percent-encoded URI or URI reference. */
     @JsonGetter("uri")
     public String uri() {
         return uri;
     }
 
+    /** Returns the file size in bytes, or -1 if unknown. */
     @JsonGetter("size")
     public long size() {
         return size;
     }
 
+    /** Returns the modification time in milliseconds since the epoch, or -1 if unknown. */
     @JsonGetter("lastModifiedTime")
     public long lastModifiedTime() {
         return lastModifiedTime;
