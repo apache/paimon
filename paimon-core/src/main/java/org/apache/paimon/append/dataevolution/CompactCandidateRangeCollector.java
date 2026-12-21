@@ -41,8 +41,11 @@ final class CompactCandidateRangeCollector {
     static final int NORMAL_FILE = -1;
     static final int VECTOR_FILE = -2;
     static final int IGNORED_DEDICATED_FILE = -3;
+    static final long UNKNOWN_DELETION_COUNT = -1L;
 
-    private static final int ENTRY_WORDS = 4;
+    private static final int BASE_ENTRY_WORDS = 4;
+    private static final int DELETION_ENTRY_WORDS = 5;
+    private static final long BLOB_META_BYTES_PER_ROW = 16L;
     private static final int ENTRY_CHUNK_SIZE = 1 << 20;
     private static final int RADIX_BITS = 16;
     private static final int RADIX_BUCKETS = 1 << RADIX_BITS;
@@ -54,6 +57,9 @@ final class CompactCandidateRangeCollector {
     private final long openFileCost;
     private final long compactMinFileNum;
     private final long largeFileThreshold;
+    private final boolean trackDeletionCounts;
+    private final double blobDeletionRatio;
+    private final int entryWords;
     private final List<SortedEntryChunk> sortedChunks = new ArrayList<>();
     private long[] words;
     private int chunkSize;
@@ -67,19 +73,47 @@ final class CompactCandidateRangeCollector {
             long openFileCost,
             long compactMinFileNum,
             long largeFileThreshold) {
+        this(
+                expectedFileCount,
+                targetFileSize,
+                blobTargetFileSize,
+                openFileCost,
+                compactMinFileNum,
+                largeFileThreshold,
+                false,
+                1.0d);
+    }
+
+    CompactCandidateRangeCollector(
+            int expectedFileCount,
+            long targetFileSize,
+            long blobTargetFileSize,
+            long openFileCost,
+            long compactMinFileNum,
+            long largeFileThreshold,
+            boolean trackDeletionCounts,
+            double blobDeletionRatio) {
         checkArgument(expectedFileCount >= 0, "Expected live file count cannot be negative.");
         checkArgument(targetFileSize > 0, "Target file size must be positive.");
         checkArgument(blobTargetFileSize > 0, "Blob target file size must be positive.");
         checkArgument(openFileCost >= 0, "Open file cost cannot be negative.");
         checkArgument(compactMinFileNum > 0, "Compact min file number must be positive.");
+        checkArgument(
+                Double.isFinite(blobDeletionRatio)
+                        && blobDeletionRatio > 0.0d
+                        && blobDeletionRatio <= 1.0d,
+                "Blob deletion ratio must be finite and in (0.0, 1.0].");
         this.expectedFileCount = expectedFileCount;
         this.targetFileSize = targetFileSize;
         this.blobTargetFileSize = blobTargetFileSize;
         this.openFileCost = openFileCost;
         this.compactMinFileNum = compactMinFileNum;
         this.largeFileThreshold = largeFileThreshold;
+        this.trackDeletionCounts = trackDeletionCounts;
+        this.blobDeletionRatio = blobDeletionRatio;
+        this.entryWords = trackDeletionCounts ? DELETION_ENTRY_WORDS : BASE_ENTRY_WORDS;
         int initialEntries = Math.max(16, Math.min(expectedFileCount, ENTRY_CHUNK_SIZE));
-        this.words = new long[Math.multiplyExact(initialEntries, ENTRY_WORDS)];
+        this.words = new long[Math.multiplyExact(initialEntries, entryWords)];
     }
 
     /**
@@ -87,6 +121,16 @@ final class CompactCandidateRangeCollector {
      * #IGNORED_DEDICATED_FILE}, or a non-negative blob field id.
      */
     void add(int partitionId, int fileKind, long firstRowId, long rowCount, long fileSize) {
+        add(partitionId, fileKind, firstRowId, rowCount, fileSize, 0L);
+    }
+
+    void add(
+            int partitionId,
+            int fileKind,
+            long firstRowId,
+            long rowCount,
+            long fileSize,
+            long deletionCount) {
         checkState(!finished, "Cannot add a candidate file after the collector is finished.");
         checkArgument(partitionId >= 0, "Partition id cannot be negative.");
         checkArgument(
@@ -98,22 +142,29 @@ final class CompactCandidateRangeCollector {
                 fileKind);
         checkArgument(rowCount > 0, "Row count must be positive.");
         checkArgument(fileSize >= 0, "File size cannot be negative.");
+        checkArgument(
+                deletionCount >= 0L || deletionCount == UNKNOWN_DELETION_COUNT,
+                "Deletion count must be non-negative or UNKNOWN_DELETION_COUNT, but was %s.",
+                deletionCount);
         Math.addExact(firstRowId, rowCount - 1L);
         if (chunkSize == ENTRY_CHUNK_SIZE) {
             flushCurrentChunk(false);
         }
         ensureCapacity(Math.addExact(chunkSize, 1));
-        int offset = chunkSize * ENTRY_WORDS;
+        int offset = chunkSize * entryWords;
         words[offset] = ((long) fileKind << 32) | Integer.toUnsignedLong(partitionId);
         words[offset + 1] = firstRowId;
         words[offset + 2] = rowCount;
         words[offset + 3] = fileSize;
+        if (trackDeletionCounts) {
+            words[offset + 4] = deletionCount;
+        }
         chunkSize++;
         fileCount = Math.addExact(fileCount, 1);
     }
 
     int usedWordCount() {
-        return Math.multiplyExact(fileCount, ENTRY_WORDS);
+        return Math.multiplyExact(fileCount, entryWords);
     }
 
     int retainedWordCount() {
@@ -141,6 +192,8 @@ final class CompactCandidateRangeCollector {
                             openFileCost,
                             compactMinFileNum,
                             largeFileThreshold,
+                            trackDeletionCounts,
+                            blobDeletionRatio,
                             consumer);
             if (chunks.size() == 1) {
                 SortedEntryChunk chunk = chunks.get(0);
@@ -203,26 +256,29 @@ final class CompactCandidateRangeCollector {
 
     private static void addToAccumulator(
             CandidateAccumulator accumulator, SortedEntryChunk chunk, int index) {
-        int offset = index * ENTRY_WORDS;
+        int offset = index * chunk.entryWords;
         long metadata = chunk.words[offset];
         long start = chunk.words[offset + 1];
         long rowCount = chunk.words[offset + 2];
+        long deletionCount =
+                chunk.entryWords == DELETION_ENTRY_WORDS ? chunk.words[offset + 4] : 0L;
         accumulator.add(
                 (int) metadata,
                 (int) (metadata >> 32),
                 start,
                 start + rowCount - 1L,
-                chunk.words[offset + 3]);
+                chunk.words[offset + 3],
+                deletionCount);
     }
 
     private List<SortedEntryChunk> finishSortedChunks() {
         if (chunkSize > 0) {
             if (sortedChunks.isEmpty()) {
-                int usedWords = chunkSize * ENTRY_WORDS;
+                int usedWords = chunkSize * entryWords;
                 long[] finalWords =
                         words.length == usedWords ? words : Arrays.copyOf(words, usedWords);
-                radixSort(finalWords, chunkSize);
-                sortedChunks.add(new SortedEntryChunk(finalWords, chunkSize));
+                radixSort(finalWords, chunkSize, entryWords);
+                sortedChunks.add(new SortedEntryChunk(finalWords, chunkSize, entryWords));
                 words = new long[0];
                 chunkSize = 0;
             } else {
@@ -239,16 +295,16 @@ final class CompactCandidateRangeCollector {
             }
             return;
         }
-        int usedWords = chunkSize * ENTRY_WORDS;
+        int usedWords = chunkSize * entryWords;
         long[] chunkWords = words.length == usedWords ? words : Arrays.copyOf(words, usedWords);
         int entries = chunkSize;
         words =
                 finalChunk
                         ? new long[0]
-                        : new long[Math.multiplyExact(nextChunkCapacity(), ENTRY_WORDS)];
+                        : new long[Math.multiplyExact(nextChunkCapacity(), entryWords)];
         chunkSize = 0;
-        radixSort(chunkWords, entries);
-        sortedChunks.add(new SortedEntryChunk(chunkWords, entries));
+        radixSort(chunkWords, entries, entryWords);
+        sortedChunks.add(new SortedEntryChunk(chunkWords, entries, entryWords));
     }
 
     private int nextChunkCapacity() {
@@ -263,12 +319,12 @@ final class CompactCandidateRangeCollector {
         checkState(
                 requiredEntries <= ENTRY_CHUNK_SIZE,
                 "Compact candidate range chunk exceeds its fixed capacity.");
-        long requiredWords = (long) requiredEntries * ENTRY_WORDS;
+        long requiredWords = (long) requiredEntries * entryWords;
         if (requiredWords <= words.length) {
             return;
         }
-        int maximumWords = ENTRY_CHUNK_SIZE * ENTRY_WORDS;
-        int newLength = Math.max(16 * ENTRY_WORDS, words.length);
+        int maximumWords = ENTRY_CHUNK_SIZE * entryWords;
+        int newLength = Math.max(16 * entryWords, words.length);
         while (newLength < requiredWords) {
             int grown = newLength + (newLength >>> 1);
             if (grown <= newLength || grown > maximumWords) {
@@ -287,11 +343,11 @@ final class CompactCandidateRangeCollector {
      * accumulator associate a dedicated file with the normal range containing its first row id,
      * matching {@link DataEvolutionCompactCoordinator.CompactPlanner}.
      */
-    private static void radixSort(long[] words, int size) {
+    private static void radixSort(long[] words, int size, int entryWords) {
         if (size <= 1) {
             return;
         }
-        long[] auxiliary = new long[Math.multiplyExact(size, ENTRY_WORDS)];
+        long[] auxiliary = new long[Math.multiplyExact(size, entryWords)];
         int[] counts = new int[RADIX_BUCKETS];
         long[] source = words;
         long[] target = auxiliary;
@@ -299,7 +355,7 @@ final class CompactCandidateRangeCollector {
         for (int pass = 0; pass < 10; pass++) {
             Arrays.fill(counts, 0);
             for (int index = 0; index < size; index++) {
-                counts[radixBucket(source, index, pass)]++;
+                counts[radixBucket(source, index, pass, entryWords)]++;
             }
 
             int position = 0;
@@ -310,9 +366,10 @@ final class CompactCandidateRangeCollector {
             }
 
             for (int index = 0; index < size; index++) {
-                int sourceOffset = index * ENTRY_WORDS;
-                int targetOffset = counts[radixBucket(source, index, pass)]++ * ENTRY_WORDS;
-                for (int word = 0; word < ENTRY_WORDS; word++) {
+                int sourceOffset = index * entryWords;
+                int targetOffset =
+                        counts[radixBucket(source, index, pass, entryWords)]++ * entryWords;
+                for (int word = 0; word < entryWords; word++) {
                     target[targetOffset + word] = source[sourceOffset + word];
                 }
             }
@@ -324,8 +381,8 @@ final class CompactCandidateRangeCollector {
         checkState(source == words, "Radix sort must finish in its input buffer.");
     }
 
-    private static int radixBucket(long[] words, int index, int pass) {
-        int offset = index * ENTRY_WORDS;
+    private static int radixBucket(long[] words, int index, int pass, int entryWords) {
+        int offset = index * entryWords;
         long value;
         int shift;
         if (pass < 4) {
@@ -342,8 +399,8 @@ final class CompactCandidateRangeCollector {
     }
 
     private static int compareCursors(EntryChunkCursor left, EntryChunkCursor right) {
-        int leftOffset = left.index * ENTRY_WORDS;
-        int rightOffset = right.index * ENTRY_WORDS;
+        int leftOffset = left.index * left.chunk.entryWords;
+        int rightOffset = right.index * right.chunk.entryWords;
         long[] leftWords = left.chunk.words;
         long[] rightWords = right.chunk.words;
         int result =
@@ -383,10 +440,12 @@ final class CompactCandidateRangeCollector {
 
         private final long[] words;
         private final int size;
+        private final int entryWords;
 
-        private SortedEntryChunk(long[] words, int size) {
+        private SortedEntryChunk(long[] words, int size, int entryWords) {
             this.words = words;
             this.size = size;
+            this.entryWords = entryWords;
         }
     }
 
@@ -407,6 +466,8 @@ final class CompactCandidateRangeCollector {
         private final long openFileCost;
         private final long compactMinFileNum;
         private final long largeFileThreshold;
+        private final boolean trackDeletionCounts;
+        private final double blobDeletionRatio;
         private final CandidateRangeConsumer consumer;
         private final CandidateBin bin = new CandidateBin();
         private final Map<Integer, BlobFieldAccumulator> blobFields = new HashMap<>();
@@ -415,8 +476,11 @@ final class CompactCandidateRangeCollector {
         private boolean hasComponent;
         private long normalStart;
         private long normalEnd;
+        private long maxSpanningBlobEnd;
         private long normalFileCount;
         private long normalWeight;
+        private long normalDeletionCount;
+        private boolean normalHasUnknownDeletion;
         private boolean largeFile;
         private long vectorFileCount;
         private int componentFileCount;
@@ -429,17 +493,26 @@ final class CompactCandidateRangeCollector {
                 long openFileCost,
                 long compactMinFileNum,
                 long largeFileThreshold,
+                boolean trackDeletionCounts,
+                double blobDeletionRatio,
                 CandidateRangeConsumer consumer) {
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;
             this.openFileCost = openFileCost;
             this.compactMinFileNum = compactMinFileNum;
             this.largeFileThreshold = largeFileThreshold;
+            this.trackDeletionCounts = trackDeletionCounts;
+            this.blobDeletionRatio = blobDeletionRatio;
             this.consumer = consumer;
         }
 
         private void add(
-                int incomingPartitionId, int fileKind, long start, long end, long fileSize) {
+                int incomingPartitionId,
+                int fileKind,
+                long start,
+                long end,
+                long fileSize,
+                long deletionCount) {
             if (partitionId < 0) {
                 startPartition(incomingPartitionId);
             } else if (incomingPartitionId != partitionId) {
@@ -449,9 +522,9 @@ final class CompactCandidateRangeCollector {
             }
 
             if (fileKind == NORMAL_FILE) {
-                addNormalFile(start, end, fileSize);
+                addNormalFile(start, end, fileSize, deletionCount);
             } else if (hasComponent && start >= normalStart && start <= normalEnd) {
-                addDedicatedFile(fileKind, start, end, fileSize);
+                addDedicatedFile(fileKind, start, end, fileSize, deletionCount);
             }
         }
 
@@ -460,11 +533,14 @@ final class CompactCandidateRangeCollector {
             hasPreviousLogicalRange = false;
         }
 
-        private void startComponent(long start, long end, long fileSize) {
+        private void startComponent(long start, long end, long fileSize, long deletionCount) {
             normalStart = start;
             normalEnd = end;
+            maxSpanningBlobEnd = end;
             normalFileCount = 1L;
             normalWeight = Math.max(fileSize, openFileCost);
+            normalDeletionCount = deletionCount > 0L ? deletionCount : 0L;
+            normalHasUnknownDeletion = deletionCount == UNKNOWN_DELETION_COUNT;
             largeFile = fileSize > largeFileThreshold;
             vectorFileCount = 0L;
             componentFileCount = 1;
@@ -472,9 +548,9 @@ final class CompactCandidateRangeCollector {
             hasComponent = true;
         }
 
-        private void addNormalFile(long start, long end, long fileSize) {
+        private void addNormalFile(long start, long end, long fileSize, long deletionCount) {
             if (!hasComponent) {
-                startComponent(start, end, fileSize);
+                startComponent(start, end, fileSize, deletionCount);
                 return;
             }
             if (start == normalStart) {
@@ -484,6 +560,11 @@ final class CompactCandidateRangeCollector {
                 largeFile |= fileSize > largeFileThreshold;
                 normalFileCount = Math.addExact(normalFileCount, 1L);
                 normalWeight = Math.addExact(normalWeight, Math.max(fileSize, openFileCost));
+                if (deletionCount == UNKNOWN_DELETION_COUNT) {
+                    normalHasUnknownDeletion = true;
+                } else if (deletionCount > 0L) {
+                    normalDeletionCount = Math.addExact(normalDeletionCount, deletionCount);
+                }
                 componentFileCount = Math.addExact(componentFileCount, 1);
                 return;
             }
@@ -492,18 +573,22 @@ final class CompactCandidateRangeCollector {
                     start > normalEnd,
                     "Normal files in one overlapping row-id group must have the same row-id range.");
             finishComponent();
-            startComponent(start, end, fileSize);
+            startComponent(start, end, fileSize, deletionCount);
         }
 
-        private void addDedicatedFile(int fileKind, long start, long end, long fileSize) {
+        private void addDedicatedFile(
+                int fileKind, long start, long end, long fileSize, long deletionCount) {
             componentFileCount = Math.addExact(componentFileCount, 1);
             if (fileKind == VECTOR_FILE) {
                 vectorFileCount = Math.addExact(vectorFileCount, 1L);
             } else if (fileKind >= 0) {
+                if (end > maxSpanningBlobEnd) {
+                    maxSpanningBlobEnd = end;
+                }
                 blobFields
                         .computeIfAbsent(
                                 fileKind, ignored -> new BlobFieldAccumulator(blobTargetFileSize))
-                        .add(start, end, fileSize);
+                        .add(start, end, fileSize, deletionCount);
             }
         }
 
@@ -512,10 +597,13 @@ final class CompactCandidateRangeCollector {
                 return;
             }
 
-            boolean dedicatedCandidate = vectorFileCount >= compactMinFileNum;
+            boolean dedicatedCandidate =
+                    vectorFileCount >= compactMinFileNum
+                            || (trackDeletionCounts && maxSpanningBlobEnd > normalEnd);
             if (!dedicatedCandidate) {
                 for (BlobFieldAccumulator blobField : blobFields.values()) {
-                    if (blobField.hasCandidate()) {
+                    if (blobField.hasCandidate(
+                            normalDeletionCount, normalHasUnknownDeletion, blobDeletionRatio)) {
                         dedicatedCandidate = true;
                         break;
                     }
@@ -528,10 +616,14 @@ final class CompactCandidateRangeCollector {
                 flushBin();
             }
 
+            // When DV tracking is enabled and a blob file spans beyond this normal file, widen the
+            // emitted range so Phase 2 also loads the spanned normal files and their anchor DVs.
+            long emitEnd =
+                    trackDeletionCounts ? Math.max(normalEnd, maxSpanningBlobEnd) : normalEnd;
             Component component =
                     new Component(
                             normalStart,
-                            normalEnd,
+                            emitEnd,
                             componentFileCount,
                             normalFileCount,
                             normalWeight,
@@ -617,8 +709,10 @@ final class CompactCandidateRangeCollector {
         private void add(Component component) {
             if (fileCount == 0) {
                 start = component.start;
+                end = component.end;
+            } else {
+                end = Math.max(end, component.end);
             }
-            end = component.end;
             fileCount = Math.addExact(fileCount, component.fileCount);
             normalFileCount = Math.addExact(normalFileCount, component.normalFileCount);
             normalWeight = Math.addExact(normalWeight, component.normalWeight);
@@ -677,18 +771,21 @@ final class CompactCandidateRangeCollector {
         private long overlapStart;
         private long overlapEnd;
         private long overlapFileSize;
+        private long overlapDeleteRowCount;
         private int overlapFileCount;
         private long continuousExpectedStart;
         private long continuousFileSize;
         private int continuousFileCount;
+        private long totalPurgedDeleteCount;
+        private long minLiveBefore = Long.MAX_VALUE;
 
         private BlobFieldAccumulator(long targetFileSize) {
             this.targetFileSize = targetFileSize;
         }
 
-        private void add(long start, long end, long fileSize) {
+        private void add(long start, long end, long fileSize, long deleteRowCount) {
             if (!hasOverlapGroup) {
-                startOverlapGroup(start, end, fileSize);
+                startOverlapGroup(start, end, fileSize, deleteRowCount);
                 return;
             }
             if (start <= overlapEnd) {
@@ -698,14 +795,15 @@ final class CompactCandidateRangeCollector {
                 return;
             }
             finishOverlapGroup();
-            startOverlapGroup(start, end, fileSize);
+            startOverlapGroup(start, end, fileSize, deleteRowCount);
         }
 
-        private void startOverlapGroup(long start, long end, long fileSize) {
+        private void startOverlapGroup(long start, long end, long fileSize, long deleteRowCount) {
             hasOverlapGroup = true;
             overlapStart = start;
             overlapEnd = end;
             overlapFileSize = fileSize;
+            overlapDeleteRowCount = deleteRowCount;
             overlapFileCount = 1;
         }
 
@@ -717,9 +815,28 @@ final class CompactCandidateRangeCollector {
                 candidate = true;
                 finishContinuousFiles();
             } else {
-                addSmallFile(overlapStart, overlapEnd, overlapFileSize);
+                addSingleFile(overlapStart, overlapEnd, overlapFileSize, overlapDeleteRowCount);
             }
             hasOverlapGroup = false;
+        }
+
+        private void addSingleFile(long start, long end, long fileSize, long deleteRowCount) {
+            long rowCount = end - start + 1L;
+            long purged = Math.max(0L, Math.min(deleteRowCount, rowCount));
+            totalPurgedDeleteCount = Math.addExact(totalPurgedDeleteCount, purged);
+            long liveBefore = rowCount - purged;
+            if (liveBefore > 0L) {
+                minLiveBefore = Math.min(minLiveBefore, liveBefore);
+            }
+            long effectiveFileSize =
+                    purged > 0L ? Math.max(fileSize, blobMetaIndexBytes(rowCount)) : fileSize;
+            addSmallFile(start, end, effectiveFileSize);
+        }
+
+        private static long blobMetaIndexBytes(long rowCount) {
+            return rowCount >= Long.MAX_VALUE / BLOB_META_BYTES_PER_ROW
+                    ? Long.MAX_VALUE
+                    : rowCount * BLOB_META_BYTES_PER_ROW;
         }
 
         private void addSmallFile(long start, long end, long fileSize) {
@@ -748,9 +865,28 @@ final class CompactCandidateRangeCollector {
             continuousFileSize = 0L;
         }
 
-        private boolean hasCandidate() {
+        private boolean hasCandidate(
+                long normalDeletionCount,
+                boolean normalHasUnknownDeletion,
+                double blobDeletionRatio) {
             finishOverlapGroup();
             finishContinuousFiles();
+            if (!candidate && minLiveBefore < Long.MAX_VALUE) {
+                if (normalHasUnknownDeletion) {
+                    candidate = true;
+                } else if (normalDeletionCount > 0L) {
+                    // Conservative upper bound across disjoint blob files under this normal range:
+                    // Phase 1 never drops a qualifying range, and Phase 2 checks exact per-file
+                    // DV counts. Skewed ranges with one nearly-empty blob file may trigger extra
+                    // Phase 2 DV reads without emitting compaction tasks.
+                    long unpurged = normalDeletionCount - totalPurgedDeleteCount;
+                    if (unpurged > 0L
+                            && (double) Math.min(unpurged, minLiveBefore) / (double) minLiveBefore
+                                    >= blobDeletionRatio) {
+                        candidate = true;
+                    }
+                }
+            }
             return candidate;
         }
     }

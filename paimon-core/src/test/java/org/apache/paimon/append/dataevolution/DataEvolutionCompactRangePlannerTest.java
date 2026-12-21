@@ -31,6 +31,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.stats.StatsTestUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.Range;
 
@@ -43,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -466,6 +468,59 @@ class DataEvolutionCompactRangePlannerTest extends TableTestBase {
         assertThat(batch.toRanges()).containsExactly(new Range(0L, 9L));
     }
 
+    @Test
+    void testPlansSingleLargeBlobFileWithDeletionVectorAndSkipsAfterPurge() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        ManifestFile manifestFile = table.store().manifestFileFactory().create();
+
+        DeletionFile dv = new DeletionFile("index-dv", 0L, 16L, 4L);
+        Map<BinaryRow, Map<String, DeletionFile>> deletionFiles =
+                Collections.singletonMap(
+                        BinaryRow.EMPTY_ROW, Collections.singletonMap("normal.parquet", dv));
+
+        DataEvolutionCompactRangePlanner.CandidateOptions options =
+                new DataEvolutionCompactRangePlanner.CandidateOptions(
+                        true,
+                        false,
+                        Long.MAX_VALUE,
+                        100L,
+                        100L,
+                        1L,
+                        5L,
+                        schemaId -> table.schema().logicalRowType(),
+                        null,
+                        deletionFiles,
+                        0.3d);
+
+        // Before purge (deleteRowCount = 0): 4 / 10 >= 0.3 triggers candidate range.
+        List<ManifestFileMeta> unpurgedManifests =
+                manifestFile.write(
+                        Arrays.asList(
+                                add("normal.parquet", 0L, 10L, 200L),
+                                blob("large.blob", 0L, 10L, 200L, "f0", 0L)));
+        Queue<DataEvolutionCompactRangePlanner.RangeBatch> unpurgedBatches =
+                plan(
+                        new DataEvolutionCompactRangePlanner(manifestFile, null, 10, options),
+                        unpurgedManifests);
+        assertThat(unpurgedBatches).hasSize(1);
+        DataEvolutionCompactRangePlanner.RangeBatch batch = unpurgedBatches.poll();
+        assertThat(batch.fileCount()).isEqualTo(2);
+        assertThat(batch.toRanges()).containsExactly(new Range(0L, 9L));
+
+        // After purge (deleteRowCount = 4 == dv cardinality): no candidate range planned.
+        List<ManifestFileMeta> purgedManifests =
+                manifestFile.write(
+                        Arrays.asList(
+                                add("normal.parquet", 0L, 10L, 200L),
+                                blob("large-purged.blob", 0L, 10L, 200L, "f0", 4L)));
+        Queue<DataEvolutionCompactRangePlanner.RangeBatch> purgedBatches =
+                plan(
+                        new DataEvolutionCompactRangePlanner(manifestFile, null, 10, options),
+                        purgedManifests);
+        assertThat(purgedBatches).isEmpty();
+    }
+
     private DataEvolutionCompactRangePlanner.CandidateOptions candidateOptions(
             FileStoreTable table, boolean compactBlob, boolean compactVector) {
         return new DataEvolutionCompactRangePlanner.CandidateOptions(
@@ -525,17 +580,28 @@ class DataEvolutionCompactRangePlannerTest extends TableTestBase {
 
     private ManifestEntry blob(
             String fileName, long firstRowId, long rowCount, long fileSize, String fieldName) {
+        return blob(fileName, firstRowId, rowCount, fileSize, fieldName, 0L);
+    }
+
+    private ManifestEntry blob(
+            String fileName,
+            long firstRowId,
+            long rowCount,
+            long fileSize,
+            String fieldName,
+            long deleteRowCount) {
         return ManifestEntry.create(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,
                 0,
                 0,
                 dataFile(
-                        fileName,
-                        firstRowId,
-                        rowCount,
-                        fileSize,
-                        Collections.singletonList(fieldName)));
+                                fileName,
+                                firstRowId,
+                                rowCount,
+                                fileSize,
+                                Collections.singletonList(fieldName))
+                        .assignDeleteRowCount(deleteRowCount));
     }
 
     private DataFileMeta dataFile(String fileName, long firstRowId, long rowCount) {

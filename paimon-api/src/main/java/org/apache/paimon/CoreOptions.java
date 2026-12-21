@@ -2860,6 +2860,28 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to compact blob files when compacting a data evolution table.");
 
+    public static final ConfigOption<Boolean> BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS =
+            key("blob-compaction.remove-deleted-payloads")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether blob compaction replaces the payloads of rows marked as "
+                                    + "deleted by deletion vectors with NULL placeholders, "
+                                    + "preserving row IDs and deletion vectors. Requires "
+                                    + "blob-compaction.enabled and deletion-vectors.enabled.");
+
+    public static final ConfigOption<Double> BLOB_COMPACTION_DELETE_RATIO_THRESHOLD =
+            key("blob-compaction.delete-ratio-threshold")
+                    .doubleType()
+                    .defaultValue(0.3d)
+                    .withDescription(
+                            "Minimum fraction of deleted rows that triggers a single-file rewrite "
+                                    + "when blob-compaction.remove-deleted-payloads is enabled. "
+                                    + "The calculation excludes rows whose payloads were already "
+                                    + "removed. Multi-file merges remove deleted payloads even "
+                                    + "below this threshold. "
+                                    + "Must be finite and in (0.0, 1.0].");
+
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =
             key("snapshot.ignore-empty-commit")
                     .booleanType()
@@ -4920,6 +4942,19 @@ public class CoreOptions implements Serializable {
 
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
+    }
+
+    public boolean blobCompactionRemoveDeletedPayloads() {
+        return options.get(BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS);
+    }
+
+    public double blobCompactionDeleteRatioThreshold() {
+        double ratio = options.get(BLOB_COMPACTION_DELETE_RATIO_THRESHOLD);
+        checkArgument(
+                Double.isFinite(ratio) && ratio > 0.0d && ratio <= 1.0d,
+                "The option %s must be finite and in (0.0, 1.0].",
+                BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key());
+        return ratio;
     }
 
     public boolean prepareCommitWaitCompaction() {
