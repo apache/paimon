@@ -191,7 +191,7 @@ More options:
 ## Partition Mark Done
 
 You can use the option `'partition.mark-done-action'` to configure the action when a partition needs to be mark done.
-- `success-file`: add '_success' file to directory.
+- `success-file`: create a `_SUCCESS` file in the partition directory.
 - `done-partition`: add 'xxx.done' partition to metastore.
 - `mark-event`: mark partition event to metastore.
 - `http-report`: report partition mark done to remote http server.
@@ -202,12 +202,36 @@ Paimon partition mark done can be triggered both by streaming write and batch wr
 
 ### Streaming Mark Done
 
-You can use the options `'partition.idle-time-to-done'` to set a partition idle time to done duration. When a partition 
-has no new data after this time duration, the mark done action will be triggered to indicate that the data is ready.
+By default, Flink uses processing time to determine when a partition has been idle for
+`partition.idle-time-to-done`. To use the input watermark instead, set
+`'partition.mark-done-action.mode' = 'watermark'`.
 
-By default, Flink will use process time as idle time to trigger partition mark done. You can also use watermark to 
-trigger partition mark done. This will make the partition mark done time more accurate when data is delayed. You can
-enable this by setting `'partition.mark-done-action.mode' = 'watermark'`.
+In watermark mode, `partition.mark-done-action.watermark-trigger` controls when a pending partition is ready.
+
+- `idle-time` (default) waits for the watermark to advance by more than `partition.idle-time-to-done`
+  beyond the later of the partition end and the watermark at the last update to that partition.
+- `partition-end` marks a partition done when the watermark is strictly greater than the partition end.
+  The end is the partition start in UTC plus `partition.time-interval`. This trigger requires
+  `partition.time-interval` and ignores `partition.idle-time-to-done` if set.
+
+For example, if your watermark strategy already accounts for late events, you can skip the extra idle
+period for hourly partitions such as `dt=2025-03-01 10` with these table options.
+
+```sql
+'partition.mark-done-action' = 'success-file',
+'partition.mark-done-action.mode' = 'watermark',
+'partition.mark-done-action.watermark-trigger' = 'partition-end',
+'partition.timestamp-formatter' = 'yyyy-MM-dd HH',
+'partition.time-interval' = '1 h'
+```
+
+At a watermark of 11:00:00.000 UTC, the 10:00 partition remains pending. A commit to the same table
+with a watermark of 11:00:00.001 UTC can create its `_SUCCESS` file even if the new files belong to
+the 11:00 partition. Late records can still be written after the marker is created.
+
+Both watermark triggers evaluate pending partitions when a commit supplies a watermark through file
+commit messages for that table. Empty checkpoints do not trigger a check, even if they create a
+snapshot. In multi-table CDC jobs, a table with no new files waits for its own next qualifying commit.
 
 ### Batch Mark Done
 

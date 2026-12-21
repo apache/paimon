@@ -65,8 +65,9 @@ public class PartitionMarkDoneTrigger {
     private final PartitionTimeExtractor timeExtractor;
     // can be null when markDoneWhenEndInput is true
     @Nullable private final Long timeInterval;
-    // can be null when markDoneWhenEndInput is true
+    // Not required for the partition-end trigger or when marking done at end of input.
     @Nullable private final Long idleTime;
+    private final boolean markDoneAtPartitionEnd;
     private final boolean markDoneWhenEndInput;
     private final Map<String, Long> pendingPartitions;
 
@@ -94,7 +95,27 @@ public class PartitionMarkDoneTrigger {
             long currentTimeMillis,
             boolean markDoneWhenEndInput)
             throws Exception {
+        this(
+                state,
+                timeExtractor,
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput,
+                false);
+    }
+
+    private PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput,
+            boolean markDoneAtPartitionEnd)
+            throws Exception {
         this.pendingPartitions = new HashMap<>();
+        this.markDoneAtPartitionEnd = markDoneAtPartitionEnd;
         this.state = state;
         this.timeExtractor = timeExtractor;
         this.timeInterval = timeInterval == null ? null : timeInterval.toMillis();
@@ -133,12 +154,9 @@ public class PartitionMarkDoneTrigger {
             return Collections.emptyList();
         }
 
-        if (timeInterval == null || idleTime == null) {
+        if (timeInterval == null || (!markDoneAtPartitionEnd && idleTime == null)) {
             return Collections.emptyList();
         }
-        LOG.debug(
-                "End input is true and markDoneWhenEndInput is enabled, mark all pending partitions done: {}",
-                String.join(",", pendingPartitions.keySet()));
 
         List<String> needDone = new ArrayList<>();
         Iterator<Map.Entry<String, Long>> iter = pendingPartitions.entrySet().iterator();
@@ -177,28 +195,14 @@ public class PartitionMarkDoneTrigger {
                                 .toEpochMilli();
             }
             long partitionEndTime = partitionStartTime + timeInterval;
-            lastUpdateTime = Math.max(lastUpdateTime, partitionEndTime);
-            LOG.debug(
-                    "Partition {} start time: {}, end time: {}, last update time after compare: {}",
-                    partition,
-                    partitionStartTime,
-                    partitionEndTime,
-                    lastUpdateTime);
-
-            if (currentTimeMillis - lastUpdateTime > idleTime) {
-                LOG.debug(
-                        "Partition {} is idle for {} greater than idleTime {}, mark it done",
-                        partition,
-                        currentTimeMillis - lastUpdateTime,
-                        idleTime);
+            boolean shouldMarkDone =
+                    markDoneAtPartitionEnd
+                            ? currentTimeMillis > partitionEndTime
+                            : currentTimeMillis - Math.max(lastUpdateTime, partitionEndTime)
+                                    > idleTime;
+            if (shouldMarkDone) {
                 needDone.add(partition);
                 iter.remove();
-            } else {
-                LOG.debug(
-                        "Partition {} is idle for {} less than idleTime {}, no not mark it done",
-                        partition,
-                        currentTimeMillis - lastUpdateTime,
-                        idleTime);
             }
         }
         LOG.debug("Need done partitions: {}", String.join(",", needDone));
@@ -260,7 +264,11 @@ public class PartitionMarkDoneTrigger {
     }
 
     public static PartitionMarkDoneTrigger create(
-            CoreOptions coreOptions, boolean isRestored, StateStore stateStore) throws Exception {
+            CoreOptions coreOptions,
+            boolean isRestored,
+            StateStore stateStore,
+            boolean markDoneAtPartitionEnd)
+            throws Exception {
         Options options = coreOptions.toConfiguration();
         return new PartitionMarkDoneTrigger(
                 new PartitionMarkDoneTrigger.PartitionMarkDoneTriggerState(isRestored, stateStore),
@@ -268,7 +276,9 @@ public class PartitionMarkDoneTrigger {
                         coreOptions.partitionTimestampPattern(),
                         coreOptions.partitionTimestampFormatter()),
                 options.get(PARTITION_TIME_INTERVAL),
-                options.get(PARTITION_IDLE_TIME_TO_DONE),
-                options.get(PARTITION_MARK_DONE_WHEN_END_INPUT));
+                markDoneAtPartitionEnd ? null : options.get(PARTITION_IDLE_TIME_TO_DONE),
+                System.currentTimeMillis(),
+                options.get(PARTITION_MARK_DONE_WHEN_END_INPUT),
+                markDoneAtPartitionEnd);
     }
 }
