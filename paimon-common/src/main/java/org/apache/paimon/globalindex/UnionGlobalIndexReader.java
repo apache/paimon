@@ -23,6 +23,7 @@ import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.IOUtils;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -49,7 +50,17 @@ public class UnionGlobalIndexReader
     }
 
     UnionGlobalIndexReader(List<GlobalIndexReader> readers, LongConsumer durationConsumer) {
-        this.readers = readers;
+        if (readers.size() <= 1) {
+            this.readers = readers;
+        } else {
+            this.readers = new ArrayList<>(readers.size());
+            for (GlobalIndexReader reader : readers) {
+                this.readers.add(
+                        reader.getClass() == OffsetGlobalIndexReader.class
+                                ? ((OffsetGlobalIndexReader) reader).forUnion()
+                                : reader);
+            }
+        }
         this.durationConsumer = durationConsumer;
     }
 
@@ -293,27 +304,42 @@ public class UnionGlobalIndexReader
         }
         CompletableFuture<Optional<GlobalIndexResult>> result =
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                        .thenApply(
-                                v -> {
-                                    Optional<GlobalIndexResult> union = Optional.empty();
-                                    for (CompletableFuture<Optional<GlobalIndexResult>> f :
-                                            futures) {
-                                        Optional<GlobalIndexResult> current = f.join();
-                                        if (!current.isPresent()) {
-                                            return Optional.empty();
-                                        }
-                                        if (!union.isPresent()) {
-                                            union = current;
-                                        } else {
-                                            union = Optional.of(union.get().or(current.get()));
-                                        }
-                                    }
-                                    return union;
-                                });
+                        .thenApply(ignored -> merge(futures));
         if (durationConsumer != null) {
             return result.whenComplete((ignored, throwable) -> recordDuration(start));
         }
         return result;
+    }
+
+    private static Optional<GlobalIndexResult> merge(
+            List<CompletableFuture<Optional<GlobalIndexResult>>> futures) {
+        if (futures.size() <= 1) {
+            return futures.isEmpty() ? Optional.empty() : futures.get(0).join();
+        }
+
+        boolean allBitmaps = true;
+        for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
+            Optional<GlobalIndexResult> current = future.join();
+            if (!current.isPresent()) {
+                return Optional.empty();
+            }
+            allBitmaps &= current.get() instanceof BitmapGlobalIndexResult;
+        }
+        if (allBitmaps) {
+            // Inputs can be cached or shared between lookups. Only mutate our own accumulator.
+            RoaringNavigableMap64 union = new RoaringNavigableMap64();
+            for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
+                ((BitmapGlobalIndexResult) future.join().get()).addTo(union);
+            }
+            return Optional.of(GlobalIndexResult.create(union));
+        }
+
+        // Preserve the original merge order and semantics of TopN, scored and custom results.
+        GlobalIndexResult union = futures.get(0).join().get();
+        for (int i = 1; i < futures.size(); i++) {
+            union = union.or(futures.get(i).join().get());
+        }
+        return Optional.of(union);
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunctionFallback(
