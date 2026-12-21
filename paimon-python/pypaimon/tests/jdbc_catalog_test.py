@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -290,6 +291,46 @@ class JdbcCatalogTest(unittest.TestCase):
 
         catalog.rename_table("test_db.winner", "test_db.renamed_table")
         self.assertEqual(other.list_tables("test_db"), ["renamed_table"])
+
+    def test_rename_table_rejects_missing_source_directory(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        shutil.rmtree(source_path)
+
+        with self.assertRaisesRegex(RuntimeError, "source path .* does not exist"):
+            catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertFalse(
+            os.path.exists(os.path.join(self.warehouse, "test_db.db", "renamed_table")))
+
+    def test_rename_table_keeps_directory_when_commit_outcome_is_ambiguous(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        @contextmanager
+        def ambiguous_transaction():
+            yield
+            # The transaction really committed, but the caller sees an error.
+            catalog.connection.connection.commit()
+            raise RuntimeError("ambiguous commit")
+
+        with patch.object(catalog.connection, "transaction", ambiguous_transaction):
+            with self.assertRaisesRegex(RuntimeError, "ambiguous commit"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["renamed_table"])
+        self.assertTrue(os.path.exists(target_path))
+        self.assertFalse(os.path.exists(source_path))
+        self.assertIsNotNone(catalog.get_table("test_db.renamed_table"))
 
     def test_drop_database_requires_cascade_for_non_empty_database(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
