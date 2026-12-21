@@ -939,6 +939,11 @@ public class RESTCatalogServer {
                                     e.getMessage(),
                                     404);
                     return mockResponse(response, 404);
+                } catch (Catalog.ViewChangedException e) {
+                    response =
+                            new ErrorResponse(
+                                    ErrorResponse.RESOURCE_TYPE_VIEW, null, e.getMessage(), 409);
+                    return mockResponse(response, 409);
                 } catch (Catalog.ViewAlreadyExistException e) {
                     response =
                             new ErrorResponse(
@@ -3062,28 +3067,25 @@ public class RESTCatalogServer {
         if (viewStore.containsKey(identifier.getFullName())) {
             switch (method) {
                 case "GET":
-                    if (viewStore.containsKey(identifier.getFullName())) {
-                        View view = viewStore.get(identifier.getFullName());
-                        ViewSchema schema =
-                                new ViewSchema(
-                                        view.rowType().getFields(),
-                                        view.query(),
-                                        view.dialects(),
-                                        view.comment().orElse(null),
-                                        view.options());
-                        response =
-                                new GetViewResponse(
-                                        "id",
-                                        identifier.getTableName(),
-                                        schema,
-                                        "owner",
-                                        1L,
-                                        "created",
-                                        1L,
-                                        "updated");
-                        return mockResponse(response, 200);
-                    }
-                    throw new Catalog.ViewNotExistException(identifier);
+                    View currentView = viewStore.get(identifier.getFullName());
+                    ViewSchema schema =
+                            new ViewSchema(
+                                    currentView.rowType().getFields(),
+                                    currentView.query(),
+                                    currentView.dialects(),
+                                    currentView.comment().orElse(null),
+                                    currentView.options());
+                    response =
+                            new GetViewResponse(
+                                    "id",
+                                    identifier.getTableName(),
+                                    schema,
+                                    "owner",
+                                    1L,
+                                    "created",
+                                    1L,
+                                    "updated");
+                    return mockResponse(response, 200);
                 case "DELETE":
                     permissionStore.executeAtomically(
                             () -> {
@@ -3093,70 +3095,68 @@ public class RESTCatalogServer {
                             });
                     return new MockResponse().setResponseCode(200);
                 case "POST":
-                    if (viewStore.containsKey(identifier.getFullName())) {
-                        AlterViewRequest request =
-                                parseRequest(requestData, AlterViewRequest.class);
-                        ViewImpl view = (ViewImpl) viewStore.get(identifier.getFullName());
-                        HashMap<String, String> newDialects = new HashMap<>(view.dialects());
-                        Map<String, String> newOptions = new HashMap<>(view.options());
-                        String newComment = view.comment().orElse(null);
-                        for (ViewChange viewChange : request.viewChanges()) {
-                            if (viewChange instanceof ViewChange.SetViewOption) {
-                                ViewChange.SetViewOption setViewOption =
-                                        (ViewChange.SetViewOption) viewChange;
-                                newOptions.put(setViewOption.key(), setViewOption.value());
-
-                            } else if (viewChange instanceof ViewChange.RemoveViewOption) {
-                                ViewChange.RemoveViewOption removeViewOption =
-                                        (ViewChange.RemoveViewOption) viewChange;
-                                newOptions.remove(removeViewOption.key());
-                            } else if (viewChange instanceof ViewChange.UpdateViewComment) {
-                                ViewChange.UpdateViewComment updateViewComment =
-                                        (ViewChange.UpdateViewComment) viewChange;
-                                newComment = updateViewComment.comment();
-                            } else if (viewChange instanceof ViewChange.AddDialect) {
-                                ViewChange.AddDialect addDialect =
-                                        (ViewChange.AddDialect) viewChange;
-                                if (view.dialects().containsKey(addDialect.dialect())) {
-
-                                    throw new Catalog.DialectAlreadyExistException(
-                                            identifier, addDialect.dialect());
-                                } else {
-                                    newDialects.put(addDialect.dialect(), addDialect.query());
-                                }
-                            } else if (viewChange instanceof ViewChange.UpdateDialect) {
-                                ViewChange.UpdateDialect updateDialect =
-                                        (ViewChange.UpdateDialect) viewChange;
-                                if (view.dialects().containsKey(updateDialect.dialect())) {
-                                    newDialects.put(updateDialect.dialect(), updateDialect.query());
-                                } else {
-                                    throw new Catalog.DialectNotExistException(
-                                            identifier, updateDialect.dialect());
-                                }
-                            } else if (viewChange instanceof ViewChange.DropDialect) {
-                                ViewChange.DropDialect dropDialect =
-                                        (ViewChange.DropDialect) viewChange;
-                                if (view.dialects().containsKey(dropDialect.dialect())) {
-                                    newDialects.remove(dropDialect.dialect());
-                                } else {
-                                    throw new Catalog.DialectNotExistException(
-                                            identifier, dropDialect.dialect());
-                                }
+                    AlterViewRequest request = parseRequest(requestData, AlterViewRequest.class);
+                    ViewImpl view = (ViewImpl) viewStore.get(identifier.getFullName());
+                    HashMap<String, String> newDialects = new HashMap<>(view.dialects());
+                    Map<String, String> newOptions = new HashMap<>(view.options());
+                    String newComment = view.comment().orElse(null);
+                    for (ViewChange viewChange : request.viewChanges()) {
+                        if (viewChange instanceof ViewChange.AssertViewState) {
+                            ViewChange.AssertViewState expected =
+                                    (ViewChange.AssertViewState) viewChange;
+                            if (!expected.matches(view.query(), view.dialects(), view.options())) {
+                                throw new Catalog.ViewChangedException(identifier);
+                            }
+                        } else if (viewChange instanceof ViewChange.SetViewOption) {
+                            ViewChange.SetViewOption setViewOption =
+                                    (ViewChange.SetViewOption) viewChange;
+                            newOptions.put(setViewOption.key(), setViewOption.value());
+                        } else if (viewChange instanceof ViewChange.RemoveViewOption) {
+                            ViewChange.RemoveViewOption removeViewOption =
+                                    (ViewChange.RemoveViewOption) viewChange;
+                            newOptions.remove(removeViewOption.key());
+                        } else if (viewChange instanceof ViewChange.UpdateViewComment) {
+                            ViewChange.UpdateViewComment updateViewComment =
+                                    (ViewChange.UpdateViewComment) viewChange;
+                            newComment = updateViewComment.comment();
+                        } else if (viewChange instanceof ViewChange.AddDialect) {
+                            ViewChange.AddDialect addDialect = (ViewChange.AddDialect) viewChange;
+                            if (view.dialects().containsKey(addDialect.dialect())) {
+                                throw new Catalog.DialectAlreadyExistException(
+                                        identifier, addDialect.dialect());
+                            } else {
+                                newDialects.put(addDialect.dialect(), addDialect.query());
+                            }
+                        } else if (viewChange instanceof ViewChange.UpdateDialect) {
+                            ViewChange.UpdateDialect updateDialect =
+                                    (ViewChange.UpdateDialect) viewChange;
+                            if (view.dialects().containsKey(updateDialect.dialect())) {
+                                newDialects.put(updateDialect.dialect(), updateDialect.query());
+                            } else {
+                                throw new Catalog.DialectNotExistException(
+                                        identifier, updateDialect.dialect());
+                            }
+                        } else if (viewChange instanceof ViewChange.DropDialect) {
+                            ViewChange.DropDialect dropDialect =
+                                    (ViewChange.DropDialect) viewChange;
+                            if (view.dialects().containsKey(dropDialect.dialect())) {
+                                newDialects.remove(dropDialect.dialect());
+                            } else {
+                                throw new Catalog.DialectNotExistException(
+                                        identifier, dropDialect.dialect());
                             }
                         }
-                        view =
-                                new ViewImpl(
-                                        identifier,
-                                        view.rowType().getFields(),
-                                        view.query(),
-                                        newDialects,
-                                        newComment,
-                                        newOptions);
-                        viewStore.put(identifier.getFullName(), view);
-                        return new MockResponse().setResponseCode(200);
-                    } else {
-                        throw new Catalog.ViewNotExistException(identifier);
                     }
+                    view =
+                            new ViewImpl(
+                                    identifier,
+                                    view.rowType().getFields(),
+                                    view.query(),
+                                    newDialects,
+                                    newComment,
+                                    newOptions);
+                    viewStore.put(identifier.getFullName(), view);
+                    return new MockResponse().setResponseCode(200);
                 default:
                     return new MockResponse().setResponseCode(404);
             }

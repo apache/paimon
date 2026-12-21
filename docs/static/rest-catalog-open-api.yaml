@@ -2241,6 +2241,12 @@ paths:
           $ref: '#/components/responses/UnauthorizedErrorResponse'
         "404":
           $ref: '#/components/responses/ViewNotExistErrorResponse'
+        "409":
+          description: A view state assertion failed (resourceType VIEW), or the dialect already exists (resourceType DIALECT). No changes are applied.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         "500":
           $ref: '#/components/responses/ServerErrorResponse'
     delete:
@@ -3478,6 +3484,7 @@ components:
           type: string
     ViewChange:
       anyOf:
+        - $ref: '#/components/schemas/AssertViewState'
         - $ref: '#/components/schemas/SetViewOption'
         - $ref: '#/components/schemas/RemoveViewOption'
         - $ref: '#/components/schemas/UpdateViewComment'
@@ -3488,6 +3495,7 @@ components:
       discriminator:
         propertyName: action
         mapping:
+          assertViewState: '#/components/schemas/AssertViewState'
           setOption: '#/components/schemas/SetViewOption'
           removeOption: '#/components/schemas/RemoveViewOption'
           updateComment: '#/components/schemas/UpdateViewComment'
@@ -3500,6 +3508,28 @@ components:
       properties:
         action:
           type: string
+    AssertViewState:
+      allOf:
+        - $ref: '#/components/schemas/BaseViewChange'
+      description: All assertions must match the view at the time the changes are committed. Reject a request with an unsupported action before applying any changes.
+      required: [ dialect, options ]
+      properties:
+        action:
+          type: string
+          const: "assertViewState"
+        dialect:
+          type: string
+        defaultQuery:
+          type: [ string, "null" ]
+          description: A missing or null value matches a view with no default query.
+        dialectQuery:
+          type: [ string, "null" ]
+          description: A missing or null value matches a dialect with no query.
+        options:
+          type: object
+          description: Check only the given keys. A null value matches an absent or null option.
+          additionalProperties:
+            type: [ string, "null" ]
     SetViewOption:
       allOf:
         - $ref: '#/components/schemas/BaseViewChange'

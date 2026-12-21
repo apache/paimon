@@ -29,6 +29,9 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonTyp
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 
 /** Dialect change to view. */
@@ -38,6 +41,9 @@ import java.util.Objects;
         include = JsonTypeInfo.As.PROPERTY,
         property = ViewChange.Actions.FIELD_TYPE)
 @JsonSubTypes({
+    @JsonSubTypes.Type(
+            value = ViewChange.AssertViewState.class,
+            name = ViewChange.Actions.ASSERT_VIEW_STATE_ACTION),
     @JsonSubTypes.Type(
             value = ViewChange.SetViewOption.class,
             name = ViewChange.Actions.SET_OPTION_ACTION),
@@ -81,6 +87,82 @@ public interface ViewChange extends Serializable {
 
     static ViewChange dropDialect(String dialect) {
         return new DropDialect(dialect);
+    }
+
+    /**
+     * Requires the supplied view state before applying any changes. A null expected value matches
+     * an absent entry or an entry with no value.
+     */
+    static ViewChange assertViewState(
+            String dialect,
+            @Nullable String defaultQuery,
+            @Nullable String dialectQuery,
+            Map<String, String> options) {
+        return new AssertViewState(dialect, defaultQuery, dialectQuery, options);
+    }
+
+    /** Precondition for an atomic view alteration. */
+    final class AssertViewState implements ViewChange {
+
+        private static final long serialVersionUID = 1L;
+
+        @JsonProperty("dialect")
+        private final String dialect;
+
+        @Nullable
+        @JsonProperty("defaultQuery")
+        private final String defaultQuery;
+
+        @Nullable
+        @JsonProperty("dialectQuery")
+        private final String dialectQuery;
+
+        @JsonProperty("options")
+        private final Map<String, String> options;
+
+        @JsonCreator
+        private AssertViewState(
+                @JsonProperty("dialect") String dialect,
+                @Nullable @JsonProperty("defaultQuery") String defaultQuery,
+                @Nullable @JsonProperty("dialectQuery") String dialectQuery,
+                @JsonProperty("options") Map<String, String> options) {
+            this.dialect = Objects.requireNonNull(dialect);
+            this.defaultQuery = defaultQuery;
+            this.dialectQuery = dialectQuery;
+            this.options = Collections.unmodifiableMap(new HashMap<>(options));
+        }
+
+        public boolean matches(
+                @Nullable String query,
+                Map<String, String> dialects,
+                @Nullable Map<String, String> options) {
+            Map<String, String> currentOptions = options == null ? Collections.emptyMap() : options;
+            return Objects.equals(defaultQuery, query)
+                    && Objects.equals(dialectQuery, dialects.get(dialect))
+                    && this.options.entrySet().stream()
+                            .allMatch(
+                                    entry ->
+                                            Objects.equals(
+                                                    entry.getValue(),
+                                                    currentOptions.get(entry.getKey())));
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof AssertViewState)) {
+                return false;
+            }
+            AssertViewState that = (AssertViewState) other;
+            return dialect.equals(that.dialect)
+                    && Objects.equals(defaultQuery, that.defaultQuery)
+                    && Objects.equals(dialectQuery, that.dialectQuery)
+                    && options.equals(that.options);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(dialect, defaultQuery, dialectQuery, options);
+        }
     }
 
     /** set a view option for view change. */
@@ -342,6 +424,7 @@ public interface ViewChange extends Serializable {
     /** Actions for view alter. */
     class Actions {
         public static final String FIELD_TYPE = "action";
+        public static final String ASSERT_VIEW_STATE_ACTION = "assertViewState";
         public static final String ADD_DIALECT_ACTION = "addDialect";
         public static final String UPDATE_DIALECT_ACTION = "updateDialect";
         public static final String DROP_DIALECT_ACTION = "dropDialect";

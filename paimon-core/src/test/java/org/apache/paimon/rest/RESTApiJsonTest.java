@@ -60,6 +60,7 @@ import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.view.ViewChange;
+import org.apache.paimon.view.ViewSchema;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonProcessingException;
 
@@ -643,6 +644,14 @@ public class RESTApiJsonTest {
         for (int i = 0; i < request.viewChanges().size(); i++) {
             assertEquals(parseData.viewChanges().get(i), request.viewChanges().get(i));
         }
+    }
+
+    @Test
+    public void viewSchemaDefaultsMissingMapsToEmpty() throws Exception {
+        ViewSchema schema =
+                RESTApi.fromJson("{\"fields\":[],\"query\":\"SELECT 1\"}", ViewSchema.class);
+        assertTrue(schema.dialects().isEmpty());
+        assertTrue(schema.options().isEmpty());
     }
 
     @Test
