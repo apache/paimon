@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.PagedList;
 import org.apache.paimon.TableType;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
@@ -103,6 +104,12 @@ public class SystemTableLoader {
      */
     private static final List<String> PHYSICAL_METADATA_TABLES =
             Arrays.asList(FILES, FILE_KEY_RANGES, ROW_RANGES, BINLOG, STATISTICS);
+
+    static Identifier systemTableIdentifier(FileStoreTable dataTable, String type) {
+        Identifier origin = dataTable.identifier();
+        return new Identifier(
+                origin.getDatabaseName(), origin.getTableName(), origin.getBranchName(), type);
+    }
 
     @Nullable
     public static Table load(String type, FileStoreTable dataTable) {

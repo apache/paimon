@@ -21,6 +21,7 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -110,6 +111,11 @@ public class TableIndexesTable implements ReadonlyTable {
     @Override
     public String name() {
         return dataTable.name() + SYSTEM_TABLE_SPLITTER + TABLE_INDEXES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, TABLE_INDEXES);
     }
 
     @Override

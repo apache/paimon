@@ -41,9 +41,11 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.catalog.Catalog.SYSTEM_DATABASE_NAME;
+import static org.apache.paimon.table.system.AllTableOptionsTable.ALL_TABLE_OPTIONS;
 import static org.apache.paimon.table.system.AllTablesTable.ALL_TABLES;
 import static org.apache.paimon.table.system.AllTablesTable.TABLE_TYPE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 
@@ -76,6 +78,40 @@ public class AllTablesTableTest extends TableTestBase {
         assertThat(result)
                 .containsOnly(
                         "+I(default,T,table,true,true,null,null,null,null,null,null,null,null,null)");
+    }
+
+    @Test
+    void testDistinctIdentifiersWithSameFullName() throws Exception {
+        Identifier first = Identifier.create("sales.cn", "orders");
+        Identifier second = Identifier.create("sales", "cn.orders");
+        for (Identifier id : Arrays.asList(first, second)) {
+            catalog.createDatabase(id.getDatabaseName(), false);
+            catalog.createTable(
+                    id,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .option("owner-db", id.getDatabaseName())
+                            .build(),
+                    false);
+        }
+
+        // The setup loaded sys.tables before these two tables existed.
+        Identifier tables = Identifier.create(SYSTEM_DATABASE_NAME, ALL_TABLES);
+        catalog.invalidateTable(tables);
+        assertThat(read(catalog.getTable(tables)))
+                .extracting(row -> row.getString(0).toString(), row -> row.getString(1).toString())
+                .contains(tuple("sales.cn", "orders"), tuple("sales", "cn.orders"));
+        Table options =
+                catalog.getTable(Identifier.create(SYSTEM_DATABASE_NAME, ALL_TABLE_OPTIONS));
+        assertThat(read(options))
+                .filteredOn(row -> "owner-db".equals(row.getString(2).toString()))
+                .extracting(
+                        row -> row.getString(0).toString(),
+                        row -> row.getString(1).toString(),
+                        row -> row.getString(3).toString())
+                .containsExactlyInAnyOrder(
+                        tuple("sales.cn", "orders", "sales.cn"),
+                        tuple("sales", "cn.orders", "sales"));
     }
 
     @Test

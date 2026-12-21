@@ -19,6 +19,8 @@
 package org.apache.paimon.catalog;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
@@ -43,6 +45,41 @@ class IdentifierTest {
                 .isEqualTo(new Identifier("sales.cn", "orders", "release.v1", "snapshots"));
         assertThat(Identifier.fromString("sales.eu.fr.orders$branch_dev$snapshots", true))
                 .isEqualTo(new Identifier("sales.eu.fr", "orders", "dev", "snapshots"));
+    }
+
+    @Test
+    void testOnlyDefaultBranchIsOmitted() {
+        assertThat(new Identifier("sales", "orders", "main", "snapshots"))
+                .isEqualTo(Identifier.create("sales", "orders$snapshots"));
+        assertThat(new Identifier("sales", "orders", "MAIN", "snapshots"))
+                .isEqualTo(Identifier.create("sales", "orders$branch_MAIN$snapshots"));
+    }
+
+    @Test
+    void testLegacyParserPreservesEmptyBranch() {
+        String name = "sales.orders$branch_";
+        assertThat(Identifier.fromString(name))
+                .isEqualTo(Identifier.create("sales", "orders$branch_"));
+        assertThat(Identifier.fromString(name, false)).isEqualTo(Identifier.fromString(name));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "sales.cn.orders$branch_",
+                "sales.cn.orders$branch_ ",
+                "sales.cn.orders$branch_$snapshots",
+                "sales.cn.`orders.v1`$branch_",
+                "sales.`cn.orders`$branch_``",
+                "sales.`cn.orders$branch_ `",
+                "sales.`cn.orders`$branch_` `$snapshots",
+                "sales.$branch_dev",
+                "`sales`.$branch_dev",
+                "sales.``$branch_dev",
+                "sales.$snapshots"
+            })
+    void testMultiLevelNameRequiresTableAndExplicitBranch(String name) {
+        assertThatIllegalArgumentException().isThrownBy(() -> Identifier.fromString(name, true));
     }
 
     @Test

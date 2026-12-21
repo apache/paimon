@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -106,6 +107,11 @@ public class AllPartitionsTable implements ReadonlyTable {
     @Override
     public String name() {
         return ALL_PARTITIONS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return Identifier.create(Catalog.SYSTEM_DATABASE_NAME, name());
     }
 
     @Override
