@@ -749,6 +749,8 @@ final class SchemaManagerUtils {
                     matchedSuffix = SEQUENCE_GROUP;
                 } else if (key.endsWith(NESTED_KEY)) {
                     matchedSuffix = NESTED_KEY;
+                    // The value names fields of the array element.
+                    valueContainsFieldNames = false;
                 }
 
                 if (matchedSuffix != null) {
