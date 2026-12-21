@@ -86,6 +86,20 @@ The default (`None`) keeps the underlying Arrow reader's policy. Use `1`
 for serial reads within each split, for example with a throttled HTTP origin.
 When the dataset materializes at construction, the setting applies then.
 
+For aligned Python Data Evolution batches, each Dataset can reuse range
+workers and BLOB input streams across requests. Concurrent first reads of
+the same Dataset share one session. Call `dataset.close()` after the last
+batch to release its resources. A subsequent batch can reopen them.
+
+Each process retains at most 64 idle streams across all datasets. Where
+the file descriptor soft limit is available, the reader reserves 128
+descriptors for active BLOB and scalar reads, reducing the idle limit
+to zero on processes with a soft limit of 128 or less. To lower the limit
+further, set `PYPAIMON_TORCH_MAX_IDLE_STREAMS` before the first read.
+Set it to `0` to disable stream reuse while keeping the range workers.
+Each Dataset keeps its own streams and never waits for an idle slot.
+Idle streams are drained before a fork where Python supports fork hooks.
+
 ### Named nested projections
 
 Map-style datasets support named ROW fields and literal MAP-key projections,

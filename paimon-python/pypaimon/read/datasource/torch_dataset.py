@@ -255,6 +255,7 @@ class TorchDataset(Dataset):
                 or blob_parallelism < 1):
             raise ValueError("blob_parallelism must be a positive int or None")
         self._blob_parallelism = blob_parallelism
+        self._io_session = None
         self.table_read = table_read
         self.splits = splits
         self._data = None
@@ -282,6 +283,41 @@ class TorchDataset(Dataset):
                     self._materialize()
         else:
             self._materialize()
+
+    def _range_session(self):
+        # Older pickles lack the field, and a fork can inherit the parent
+        # session without its threads. Only synchronize the first read.
+        session = getattr(self, '_io_session', None)
+        pid = os.getpid()
+        if session is not None and session.pid == pid:
+            return session
+
+        from pypaimon.common import range_read_session
+        with range_read_session.SESSION_INIT_LOCK:
+            session = getattr(self, '_io_session', None)
+            if session is None or session.pid != pid:
+                session = range_read_session.RangeReadSession(TableRead._MAX_TOTAL_BLOB_WORKERS)
+                self._io_session = session
+            return session
+
+    def __getstate__(self):
+        # Keep pickle's (dict, slots) layout for subclasses, including inherited
+        # and name-mangled slots. object.__getstate__ requires Python 3.11.
+        from copyreg import _slotnames
+        state = dict(self.__dict__, _io_session=None)
+        slots = {name: getattr(self, name) for name in _slotnames(type(self))
+                 if name != '_io_session' and hasattr(self, name)}
+        return (state, slots) if slots else state
+
+    def close(self):
+        """Release reusable range readers after the last batch in this process."""
+        session = getattr(self, '_io_session', None)
+        if session is not None:
+            self._io_session = None
+            session.close()
+
+    def __del__(self):
+        self.close()
 
     def _supports_lazy_row_id_read(self) -> bool:
         if not self.table_read.table.options.row_tracking_enabled():
@@ -451,7 +487,7 @@ class TorchDataset(Dataset):
     def _read_selected_rows(self, splits, row_ids):
         if isinstance(self._row_ids, _RowIdRangeIndex):
             from pypaimon.read.read_dispatch import try_read_torch_blob_batch
-            rows = try_read_torch_blob_batch(self.table_read, splits, row_ids, self._blob_parallelism)
+            rows = try_read_torch_blob_batch(self, splits, row_ids)
             if rows is not None:
                 return rows
 

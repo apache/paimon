@@ -214,7 +214,7 @@ class FileIO(ABC):
         finally:
             stream.close()
 
-    def read_ranges_coalesced(self, ranges, parallelism):
+    def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
         """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
         bytes in the same order. Same-file nearby ranges are merged into one read
         to cut round trips, then sliced. Each worker lane reuses one exclusive
@@ -228,7 +228,7 @@ class FileIO(ABC):
         max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
         return self._read_ranges_coalesced(
             ranges, parallelism, max_gap, max_span, lane_limit,
-            max_retained_amplification=0, return_views=False)
+            max_retained_amplification=0, return_views=False, session=_session)
 
     def read_ranges_coalesced_views(self, ranges, parallelism, *,
                                     max_retained_amplification=(
@@ -263,7 +263,7 @@ class FileIO(ABC):
         )
 
     def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_limit,
-                               max_retained_amplification, return_views):
+                               max_retained_amplification, return_views, session=None):
         from concurrent.futures import ThreadPoolExecutor
 
         # Threads write disjoint results[idx]; safe under the GIL (no list resize).
@@ -357,14 +357,17 @@ class FileIO(ABC):
                 self._stream = None
                 self._close_error = None
 
-            def _close_current(self):
-                stream = self._stream
+            def _close_current(self, reusable=True):
+                stream, path = self._stream, self._path
                 self._stream = None
                 self._path = None
                 if stream is None:
                     return None
                 try:
-                    stream.close()
+                    if reusable and session is not None:
+                        session.release(path, stream)
+                    else:
+                        stream.close()
                 except BaseException as error:
                     if self._close_error is None:
                         self._close_error = error
@@ -377,7 +380,8 @@ class FileIO(ABC):
                 close_error = self._close_current()
                 if close_error is not None:
                     raise close_error
-                self._stream = self._file_io.new_input_stream(path)
+                self._stream = (session.acquire(self._file_io, path) if session is not None
+                                else self._file_io.new_input_stream(path))
                 self._path = path
                 return self._stream
 
@@ -390,7 +394,7 @@ class FileIO(ABC):
                     return (stream.read() if length < 0
                             else stream.read(length))
                 except Exception as read_error:
-                    self._close_current()
+                    self._close_current(reusable=False)
                     if self._close_error is not None:
                         raise read_error
                     return self._file_io.read_file_range(
@@ -411,8 +415,8 @@ class FileIO(ABC):
                     chunk = self.read(path, offset + len(buf), length - len(buf))
                 raise IOError(f"Unexpected EOF reading {length} bytes at offset {offset}, got {len(buf)}")
 
-            def close(self):
-                self._close_current()
+            def close(self, reusable):
+                self._close_current(reusable)
                 if self._close_error is not None:
                     raise self._close_error
 
@@ -450,13 +454,15 @@ class FileIO(ABC):
                 read_error = error
             close_error = None
             try:
-                reader.close()
+                reader.close(reusable=read_error is None)
             except BaseException as error:
                 close_error = error
             return read_error, close_error
 
         if len(lanes) == 1:
             outcomes = [_run_lane(lanes[0])]
+        elif session is not None:
+            outcomes = list(session.executor.map(_run_lane, lanes))
         else:
             with ThreadPoolExecutor(len(lanes)) as pool:
                 outcomes = list(pool.map(_run_lane, lanes))
@@ -476,7 +482,7 @@ class FileIO(ABC):
             raise close_error
         return results
 
-    def read_blobs_concurrent(self, blobs, parallelism):
+    def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         """Read a list of Blobs concurrently, coalescing same-file ranged reads.
 
         Exact ``BlobRef`` values (not subclasses) with a file-backed UriReader
@@ -510,7 +516,12 @@ class FileIO(ABC):
 
         for source_file_io, indexed_ranges in file_groups.values():
             ranges = [value for _, value in indexed_ranges]
-            values = source_file_io.read_ranges_coalesced(ranges, parallelism)
+            read_ranges = source_file_io.read_ranges_coalesced
+            if (_session is not None and source_file_io is self
+                    and getattr(read_ranges, '__func__', None) is FileIO.read_ranges_coalesced):
+                values = read_ranges(ranges, parallelism, _session=_session)
+            else:
+                values = read_ranges(ranges, parallelism)
             for (index, _), value in zip(indexed_ranges, values):
                 results[index] = value
 

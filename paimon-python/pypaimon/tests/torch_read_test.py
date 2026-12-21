@@ -40,6 +40,7 @@ from pypaimon.multimodal.table import MultimodalTable
 
 from pypaimon.read.datasource.torch_dataset import (
     SplitRangeIndex,
+    TorchDataset,
     TorchIterDataset,
     TorchBatchIterDataset,
     TorchShuffledBatchIterDataset,
@@ -56,6 +57,10 @@ def _collect_spawned_worker_splits(dataset, output):
     os.environ.pop("RANK", None)
     os.environ.pop("WORLD_SIZE", None)
     output.put(dataset._worker_splits(None))
+
+
+class _LabeledDataset(TorchDataset):
+    __slots__ = ('label',)
 
 
 class _EmptyTableRead:
@@ -718,6 +723,68 @@ class TorchReadTest(unittest.TestCase):
 
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
+    @parameterized.expand([(True,), (False,)])
+    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    def test_concurrent_first_range_reads(self, shared):
+        from concurrent.futures import ThreadPoolExecutor
+        from io import BytesIO
+        from threading import Barrier, Event
+
+        from pypaimon.common.options import Options
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+
+        # Simulate a legacy pickle. Both readers must observe the missing
+        # session before either is allowed to finish its first lookup.
+        ready = Event()
+        start = Barrier(2, action=ready.set, timeout=10)
+
+        class ColdDataset(TorchDataset):
+            def __getattr__(self, name):
+                if name == '_io_session' and not ready.is_set():
+                    start.wait()
+                raise AttributeError(name)
+
+        first = ColdDataset.__new__(ColdDataset)
+        second = first if shared else ColdDataset.__new__(ColdDataset)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        io = LocalFileIO('file:///tmp', Options({}))
+        streams = {str(i): BytesIO(b'x') for i in range(128)}
+
+        def read(dataset, offset):
+            session = dataset._range_session()
+            ranges = [(str(i), 0, 1) for i in range(offset, offset + 64)]
+            self.assertEqual([b'x'] * 64, io.read_ranges_coalesced(ranges, 1, _session=session))
+            return session
+
+        with patch.object(io, 'new_input_stream', streams.__getitem__), ThreadPoolExecutor(2) as pool:
+            left = pool.submit(read, first, 0)
+            right = pool.submit(read, second, 64)
+            self.assertEqual(shared, left.result() is right.result())
+        self.assertEqual(64, sum(not stream.closed for stream in streams.values()))
+        first.close()
+        second.close()
+        self.assertTrue(all(stream.closed for stream in streams.values()))
+
+        # A new session must be able to retain all 64 streams again.
+        fresh = [BytesIO(b'y') for _ in range(64)]
+        session = first._range_session()
+        for i, stream in enumerate(fresh):
+            session.release(str(i), stream)
+        self.assertTrue(all(not stream.closed for stream in fresh))
+
+    def test_pickle_preserves_subclass_slots_without_range_session(self):
+        from copy import copy
+
+        dataset = _LabeledDataset.__new__(_LabeledDataset)
+        self.addCleanup(dataset.close)
+        dataset.label = 'train'
+        session = dataset._range_session()
+        for restored in (pickle.loads(pickle.dumps(dataset)), copy(dataset)):
+            self.assertEqual('train', restored.label)
+            self.assertIsNone(restored._io_session)
+        self.assertIs(session, dataset._range_session())
+
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
         from pypaimon.data.generic_variant import GenericVariant
@@ -790,6 +857,32 @@ class TorchReadTest(unittest.TestCase):
 
         with patch.object(TableRead, 'to_arrow', scalar), patch.object(io, 'read_blobs_concurrent', images):
             self.assertEqual(expected[1], ds[1])
+
+        # Older pickles have no session field and do not run __init__.
+        legacy_state = ds.__getstate__()
+        del legacy_state["_io_session"]
+        restored = type(ds).__new__(type(ds))
+        restored.__dict__.update(pickle.loads(pickle.dumps(legacy_state)))
+        self.addCleanup(restored.close)
+        self.assertEqual(expected[1], restored[1])
+
+        # Instance-level wrappers can still use the original two arguments.
+        for method in ("read_blobs_concurrent", "read_ranges_coalesced"):
+            original = getattr(io, method)
+
+            def wrapped(values, parallelism):
+                return original(values, parallelism)
+
+            with self.subTest(method=method), patch.object(io, method, wraps=wrapped) as wrapper:
+                self.assertEqual(expected[1], ds[1])
+                wrapper.assert_called_once()
+
+        self.assertIsNotNone(ds._io_session)
+        self.assertIsNone(pickle.loads(pickle.dumps(ds))._io_session)
+        ds.close()
+        ds.close()
+        self.assertIsNone(ds._io_session)
+        self.assertEqual(expected[0], ds[0])
 
         append(10)
         self.assertEqual(10, len(ds))
