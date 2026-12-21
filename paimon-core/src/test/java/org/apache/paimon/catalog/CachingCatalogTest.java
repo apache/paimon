@@ -476,6 +476,48 @@ class CachingCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testDropDatabaseCascadeInvalidatesPartitionCache() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier table = new Identifier("db", "orders");
+        Identifier branch = new Identifier("db", "orders", "audit");
+        // Listed through the catalog without loading the table itself.
+        Identifier partitionOnlyBranch = new Identifier("db", "orders", "history");
+        Identifier otherTable = new Identifier("db", "items");
+        Identifier otherDatabaseTable = new Identifier("other_db", "orders");
+        List<Partition> oldPartitions =
+                singletonList(new Partition(singletonMap("pt", "old"), 0, 0, 0, 0, -1, false));
+        List<Partition> newPartitions =
+                singletonList(new Partition(singletonMap("pt", "new"), 0, 0, 0, 0, -1, false));
+
+        for (Identifier identifier :
+                new Identifier[] {table, branch, otherTable, otherDatabaseTable}) {
+            when(wrapped.getTable(identifier)).thenReturn(Mockito.mock(Table.class));
+            when(wrapped.listPartitions(identifier)).thenReturn(oldPartitions);
+            catalog.getTable(identifier);
+            catalog.listPartitions(identifier);
+        }
+        when(wrapped.listPartitions(partitionOnlyBranch)).thenReturn(oldPartitions);
+        catalog.listPartitions(partitionOnlyBranch);
+
+        assertThat(catalog.tableCache().asMap())
+                .containsOnlyKeys(table, branch, otherTable, otherDatabaseTable);
+        assertThat(catalog.partitionCache().asMap())
+                .containsOnlyKeys(
+                        table, branch, partitionOnlyBranch, otherTable, otherDatabaseTable);
+
+        catalog.dropDatabase("db", false, true);
+
+        assertThat(catalog.tableCache().asMap()).containsOnlyKeys(otherDatabaseTable);
+        assertThat(catalog.partitionCache().asMap()).containsOnlyKeys(otherDatabaseTable);
+
+        // Recreating a table with the same name must not read the dropped table's partitions.
+        when(wrapped.listPartitions(table)).thenReturn(newPartitions);
+        assertThat(catalog.listPartitions(table)).isEqualTo(newPartitions);
+    }
+
+    @Test
     public void testCreatePartitionsInvalidatesPartitionCache() throws Exception {
         Catalog wrapped = Mockito.mock(Catalog.class);
         TestableCachingCatalog catalog =
