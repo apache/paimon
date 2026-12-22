@@ -37,9 +37,6 @@ class GlobalIndexResult(ABC):
     def _candidate_rows(self):
         return None if self.is_exact() else self.results()
 
-    def has_partial_candidates(self) -> bool:
-        return False
-
     def offset(self, start_offset: int) -> 'GlobalIndexResult':
         """Returns a new result with row IDs offset by the given amount."""
         if start_offset == 0:
@@ -122,18 +119,10 @@ class SimpleGlobalIndexResult(GlobalIndexResult):
     def _candidate_rows(self):
         return None if self.is_empty() else self._candidates
 
-    def _candidate_count(self):
-        if self._candidates is None:
-            return 0
-        if self._candidates is self._result:
-            return len(self._result)
-        return self._result.intersection_cardinality(self._candidates)
-
-    def has_partial_candidates(self) -> bool:
-        return 0 < self._candidate_count() < len(self._result)
-
     def is_exact(self) -> bool:
-        return self._candidate_count() == 0
+        if self._candidates is None or self.is_empty():
+            return True
+        return self._candidates is not self._result and not self._result.intersection_cardinality(self._candidates)
 
     def results(self) -> RoaringBitmap64:
         return self._result

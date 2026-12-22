@@ -17,6 +17,7 @@
 
 """Exact row filtering for data-evolution search candidates."""
 
+from pypaimon.common.like_optimization import string_match_fields
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.read.read_support import _ClosableArrowBatchReader
 from pypaimon.table.special_fields import SpecialFields
@@ -37,29 +38,26 @@ def scalar_index_result(table, predicate, files, partition_filter, snapshot, *, 
     if scanner is None:
         return None
 
-    def evaluate(term):
-        result = scanner.scan(term)
-        if result is not None and result.has_partial_candidates():
+    try:
+        refine = table.options.global_index_filter_refine_from_data()
+        eligible = None
+        if not refine and string_match_fields(predicate):
             live = live_rows(table, partition_filter, snapshot)
             if live is not None:
-                result = result.and_(GlobalIndexResult.create(live))
-        return result
-
-    try:
-        if (keep_exact_or_matches and predicate.method == 'or'
-                and not table.options.global_index_filter_refine_from_data()):
+                eligible = GlobalIndexResult.create(live)
+        if keep_exact_or_matches and predicate.method == 'or' and not refine:
             # Vector search keeps independently proven OR arms even when a
             # different arm would need a data read. A declined arm still
             # requires the normal fallback for an unsupported predicate.
             confirmed = RoaringBitmap64()
             for child in predicate.literals:
-                result = evaluate(child)
+                result = scanner.scan(child, eligible)
                 if result is None:
                     return None
                 if result.is_exact():
                     confirmed.or_inplace(result.results())
             return GlobalIndexResult.create(confirmed)
-        return evaluate(predicate)
+        return scanner.scan(predicate, eligible)
     finally:
         scanner.close()
 

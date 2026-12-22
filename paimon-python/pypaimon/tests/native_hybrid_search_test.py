@@ -196,10 +196,15 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
 
     table = table.copy({'deletion-vectors.enabled': 'true'})
     indexes._commit(table, table.new_batch_write_builder().new_update().delete_by_row_id([5]))
-    predicate = pb.and_predicates([contains, pb.is_in('id', [1, 5])])
-    scores = _compare(table, predicate=predicate)
-    assert set(scores) == {1}
-    assert _scores(_builder(table, predicate=predicate).execute(executor)) == pytest.approx(scores)
+    for predicate, expected in [
+        (pb.and_predicates([contains, pb.is_in('id', [1, 5])]), {1}),
+        (pb.or_predicates([by_id(5), pb.equal('id', 7)]), {7}),
+    ]:
+        for routes in ['vector', 'text', 'mixed']:
+            scores = _compare(table, predicate=predicate, routes=routes)
+            assert set(scores) == expected
+            distributed = _builder(table, predicate=predicate, routes=routes).execute(executor)
+            assert _scores(distributed) == pytest.approx(scores)
 
 
 def test_accumulated_data_and_partition_filters_precede_route_top_k(rest_catalog):
