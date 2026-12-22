@@ -243,14 +243,22 @@ public class FlinkSinkBuilder {
                         table.coreOptions().blobWriteNullOnFetchFailure(),
                         materializedBlobFields);
         if (table.coreOptions().localMergeEnabled() && table.schema().primaryKeys().size() > 0) {
-            SingleOutputStreamOperator<InternalRow> newInput =
-                    input.forward()
-                            .transform(
-                                    "local merge",
-                                    input.getType(),
-                                    new LocalMergeOperator.Factory(table.schema()));
-            forwardParallelism(newInput, input);
-            input = newInput;
+            // partial-update reset marker is an UPDATE_AFTER record, which local merge would
+            // consume and normalize away before the writer sees it
+            if (table.coreOptions().partialUpdatePreserveDeleteBoundary()) {
+                LOG.warn(
+                        "Local merge is disabled because '{}' is enabled.",
+                        CoreOptions.PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY.key());
+            } else {
+                SingleOutputStreamOperator<InternalRow> newInput =
+                        input.forward()
+                                .transform(
+                                        "local merge",
+                                        input.getType(),
+                                        new LocalMergeOperator.Factory(table.schema()));
+                forwardParallelism(newInput, input);
+                input = newInput;
+            }
         }
 
         BucketMode bucketMode = table.bucketMode();

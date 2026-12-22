@@ -840,6 +840,107 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testPartialUpdatePreserveDeleteBoundary() {
+        String key = CoreOptions.PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY.key();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MERGE_ENGINE.key(), "partial-update");
+        options.put(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(), "true");
+        options.put(key, "true");
+        assertThatCode(() -> validatePreserveDeleteBoundary(options)).doesNotThrowAnyException();
+
+        assertPreserveDeleteBoundaryRejected(
+                options, CoreOptions.MERGE_ENGINE.key(), "aggregation", "partial-update");
+        assertPreserveDeleteBoundaryRejected(
+                options,
+                CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(),
+                "false",
+                CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key());
+        // the merge function forbids sequence-group with remove-record-on-delete
+        assertPreserveDeleteBoundaryRejected(
+                options,
+                "fields.f1.sequence-group",
+                "f2",
+                "sequence-group and partial-update.remove-record-on-delete have conflicting");
+        assertPreserveDeleteBoundaryRejected(
+                options, CoreOptions.SEQUENCE_FIELD.key(), "f1", CoreOptions.SEQUENCE_FIELD.key());
+        assertPreserveDeleteBoundaryRejected(
+                options,
+                CoreOptions.SEQUENCE_SNAPSHOT_ORDERING.key(),
+                "true",
+                CoreOptions.SEQUENCE_SNAPSHOT_ORDERING.key());
+        assertPreserveDeleteBoundaryRejected(
+                options, CoreOptions.DELETION_VECTORS_ENABLED.key(), "true", "deletion vectors");
+        assertPreserveDeleteBoundaryRejected(
+                options,
+                CoreOptions.CHANGELOG_PRODUCER.key(),
+                "input",
+                CoreOptions.CHANGELOG_PRODUCER.key());
+        assertPreserveDeleteBoundaryRejected(
+                options, CoreOptions.FORCE_LOOKUP.key(), "true", "lookup");
+        assertPreserveDeleteBoundaryRejected(options, BUCKET.key(), "-2", "postpone bucket");
+
+        Map<String, String> withTimeField = new HashMap<>(options);
+        withTimeField.put(CoreOptions.RECORD_LEVEL_TIME_FIELD.key(), "f1");
+        assertPreserveDeleteBoundaryRejected(
+                withTimeField,
+                CoreOptions.RECORD_LEVEL_EXPIRE_TIME.key(),
+                "1 d",
+                CoreOptions.RECORD_LEVEL_EXPIRE_TIME.key());
+    }
+
+    @Test
+    public void testPartialUpdatePreserveDeleteBoundaryRequiresPrimaryKey() {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MERGE_ENGINE.key(), "partial-update");
+        options.put(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(), "true");
+        options.put(CoreOptions.PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY.key(), "true");
+        options.put(BUCKET.key(), "-1");
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "f1", DataTypes.INT()));
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        new TableSchema(
+                                                1,
+                                                fields,
+                                                10,
+                                                emptyList(),
+                                                emptyList(),
+                                                options,
+                                                "")))
+                .hasMessageContaining("can only be enabled for a table with primary keys");
+    }
+
+    private void assertPreserveDeleteBoundaryRejected(
+            Map<String, String> validOptions, String key, String value, String message) {
+        Map<String, String> options = new HashMap<>(validOptions);
+        options.put(key, value);
+        assertThatThrownBy(() -> validatePreserveDeleteBoundary(options))
+                .hasMessageContaining(message);
+    }
+
+    private void validatePreserveDeleteBoundary(Map<String, String> options) {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "f1", DataTypes.INT()),
+                        new DataField(2, "f2", DataTypes.INT()),
+                        new DataField(
+                                3,
+                                "mv",
+                                DataTypes.ROW(
+                                        DataTypes.INT(),
+                                        DataTypes.STRING(),
+                                        DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()))));
+        Map<String, String> tableOptions = new HashMap<>(options);
+        tableOptions.putIfAbsent(BUCKET.key(), "1");
+        validateTableSchema(
+                new TableSchema(1, fields, 10, emptyList(), singletonList("id"), tableOptions, ""));
+    }
+
+    @Test
     public void testPartialUpdateAllowsBlobViewField() {
         List<DataField> fields =
                 Arrays.asList(

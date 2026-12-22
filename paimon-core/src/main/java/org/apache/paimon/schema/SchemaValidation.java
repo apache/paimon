@@ -96,7 +96,10 @@ import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_TO_AUTO_TAG;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY;
+import static org.apache.paimon.CoreOptions.RECORD_LEVEL_EXPIRE_TIME;
 import static org.apache.paimon.CoreOptions.SCAN_CREATION_TIME_MILLIS;
 import static org.apache.paimon.CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS;
 import static org.apache.paimon.CoreOptions.SCAN_MODE;
@@ -106,6 +109,8 @@ import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP_MILLIS;
 import static org.apache.paimon.CoreOptions.SCAN_VERSION;
 import static org.apache.paimon.CoreOptions.SCAN_WATERMARK;
+import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
+import static org.apache.paimon.CoreOptions.SEQUENCE_SNAPSHOT_ORDERING;
 import static org.apache.paimon.CoreOptions.SNAPSHOT_NUM_RETAINED_MAX;
 import static org.apache.paimon.CoreOptions.SNAPSHOT_NUM_RETAINED_MIN;
 import static org.apache.paimon.CoreOptions.STREAMING_READ_OVERWRITE;
@@ -208,6 +213,8 @@ public class SchemaValidation {
         validateSequenceGroupSortOrder(schema, options);
 
         validateMergeFunction(schema);
+
+        validatePartialUpdatePreserveDeleteBoundary(schema, options);
 
         ChangelogProducer changelogProducer = options.changelogProducer();
         if (schema.primaryKeys().isEmpty() && changelogProducer != ChangelogProducer.NONE) {
@@ -974,6 +981,65 @@ public class SchemaValidation {
         }
 
         createMergeFunctionFactory(schema);
+    }
+
+    private static void validatePartialUpdatePreserveDeleteBoundary(
+            TableSchema schema, CoreOptions options) {
+        if (!options.partialUpdatePreserveDeleteBoundary()) {
+            return;
+        }
+
+        String key = PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY.key();
+        checkArgument(
+                !schema.primaryKeys().isEmpty(),
+                "'%s' can only be enabled for a table with primary keys.",
+                key);
+        checkArgument(
+                options.mergeEngine() == MergeEngine.PARTIAL_UPDATE,
+                "'%s' is only supported for the partial-update merge engine.",
+                key);
+        checkArgument(
+                options.partialUpdateRemoveRecordOnDelete(),
+                "'%s' requires '%s' to be enabled.",
+                key,
+                PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key());
+        // a late record with a smaller sequence field sorts before the reset marker and
+        // loses its fields to the rebuild, or fills the rebuilt row depending on order
+        checkArgument(
+                options.sequenceField().isEmpty(),
+                "'%s' is not supported with '%s'.",
+                key,
+                SEQUENCE_FIELD.key());
+        // records of the same snapshot share one sequence number, so a later record may sort
+        // before the reset marker and be cleared by it
+        checkArgument(
+                !options.snapshotSequenceOrdering(),
+                "'%s' is not supported with '%s'.",
+                key,
+                SEQUENCE_SNAPSHOT_ORDERING.key());
+        checkArgument(
+                !options.deletionVectorsEnabled(),
+                "'%s' is not supported with deletion vectors.",
+                key);
+        checkArgument(
+                options.changelogProducer() == ChangelogProducer.NONE,
+                "'%s' is only supported when '%s' is '%s'.",
+                key,
+                CHANGELOG_PRODUCER.key(),
+                ChangelogProducer.NONE);
+        checkArgument(!options.needLookup(), "'%s' is not supported with lookup.", key);
+        // postpone records are merged before meeting the real bucket, losing the reset marker
+        checkArgument(
+                options.bucket() != BucketMode.POSTPONE_BUCKET,
+                "'%s' is not supported with postpone bucket.",
+                key);
+        // record-level expire drops expired records before merging in compaction, which may drop
+        // the reset marker and bring back older values
+        checkArgument(
+                options.recordLevelExpireTime() == null,
+                "'%s' is not supported with '%s'.",
+                key,
+                RECORD_LEVEL_EXPIRE_TIME.key());
     }
 
     private static void validateMapStorageLayout(TableSchema schema, CoreOptions options) {

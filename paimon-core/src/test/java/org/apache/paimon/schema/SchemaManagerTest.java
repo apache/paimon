@@ -1640,6 +1640,30 @@ public class SchemaManagerTest {
     }
 
     @Test
+    public void testPreserveDeleteBoundaryMutableBeforeFirstSnapshot() throws Exception {
+        Map<String, String> tableOptions = new HashMap<>();
+        tableOptions.put("merge-engine", "partial-update");
+        tableOptions.put("partial-update.remove-record-on-delete", "true");
+        Schema schema =
+                new Schema(rowType.getFields(), partitionKeys, primaryKeys, tableOptions, "");
+        Path tableRoot = new Path(tempDir.toString(), "preserve_delete_boundary");
+        SchemaManager schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        schemaManager.createTable(schema);
+
+        // a primary key table without snapshots holds no data, so the option can still be changed
+        TableSchema enabled =
+                schemaManager.commitChanges(
+                        SchemaChange.setOption("partial-update.preserve-delete-boundary", "true"));
+        assertThat(enabled.options())
+                .containsEntry("partial-update.preserve-delete-boundary", "true");
+
+        TableSchema removed =
+                schemaManager.commitChanges(
+                        SchemaChange.removeOption("partial-update.preserve-delete-boundary"));
+        assertThat(removed.options()).doesNotContainKey("partial-update.preserve-delete-boundary");
+    }
+
+    @Test
     public void testCopyWithPrimaryKeyInOptions() throws Exception {
         // Table created with primary-key in options — normalizePrimaryKeys strips it from the
         // options map and stores it in the dedicated primaryKeys field. When the same value

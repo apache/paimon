@@ -23,6 +23,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.JoinedRow;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.types.RowKind;
 
 import java.io.IOException;
 
@@ -30,16 +31,25 @@ import java.io.IOException;
 public class ValueContentRowDataRecordIterator extends ResetRowKindRecordIterator {
 
     private final boolean keyValueSequenceNumberEnabled;
+    private final boolean preserveDeleteBoundary;
 
     public ValueContentRowDataRecordIterator(RecordReader.RecordIterator<KeyValue> kvIterator) {
-        this(kvIterator, false);
+        this(kvIterator, false, false);
     }
 
     public ValueContentRowDataRecordIterator(
             RecordReader.RecordIterator<KeyValue> kvIterator,
             boolean keyValueSequenceNumberEnabled) {
+        this(kvIterator, keyValueSequenceNumberEnabled, false);
+    }
+
+    public ValueContentRowDataRecordIterator(
+            RecordReader.RecordIterator<KeyValue> kvIterator,
+            boolean keyValueSequenceNumberEnabled,
+            boolean preserveDeleteBoundary) {
         super(kvIterator);
         this.keyValueSequenceNumberEnabled = keyValueSequenceNumberEnabled;
+        this.preserveDeleteBoundary = preserveDeleteBoundary;
     }
 
     @Override
@@ -50,14 +60,19 @@ public class ValueContentRowDataRecordIterator extends ResetRowKindRecordIterato
         }
 
         InternalRow rowData = kv.value();
-        rowData.setRowKind(kv.valueKind());
+        RowKind rowKind = kv.valueKind();
+        if (preserveDeleteBoundary && rowKind == RowKind.UPDATE_AFTER) {
+            // internal marker of a row rebuilt after a delete in partial-update tables
+            rowKind = RowKind.INSERT;
+        }
+        rowData.setRowKind(rowKind);
 
         if (keyValueSequenceNumberEnabled) {
             JoinedRow joinedRow = new JoinedRow();
             GenericRow systemFieldsRow = new GenericRow(1);
             systemFieldsRow.setField(0, kv.sequenceNumber());
             joinedRow.replace(systemFieldsRow, rowData);
-            joinedRow.setRowKind(kv.valueKind());
+            joinedRow.setRowKind(rowKind);
             return joinedRow;
         }
         return rowData;

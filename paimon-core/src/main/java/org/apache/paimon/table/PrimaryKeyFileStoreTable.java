@@ -42,6 +42,7 @@ import org.apache.paimon.table.source.KeyValueTableRead;
 import org.apache.paimon.table.source.MergeTreeSplitGenerator;
 import org.apache.paimon.table.source.PrimaryKeyBatchScan;
 import org.apache.paimon.table.source.SplitGenerator;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.RowKindFilter;
@@ -222,6 +223,12 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
         }
         KeyValue kv = new KeyValue();
         List<String> deleteNotNullFields = deleteNotNullFields(options);
+        // with preserve-delete-boundary, an UPDATE_AFTER from the write buffer or compactor is an
+        // internal marker meaning "row rebuilt after a delete", so user input must not be confused
+        // with it.
+        // UPDATE_BEFORE is dropped, otherwise merging only -U records produces a DELETE, so the
+        // result would depend on how the records are merged.
+        boolean preserveDeleteBoundary = options.partialUpdatePreserveDeleteBoundary();
         return new TableWriteImpl<>(
                 rowType(),
                 storeWrite,
@@ -230,10 +237,12 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                         kv.replace(
                                 record.primaryKey(),
                                 KeyValue.UNKNOWN_SEQUENCE,
-                                rowKind,
+                                preserveDeleteBoundary && rowKind == RowKind.UPDATE_AFTER
+                                        ? RowKind.INSERT
+                                        : rowKind,
                                 record.row()),
                 rowKindGenerator(),
-                RowKindFilter.of(options),
+                preserveDeleteBoundary ? new RowKindFilter(false, true) : RowKindFilter.of(options),
                 deleteNotNullFields);
     }
 

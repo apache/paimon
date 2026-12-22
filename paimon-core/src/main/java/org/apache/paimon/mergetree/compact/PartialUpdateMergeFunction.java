@@ -54,6 +54,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
 import static org.apache.paimon.CoreOptions.FIELDS_SEPARATOR;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.options.ConfigOptions.key;
@@ -137,6 +138,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
+    /**
+     * Whether a record after a -D record starts from an empty row. When enabled, a rebuilt row is
+     * marked with an internal {@link RowKind#UPDATE_AFTER} kind, which always clears the
+     * accumulated row when merged with older data, regardless of merge order.
+     */
+    private final boolean preserveDeleteBoundary;
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
@@ -144,6 +151,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private KeyValue reused;
     private boolean currentDeleteRow;
     private boolean notNullColumnFilled;
+    /** Whether the row was rebuilt after a delete and must be marked as reset in the result. */
+    private boolean resetRow;
 
     /**
      * If the first value is retract, and no insert record is received, the row kind should be
@@ -160,7 +169,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             boolean fieldSequenceEnabled,
             boolean removeRecordOnDelete,
             Set<Integer> sequenceGroupPartialDelete,
-            boolean[] nullables) {
+            boolean[] nullables,
+            boolean preserveDeleteBoundary) {
         this.getters = getters;
         this.ignoreDelete = ignoreDelete;
         this.fieldSeqComparators = getKeySortedListFromMap(fieldSeqComparators);
@@ -181,6 +191,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         }
                     }
                 });
+        this.preserveDeleteBoundary = preserveDeleteBoundary;
     }
 
     @Override
@@ -189,6 +200,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.currentDeleteRow = false;
         this.meetInsert = false;
         this.notNullColumnFilled = false;
+        this.resetRow = false;
         this.row = new GenericRow(getters.length);
         this.latestSequenceNumber = 0;
         fieldAggregators.forEach(w -> w.getValue().reset());
@@ -223,6 +235,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     currentDeleteRow = true;
                     row = new GenericRow(getters.length);
                     initRow(row, kv.value());
+                    resetRow = false;
                 }
                 return;
             }
@@ -241,11 +254,20 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         latestSequenceNumber = kv.sequenceNumber();
         if (fieldSeqComparators.isEmpty()) {
+            if (preserveDeleteBoundary && kv.valueKind() == RowKind.UPDATE_AFTER) {
+                // a row rebuilt after a delete, clear the older data first
+                row = new GenericRow(getters.length);
+                resetRow = true;
+            }
             if (currentDeleteRow) {
                 // The record was removed by the previous delete, so later records start a new
                 // row instead of keeping the deleted record's values in their null fields.
                 currentDeleteRow = false;
                 row = new GenericRow(getters.length);
+                if (preserveDeleteBoundary) {
+                    // carry the reset to later merges with older data
+                    resetRow = true;
+                }
             }
             updateNonNullFields(kv);
         } else {
@@ -447,7 +469,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             reused = new KeyValue();
         }
 
-        RowKind rowKind = currentDeleteRow || !meetInsert ? RowKind.DELETE : RowKind.INSERT;
+        RowKind rowKind;
+        if (currentDeleteRow || !meetInsert) {
+            rowKind = RowKind.DELETE;
+        } else if (resetRow) {
+            rowKind = RowKind.UPDATE_AFTER;
+        } else {
+            rowKind = RowKind.INSERT;
+        }
         return reused.replace(currentKey, latestSequenceNumber, rowKind, row);
     }
 
@@ -474,12 +503,15 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         private final boolean removeRecordOnDelete;
 
+        private final boolean preserveDeleteBoundary;
+
         private Set<Integer> sequenceGroupPartialDelete;
 
         private Factory(Options options, RowType rowType, List<String> primaryKeys) {
             this.ignoreDelete = options.get(CoreOptions.IGNORE_DELETE);
             this.rowType = rowType;
             this.removeRecordOnDelete = options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
+            this.preserveDeleteBoundary = options.get(PARTIAL_UPDATE_PRESERVE_DELETE_BOUNDARY);
             String removeRecordOnSequenceGroup =
                     options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP);
             this.sequenceGroupPartialDelete = new HashSet<>();
@@ -687,7 +719,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     removeRecordOnDelete,
                     projectedSequenceGroupPartialDelete,
                     ArrayUtils.toPrimitiveBoolean(
-                            fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)));
+                            fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)),
+                    preserveDeleteBoundary);
         }
 
         @Override
