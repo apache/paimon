@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -98,6 +99,11 @@ public class ConsumersTable implements ReadonlyTable {
     @Override
     public String name() {
         return location.getName() + SYSTEM_TABLE_SPLITTER + CONSUMERS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, CONSUMERS);
     }
 
     @Override

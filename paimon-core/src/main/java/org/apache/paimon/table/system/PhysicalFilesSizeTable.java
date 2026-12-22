@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
@@ -81,6 +82,11 @@ public class PhysicalFilesSizeTable implements ReadonlyTable {
     @Override
     public String name() {
         return dataTable.name() + SYSTEM_TABLE_SPLITTER + PHYSICAL_FILES_SIZE;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, PHYSICAL_FILES_SIZE);
     }
 
     @Override
