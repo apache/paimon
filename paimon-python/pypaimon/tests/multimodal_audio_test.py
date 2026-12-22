@@ -92,19 +92,28 @@ def test_audio_windows(tmp_path):
     extra = b"JUNK\x03\0\0\0abc\0LIST\x04\0\0\0INFO"
     wav = wav[:4] + struct.pack("<I", len(wav) - 8 + len(extra)) + wav[8:36] + extra + wav[36:]
     desc = _blob(tmp_path, wav)
-    actual, rate = pmm.read_audio_window(table, desc.serialize(), start_s=1.5 / 16000, duration_s=3.5 / 16000)
+    reader = pmm.AudioBlobReader(table)
+    full, rate = reader.read(desc)
+    np.testing.assert_array_equal(full[:, 0], samples / 32768)
+    actual, rate = reader.read(desc.serialize(), offset=1.5 / 16000, duration=3.5 / 16000)
     assert rate == 16000 and actual.dtype == np.float32
     np.testing.assert_array_equal(actual, samples[2:6, None] / 32768)
-    reader = pmm.AudioBlobReader(table)
     with pytest.raises(ValueError, match="samples or seconds"):
-        reader.read_window(desc, start_s=1, sample_count=3)
+        reader.read(desc, offset=1, sample_count=3)
     with pytest.raises(ValueError, match="pad_mode"):
-        reader.read_window(desc, pad_mode="other")
+        reader.read(desc, pad_mode="other")
     with pytest.raises(ValueError, match="length"):
-        reader.read_window(desc, sample_count=-1)
+        reader.read(desc, sample_count=-1)
     with pytest.raises(TypeError):
-        reader.read_window(wav)
-    assert reader.read_window(None) is None
+        reader.read(wav)
+    with pytest.raises(TypeError):
+        reader.read(None)
+    with pytest.raises(TypeError):
+        reader.read(desc, 1, 2)
+    with pytest.raises(TypeError):
+        pmm.AudioWindowRequest(desc, 1, 2)
+    with pytest.raises(ValueError, match="samples or seconds"):
+        pmm.AudioWindowRequest(desc, duration=1, start_sample=0)
 
 
 @pytest.mark.parametrize("start,valid,pad", [(-2, 2, 2), (14, 2, 0), (-6, 0, 0), (17, 0, 0)])
@@ -113,19 +122,19 @@ def test_audio_bounds(tmp_path, start, valid, pad):
     desc = _blob(tmp_path, _wav(samples))
     counter = _CountingIO(_table(tmp_path).raw_table.file_io)
     reader = pmm.AudioBlobReader(counter)
-    args = dict(start_sample=start, sample_count=4, return_valid_samples=True)
+    args = dict(start_sample=start, sample_count=4)
     with pytest.raises(ValueError, match="bounds"):
-        reader.read_window(desc, **args)
+        reader.read(desc, **args)
     for mode in ("truncate", "zero"):
         counter.reads.clear()
-        actual, _, n = reader.read_window(desc, pad_mode=mode, **args)
-        assert n == valid
+        actual, rate = reader.read(desc, pad_mode=mode, **args)
+        assert rate == 16000
         left = max(start, 0)
-        expected = samples[left:left + n] / 32768
+        expected = samples[left:left + valid] / 32768
         if mode == "zero":
-            expected = np.pad(expected, (pad, 4 - pad - n))
+            expected = np.pad(expected, (pad, 4 - pad - valid))
         np.testing.assert_array_equal(actual[:, 0], expected)
-        assert counter.reads == ([(desc.offset + 44 + left * 2, 2 * n)] if n else [])
+        assert counter.reads == ([(desc.offset + 44 + left * 2, 2 * valid)] if valid else [])
 
 
 def test_audio_blob_table(tmp_path):
@@ -137,31 +146,34 @@ def test_audio_blob_table(tmp_path):
     assert desc.uri.endswith(".blob") and desc.length == 5760044
     counter = _CountingIO(table.raw_table.file_io)
     reader = pmm.AudioBlobReader(counter)
-    reader.read_window(desc, sample_count=1)
+    reader.read(desc, sample_count=1)
     assert counter.reads == [(desc.offset, 44), (desc.offset + 44, 2)]
     counter.reads.clear()
-    actual, _ = reader.read_window(rows[1], start_s=15, duration_s=3)
+    actual, _ = reader.read(rows[1], offset=15, duration=3)
     np.testing.assert_array_equal(actual[:, 0], samples[240000:288000] / 32768)
     assert counter.reads == [(desc.offset + 44 + 480000, 96000)]
 
     ref = pmm.Blob.from_file(counter, desc.uri, desc.offset, desc.length)
-    requests = [pmm.AudioWindowRequest(rows[1], 4, 4), pmm.AudioWindowRequest(None),
-                pmm.AudioWindowRequest(rows[2], 1, 2), pmm.AudioWindowRequest(desc, 2, 4),
-                pmm.AudioWindowRequest(ref, 8, 2)]
-    reader.read_window(rows[2], sample_count=1)
+    requests = [
+        pmm.AudioWindowRequest(rows[1], offset=4 / 16000, duration=4 / 16000),
+        pmm.AudioWindowRequest(None),
+        pmm.AudioWindowRequest(rows[2], start_sample=1, sample_count=2),
+        pmm.AudioWindowRequest(desc, start_sample=2, sample_count=4),
+        pmm.AudioWindowRequest(ref, start_sample=8, sample_count=2),
+    ]
+    reader.read(rows[2], sample_count=1)
     counter.reads.clear()
-    results = reader.read_windows(requests, return_valid_samples=True)
+    results = reader.read_batch(requests)
     assert [size for _, size in counter.reads] == [16, 4]
     assert results[1] is None
     for i, expected in [(0, samples[4:8]), (2, -samples[1:3]), (3, samples[2:6]), (4, samples[8:10])]:
-        data, rate, n = results[i]
-        assert rate == 16000 and n == len(expected) and data.flags.writeable
+        data, rate = results[i]
+        assert rate == 16000 and data.flags.writeable
         np.testing.assert_array_equal(data[:, 0], expected / 32768)
     results[0][0][:] = 0
     assert results[3][0][2, 0] == 4 / 32768
     restored = pickle.loads(pickle.dumps(reader))
-    np.testing.assert_array_equal(restored.read_window(rows[1], start_s=15, duration_s=3)[0], actual)
-    assert pmm.read_audio_windows(table, requests[:2])[1] is None
+    np.testing.assert_array_equal(restored.read(rows[1], offset=15, duration=3)[0], actual)
 
 
 @pytest.mark.parametrize("subtype", ["PCM_16", "PCM_24", "PCM_32", "FLOAT"])
@@ -172,7 +184,7 @@ def test_stereo(tmp_path, subtype):
     sf.write(buf, samples, 44100, format="WAV", subtype=subtype)
     desc = _blob(tmp_path, buf.getvalue())
     reader = pmm.AudioBlobReader(_table(tmp_path))
-    actual, rate = reader.read_window(desc, start_sample=3)
+    actual, rate = reader.read(desc, start_sample=3)
     assert rate == 44100
     expected, _ = sf.read(io.BytesIO(buf.getvalue()), dtype="float32")
     np.testing.assert_array_equal(actual, expected[3:])
@@ -188,7 +200,7 @@ def test_flac_blob_table(tmp_path):
     blob = table.scan().to_list()[0]["audio"]
     counter = _CountingIO(table.raw_table.file_io)
     reader = pmm.AudioBlobReader(counter)
-    actual, _ = reader.read_window(blob, start_s=90, duration_s=3)
+    actual, _ = reader.read(blob, offset=90, duration=3)
     expected, _ = sf.read(io.BytesIO(buf.getvalue()), dtype="float32")
     np.testing.assert_array_equal(actual[:, 0], expected[90 * 16000:93 * 16000])
     assert sum(size for _, size in counter.reads) < len(buf.getvalue()) // 5
@@ -202,11 +214,11 @@ def test_pcm_without_soundfile(tmp_path, monkeypatch):
     wav = _wav(np.ones(16, dtype=np.int16))
     desc = _blob(tmp_path, wav)
     reader = pmm.AudioBlobReader(table, header_cache_size=0)
-    assert reader.read_window(desc)[0].shape == (16, 1)
+    assert reader.read(desc)[0].shape == (16, 1)
     with pytest.raises(ValueError, match="bounds"):
-        reader.read_window(pmm.BlobDescriptor(desc.uri, desc.offset, len(wav) - 1))
+        reader.read(pmm.BlobDescriptor(desc.uri, desc.offset, len(wav) - 1))
     with pytest.raises(ImportError, match=r"pip install pypaimon\[audio\]"):
-        reader.read_window(_blob(tmp_path, b"fLaC" + bytes(40)))
+        reader.read(_blob(tmp_path, b"fLaC" + bytes(40)))
 
 
 def test_header_lru(tmp_path):
@@ -217,5 +229,5 @@ def test_header_lru(tmp_path):
     reader = pmm.AudioBlobReader(counter, header_cache_size=1)
     for blob, sizes in [(first, [44, 2]), (first, [2]), (second, [44, 2]), (first, [44, 2])]:
         counter.reads.clear()
-        reader.read_window(blob, sample_count=1)
+        reader.read(blob, sample_count=1)
         assert [size for _, size in counter.reads] == sizes

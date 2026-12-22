@@ -42,27 +42,28 @@ class _AudioHeader:
     data_offset: Optional[int] = None
 
 
-@dataclass(frozen=True)
 class AudioWindowRequest:
-    """Select a window in samples or seconds. Omitted length reads to the end."""
+    """Select a window in seconds or samples. Omit the length to read to the end."""
 
-    blob: Optional[Union[BlobDescriptor, BlobRef, bytes]]
-    start_sample: Optional[int] = None
-    sample_count: Optional[int] = None
-    start_s: Optional[float] = None
-    duration_s: Optional[float] = None
-    pad_mode: str = "raise"
+    def __init__(self, blob: Optional[Union[BlobDescriptor, BlobRef, bytes]], *,
+                 offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
+        if (offset is not None or duration is not None) and (start_sample is not None or sample_count is not None):
+            raise ValueError("Specify samples or seconds, not both.")
+        self.blob = blob
+        self.offset = offset
+        self.duration = duration
+        self.start_sample = start_sample
+        self.sample_count = sample_count
+        self.pad_mode = pad_mode
 
     def _bounds(self, info):
         if self.pad_mode not in ("raise", "truncate", "zero"):
             raise ValueError("pad_mode must be 'raise', 'truncate' or 'zero'.")
-        if self.start_s is not None or self.duration_s is not None:
-            if self.start_sample is not None or self.sample_count is not None:
-                raise ValueError("Specify samples or seconds, not both.")
-            start = int(round((self.start_s or 0) * info.sample_rate))
-            if self.duration_s is not None and self.duration_s < 0:
+        if self.offset is not None or self.duration is not None:
+            start = int(round((self.offset or 0) * info.sample_rate))
+            if self.duration is not None and self.duration < 0:
                 raise ValueError("Window length must be non-negative.")
-            count = None if self.duration_s is None else int(round(self.duration_s * info.sample_rate))
+            count = None if self.duration is None else int(round(self.duration * info.sample_rate))
         else:
             start = index(self.start_sample or 0)
             count = None if self.sample_count is None else index(self.sample_count)
@@ -221,13 +222,15 @@ class AudioBlobReader:
                         self._headers[key] = header
                 yield header, decoder, None
 
-    def read_window(self, blob, *, start_sample=None, sample_count=None, start_s=None,
-                    duration_s=None, pad_mode="raise", return_valid_samples=False):
-        """Return (waveform, sample_rate), optionally followed by the number of unpadded samples."""
-        request = AudioWindowRequest(blob, start_sample, sample_count, start_s, duration_s, pad_mode)
-        return self.read_windows([request], return_valid_samples=return_valid_samples)[0]
+    def read(self, blob, *, offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
+        """Return (samples, sample_rate) for a window or the entire recording by default."""
+        if blob is None:
+            raise TypeError("Expected a non-null audio BLOB.")
+        request = AudioWindowRequest(blob, offset=offset, duration=duration, start_sample=start_sample,
+                                     sample_count=sample_count, pad_mode=pad_mode)
+        return self.read_batch([request])[0]
 
-    def read_windows(self, requests: Sequence[AudioWindowRequest], *, return_valid_samples=False):
+    def read_batch(self, requests: Sequence[AudioWindowRequest]):
         """Merge adjacent and overlapping reads. Return independent arrays in request order."""
         groups = {}
         results = [None] * len(requests)
@@ -244,8 +247,7 @@ class AudioBlobReader:
                 for i, request in group:
                     left, right, pad, length = request._bounds(info)
                     samples = np.zeros((length, info.channels), dtype=np.float32)
-                    result = (samples, info.sample_rate)
-                    results[i] = result + (right - left,) if return_valid_samples else result
+                    results[i] = samples, info.sample_rate
                     if right > left:
                         windows.append((left, right, i, pad))
                 for start, end, parts in _merged(windows):
@@ -259,11 +261,3 @@ class AudioBlobReader:
                     for left, right, i, pad in parts:
                         results[i][0][pad:pad + right - left] = block[left - start:right - start]
         return results
-
-
-def read_audio_window(table_or_file_io, blob, **kwargs):
-    return AudioBlobReader(table_or_file_io).read_window(blob, **kwargs)
-
-
-def read_audio_windows(table_or_file_io, requests, *, return_valid_samples=False):
-    return AudioBlobReader(table_or_file_io).read_windows(requests, return_valid_samples=return_valid_samples)

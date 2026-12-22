@@ -17,12 +17,7 @@
 
 """High-level APIs for mutable multimodal Paimon tables."""
 
-from pypaimon.multimodal.audio import (
-    AudioBlobReader,
-    AudioWindowRequest,
-    read_audio_window,
-    read_audio_windows,
-)
+from pypaimon.multimodal.audio import AudioBlobReader, AudioWindowRequest
 from pypaimon.multimodal.blob_store import (
     BlobObject,
     BlobStore,
@@ -105,8 +100,6 @@ __all__ = [
     "join_asof",
     "join_window",
     "lit",
-    "read_audio_window",
-    "read_audio_windows",
     "source_col",
     "target_col",
     "text_route",

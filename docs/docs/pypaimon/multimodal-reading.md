@@ -299,21 +299,23 @@ Notes:
 
 ### Reading audio windows
 
-Set `blob-as-descriptor=true` to read a window from an audio BLOB. This example reads seconds 10 to 13:
+With `blob-as-descriptor=true`, read a three-second window starting at 10 seconds:
 
 ```python
 from pypaimon.multimodal import AudioBlobReader
 
 reader = AudioBlobReader(recordings)
 blob = recordings.scan().select(["audio"]).limit(1).to_list()[0]["audio"]
-samples, rate = reader.read_window(blob, start_s=10, duration_s=3)
+samples, rate = reader.read(blob, offset=10, duration=3)
 ```
 
 The result is a `float32[samples, channels]` array and the original sample rate.
-Use `start_sample` and `sample_count` for exact sample positions. Out-of-bounds
+Use `reader.read(blob)` for the entire recording. For sample positions, replace
+`offset` and `duration` (seconds) with `start_sample` and `sample_count`. Out-of-bounds
 windows raise by default. Set `pad_mode="zero"` to pad or `"truncate"` to clip.
 
-`read_windows()` merges adjacent or overlapping requests for the same recording.
+Pass `AudioWindowRequest` objects to `reader.read_batch()` to merge adjacent or
+overlapping windows from the same recording.
 For FLAC and other libsndfile formats, run `pip install 'pypaimon[audio]'`.
 
 ### Contiguous windows for PyTorch
