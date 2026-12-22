@@ -54,6 +54,58 @@ class DataEvolutionUpdateSnapshotTest extends PaimonSparkTestBase {
     }
   }
 
+  test("MERGE rejects partition value changes before committing") {
+    for (reuse <- Seq(false, true)) {
+      withSparkSQLConf(
+        "spark.sql.adaptive.enabled" -> "true",
+        "spark.sql.adaptive.coalescePartitions.enabled" -> "true") {
+        withTable("orders") {
+          sql(
+            s"""
+               |CREATE TABLE orders (id INT, status STRING, region STRING)
+               |USING paimon PARTITIONED BY (region)
+               |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+               |  'data-evolution.enabled' = 'true', 'data-evolution.merge-into.join-reuse' = '$reuse')
+               |""".stripMargin)
+          sql("INSERT INTO orders VALUES (1, 'pending', 'west'), (3, 'pending', NULL)")
+          val snapshots = "SELECT snapshot_id FROM `orders$snapshots`"
+          val before = sql(snapshots).collect().toSeq
+
+          val failure = intercept[Exception] {
+            sql("""
+                  |MERGE INTO orders t
+                  |USING (SELECT * FROM VALUES (1, 'shipped', 'east'), (2, 'new', 'east')
+                  |       AS s(id, status, region)) s
+                  |ON t.id = s.id
+                  |WHEN MATCHED THEN UPDATE SET *
+                  |WHEN NOT MATCHED THEN INSERT *
+                  |""".stripMargin).collect()
+          }
+          assert(
+            hasMessage(failure, "Cannot change partition column 'region' in Data Evolution MERGE."),
+            failure.toString)
+          checkAnswer(sql(snapshots), before)
+          checkAnswer(
+            sql("SELECT id, status, region FROM orders"),
+            Seq(Row(1, "pending", "west"), Row(3, "pending", null)))
+
+          sql("""
+                |MERGE INTO orders t
+                |USING (SELECT * FROM VALUES
+                |       (1, 'shipped', 'west'), (2, 'new', 'east'), (3, 'shipped', NULL)
+                |       AS s(id, status, region)) s
+                |ON t.id = s.id
+                |WHEN MATCHED THEN UPDATE SET *
+                |WHEN NOT MATCHED THEN INSERT *
+                |""".stripMargin)
+          checkAnswer(
+            sql("SELECT id, status, region FROM orders"),
+            Seq(Row(1, "shipped", "west"), Row(2, "new", "east"), Row(3, "shipped", null)))
+        }
+      }
+    }
+  }
+
   test("V1 update detects a concurrent update after its snapshot is pinned") {
     withSparkSQLConf(
       "spark.paimon.write.use-v2-write" -> "false",
