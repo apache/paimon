@@ -74,4 +74,9 @@ public class BitmapIndexResult extends LazyField<RoaringBitmap32> implements Fil
         BitmapIndexResult that = (BitmapIndexResult) o;
         return Objects.equals(this.get(), that.get());
     }
+
+    @Override
+    public int hashCode() {
+        return Objects.hashCode(get());
+    }
 }

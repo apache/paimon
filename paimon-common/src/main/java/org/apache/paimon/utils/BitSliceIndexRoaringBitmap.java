@@ -91,6 +91,11 @@ public class BitSliceIndexRoaringBitmap {
                 && Arrays.equals(slices, that.slices);
     }
 
+    @Override
+    public int hashCode() {
+        return Objects.hash(min, ebm, Arrays.hashCode(slices));
+    }
+
     private RoaringBitmap32 compare(Operation operation, long predicate, RoaringBitmap32 foundSet) {
         // using min/max to fast skip
         return compareUsingMinMax(operation, predicate, foundSet)

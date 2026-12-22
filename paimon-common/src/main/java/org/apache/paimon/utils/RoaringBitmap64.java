@@ -58,6 +58,11 @@ public class RoaringBitmap64 {
         return Objects.equals(this.roaringBitmap, that.roaringBitmap);
     }
 
+    @Override
+    public int hashCode() {
+        return Objects.hashCode(roaringBitmap);
+    }
+
     public void clear() {
         roaringBitmap.clear();
     }

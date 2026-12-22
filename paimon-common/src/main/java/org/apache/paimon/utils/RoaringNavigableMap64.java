@@ -449,6 +449,11 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
         return Objects.equals(this.roaring64NavigableMap, that.roaring64NavigableMap);
     }
 
+    @Override
+    public int hashCode() {
+        return Objects.hashCode(roaring64NavigableMap);
+    }
+
     public void clear() {
         roaring64NavigableMap.clear();
     }
