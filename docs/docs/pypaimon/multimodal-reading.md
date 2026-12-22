@@ -299,8 +299,7 @@ Notes:
 
 ### Reading audio windows
 
-For a `recordings` table with `blob-field=audio`, use the connection above to read
-a three-second window starting at 10 seconds:
+Read three seconds starting at 10 seconds from a table with `blob-field=audio`.
 
 ```python
 from pypaimon.multimodal import AudioBlobReader
@@ -311,15 +310,13 @@ blob = recordings.scan().select(["audio"]).limit(1).to_list()[0]["audio"]
 samples, rate = reader.read(blob, offset=10, duration=3)
 ```
 
-The result is a `float32[samples, channels]` array and the original sample rate.
-Use `reader.read(blob)` for the entire recording. For sample positions, replace
-`offset` and `duration` (seconds) with `start_sample` and `sample_count`. Out-of-bounds
-windows raise by default. Set `pad_mode="zero"` to pad or `"truncate"` to clip.
+Returns a `float32[samples, channels]` array and the original sample rate.
 
-Pass `AudioWindowRequest` objects to `reader.read_batch()` to merge adjacent or
-overlapping windows from the same recording. With cached PCM WAV headers, the
-reader can fetch ranges across recordings in parallel (`range_parallelism=4` by default).
-For FLAC and other libsndfile formats, run `pip install 'pypaimon[audio]'`.
+- Use `reader.read(blob)` for the whole recording or `start_sample` and `sample_count` for exact sample positions.
+- Out-of-bounds reads raise by default. Use `pad_mode="zero"` or `"truncate"`.
+- For batch reads, pass `AudioWindowRequest` objects to `reader.read_batch()`.
+
+For FLAC and other libsndfile formats, install `pypaimon[audio]`.
 
 ### Contiguous windows for PyTorch
 
