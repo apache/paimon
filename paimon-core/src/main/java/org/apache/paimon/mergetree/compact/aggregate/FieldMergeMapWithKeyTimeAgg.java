@@ -64,7 +64,9 @@ public class FieldMergeMapWithKeyTimeAgg extends FieldAggregator {
     }
 
     private Object hashKey(Object key) {
-        return BinaryMapKeys.hashKey(binaryKey, key);
+        return binaryKey
+                ? BinaryMapKeys.hashKey(key)
+                : CompositeMapKey.wrap(((MapType) fieldType).getKeyType(), key);
     }
 
     @Override
@@ -84,7 +86,9 @@ public class FieldMergeMapWithKeyTimeAgg extends FieldAggregator {
 
         mergeInputMap(resultMap, inputMap);
 
-        return BinaryMapKeys.toGenericMap(binaryKey, resultMap);
+        return binaryKey
+                ? BinaryMapKeys.toGenericMap(resultMap)
+                : CompositeMapKey.toGenericMap(((MapType) fieldType).getKeyType(), resultMap);
     }
 
     private void putToMap(Map<Object, Object> map, InternalMap data) {
