@@ -41,7 +41,8 @@ class ListTablesNoSystemTest(unittest.TestCase):
         self.catalog = CatalogFactory.create({"warehouse": warehouse})
         self.catalog.create_database("db", False)
         fields = [DataField.from_dict({"id": 0, "name": "v", "type": "INT"})]
-        self.catalog.create_table("db.t", Schema(fields=fields), False)
+        options = {"row-tracking.enabled": "true", "data-evolution.enabled": "true"}
+        self.catalog.create_table("db.t", Schema(fields=fields, options=options), False)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
