@@ -293,6 +293,12 @@ class FileIO(ABC):
             return results
 
         workers = max(1, min(parallelism, task_count))
+        if session is not None and session.auto_oss:
+            from pypaimon.common.options.config import FileIOOptions
+            if not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH):
+                # Let the weighted scheduler give a hot object unused lanes
+                # without increasing the total number of workers.
+                lane_limit = min(workers, session.capacity)
 
         def _task_weight(task):
             kind, payload = task
