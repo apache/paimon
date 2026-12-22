@@ -45,23 +45,6 @@ public class BlobViewStructTest {
     }
 
     @Test
-    public void testDottedIdentifiers() {
-        BlobViewStruct legacy =
-                new BlobViewStruct(Identifier.create("sales", "cn.orders.v1"), 7, 42L);
-        BlobViewStruct nested =
-                new BlobViewStruct(Identifier.create("sales.cn", "orders.v1"), 7, 42L);
-        assertThat(legacy.serialize()[0]).isEqualTo((byte) 1);
-        assertThat(BlobViewStruct.deserialize(legacy.serialize())).isEqualTo(legacy);
-        byte[] bytes = nested.serialize();
-        assertThat(bytes[0]).isEqualTo((byte) 2);
-        assertThat(BlobViewStruct.isBlobViewStruct(bytes)).isTrue();
-        assertThat(BlobViewStruct.deserialize(bytes)).isEqualTo(nested);
-        assertThat(Blob.fromBytes(bytes, null, null)).isEqualTo(Blob.fromView(nested));
-        putInt(bytes, 21, Integer.MAX_VALUE);
-        assertInvalidPayload(bytes, "identifier length exceeds data size");
-    }
-
-    @Test
     public void testRejectUnknownDatabase() {
         BlobViewStruct viewStruct =
                 new BlobViewStruct(Identifier.create(Identifier.UNKNOWN_DATABASE, "source"), 7, 5L);

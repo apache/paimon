@@ -28,7 +28,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.identifier import Identifier
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
@@ -220,20 +219,16 @@ def _inline_table(tmp_path, option, catalog=None):
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('native', [False, True])
-@pytest.mark.parametrize('option,nested', [
-    ('blob-descriptor-field', False), ('blob.stored-descriptor-fields', False),
-    ('blob-view-field', False), ('blob-view-field', True),
-])
+@pytest.mark.parametrize('option', ['blob-descriptor-field', 'blob.stored-descriptor-fields', 'blob-view-field'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'row', 'rows', 'predicate', 'upsert'])
 def test_native_inline_blob_updates_preserve_references(
-        tmp_path, native_rest_catalog, stream, native, option, nested, operation):
+        tmp_path, native_rest_catalog, stream, native, option, operation):
     # REST views reference an absent table. Updating the local reference must
     # neither resolve it nor read an old upstream payload for unmatched rows.
     table, schema, references = _inline_table(tmp_path, option, native_rest_catalog)
     table = table.copy({'write.native.enabled': str(native).lower()})
     ids = {row['id']: row['_ROW_ID'] for row in _read(table, projection=['id', '_ROW_ID'])}
-    replacement = (BlobViewStruct(Identifier('db.nested', 'absent_upstream'), 3, 0).serialize()
-                   if nested else references[0])
+    replacement = references[0]
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['payload'])
     data = pa.table({'_ROW_ID': [ids[1], ids[2]],
@@ -284,36 +279,6 @@ def test_native_inline_blob_updates_preserve_references(
     assert [row['value'] for row in rows] == [10, 11, 12, 13]
     if option != 'blob-view-field':
         assert [row['payload'] for row in _read(table)] == [b'first', b'first', None, b'last']
-
-
-def test_native_rest_view_writer_keeps_schema_and_rejects_invalid_references(tmp_path, native_rest_catalog):
-    table, schema, refs = _inline_table(tmp_path, 'blob-view-field', native_rest_catalog)
-    nested = BlobViewStruct(Identifier('db.nested', 'upstream'), 3, 0).serialize()
-    builder = table.new_batch_write_builder()
-    writer = builder.new_write()
-    try:
-        for row_id, ref in enumerate([refs[0], nested], start=4):
-            writer.write_arrow(pa.table({'id': [row_id], 'pt': ['a'], 'value': [0],
-                                         'payload': [ref]}, schema=schema))
-        assert writer._native_writer is not None
-        _commit(builder, writer.prepare_commit(), False)
-    finally:
-        writer.close()
-    table = native_rest_catalog.get_table(table.identifier)
-    assert table.options.blob_view_fields() == {'payload'}
-    assert table.field_dict['payload'].type.type == 'BLOB'
-    assert [r['payload'] for r in _read(table, resolve_views=False)] == refs + [refs[0], nested]
-
-    writer = builder.new_write()
-    try:
-        with pytest.raises(ValueError, match='BlobViewStruct'):
-            writer.write_arrow(pa.table({'id': [6], 'pt': ['a'], 'value': [0],
-                                         'payload': [nested[:-1]]}, schema=schema))
-    finally:
-        writer.close()
-    with _native_only(), pytest.raises(ValueError, match='BlobViewStruct'):
-        builder.new_update().with_update_type(['payload']).update_by_arrow_with_row_id(pa.table({
-            '_ROW_ID': [0], 'payload': pa.array([b'invalid'], type=pa.large_binary())}))
 
 
 def test_raw_blob_incremental_updater_keeps_one_implementation(tmp_path):

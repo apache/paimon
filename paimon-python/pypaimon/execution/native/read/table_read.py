@@ -156,23 +156,16 @@ class NativeTableRead:
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         effective = 1 if parallelism is None else parallelism
-        table = read.table
-        resolve_views = bool(native_table._rest_blob_view_fields(table)
-                             and read._blob_view_output_indices and table.options.blob_view_resolve_enabled())
-        if resolve_views:
-            # Rust 0.5.0 only decodes V1. Keep filtering, limits and scans in
-            # Core and resolve the selected V1/V2 references together per batch.
-            table = table.copy_without_time_travel({CoreOptions.BLOB_VIEW_RESOLVE_ENABLED.key(): 'false'})
         try:
             batches = native_read(
-                table, rust_splits,
+                read.table, rust_splits,
                 parallelism=effective,
                 ordered=ordered,
                 **self._read_kwargs(blob_parallelism))
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             return self._fallback(str(error), error, log=True)
-        return self.convert_batches(batches, schema, resolve_views, blob_parallelism)
+        return self.convert_batches(batches, schema)
 
     def _fallback(self, reason, error=None, log=False):
         from pypaimon.read.read_dispatch import native_read_fallback
@@ -219,7 +212,7 @@ class NativeTableRead:
                 return False
         return True
 
-    def convert_batches(self, batches, schema, resolve_views=False, blob_parallelism=1):
+    def convert_batches(self, batches, schema):
         read = self._read
         failure = None
         try:
@@ -227,8 +220,6 @@ class NativeTableRead:
                 if batch.num_rows == 0:
                     continue
                 batch = self._prepare_batch(batch)
-                if resolve_views:
-                    batch = self._resolve_views(batch, blob_parallelism)
                 batch = read._project_batch_to_output(batch)
                 yield read._try_to_pad_batch_by_schema(batch, schema)
         except BaseException as error:
@@ -236,30 +227,6 @@ class NativeTableRead:
             raise
         finally:
             close_read_source(batches, failure)
-
-    def _resolve_views(self, batch, blob_parallelism):
-        from pypaimon.read.blob_view_lookup import BlobViewLookup
-        from pypaimon.table.row.blob import BlobViewStruct
-
-        read = self._read
-        lookup = BlobViewLookup(read.table, native=True)
-        columns = {}
-        for index in read._blob_view_output_indices:
-            name = read._adapter_read_type[index].name
-            if name in batch.schema.names:
-                columns[name] = [BlobViewStruct.deserialize(value) if value is not None else None
-                                 for value in batch.column(name).to_pylist()]
-        lookup.preload([ref for refs in columns.values() for ref in refs if ref is not None])
-        for name, refs in columns.items():
-            refs = [None if ref is None or lookup.resolve_to_null(ref) else ref for ref in refs]
-            if read._blob_as_descriptor:
-                values = [lookup.resolve_descriptor(ref).serialize() if ref else None for ref in refs]
-            else:
-                blobs = [lookup.resolve_blob(ref) if ref else None for ref in refs]
-                values = read.table.file_io.read_blobs_concurrent(blobs, blob_parallelism or 1)
-            field = batch.schema.field(name)
-            batch = batch.set_column(batch.schema.get_field_index(name), field, pyarrow.array(values, type=field.type))
-        return batch
 
     def _prepare_batch(self, batch):
         read = self._read

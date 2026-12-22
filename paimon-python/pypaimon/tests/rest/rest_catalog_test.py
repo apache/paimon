@@ -22,7 +22,6 @@ import pyarrow as pa
 from pypaimon import Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.instant import Instant
-from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -150,70 +149,6 @@ class RESTCatalogTest(RESTBaseTest):
             builder = self.rest_catalog.get_table("sales.cn." + name).new_read_builder()
             rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
             self.assertEqual(rows.num_rows, expected_rows, name)
-
-    def test_blob_view_mixed_database_boundaries(self):
-        catalog = self.rest_catalog
-        catalog.create_database("media", False)
-        catalog.create_database("media.cn", False)
-        schema = pa.schema([("id", pa.int32()), ("picture", pa.large_binary())])
-
-        def write(name, values, view=False):
-            options = {"data-evolution.enabled": "true", "row-tracking.enabled": "true", "bucket": "-1"}
-            if view:
-                options["blob-view-field"] = "picture"
-            catalog.create_table(name, Schema.from_pyarrow_schema(schema, options=options), False)
-            table = catalog.get_table(name)
-            builder = table.new_batch_write_builder()
-            writer = builder.new_write()
-            try:
-                writer.write_arrow(pa.Table.from_pydict(
-                    {"id": list(range(len(values))), "picture": values}, schema=schema))
-                builder.new_commit().commit(writer.prepare_commit())
-            finally:
-                writer.close()
-            return table
-
-        def read(table):
-            builder = table.new_read_builder()
-            rows = builder.new_read().to_arrow(builder.new_scan().plan().splits(), blob_parallelism=2)
-            return rows.sort_by("id").column("picture").to_pylist()
-
-        flat = write("media.`cn.images`", [b"flat"])
-        nested = write("media.cn.images", [b"nested", None])
-        references = [BlobViewStruct.of(source, "picture", row).serialize()
-                      for source, row in [(flat, 0), (nested, 0), (nested, 1)]] + [None]
-        # A single-level destination can contain both formats in one batch.
-        view = write("default.refs", references, view=True)
-        self.assertEqual(read(view), [b"flat", b"nested", None, None])
-        self.assertEqual(read(view.copy({"blob-view.resolve.enabled": "false"})), references)
-        descriptors = read(view.copy({"blob-as-descriptor": "true"}))
-        self.assertTrue(all(BlobDescriptor.is_blob_descriptor(value) for value in descriptors[:2]))
-        self.assertNotEqual(descriptors[0], descriptors[1])
-        self.assertEqual(descriptors[2:], [None, None])
-
-        # Neighboring rows in one view can have different originating FileIOs.
-        indirect = [BlobViewStruct.of(view, "picture", row).serialize() for row in (0, 1, 2, 3)]
-        root = write("media.cn.root", indirect, view=True)
-        self.assertEqual(read(root), [b"flat", b"nested", None, None])
-        self.assertEqual(read(root.copy({"blob-as-descriptor": "true"})), descriptors)
-
-    def test_blob_view_reference_cycle(self):
-        schema = pa.schema([("picture", pa.large_binary())])
-        options = {"data-evolution.enabled": "true", "row-tracking.enabled": "true",
-                   "bucket": "-1", "blob-view-field": "picture"}
-        self.rest_catalog.create_table("default.cycle", Schema.from_pyarrow_schema(schema, options=options), False)
-        table = self.rest_catalog.get_table("default.cycle")
-        builder = table.new_batch_write_builder()
-        writer = builder.new_write()
-        try:
-            refs = [BlobViewStruct.of(table, "picture", row).serialize() for row in (1, 0)]
-            writer.write_arrow(pa.Table.from_pydict({"picture": refs}, schema=schema))
-            builder.new_commit().commit(writer.prepare_commit())
-        finally:
-            writer.close()
-        reader = table.new_read_builder()
-        with self.assertRaisesRegex(ValueError, "Cyclic blob view reference"):
-            reader.new_read().to_arrow(reader.new_scan().plan().splits())
 
     def test_dotted_objects_and_nested_databases_are_distinct(self):
         catalog = self.rest_catalog

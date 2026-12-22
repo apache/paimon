@@ -66,10 +66,9 @@ class TableAlreadyExistException(CatalogException):
 class TableNoPermissionException(CatalogException):
     """Table no permission exception"""
 
-    def __init__(self, identifier: Identifier, reason: str = ''):
+    def __init__(self, identifier: Identifier):
         self.identifier = identifier
-        message = f"No permission to access table {identifier.get_full_name()}"
-        super().__init__(f"{message}: {reason}" if reason else message)
+        super().__init__(f"No permission to access table {identifier.get_full_name()}")
 
 
 class TableIdNotExistException(CatalogException):

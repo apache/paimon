@@ -143,8 +143,7 @@ class TableUpdateOperations:
                 context.table,
                 context.commit_user,
                 predicate,
-                list(assignments),
-                read_columns=read_columns)
+                list(assignments))
         if operation is None:
             operation = create_python_update_operation(
                 context, commit_identifier, predicate, has_callable=has_callable, has_array=has_array)

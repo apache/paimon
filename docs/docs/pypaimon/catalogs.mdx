@@ -209,16 +209,6 @@ split at the first dot by default. Double a backtick inside a quoted name to
 include a literal backtick. For example, ``` catalog.get_table('sales.`we``ird.v1`') ```
 looks up `` we`ird.v1 `` in `sales`.
 
-When creating a blob view, use `BlobViewStruct.of(table, 'picture', row_id)`
-with the upstream table returned by the catalog. This preserves the boundary
-between the database and table names. References to dotted databases use
-`BlobViewStruct` version 2. Upgrade readers before writing these references.
-A single view can contain both version 1 and version 2 references. With
-`pypaimon-rust` 0.5.0, PyPaimon resolves the references in each batch after
-native filtering and limits. When a view points to another view, PyPaimon
-reads each blob using the storage credentials of the table that owns it.
-Cyclic references raise an error.
-
 ## OSS and custom S3 checksums
 
 OSS rejects PyArrow 22+ optional checksum trailers (checksums sent after the data).

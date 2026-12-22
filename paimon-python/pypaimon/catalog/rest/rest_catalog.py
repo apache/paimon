@@ -859,7 +859,7 @@ class RESTCatalog(Catalog):
         except NoSuchResourceException as e:
             raise TableNotExistException(identifier) from e
         except ForbiddenException as e:
-            raise TableNoPermissionException(identifier, str(e)) from e
+            raise TableNoPermissionException(identifier) from e
 
     def to_table_metadata(self, db: str, response: GetTableResponse) -> TableMetadata:
         schema = TableSchema.from_schema(response.schema_id, response.get_schema())

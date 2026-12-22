@@ -45,7 +45,6 @@ pypaimon/
     arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
-    blob_view_lookup.py         Shared Blob view reference grouping and descriptor lookup
     read_dispatch.py            Read/scan selection across the two backends
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
@@ -73,7 +72,7 @@ pypaimon/
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       read/                     File scanners/readers and merge execution
         search/                 Vector/text/hybrid search and Python factories
-        blob_view_lookup.py     Python descriptor output for Blob views
+        blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
         interval_partition.py   Primary-key sorted-run grouping
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
