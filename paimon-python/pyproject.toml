@@ -89,6 +89,7 @@ Documentation = "https://paimon.apache.org/docs/master/pypaimon/python-api/"
 paimon = "pypaimon.cli:main"
 
 [project.optional-dependencies]
+audio = ["soundfile>=0.12; python_version >= '3.9'"]
 video = [
     "av>=14.2,<19; python_version >= '3.10'",
     "Pillow; python_version >= '3.10'",
