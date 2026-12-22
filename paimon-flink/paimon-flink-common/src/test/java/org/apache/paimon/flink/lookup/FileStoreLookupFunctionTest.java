@@ -20,6 +20,7 @@ package org.apache.paimon.flink.lookup;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.FlinkConnectorOptions;
@@ -27,6 +28,7 @@ import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.LocalQueryExecutor;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.QueryExecutor;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.RemoteQueryExecutor;
+import org.apache.paimon.flink.lookup.partitioner.BucketIdExtractor;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -44,7 +46,9 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TraceableFileIO;
 
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Appender;
@@ -63,6 +67,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -402,6 +407,37 @@ public class FileStoreLookupFunctionTest {
         resultRow = result.get(0);
         assertThat(resultRow.getInt(0)).isEqualTo(expectedRow.getInt(0));
         assertThat(resultRow.getInt(1)).isEqualTo(expectedRow.getInt(1));
+    }
+
+    @Test
+    public void testWideDecimalLookupKey() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.DECIMAL(39, 2))
+                        .primaryKey("amount")
+                        .option("bucket", "2")
+                        .option("lookup.cache", "full")
+                        .build();
+        TableSchema stored = new FileSystemSchemaManager(fileIO, tablePath).createTable(schema);
+        table = FileStoreTableFactory.create(fileIO, tablePath, stored);
+        try (StreamTableWrite writer = table.newStreamWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(1, Decimal.fromBigDecimal(BigDecimal.ONE, 39, 2)));
+            commit(writer.prepareCommit(true, 1));
+        }
+        lookupFunction =
+                new FileStoreLookupFunction(table, new int[] {1, 0}, new int[] {0}, null, null);
+        lookupFunction.open(tempDir.toString());
+        BucketIdExtractor extractor =
+                new BucketIdExtractor(2, stored, stored.primaryKeys(), stored.bucketKeys());
+        RowData exact = GenericRowData.of(StringData.fromString("1.00"));
+        assertThat(lookupFunction.lookup(exact)).hasSize(1);
+        assertThat(extractor.extractBucketId(exact)).isBetween(0, 1);
+        for (String value : Arrays.asList("1.0", "0.999", "x", "1E40")) {
+            RowData key = GenericRowData.of(StringData.fromString(value));
+            assertThat(extractor.extractBucketId(key)).isBetween(0, 1);
+            assertThat(lookupFunction.lookup(key)).isEmpty();
+        }
     }
 
     @Test

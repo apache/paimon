@@ -48,7 +48,9 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.GeographyType;
 import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
@@ -665,6 +667,10 @@ public class SchemaValidation {
                 == IcebergOptions.StorageType.DISABLED) {
             return;
         }
+        checkArgument(
+                !DataTypeChecks.containsDecimal256(dataType),
+                "Iceberg metadata does not support DECIMAL precision above %s, including in schema history.",
+                DecimalType.MAX_DECIMAL128_PRECISION);
         checkArgument(
                 !containsType(dataType, SchemaValidation::isUnpublishableType),
                 "Columns of type %s or %s cannot be published as Iceberg metadata. The schema "
@@ -1359,6 +1365,35 @@ public class SchemaValidation {
                 geospatialSequenceFields);
     }
 
+    /** Old buckets are pruned using the current key encoding, including decimal padding. */
+    static void validateBucketKeyEvolution(TableSchema previous, RowType next) {
+        for (DataField key : previous.logicalBucketKeyType().getFields()) {
+            if (!next.containsField(key.id()) && !next.containsField(key.name())) {
+                continue;
+            }
+            DataField field =
+                    next.containsField(key.id())
+                            ? next.getField(key.id())
+                            : next.getField(key.name());
+            DataType updated = field.type();
+            boolean wasWide = DataTypeChecks.isDecimal256(key.type());
+            boolean isWide = DataTypeChecks.isDecimal256(updated);
+            if (!wasWide && !isWide) {
+                continue;
+            }
+            checkArgument(
+                    key.id() == field.id()
+                            && wasWide
+                            && isWide
+                            && ((DecimalType) key.type()).getScale()
+                                    == ((DecimalType) updated).getScale(),
+                    "Cannot change bucket key '%s' from %s to %s because the decimal bucket encoding would change.",
+                    key.name(),
+                    key.type(),
+                    updated);
+        }
+    }
+
     private static void validateBucket(TableSchema schema, CoreOptions options) {
         int bucket = options.bucket();
         if (options.bucketFunctionProvider().isPresent()) {
@@ -1367,6 +1402,11 @@ public class SchemaValidation {
                     "A custom bucket-function.provider requires a fixed positive bucket count.");
             // Validate provider discovery and bucket-key compatibility before creating the table.
             BucketFunction.create(options, schema.logicalBucketKeyType());
+        } else if (options.bucketFunctionType() == CoreOptions.BucketFunctionType.HIVE) {
+            checkArgument(
+                    !DataTypeChecks.containsDecimal256(schema.logicalBucketKeyType()),
+                    "Hive bucket keys do not support DECIMAL precision above %s.",
+                    DecimalType.MAX_DECIMAL128_PRECISION);
         }
         if (bucket == -1) {
             if (options.toMap().get(BUCKET_KEY.key()) != null) {

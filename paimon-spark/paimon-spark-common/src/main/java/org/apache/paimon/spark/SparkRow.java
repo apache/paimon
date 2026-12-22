@@ -27,6 +27,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
+import org.apache.paimon.data.StringDecimalArray;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.spark.util.shim.TypeUtils;
@@ -262,7 +263,8 @@ public class SparkRow implements InternalRow, Serializable {
                     values.add(v);
                 });
 
-        PaimonArray key = new PaimonArray(mapType.getKeyType(), keys, uriReaderFactory);
+        InternalArray key =
+                new PaimonArray(mapType.getKeyType(), keys, uriReaderFactory).asMapKeys();
         PaimonArray value = new PaimonArray(mapType.getValueType(), values, uriReaderFactory);
         return new InternalMap() {
             @Override
@@ -282,7 +284,7 @@ public class SparkRow implements InternalRow, Serializable {
         };
     }
 
-    private static class PaimonArray implements InternalArray {
+    private static class PaimonArray extends StringDecimalArray {
 
         private final DataType elementType;
         private final List<Object> list;
@@ -358,10 +360,7 @@ public class SparkRow implements InternalRow, Serializable {
         }
 
         @Override
-        public Decimal getDecimal(int i, int precision, int scale) {
-            if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
-                return DecimalUtils.parseDecimal(getAs(i), precision, scale);
-            }
+        protected Decimal getNativeDecimal(int i, int precision, int scale) {
             return Decimal.fromBigDecimal(getAs(i), precision, scale);
         }
 

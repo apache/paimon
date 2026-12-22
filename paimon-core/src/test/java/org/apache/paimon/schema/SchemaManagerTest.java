@@ -117,6 +117,51 @@ public class SchemaManagerTest {
         manager = new FileSystemSchemaManager(FileIOFinder.find(path), path);
     }
 
+    @Test
+    public void testWideDecimalBucketKeyScale() throws Exception {
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        manager.createTable(
+                Schema.newBuilder()
+                        .column("amount", DataTypes.DECIMAL(39, 2))
+                        .option("bucket", "16")
+                        .option("bucket-key", "amount")
+                        .build());
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.updateColumnType(
+                                                "amount", DataTypes.DECIMAL(40, 3))))
+                .hasMessageContaining("Cannot change bucket key 'amount'");
+        manager.commitChanges(SchemaChange.updateColumnType("amount", DataTypes.DECIMAL(40, 2)));
+    }
+
+    @Test
+    public void testWideDecimalBucketKeyEvolution() throws Exception {
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        TableSchema original =
+                manager.createTable(
+                        Schema.newBuilder()
+                                .column("amount", DataTypes.DECIMAL(38, 2))
+                                .column("price", DataTypes.DECIMAL(38, 2))
+                                .option("bucket", "8")
+                                .option("bucket-key", "amount")
+                                .build());
+        DataType wide = DataTypes.DECIMAL(76, 2);
+        assertThatThrownBy(
+                        () -> manager.commitChanges(SchemaChange.updateColumnType("amount", wide)))
+                .hasMessageContaining("Cannot change bucket key 'amount'");
+        RowType incoming = RowType.of(new DataType[] {wide}, new String[] {"amount"});
+        assertThatThrownBy(
+                        () ->
+                                SchemaMergingUtils.mergeSchemas(
+                                        original, incoming, true, false, true))
+                .hasMessageContaining("Cannot change bucket key 'amount'");
+        TableSchema evolved = manager.commitChanges(SchemaChange.updateColumnType("price", wide));
+        assertThat(evolved.logicalRowType().getTypeAt(1)).isEqualTo(wide);
+    }
+
     @AfterEach
     public void afterEach() {
         // assert no temp file

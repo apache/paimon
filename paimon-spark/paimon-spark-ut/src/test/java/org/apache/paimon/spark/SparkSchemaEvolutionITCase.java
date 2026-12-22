@@ -18,6 +18,10 @@
 
 package org.apache.paimon.spark;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.utils.StringUtils;
 
@@ -1097,6 +1101,31 @@ public class SparkSchemaEvolutionITCase extends SparkReadTestBase {
                                 .map(Row::toString))
                 .containsExactlyInAnyOrder(
                         "[1,APPLE,1000000000000]", "[2,cat,200]", "[3,FLOWER,3000000000000]");
+    }
+
+    @Test
+    public void testMergeSchemaPreservesWideDecimals() throws Exception {
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehousePath))) {
+            WideDecimalTestData.createTable(catalog, Identifier.create("default", "wide_source"));
+            WideDecimalTestData.createEmptyTable(
+                    catalog, Identifier.create("default", "wide_target"));
+        }
+        String merge = "spark.paimon.write.merge-schema";
+        try {
+            spark.conf().set(merge, "true");
+            spark.conf().set(merge + ".type-widening", "true");
+            for (String explicitCast : Arrays.asList("false", "true")) {
+                spark.conf().set(merge + ".explicit-cast", explicitCast);
+                spark.sql("INSERT INTO wide_target SELECT * FROM wide_source");
+                assertThat(getTable("wide_target").rowType())
+                        .isEqualTo(getTable("wide_source").rowType());
+            }
+            assertThat(spark.sql("SELECT * FROM wide_target").count()).isEqualTo(6);
+        } finally {
+            spark.conf().unset(merge);
+            spark.conf().unset(merge + ".type-widening");
+            spark.conf().unset(merge + ".explicit-cast");
+        }
     }
 
     @Test

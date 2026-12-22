@@ -56,6 +56,39 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SchemaValidationTest {
 
+    @Test
+    void testWideDecimalIcebergMetadata() {
+        TableSchema schema =
+                TableSchema.create(
+                        0,
+                        Schema.newBuilder()
+                                .column("amounts", DataTypes.ARRAY(DataTypes.DECIMAL(76, 38)))
+                                .option("metadata.iceberg.storage", "table-location")
+                                .build());
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .hasMessageContaining("Iceberg metadata does not support DECIMAL precision");
+        assertThatThrownBy(
+                        () ->
+                                SchemaValidation.validateHistoricalIcebergTypes(
+                                        () -> singletonList(schema),
+                                        new CoreOptions(schema.options())))
+                .hasMessageContaining("Iceberg metadata does not support DECIMAL precision");
+    }
+
+    @Test
+    void testWideDecimalHiveBucketKey() {
+        Schema.Builder builder =
+                Schema.newBuilder()
+                        .column("amount", DataTypes.DECIMAL(39, 0))
+                        .column("id", DataTypes.INT())
+                        .primaryKey("amount", "id")
+                        .option("bucket", "8")
+                        .option("bucket-function.type", "hive");
+        assertThatThrownBy(() -> validateTableSchema(TableSchema.create(0, builder.build())))
+                .hasMessageContaining("Hive bucket keys do not support DECIMAL precision");
+        validateTableSchema(TableSchema.create(0, builder.option("bucket-key", "id").build()));
+    }
+
     @ParameterizedTest
     @ValueSource(
             strings = {

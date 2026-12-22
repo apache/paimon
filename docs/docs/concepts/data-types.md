@@ -96,6 +96,15 @@ a `STRING` value. Paimon converts the string directly to the column's declared p
 scale, rounding excess fractional digits with `HALF_UP`. Invalid decimal strings and values
 that overflow after rounding fail the write. SQL `NULL` stays null.
 
+For a high-precision decimal MAP key, distinct input strings must remain distinct after
+conversion. For example, writing both `'1'` and `'1.00'` as keys of the same
+`MAP<DECIMAL(40, 2), STRING>` fails.
+
+A bucket key cannot cross the precision 38 boundary or change the scale of a high-precision
+decimal. Either change can assign existing keys to different buckets. Hive bucket hashing
+does not support high-precision decimal keys. Iceberg metadata publishing requires all
+decimal precisions in the current schema and its history to be at most 38.
+
 ## Character and Binary Types
 
 | Type | Description and constraints |

@@ -480,6 +480,8 @@ final class SchemaManagerUtils {
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 oldOptions.get(strategy), newTableSchema.options().get(strategy));
+        SchemaValidation.validateBucketKeyEvolution(
+                oldTableSchema, newTableSchema.logicalRowType());
         SchemaValidation.validateGeneratedColumnEvolution(oldTableSchema, newTableSchema);
         SchemaValidation.validateTableSchema(newTableSchema);
         return newTableSchema;

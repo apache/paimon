@@ -115,6 +115,22 @@ public class SparkWriteITCase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testOverwriteWideDecimalPartition(boolean useV2Write) {
+        spark.conf().set("spark.paimon.write.use-v2-write", String.valueOf(useV2Write));
+        try {
+            spark.sql(
+                    "CREATE TABLE T (id INT, p STRING COMMENT '__DECIMAL_FIELD;40,2') PARTITIONED BY (p)");
+            spark.sql("INSERT INTO T VALUES (1, '10.00'), (2, '20.00')");
+            spark.sql("INSERT OVERWRITE TABLE T PARTITION(p='10.0') SELECT 3");
+            assertThat(spark.sql("SELECT * FROM T ORDER BY id").collectAsList().toString())
+                    .isEqualTo("[[2,20.00], [3,10.00]]");
+        } finally {
+            spark.conf().unset("spark.paimon.write.use-v2-write");
+        }
+    }
+
     @Test
     public void testWideDecimalBucketKey() throws Exception {
         try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehousePath))) {

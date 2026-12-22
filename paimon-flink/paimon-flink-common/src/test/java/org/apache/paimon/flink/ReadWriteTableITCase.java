@@ -42,6 +42,7 @@ import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.connector.sink.DataStreamSinkProvider;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
@@ -129,6 +130,47 @@ public class ReadWriteTableITCase extends AbstractTestBase {
     // ----------------------------------------------------------------------------------------------------------------
     // Batch Read & Write
     // ----------------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void testClusteredWideDecimal() throws Exception {
+        bEnv.executeSql(
+                "CREATE TABLE clustered (id INT, p STRING COMMENT '__DECIMAL_FIELD;76,38') "
+                        + "WITH ('bucket'='-1', 'clustering.columns'='id', 'clustering.strategy'='order')");
+        // The unscaled bytes 49 and 50 are valid UTF-8 for '1' and '2'.
+        bEnv.executeSql("INSERT INTO clustered VALUES (1, '49e-38'), (2, '50e-38')").await();
+        testBatchRead(
+                "SELECT id, p FROM clustered",
+                Arrays.asList(
+                        Row.of(1, new BigDecimal("49e-38").toPlainString()),
+                        Row.of(2, new BigDecimal("50e-38").toPlainString())));
+    }
+
+    @Test
+    public void testDeleteWideDecimalPartition() throws Exception {
+        bEnv.executeSql(
+                "CREATE TABLE wide_partition (id INT, p STRING COMMENT '__DECIMAL_FIELD;76,38', "
+                        + "PRIMARY KEY (id, p) NOT ENFORCED) PARTITIONED BY (p) WITH ('bucket'='1')");
+        bEnv.executeSql("INSERT INTO wide_partition VALUES (1, '1'), (2, '2')").await();
+        bEnv.executeSql("DELETE FROM wide_partition WHERE p = '1.0'").await();
+        testBatchRead("SELECT id FROM wide_partition", Arrays.asList(Row.of(1), Row.of(2)));
+        bEnv.executeSql(
+                        "DELETE FROM wide_partition WHERE p = '"
+                                + BigDecimal.ONE.setScale(38).toPlainString()
+                                + "'")
+                .await();
+        testBatchRead("SELECT id FROM wide_partition", Collections.singletonList(Row.of(2)));
+    }
+
+    @Test
+    public void testCompactPostponedWideDecimal() throws Exception {
+        bEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        bEnv.executeSql(
+                "CREATE TABLE wide_compact (id INT, p STRING COMMENT '__DECIMAL_FIELD;39,2', "
+                        + "PRIMARY KEY (id) NOT ENFORCED) WITH ('bucket'='-2', 'postpone.batch-write-fixed-bucket'='false')");
+        bEnv.executeSql("INSERT INTO wide_compact VALUES (1, '0.49')").await();
+        bEnv.executeSql("CALL sys.compact(`table` => 'default.wide_compact')").await();
+        testBatchRead("SELECT p FROM wide_compact", Collections.singletonList(Row.of("0.49")));
+    }
 
     @Test
     public void testReadWideDecimalAsString() throws Exception {

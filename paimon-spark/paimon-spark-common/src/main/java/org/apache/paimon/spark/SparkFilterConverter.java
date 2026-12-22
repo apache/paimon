@@ -22,7 +22,9 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DecimalUtils;
 
 import org.apache.spark.sql.sources.AlwaysFalse;
 import org.apache.spark.sql.sources.AlwaysTrue;
@@ -205,6 +207,16 @@ public class SparkFilterConverter {
     }
 
     public String convertString(String field, Object value) {
+        // Static partition writes use the stored value, not a pushed-down STRING comparison.
+        int index = rowType.getFieldIndex(field);
+        if (index >= 0 && DataTypeChecks.isDecimal256(rowType.getTypeAt(index))) {
+            DecimalType type = (DecimalType) rowType.getTypeAt(index);
+            return value == null
+                    ? null
+                    : DecimalUtils.parseDecimal(
+                                    value.toString(), type.getPrecision(), type.getScale())
+                            .toString();
+        }
         Object literal = convertLiteral(field, value);
         return literal == null ? null : literal.toString();
     }
