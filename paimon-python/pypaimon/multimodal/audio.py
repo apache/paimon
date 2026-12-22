@@ -29,8 +29,9 @@ import pyarrow as pa
 from cachetools import LRUCache
 
 from pypaimon.common.file_io import pread, supports_pread
-from pypaimon.common.uri_reader import FileUriReader, UriReaderFactory
-from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobDescriptorSerde, BlobRef, OffsetInputStream
+from pypaimon.common.uri_reader import FileUriReader
+from pypaimon.multimodal.blob_store import _resolve_blob_ref
+from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde, BlobRef, OffsetInputStream
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,7 @@ class AudioBlobReader:
     def __init__(self, table_or_file_io, *, header_cache_size=1024, stream_buffer_bytes=16384, range_parallelism=4):
         table = getattr(table_or_file_io, "raw_table", table_or_file_io)
         self._file_io = getattr(table, "file_io", table)
+        self._table_root = getattr(table, "table_path", None)
         if header_cache_size < 0 or stream_buffer_bytes <= 0:
             raise ValueError("Invalid audio cache or buffer size.")
         if range_parallelism <= 0:
@@ -241,8 +243,8 @@ class AudioBlobReader:
         if type(desc) is not BlobDescriptor:
             raise TypeError("Expected an audio BLOB descriptor, serialized descriptor or BlobRef.")
         if not isinstance(blob, BlobRef):
-            factory = UriReaderFactory.from_file_io(self._file_io)
-            blob = Blob.from_descriptor(factory.create(desc.uri), desc)
+            blob = _resolve_blob_ref(self._file_io, self._table_root, desc)
+            desc = blob.to_descriptor()
         return (_StorageScope(blob.uri_reader), desc.uri, desc.offset, desc.length), blob
 
     @contextmanager

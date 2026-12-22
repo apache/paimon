@@ -19,6 +19,7 @@ import io
 import pickle
 import struct
 import wave
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
@@ -144,6 +145,9 @@ def test_audio_blob_table(tmp_path):
     rows = {row["id"]: row["audio"] for row in table.scan().to_list()}
     desc = pmm.BlobDescriptor.deserialize(rows[1])
     assert desc.uri.endswith(".blob") and desc.length == 5760044
+    with patch.object(table.raw_table.file_io.uri_reader_factory, "create") as create:
+        pmm.AudioBlobReader(table).read(desc, sample_count=1)
+        create.assert_not_called()
     counter = _CountingIO(table.raw_table.file_io)
     reader = pmm.AudioBlobReader(counter)
     reader.read(desc, sample_count=1)
@@ -329,3 +333,22 @@ def test_audio_http_descriptor(tmp_path, monkeypatch):
         samples, rate = reader.read(blob)
         assert rate == 16000
         np.testing.assert_array_equal(samples[:, 0], np.arange(4) / 32768)
+
+
+def test_audio_external_s3_descriptor(tmp_path):
+    from pypaimon.common.file_io import FileIO
+
+    wav = _wav(np.arange(8))
+    desc = pmm.BlobDescriptor("s3://recordings/clip.wav", 0, len(wav))
+    table = _table(tmp_path, "blob-descriptor-field")
+    table.add([{"id": 1, "audio": desc.serialize()}])
+    serialized = table.scan().to_list()[0]["audio"]
+
+    with patch.object(FileIO, "get") as get:
+        get.return_value.new_input_stream.side_effect = lambda uri: io.BytesIO(wav)
+        reader = pmm.AudioBlobReader(table)
+        for blob in (serialized, desc):
+            samples, rate = reader.read(blob, start_sample=2, sample_count=3)
+            assert rate == 16000
+            np.testing.assert_array_equal(samples[:, 0], np.arange(2, 5) / 32768)
+        get.return_value.new_input_stream.assert_called_with(desc.uri)
