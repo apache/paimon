@@ -99,6 +99,17 @@ class RESTCatalogTest(RESTBaseTest):
         latest_final = snapshot_mgr.get_latest_snapshot()
         self.assertEqual(latest_final.id, 2)
 
+    def test_literal_names_survive_listing_and_lookup_by_id(self):
+        catalog = self.rest_catalog
+        schema = Schema.from_pyarrow_schema(self.pa_schema)
+        for database, name in [("sales", "we`ird.v1"), ("sa`les", "orders"), ("sales.cn", "orders")]:
+            catalog.create_database(database, False)
+            identifier = Identifier(database, name)
+            catalog.create_table(identifier, schema, False)
+            table = catalog.get_table(identifier)
+            self.assertEqual(catalog.list_tables(database), [name])
+            self.assertEqual(catalog.get_table_by_id(table.catalog_environment.uuid).identifier, identifier)
+
     def test_catalog_rollback_to_nonexistent_tag(self):
         """Test that rollback to a non-existent tag raises an error."""
         table_name = "default.table_rollback_no_tag"
