@@ -207,15 +207,22 @@ public class SparkFilterConverter {
     }
 
     public String convertString(String field, Object value) {
-        // Static partition writes use the stored value, not a pushed-down STRING comparison.
+        // Static assignments have already been normalized by the analyzer. Rounding an
+        // arbitrary overwrite predicate here could delete an unrelated partition.
         int index = rowType.getFieldIndex(field);
         if (index >= 0 && DataTypeChecks.isDecimal256(rowType.getTypeAt(index))) {
             DecimalType type = (DecimalType) rowType.getTypeAt(index);
-            return value == null
-                    ? null
-                    : DecimalUtils.parseDecimal(
-                                    value.toString(), type.getPrecision(), type.getScale())
-                            .toString();
+            if (value == null) {
+                return null;
+            }
+            String text = value.toString();
+            if (!text.equals(
+                    DecimalUtils.parseDecimal(text, type.getPrecision(), type.getScale())
+                            .toString())) {
+                throw new IllegalArgumentException(
+                        "Non-canonical decimal overwrite predicate for " + field + ": " + text);
+            }
+            return text;
         }
         Object literal = convertLiteral(field, value);
         return literal == null ? null : literal.toString();

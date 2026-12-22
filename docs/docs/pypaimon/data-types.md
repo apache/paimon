@@ -51,6 +51,10 @@ Use these mappings when defining a `pyarrow.Schema` for a Paimon table. See [Cat
 | `datetime.date`     | `pyarrow.date32()`                     | `DATE`                            |
 | `datetime.time`     | `pyarrow.time32('ms')`                 | `TIME(p)`                         |
 
+PyPaimon uses its Python backend for planning, reading, writing and committing tables
+that contain Decimal256 columns, including nested columns. The current native backend
+supports decimal precision up to 38.
+
 ## Complex Types
 
 | Python Native Type | PyArrow Type                          | Paimon Type            |

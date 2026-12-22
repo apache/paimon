@@ -33,10 +33,10 @@ from pypaimon.schema.column_directive_utils import (
 from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
-                                        VectorType,
+                                        VectorType, contains_decimal256,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
-                                        is_map_blob_type, reassign_field_id)
+                                        is_map_blob_type, reassign_field_id, wide_decimal_scale)
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
@@ -809,6 +809,36 @@ def _duplicates(names: List[str]) -> List[str]:
     return sorted(name for name, count in Counter(names).items() if count > 1)
 
 
+def _validate_decimal_formats(schema: TableSchema):
+    if not any(contains_decimal256(field.type) for field in schema.fields):
+        return
+    options = CoreOptions.from_dict(schema.options)
+    inline = options.blob_descriptor_fields() | options.blob_view_fields()
+    if not any(contains_decimal256(field.type) and (not is_blob_file_field(field) or field.name in inline)
+               for field in schema.fields):
+        return
+    levels = schema.options.get(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), '')
+    formats = list(levels.values()) if isinstance(levels, dict) else [
+        entry.partition(':')[2] for entry in levels.split(',')]
+    formats.extend([options.file_format(), options.changelog_file_format()])
+    if any(fmt and fmt.strip().lower() == 'orc' for fmt in formats):
+        raise ValueError("ORC does not support DECIMAL precision above 38.")
+
+
+def _validate_bucket_key_evolution(previous: TableSchema, fields: List[DataField]):
+    # Bucket pruning hashes the current key encoding, including decimal padding and scale.
+    by_id = {field.id: field for field in fields}
+    by_name = {field.name: field for field in fields}
+    for key in previous.logical_bucket_key_fields:
+        updated = by_id.get(key.id) or by_name.get(key.name)
+        if updated is None:
+            continue
+        before, after = wide_decimal_scale(key.type), wide_decimal_scale(updated.type)
+        if (before is not None or after is not None) and (key.id != updated.id or before != after):
+            raise ValueError("Cannot change bucket key '%s' because the decimal bucket encoding "
+                             "would change." % key.name)
+
+
 def _validate_columns_and_keys(schema: Schema):
     """Java's Schema checks that column names are unique and that partition
     and primary keys do not repeat and are columns. A key that is not a column
@@ -1174,6 +1204,7 @@ class SchemaManager:
                 and any(field.name == SpecialFields.SPARSE_UPDATE.name for field in new_schema.fields)
                 and CoreOptions.from_dict(new_schema.options).merge_engine() == MergeEngine.SPARSE_UPDATE):
             raise ValueError("Column '_SPARSE_UPDATE' is reserved for sparse-update metadata.")
+        _validate_decimal_formats(new_schema)
         _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,
@@ -1379,6 +1410,8 @@ class SchemaManager:
         # Java's Schema runs the same checks when an alter builds it, which
         # rejects, for example, renaming a primary key twice in one alter.
         _validate_columns_and_keys(new_schema)
+        if any(wide_decimal_scale(f.type) is not None for f in old_table_schema.fields + new_fields):
+            _validate_bucket_key_evolution(old_table_schema, new_fields)
 
         return TableSchema(
             version=old_table_schema.version,

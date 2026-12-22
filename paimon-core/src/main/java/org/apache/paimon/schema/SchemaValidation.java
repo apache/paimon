@@ -292,7 +292,19 @@ public class SchemaValidation {
                 fieldsInNormalFile.add(field);
             }
         }
-        fileFormat.validateDataFields(new RowType(fieldsInNormalFile));
+        RowType normalFileType = new RowType(fieldsInNormalFile);
+        fileFormat.validateDataFields(normalFileType);
+        if (DataTypeChecks.containsDecimal256(normalFileType)) {
+            checkArgument(
+                    !"orc".equalsIgnoreCase(options.changelogFileFormat()),
+                    "ORC does not support DECIMAL precision above 38 in %s.",
+                    CoreOptions.CHANGELOG_FILE_FORMAT.key());
+            checkArgument(
+                    options.fileFormatPerLevel().values().stream()
+                            .noneMatch("orc"::equalsIgnoreCase),
+                    "ORC does not support DECIMAL precision above 38 in %s.",
+                    CoreOptions.FILE_FORMAT_PER_LEVEL.key());
+        }
 
         for (Map.Entry<Integer, String> entry : options.fileFormatPerLevel().entrySet()) {
             if (!"avro".equalsIgnoreCase(entry.getValue())) {

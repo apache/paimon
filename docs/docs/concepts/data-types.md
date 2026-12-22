@@ -96,9 +96,14 @@ a `STRING` value. Paimon converts the string directly to the column's declared p
 scale, rounding excess fractional digits with `HALF_UP`. Invalid decimal strings and values
 that overflow after rounding fail the write. SQL `NULL` stays null.
 
+Spark SQL with Paimon extensions converts a static partition assignment such as
+`PARTITION (amount='1')` to the stored scale. A DataFrame overwrite predicate must use the
+exact string returned on read. For example, use `'1.00'` for a value of one at scale 2.
+Paimon rejects a predicate such as `amount = '1'` to avoid overwriting unrelated rows.
+
 For a high-precision decimal MAP key, distinct input strings must remain distinct after
-conversion. For example, writing both `'1'` and `'1.00'` as keys of the same
-`MAP<DECIMAL(40, 2), STRING>` fails.
+conversion, including when the decimal is part of a composite key. For example, writing both
+`'1'` and `'1.00'` as keys of the same `MAP<DECIMAL(40, 2), STRING>` fails.
 
 A bucket key cannot cross the precision 38 boundary or change the scale of a high-precision
 decimal. Either change can assign existing keys to different buckets. Hive bucket hashing

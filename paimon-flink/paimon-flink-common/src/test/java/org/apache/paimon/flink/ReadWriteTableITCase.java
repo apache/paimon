@@ -146,6 +146,94 @@ public class ReadWriteTableITCase extends AbstractTestBase {
     }
 
     @Test
+    public void testWideDecimalCompositeMapKey() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        WideDecimalTestData.createCompositeMapTable(
+                catalog, Identifier.create(bEnv.getCurrentDatabase(), "wide_map"));
+        assertThatThrownBy(
+                        () ->
+                                bEnv.executeSql(
+                                                "INSERT INTO wide_map VALUES (1, MAP[ROW(CAST('1' AS STRING)), 'a', ROW(CAST('1.00' AS STRING)), 'b'])")
+                                        .await())
+                .hasStackTraceContaining("Duplicate map key after conversion");
+    }
+
+    @Test
+    public void testWideDecimalArrayLookup() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        catalog.createTable(
+                Identifier.create(bEnv.getCurrentDatabase(), "dim_amount"),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("m", DataTypes.ARRAY(DataTypes.DECIMAL(40, 2)))
+                        .build(),
+                false);
+        bEnv.executeSql("INSERT INTO dim_amount VALUES (1, ARRAY['1'])").await();
+        bEnv.executeSql("CREATE TABLE fact_amount (id INT, m ARRAY<STRING>, pt AS PROCTIME())");
+        bEnv.executeSql(
+                        "INSERT INTO fact_amount VALUES (1,ARRAY['1.00']),(2,ARRAY['1.0']),(3,ARRAY['1.004'])")
+                .await();
+        testBatchRead(
+                "SELECT f.id, d.id FROM fact_amount f LEFT JOIN dim_amount FOR SYSTEM_TIME AS OF f.pt AS d ON f.m=d.m",
+                Arrays.asList(Row.of(1, 1), Row.of(2, null), Row.of(3, null)));
+    }
+
+    @Test
+    public void testWideDecimalScanPartitions() throws Exception {
+        bEnv.executeSql(
+                "CREATE TABLE scan_amount (id INT, d STRING COMMENT '__DECIMAL_FIELD;39,2') PARTITIONED BY (d)");
+        bEnv.executeSql("INSERT INTO scan_amount VALUES (1,'1'),(2,CAST(NULL AS STRING)),(3,'10')")
+                .await();
+        testBatchRead(
+                "SELECT id FROM scan_amount /*+ OPTIONS('scan.partitions'='d=1.00') */",
+                Collections.singletonList(Row.of(1)));
+        for (String spec : Arrays.asList("d=1E40", "d=1.00;d=1E40")) {
+            assertThatThrownBy(
+                            () ->
+                                    bEnv.executeSql(
+                                                    "SELECT id FROM scan_amount /*+ OPTIONS('scan.partitions'='"
+                                                            + spec
+                                                            + "') */")
+                                            .await())
+                    .hasStackTraceContaining("overflows DECIMAL(39, 2)");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWideDecimalMerge(boolean dataEvolution) throws Exception {
+        bEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        String columns = "(id INT, d STRING COMMENT '__DECIMAL_FIELD;39,2', v INT";
+        bEnv.executeSql(
+                "CREATE TABLE T "
+                        + columns
+                        + (dataEvolution
+                                ? ") WITH ('data-evolution.enabled'='true','row-tracking.enabled'='true','bucket'='-1')"
+                                : ", PRIMARY KEY (id) NOT ENFORCED) WITH ('bucket'='1')"));
+        bEnv.executeSql("CREATE TABLE S " + columns + ")");
+        bEnv.executeSql("INSERT INTO T VALUES (1,'1',0)").await();
+        bEnv.executeSql("INSERT INTO S VALUES (1,'2',1)").await();
+        String target = bEnv.getCurrentDatabase() + ".T";
+        if (dataEvolution) {
+            bEnv.executeSql(
+                            "CALL sys.data_evolution_merge_into('"
+                                    + target
+                                    + "','','','S','T.id=S.id','d=S.d',1)")
+                    .await();
+            testBatchRead("SELECT * FROM T", Collections.singletonList(Row.of(1, "2.00", 0)));
+        } else {
+            bEnv.executeSql(
+                            "CALL sys.merge_into('"
+                                    + target
+                                    + "','','','S','T.id=S.id','','v=S.v')")
+                    .await();
+            testBatchRead("SELECT * FROM T", Collections.singletonList(Row.of(1, "1.00", 1)));
+        }
+    }
+
+    @Test
     public void testDeleteWideDecimalPartition() throws Exception {
         bEnv.executeSql(
                 "CREATE TABLE wide_partition (id INT, p STRING COMMENT '__DECIMAL_FIELD;76,38', "

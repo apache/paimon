@@ -55,6 +55,23 @@ public class WideDecimalTestData {
         assertThat(table.rowType().getField("units").description()).isNull();
     }
 
+    public static void createCompositeMapTable(Catalog catalog, Identifier identifier)
+            throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "m",
+                                DataTypes.MAP(
+                                        DataTypes.ROW(
+                                                        DataTypes.FIELD(
+                                                                0, "n", DataTypes.DECIMAL(40, 2)))
+                                                .notNull(),
+                                        DataTypes.STRING()))
+                        .build();
+        catalog.createTable(identifier, schema, false);
+    }
+
     public static void createBucketedTable(Catalog catalog, Identifier identifier)
             throws Exception {
         Schema schema =

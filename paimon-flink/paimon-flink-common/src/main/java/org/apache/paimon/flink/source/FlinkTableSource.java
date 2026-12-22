@@ -148,36 +148,9 @@ public abstract class FlinkTableSource
      * create partition predicate.
      */
     private PartitionPredicate getPartitionPredicateWithOptions() {
+        PartitionLoader partitionLoader;
         try {
-            PartitionLoader partitionLoader = PartitionLoader.of(table);
-            if (partitionLoader == null) {
-                return null;
-            }
-
-            partitionLoader.open();
-            List<BinaryRow> partitions;
-            if (partitionLoader instanceof StaticPartitionLoader) {
-                partitions = partitionLoader.partitions();
-            } else if (partitionLoader instanceof DynamicPartitionLoader) {
-                partitions = ((DynamicPartitionLoader) partitionLoader).getMaxPartitions();
-            } else {
-                throw new RuntimeException(
-                        "Failed to handle scan.partitions = " + options.get(SCAN_PARTITIONS));
-            }
-            if (partitions.isEmpty()) {
-                return null;
-            }
-
-            // Partition filter will be used to filter Manifest stats, the stats schema is
-            // partition type. See SnapshotReaderImpl#withFilter
-            org.apache.paimon.types.RowType partitionType =
-                    table.rowType().project(table.partitionKeys());
-            Predicate predicate =
-                    PartitionPredicate.createPartitionPredicate(
-                            partitionType,
-                            new RowDataToObjectArrayConverter(partitionType),
-                            partitions);
-            return PartitionPredicate.fromPredicate(partitionType, predicate);
+            partitionLoader = PartitionLoader.of(table);
         } catch (IllegalArgumentException e) {
             // In older versions of Flink, however, lookup sources will first be treated as normal
             // sources. So this method will also be visited by lookup tables, and the options might
@@ -188,6 +161,33 @@ public abstract class FlinkTableSource
                     e);
             return null;
         }
+        // Invalid static partition values must fail instead of removing the filter.
+        if (partitionLoader == null) {
+            return null;
+        }
+        partitionLoader.open();
+        List<BinaryRow> partitions;
+        if (partitionLoader instanceof StaticPartitionLoader) {
+            partitions = partitionLoader.partitions();
+        } else if (partitionLoader instanceof DynamicPartitionLoader) {
+            partitions = ((DynamicPartitionLoader) partitionLoader).getMaxPartitions();
+        } else {
+            throw new RuntimeException(
+                    "Failed to handle scan.partitions = " + options.get(SCAN_PARTITIONS));
+        }
+        if (partitions.isEmpty()) {
+            return null;
+        }
+        // Partition filter will be used to filter Manifest stats, the stats schema is
+        // partition type. See SnapshotReaderImpl#withFilter
+        org.apache.paimon.types.RowType partitionType =
+                table.rowType().project(table.partitionKeys());
+        Predicate predicate =
+                PartitionPredicate.createPartitionPredicate(
+                        partitionType,
+                        new RowDataToObjectArrayConverter(partitionType),
+                        partitions);
+        return PartitionPredicate.fromPredicate(partitionType, predicate);
     }
 
     @Override

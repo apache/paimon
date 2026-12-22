@@ -22,17 +22,18 @@ import org.apache.paimon.options.Options
 import org.apache.paimon.spark.{PaimonSparkTableBase, SparkSource, SparkTable}
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation.isPaimonTable
-import org.apache.paimon.spark.catalyst.plans.logical.{PaimonDropPartitions, PaimonHiveDynamicPartitionQuery}
+import org.apache.paimon.spark.catalyst.plans.logical.{PaimonDropPartitions, PaimonHiveDynamicPartitionQuery, PaimonStaticPartitionQuery}
 import org.apache.paimon.spark.commands.{PaimonAnalyzeFormatTablePartitionsCommand, PaimonAnalyzeTableColumnCommand, PaimonDynamicPartitionOverwriteCommand, PaimonShowColumnsCommand, SchemaEvolutionHelper}
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.PaimonWriteRequirement
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.utils.GeneratedColumn
+import org.apache.paimon.types.{DataTypeChecks, DecimalType}
+import org.apache.paimon.utils.{DecimalUtils, GeneratedColumn}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.ResolvedTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, EqualNullSafe, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, _}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -381,11 +382,28 @@ object PaimonAnalysis {
 case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    val withoutHiveDynamicPartitionMarkers = AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      plan.transformDown { case PaimonHiveDynamicPartitionQuery(_, child) => child }
+    val withoutPartitionMarkers = AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      plan.transformDown {
+        case PaimonHiveDynamicPartitionQuery(_, child) => child
+        case PaimonStaticPartitionQuery(child) => child
+        case o: OverwriteByExpression
+            if isPaimonTable(o.table) && o.query.exists(
+              _.isInstanceOf[PaimonStaticPartitionQuery]) =>
+          val rowType = PaimonRelation.unapply(o.table).get.getTable.rowType()
+          val filter = o.deleteExpr.transform {
+            case EqualNullSafe(attr: Attribute, value)
+                if value.foldable && DataTypeChecks.isDecimal256(
+                  rowType.getField(attr.name).`type`()) =>
+              val t = rowType.getField(attr.name).`type`().asInstanceOf[DecimalType]
+              val canonical = Option(value.eval()).map(
+                v => DecimalUtils.parseDecimal(v.toString, t.getPrecision, t.getScale).toString)
+              EqualNullSafe(attr, Literal.create(canonical.orNull, attr.dataType))
+          }
+          o.copy(deleteExpr = filter)
+      }
     }
 
-    withoutHiveDynamicPartitionMarkers match {
+    withoutPartitionMarkers match {
       // Spark rejects ANALYZE TABLE for every v2 table, so intercept before it does. Unlike a
       // Paimon table, a Format Table has no snapshot to carry statistics and no column statistics
       // to compute: analyzing it measures its partitions, for which PARTITION(...) and NOSCAN both
@@ -418,7 +436,7 @@ case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[Logi
             allColumns) if a.resolved =>
         PaimonAnalyzeTableColumnCommand(catalog, identifier, table, columnNames, allColumns)
 
-      case _ => withoutHiveDynamicPartitionMarkers
+      case _ => withoutPartitionMarkers
     }
   }
 }

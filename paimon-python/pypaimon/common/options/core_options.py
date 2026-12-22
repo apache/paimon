@@ -1376,15 +1376,16 @@ class CoreOptions:
         )
     )
 
-    def __init__(self, options: Options):
+    def __init__(self, options: Options, native_schema_supported: bool = True):
         self.options = options
+        self._native_schema_supported = native_schema_supported
 
     def set(self, key: ConfigOption, value):
         self.options.set(key, value)
 
     @staticmethod
     def copy(options: 'CoreOptions') -> 'CoreOptions':
-        return CoreOptions.from_dict(dict(options.options.to_map()))
+        return CoreOptions(options.options.copy(), options._native_schema_supported)
 
     @staticmethod
     def from_dict(options: dict) -> 'CoreOptions':
@@ -1764,16 +1765,16 @@ class CoreOptions:
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
     def native_plan_enabled(self, default=None):
-        return self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
+        return self._native_schema_supported and self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
 
     def native_read_enabled(self, default=None):
-        return self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
+        return self._native_schema_supported and self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
 
     def native_commit_enabled(self, default=None):
-        return self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
+        return self._native_schema_supported and self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
 
     def native_write_enabled(self, default=None):
-        return self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
+        return self._native_schema_supported and self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
 
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)

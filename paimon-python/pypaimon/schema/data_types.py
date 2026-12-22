@@ -30,6 +30,7 @@ from pyarrow import types
 # the highest-user-field-id computation can ignore anything from here up.
 SYSTEM_FIELD_ID_START = 2147483647 // 2
 MAX_DECIMAL128_PRECISION = 38
+_DECIMAL_TYPE = re.compile(r'DECIMAL\((\d+)(?:,\s*(\d+))?\)')
 
 
 def decimal_arrow_type(precision: int, scale: int) -> pyarrow.DataType:
@@ -281,6 +282,24 @@ class MapType(DataType):
     def __str__(self) -> str:
         null_suffix = "" if self.nullable else " NOT NULL"
         return "MAP<{}, {}>{}".format(self.key, self.value, null_suffix)
+
+
+def wide_decimal_scale(data_type: DataType) -> Optional[int]:
+    if isinstance(data_type, AtomicType) and data_type.type.upper().startswith('DECIMAL'):
+        match = _DECIMAL_TYPE.fullmatch(data_type.type.upper())
+        if match and int(match.group(1)) > MAX_DECIMAL128_PRECISION:
+            return int(match.group(2) or 0)
+    return None
+
+
+def contains_decimal256(data_type: DataType) -> bool:
+    if isinstance(data_type, RowType):
+        return any(contains_decimal256(field.type) for field in data_type.fields)
+    if isinstance(data_type, (ArrayType, MultisetType, VectorType)):
+        return contains_decimal256(data_type.element)
+    if isinstance(data_type, MapType):
+        return contains_decimal256(data_type.key) or contains_decimal256(data_type.value)
+    return wide_decimal_scale(data_type) is not None
 
 
 def is_blob_type(data_type: DataType) -> bool:
@@ -696,7 +715,7 @@ class PyarrowFieldParser:
             elif type_name.startswith('DECIMAL'):
                 if type_name == 'DECIMAL':
                     return pyarrow.decimal128(10, 0)  # default to 10, 0
-                match = re.fullmatch(r'DECIMAL\((\d+)(?:,\s*(\d+))?\)', type_name)
+                match = _DECIMAL_TYPE.fullmatch(type_name)
                 if match:
                     return decimal_arrow_type(int(match.group(1)), int(match.group(2) or 0))
             if type_name.startswith('TIMESTAMP'):

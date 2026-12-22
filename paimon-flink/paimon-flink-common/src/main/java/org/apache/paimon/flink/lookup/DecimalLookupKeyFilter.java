@@ -18,12 +18,9 @@
 
 package org.apache.paimon.flink.lookup;
 
-import org.apache.paimon.data.Decimal;
-import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeChecks;
-import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.data.DecimalKeyChecks;
+import org.apache.paimon.flink.FlinkRowWrapper;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.DecimalUtils;
 
 import org.apache.flink.table.data.RowData;
 
@@ -36,31 +33,26 @@ import java.util.Map;
 public final class DecimalLookupKeyFilter implements Serializable {
     private static final long serialVersionUID = 1L;
 
-    private final Map<Integer, DecimalType> decimals = new HashMap<>();
+    private final Map<Integer, DecimalKeyChecks.Check> checks = new HashMap<>();
 
     public DecimalLookupKeyFilter(RowType type, List<String> joinKeys) {
         for (int i = 0; i < joinKeys.size(); i++) {
-            DataType field = type.getField(joinKeys.get(i)).type();
-            if (DataTypeChecks.isDecimal256(field)) {
-                decimals.put(i, (DecimalType) field);
+            DecimalKeyChecks.Check check =
+                    DecimalKeyChecks.lookup(type.getField(joinKeys.get(i)).type());
+            if (check != null) {
+                checks.put(i, check);
             }
         }
     }
 
     public boolean canMatch(RowData row) {
-        for (Map.Entry<Integer, DecimalType> entry : decimals.entrySet()) {
+        if (checks.isEmpty()) {
+            return true;
+        }
+        FlinkRowWrapper wrapped = new FlinkRowWrapper(row);
+        for (Map.Entry<Integer, DecimalKeyChecks.Check> entry : checks.entrySet()) {
             int pos = entry.getKey();
-            if (row.isNullAt(pos)) {
-                continue;
-            }
-            DecimalType type = entry.getValue();
-            String key = row.getString(pos).toString();
-            try {
-                Decimal parsed = DecimalUtils.castFrom(key, type.getPrecision(), type.getScale());
-                if (parsed == null || !key.equals(parsed.toString())) {
-                    return false;
-                }
-            } catch (NumberFormatException e) {
+            if (!row.isNullAt(pos) && !entry.getValue().test(wrapped, pos)) {
                 return false;
             }
         }
