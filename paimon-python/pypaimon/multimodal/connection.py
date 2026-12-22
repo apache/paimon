@@ -233,7 +233,7 @@ class MultimodalConnection:
         from pypaimon.multimodal.lerobot.episode_scan import LeRobotEpisodeScan
 
         return LeRobotEpisodeScan(
-            self.catalog, self._identifier(table_name), dataset_id=dataset_id,
+            self.catalog, self._table_identifier(table_name), dataset_id=dataset_id,
             dataset_name=dataset_name, dataset_index=dataset_index, episodes=episodes,
             video_columns=video_columns, tag_name=tag_name, snapshot_ids=snapshot_ids)
 

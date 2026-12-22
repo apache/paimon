@@ -31,7 +31,7 @@ from pypaimon.catalog.catalog_exception import (
     TableNotExistException,
     TagNotExistException,
 )
-from pypaimon.common.identifier import Identifier
+from pypaimon.common.identifier import Identifier, SYSTEM_BRANCH_PREFIX, SYSTEM_TABLE_SPLITTER
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range
 from pypaimon.multimodal.table import _target_schema
@@ -219,6 +219,7 @@ def _managed_table_options(frames_identifier):
 
 def _companion_table_identifiers(frames_table):
     options = frames_table.table_schema.options
+    database = frames_table.identifier.get_database_name()
     identifiers = {}
     for name, key in _COMPANION_OPTION_KEYS.items():
         value = options.get(key)
@@ -226,6 +227,11 @@ def _companion_table_identifiers(frames_table):
             raise ValueError(
                 "LeRobot table %s is missing managed option %s."
                 % (frames_table.identifier, key))
+        # Older writers left a single database component containing "$branch_"
+        # unquoted. Only rewrite links with the exact frames database prefix.
+        if (SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX in database
+                and "." not in database and value.startswith(database + ".")):
+            value = Identifier.from_string(value).quoted_name()
         identifiers[name] = value
     return identifiers
 
