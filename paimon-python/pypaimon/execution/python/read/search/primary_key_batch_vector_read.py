@@ -73,13 +73,10 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         if indexed_limit > 2147483647:
             raise ValueError("Vector search limit overflow: limit=%d" % self._limit)
         indexed = self._search_indexed_candidates(plan, indexed_limit)
+        if self._configured_refine_factor(index_type) > 0 and any(indexed):
+            indexed = self._rerank_indexed_batch(plan, indexed, index_type)
         exact = (self._search_exact_candidates(plan) if self._prepare_exact_search(plan)
                  else [[] for _ in self._query_vectors])
-        selected = [ann if self._needs_rerank(index_type, raw) else []
-                    for ann, raw in zip(indexed, exact)]
-        if any(selected):
-            reranked = self._rerank_indexed_batch(plan, selected, index_type)
-            indexed = [new if chosen else old for new, chosen, old in zip(reranked, selected, indexed)]
         sources = [split.data_split for split in plan.splits()]
         return [PrimaryKeyScoredResult(plan.snapshot_id, sources, _top_k(chain(ann, raw), self._limit))
                 for ann, raw in zip(indexed, exact)]

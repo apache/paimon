@@ -33,7 +33,10 @@ GOLDEN_ARCHIVE = os.path.join(
 
 @pytest.fixture(scope="module")
 def catalog(tmp_path_factory):
-    warehouse = tmp_path_factory.mktemp("pk_global_index_golden")
+    return _golden_catalog(tmp_path_factory.mktemp("pk_global_index_golden"))
+
+
+def _golden_catalog(warehouse):
     with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
         if sys.version_info >= (3, 12):
             archive.extractall(warehouse, filter="data")
@@ -72,25 +75,27 @@ def test_java_primary_key_scalar_indexes(catalog):
     assert sorted(category_result.column("id").to_pylist()) == [1, 3, 5]
 
 
-def test_mixed_primary_key_vector_metrics(tmp_path):
+@pytest.mark.parametrize("refine", [False, True])
+def test_primary_key_indexed_and_raw_rows_share_persisted_metric(tmp_path, refine):
     _require_native("paimon_vindex")
-    with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
-        if sys.version_info >= (3, 12):
-            archive.extractall(tmp_path, filter="data")
-        else:
-            archive.extractall(tmp_path)
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
-    table = catalog.get_table("default.test_pk_vector_golden").copy({
-        "vector-index.search-mode": "full", "write.native.enabled": "false"})
+    table = _golden_catalog(tmp_path).get_table("default.test_pk_vector_golden").copy({
+        "ivf-flat.metric": "inner_product",
+        "vector-index.search-mode": "full",
+        "write.native.enabled": "false",
+        "read.native.enabled": "false",
+    })
     _append_unindexed_vector(table)
     predicate = table.new_read_builder().new_predicate_builder().is_in("id", [2, 5])
     query = [0.1, 0., 0., 0.]
     single = table.new_vector_search_builder().with_query_vector(query)
     batch = table.new_batch_vector_search_builder().with_query_vectors([query])
     for search in (single, batch):
-        search.with_vector_column("embedding").with_filter(predicate).with_limit(1)
+        search.with_vector_column("embedding").with_filter(predicate).with_limit(2)
+        if refine:
+            search.with_option("ivf.refine_factor", "2")
     for result in [single.execute_local(), *batch.execute_batch_local()]:
-        assert _read_search_result(table, result).column("id").to_pylist() == [2]
+        assert sorted(_read_search_result(table, result).column("id").to_pylist()) == [2, 5]
+        assert [p.score for p in result.positions] == pytest.approx([0.09, 0.0])
 
 
 def _append_unindexed_vector(table):
@@ -178,23 +183,23 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     assert split.data_deletion_files == [deletion]
 
 
-@pytest.mark.parametrize("metric,scores", [
-    ("l2", [1.0, 1 / 1.02, 1 / 3]),
-    ("inner_product", [1.0, 0.9, 0.0]),
-    ("cosine", [1.0, 0.9 / (0.82 ** 0.5), 0.0]),
-])
-def test_java_primary_key_vector_refinement_uses_table_metric(catalog, metric, scores):
+def test_java_primary_key_vector_refinement_uses_persisted_metric(catalog):
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden").copy({
-        "fields.embedding.distance.metric": metric})
-    result = (table.new_vector_search_builder()
-              .with_vector_column("embedding")
-              .with_query_vector([1.0, 0.0, 0.0, 0.0])
-              .with_limit(3)
-              .with_option("ivf.refine_factor", "2")
-              .execute_local())
-    assert [p.row_position for p in result.positions] == [0, 1, 2]
-    assert [p.score for p in result.positions] == pytest.approx(scores)
+    table = catalog.get_table("default.test_pk_vector_golden")
+
+    def search(read_table):
+        return (read_table.new_vector_search_builder()
+                .with_vector_column("embedding")
+                .with_query_vector([1.0, 0.0, 0.0, 0.0])
+                .with_limit(3)
+                .with_option("ivf.refine_factor", "2")
+                .execute_local())
+
+    expected = search(table).positions
+    assert expected
+    for metric in ("l2", "inner_product", "cosine"):
+        changed = table.copy({"fields.embedding.distance.metric": metric})
+        assert search(changed).positions == expected
 
 
 def test_java_primary_key_full_text_index(catalog):
