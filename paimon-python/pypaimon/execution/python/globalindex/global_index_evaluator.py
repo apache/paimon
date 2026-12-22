@@ -27,7 +27,7 @@ from pypaimon.globalindex.global_index_reader import GlobalIndexReader, FieldRef
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_evaluation import GlobalIndexEvaluation
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -276,6 +276,15 @@ class GlobalIndexEvaluator:
             return reader.visit_between(field_ref, literals[0], literals[1])
         elif method == 'notBetween':
             return reader.visit_not_between(field_ref, literals[0], literals[1])
+        elif method in ARRAY_METHODS:
+            if isinstance(literals, ArrayLiterals) and literals.child_id is not None:
+                return reader.visit_non_field_leaf(predicate)
+            if method == 'arrayContains':
+                return reader.visit_array_contains(field_ref, literals[0])
+            if method == 'arraysOverlap':
+                return reader.visit_arrays_overlap(field_ref, literals)
+            if method == 'arrayContainsAll':
+                return reader.visit_array_contains_all(field_ref, literals)
 
         from pypaimon.globalindex.global_index_reader import _completed_future
         return _completed_future(None)

@@ -114,5 +114,25 @@ class OffsetGlobalIndexReader(GlobalIndexReader):
     ) -> 'Future[Optional[GlobalIndexResult]]':
         return self._apply_offset_future(self._wrapped.visit_not_between(field_ref, min_v, max_v))
 
+    def visit_array_contains(
+        self, field_ref: FieldRef, literal: object
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._apply_offset_future(self._wrapped.visit_array_contains(field_ref, literal))
+
+    def visit_arrays_overlap(
+        self, field_ref: FieldRef, literals: List[object]
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._apply_offset_future(self._wrapped.visit_arrays_overlap(field_ref, literals))
+
+    def visit_array_contains_all(
+        self, field_ref: FieldRef, literals: List[object]
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._apply_offset_future(
+            self._wrapped.visit_array_contains_all(field_ref, literals)
+        )
+
+    def visit_non_field_leaf(self, predicate) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._apply_offset_future(self._wrapped.visit_non_field_leaf(predicate))
+
     def close(self) -> None:
         self._wrapped.close()

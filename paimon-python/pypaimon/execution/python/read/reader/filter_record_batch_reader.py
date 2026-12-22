@@ -25,7 +25,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
+from pypaimon.common.predicate import (
+    ARRAY_METHODS,
+    ArrayLiterals,
+    Predicate,
+    TimestampLiterals,
+    _timestamp_literal_in_field_units,
+)
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
 from pypaimon.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
@@ -240,12 +246,21 @@ class FilterRecordBatchReader(RecordBatchReader):
         tester = Predicate.testers[predicate.method]
         column = batch.column(predicate.field)
         if (predicate.method in ARRAY_METHODS
-                and isinstance(column, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray))
-                and pa.types.is_timestamp(column.type.value_type)):
-            # Keep timestamp scalars in Arrow, including ticks outside Python's datetime range.
-            return pa.array([
-                row.is_valid and tester.test_by_value((v for v in row.values if v.is_valid), predicate.literals)
-                for row in column], type=pa.bool_())
+                and isinstance(column, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray))):
+            if pa.types.is_timestamp(column.type.value_type):
+                # Keep timestamp scalars in Arrow, including ticks outside Python's datetime range.
+                return pa.array([
+                    row.is_valid and tester.test_by_value((v for v in row.values if v.is_valid), predicate.literals)
+                    for row in column], type=pa.bool_())
+            if (pa.types.is_struct(column.type.value_type)
+                    and isinstance(predicate.literals, ArrayLiterals)
+                    and predicate.literals.child_name is not None):
+                child_field = column.type.value_type.field(predicate.literals.child_name)
+                if pa.types.is_timestamp(child_field.type):
+                    return pa.array([
+                        row.is_valid and tester.test_by_value(
+                            (v for v in row.values if v.is_valid), predicate.literals)
+                        for row in column], type=pa.bool_())
         return pa.array([tester.test_by_value(value.as_py(), predicate.literals)
                          for value in column], type=pa.bool_())
 
