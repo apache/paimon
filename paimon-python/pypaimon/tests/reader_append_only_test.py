@@ -112,6 +112,30 @@ class AoReaderTest(unittest.TestCase):
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
 
+    def test_avro_ao_reader_nullable_array_elements(self):
+        tags = [['a', None], None, [], [None], ['b', 'c']]
+        batch = pa.table({'tags': pa.array(tags, type=pa.list_(pa.string()))})
+        schema = Schema.from_pyarrow_schema(batch.schema, options={'file.format': 'avro'})
+        name = 'default.test_avro_nullable_array_elements'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+
+        write_builder = table.new_batch_write_builder()
+        writer = write_builder.new_write()
+        committer = write_builder.new_commit()
+        try:
+            writer.write_arrow(batch)
+            committer.commit(writer.prepare_commit())
+        except Exception:
+            writer.abort()
+            raise
+        finally:
+            committer.close()
+            writer.close()
+
+        actual = self._read_test_table(table.new_read_builder())
+        self.assertCountEqual(actual.column('tags').to_pylist(), tags)
+
     @pytest.mark.python_read
     def test_avro_reader_with_resolving_file_io(self):
         from pypaimon.table.file_store_table import FileStoreTable
