@@ -96,6 +96,9 @@ class _SearchRead:
         return self._python_executor
 
     def _reader_for(self, plan=None, splits=()):
+        requires_python = getattr(self._native_reader, 'requires_python', None)
+        if requires_python is not None and requires_python(plan, splits):
+            return self._python_reader()
         return self._native_reader
 
     def read_plan(self, plan, executor=None):
@@ -109,12 +112,14 @@ class _SearchRead:
 
 class _SplitSearchRead(_SearchRead):
     def read(self, splits):
-        return self._native_reader.read(splits)
+        splits = splits if isinstance(splits, list) else list(splits)
+        return self._reader_for(splits=splits).read(splits)
 
 
 class _BatchSearchRead(_SearchRead):
     def read_batch(self, splits):
-        return self._native_reader.read_batch(splits)
+        splits = splits if isinstance(splits, list) else list(splits)
+        return self._reader_for(splits=splits).read_batch(splits)
 
 
 class _FilesystemVectorScan:

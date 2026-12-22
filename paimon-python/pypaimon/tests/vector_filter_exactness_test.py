@@ -78,7 +78,7 @@ def test_btree_string_filters_follow_java_exactness_before_top_k(table, caplog, 
 @pytest.mark.parametrize("kind, predicate", [
     ("btree", "name = 'beta zeta'"), ("btree", "name >= 'beta' AND name < 'gamma'"),
     ("btree", "name LIKE 'beta zeta'"), ("btree", "name LIKE 'beta%'"), ("bitmap", "name = 'beta zeta'"),
-    ("bitmap", "name LIKE 'beta%'"),
+    ("bitmap", "name LIKE 'beta%'"), ("bitmap", "name LIKE '%zeta%'"),
 ])
 @pytest.mark.parametrize("refine", [False, True])
 def test_exact_indexes_do_not_read_filter_columns(table, kind, predicate, refine):
@@ -93,7 +93,7 @@ def test_exact_indexes_do_not_read_filter_columns(table, kind, predicate, refine
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
-def test_bitmap_string_filters_obey_search_refinement(table, method, literal, batch, mode, refine):
+def test_bitmap_string_filters_are_exact(table, method, literal, batch, mode, refine):
     scalar_index(table, "bitmap")
     table.raw_table = table.raw_table.copy({
         "vector-index.search-mode": mode, "global-index.filter.refine-from-data": str(refine).lower()})
@@ -107,8 +107,7 @@ def test_bitmap_string_filters_obey_search_refinement(table, method, literal, ba
         search = (table.raw_table.new_vector_search_builder().with_vector_column("embedding")
                   .with_query_vector([0., 1.]).with_filter(predicate).with_limit(1))
         result = list(search.execute_local().results())
-    expected = [1] if refine else []
-    assert result == ([expected, expected] if batch else expected)
+    assert result == ([[1], [1]] if batch else [1])
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -168,6 +167,15 @@ def test_commit_before_candidate_verification_keeps_snapshot(table):
     with patch.object(AbstractVectorSearchReadImpl, "_matching_candidate_rows", update_before_read):
         assert search.to_list() == [{"id": 1}]
     assert search.to_list() == []
+
+
+def test_exactness_after_intersecting_offset_shards():
+    exact = GlobalIndexResult.from_range(Range(0, 3))
+    candidates = GlobalIndexResult.create(exact.results(), is_exact=False).offset(4)
+    combined = exact.or_(candidates).offset(10)
+    assert not combined.is_exact()
+    assert combined.and_(GlobalIndexResult.from_range(Range(10, 13))).is_exact()
+    assert not combined.and_(GlobalIndexResult.from_range(Range(13, 14))).is_exact()
 
 
 @pytest.mark.parametrize("method", ["and", "or"])

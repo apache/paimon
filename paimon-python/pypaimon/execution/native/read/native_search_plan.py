@@ -21,10 +21,11 @@ from copy import copy, deepcopy
 import json
 
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.like_optimization import string_match_fields
+from pypaimon.execution.native.runtime import supports
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
-from pypaimon.execution.native.table import _options_to_native, _partition_fields
+from pypaimon.execution.native.table import _partition_fields
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
@@ -37,14 +38,12 @@ from pypaimon.utils.range import Range
 from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
 
 
-def _native_prefilter_options(table, options):
-    """Mirror the explicit prefilter mode for native runtimes with only the legacy key."""
-    native_options = _options_to_native(options)
-    key = CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key()
-    mode = native_options.get(key, table.options.options.to_map().get(key))
-    if mode is not None:
-        native_options[CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()] = mode
-    return native_options
+def _legacy_string_filter(builder):
+    """Older search readers need the planned scalar shards to decide exactness."""
+    if (builder._filter is None or builder._table.options.global_index_filter_refine_from_data()
+            or supports('SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER')):
+        return set()
+    return string_match_fields(builder._filter)
 
 
 def _range(value):
@@ -235,6 +234,29 @@ class NativeSearchRead:
         self._full_text = full_text
         self._builder = builder
         self._batch = batch
+        self._string_fields = set() if primary_key or builder is None else _legacy_string_filter(builder)
+
+    def requires_python(self, plan, splits):
+        # Use only the supplied plan. The latest manifest can change after planning.
+        if not self._string_fields:
+            return False
+        if plan is not None:
+            splits = plan.splits()
+        ids = {field.id for field in self._table.fields if field.name in self._string_fields}
+        bitmaps, btrees = set(), set()
+        for split in splits:
+            if isinstance(split, IndexVectorSearchSplit) and any(
+                    f.global_index_meta.is_centroid_index() for f in split.vector_index_files):
+                return False
+            for file in getattr(split, 'scalar_index_files', ()):
+                meta = file.global_index_meta
+                if meta is None or meta.index_field_id not in ids or meta.extra_field_ids:
+                    continue
+                if file.index_type == 'bitmap':
+                    bitmaps.add(meta.index_field_id)
+                elif file.index_type == 'btree':
+                    btrees.add(meta.index_field_id)
+        return bool(bitmaps) if self._full_text else bool(bitmaps & btrees)
 
     def __getstate__(self):
         state = self.__dict__.copy()
