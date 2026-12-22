@@ -23,6 +23,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, List, Union
 
+from pypaimon.data.decimal import Decimal as PaimonDecimal
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import MAX_DECIMAL128_PRECISION, AtomicType, DataField, DataType
 from pypaimon.table.row.binary_row import BinaryRow
@@ -533,13 +534,12 @@ class GenericRowSerializer:
                     (absolute_offset << 32) | length)
             elif is_var_len_type or is_high_precision_decimal:
                 if is_high_precision_decimal:
-                    # BigInteger.toByteArray counts bits excluding the sign. For
-                    # example, -128 fits in one byte. Preserve legacy row hashes
-                    # for precisions that predate Decimal256.
-                    bits = unscaled_value.bit_length()
-                    if precision > MAX_DECIMAL128_PRECISION and unscaled_value < 0:
-                        bits = (~unscaled_value).bit_length()
-                    value_bytes = unscaled_value.to_bytes(bits // 8 + 1, byteorder='big', signed=True)
+                    # Preserve the legacy 16-byte layout. Decimal256 uses Java's signed length.
+                    byte_length = (
+                        unscaled_value.bit_length() // 8 + 1 if precision <= MAX_DECIMAL128_PRECISION
+                        else PaimonDecimal._get_compact_byte_length(unscaled_value)
+                    )
+                    value_bytes = unscaled_value.to_bytes(byte_length, byteorder='big', signed=True)
                 elif any(type_name.startswith(p) for p in ['CHAR', 'VARCHAR', 'STRING']):
                     value_bytes = str(value).encode('utf-8')
                 elif type_name == 'BLOB':

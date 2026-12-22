@@ -118,22 +118,17 @@ public class SparkWriteITCase {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    public void testOverwriteWideDecimalPartition(boolean useV2Write) {
+    public void testOverwriteWideDecimalPartition(boolean useV2Write) throws Exception {
         spark.conf().set("spark.paimon.write.use-v2-write", String.valueOf(useV2Write));
         try {
             spark.sql(
                     "CREATE TABLE T (id INT DEFAULT 4, p STRING COMMENT '__DECIMAL_FIELD;40,2') PARTITIONED BY (p)");
             spark.sql("INSERT INTO T VALUES (1, '10.00'), (2, '20.00')");
-            for (String literal : Arrays.asList("10", "10.004")) {
-                assertThatThrownBy(
-                                () ->
-                                        spark.sql("SELECT * FROM T WHERE false")
-                                                .writeTo("paimon.db.T")
-                                                .overwrite(col("p").equalTo(literal)))
-                        .hasMessageContaining("Non-canonical decimal overwrite predicate");
-            }
+            spark.sql("SELECT 5 AS id, '10.00' AS p")
+                    .writeTo("paimon.db.T")
+                    .overwrite(col("p").equalTo("10.004"));
             assertThat(spark.sql("SELECT * FROM T ORDER BY id").collectAsList().toString())
-                    .isEqualTo("[[1,10.00], [2,20.00]]");
+                    .isEqualTo("[[2,20.00], [5,10.00]]");
             spark.sql("INSERT OVERWRITE TABLE T PARTITION(p='10.0') SELECT 3");
             assertThat(spark.sql("SELECT * FROM T ORDER BY id").collectAsList().toString())
                     .isEqualTo("[[2,20.00], [3,10.00]]");

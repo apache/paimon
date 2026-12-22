@@ -433,7 +433,8 @@ public class OperatorSourceTest {
     @Test
     public void testReadOperator() throws Exception {
         ReadOperator readOperator =
-                new ReadOperator(() -> table.newReadBuilder().newRead(), null, null);
+                new ReadOperator(
+                        () -> table.newReadBuilder().newRead(), null, null, table.rowType(), false);
         OneInputStreamOperatorTestHarness<Split, RowData> harness =
                 new OneInputStreamOperatorTestHarness<>(readOperator);
         harness.setup(
@@ -456,7 +457,8 @@ public class OperatorSourceTest {
     @Test
     public void testReadOperatorWithLimit() throws Exception {
         ReadOperator readOperator =
-                new ReadOperator(() -> table.newReadBuilder().newRead(), null, 2L);
+                new ReadOperator(
+                        () -> table.newReadBuilder().newRead(), null, 2L, table.rowType(), false);
         OneInputStreamOperatorTestHarness<Split, RowData> harness =
                 new OneInputStreamOperatorTestHarness<>(readOperator);
         harness.setup(
@@ -483,7 +485,8 @@ public class OperatorSourceTest {
     @Test
     public void testReadOperatorMetricsRegisterAndUpdate() throws Exception {
         ReadOperator readOperator =
-                new ReadOperator(() -> table.newReadBuilder().newRead(), null, null);
+                new ReadOperator(
+                        () -> table.newReadBuilder().newRead(), null, null, table.rowType(), false);
         OneInputStreamOperatorTestHarness<Split, RowData> harness =
                 new OneInputStreamOperatorTestHarness<>(readOperator);
         harness.setup(

@@ -159,11 +159,11 @@ public class ReadWriteTableITCase extends AbstractTestBase {
         bEnv.executeSql("INSERT INTO dim_amount VALUES (1, ARRAY['1'])").await();
         bEnv.executeSql("CREATE TABLE fact_amount (id INT, m ARRAY<STRING>, pt AS PROCTIME())");
         bEnv.executeSql(
-                        "INSERT INTO fact_amount VALUES (1,ARRAY['1.00']),(2,ARRAY['1.0']),(3,ARRAY['1.004'])")
+                        "INSERT INTO fact_amount VALUES (1,ARRAY['1.00']),(2,ARRAY['1.0']),(3,ARRAY['1.004']),(4,ARRAY['1.005'])")
                 .await();
         testBatchRead(
                 "SELECT f.id, d.id FROM fact_amount f LEFT JOIN dim_amount FOR SYSTEM_TIME AS OF f.pt AS d ON f.m=d.m",
-                Arrays.asList(Row.of(1, 1), Row.of(2, null), Row.of(3, null)));
+                Arrays.asList(Row.of(1, 1), Row.of(2, 1), Row.of(3, 1), Row.of(4, null)));
     }
 
     @ParameterizedTest

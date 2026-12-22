@@ -93,20 +93,6 @@ class SchemaValidationTest {
                 .hasMessageContaining(option);
     }
 
-    @Test
-    void testWideDecimalHiveBucketKey() {
-        Schema.Builder builder =
-                Schema.newBuilder()
-                        .column("amount", DataTypes.DECIMAL(39, 0))
-                        .column("id", DataTypes.INT())
-                        .primaryKey("amount", "id")
-                        .option("bucket", "8")
-                        .option("bucket-function.type", "hive");
-        assertThatThrownBy(() -> validateTableSchema(TableSchema.create(0, builder.build())))
-                .hasMessageContaining("Hive bucket keys do not support DECIMAL precision");
-        validateTableSchema(TableSchema.create(0, builder.option("bucket-key", "id").build()));
-    }
-
     @ParameterizedTest
     @ValueSource(
             strings = {

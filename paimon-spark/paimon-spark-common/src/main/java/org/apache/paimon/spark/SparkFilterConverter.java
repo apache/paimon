@@ -22,9 +22,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
-import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.DecimalUtils;
 
 import org.apache.spark.sql.sources.AlwaysFalse;
 import org.apache.spark.sql.sources.AlwaysTrue;
@@ -207,22 +205,9 @@ public class SparkFilterConverter {
     }
 
     public String convertString(String field, Object value) {
-        // Static assignments have already been normalized by the analyzer. Rounding an
-        // arbitrary overwrite predicate here could delete an unrelated partition.
-        int index = rowType.getFieldIndex(field);
-        if (index >= 0 && DataTypeChecks.isDecimal256(rowType.getTypeAt(index))) {
-            DecimalType type = (DecimalType) rowType.getTypeAt(index);
-            if (value == null) {
-                return null;
-            }
-            String text = value.toString();
-            if (!text.equals(
-                    DecimalUtils.parseDecimal(text, type.getPrecision(), type.getScale())
-                            .toString())) {
-                throw new IllegalArgumentException(
-                        "Non-canonical decimal overwrite predicate for " + field + ": " + text);
-            }
-            return text;
+        // Partition specs are strings. The table converts them to the stored partition type.
+        if (value == null || value instanceof String) {
+            return (String) value;
         }
         Object literal = convertLiteral(field, value);
         return literal == null ? null : literal.toString();

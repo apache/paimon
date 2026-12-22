@@ -28,12 +28,11 @@ import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.PaimonWriteRequirement
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.types.{DataTypeChecks, DecimalType}
-import org.apache.paimon.utils.{DecimalUtils, GeneratedColumn}
+import org.apache.paimon.utils.GeneratedColumn
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.ResolvedTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, EqualNullSafe, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, _}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -381,37 +380,9 @@ object PaimonAnalysis {
 
 case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[LogicalPlan] {
 
-  // Spark tags the cast for an assigned partition column. Its overwrite filter has a
-  // separate cast of the same literal, which can use a different ANSI mode.
-  private def isStaticAssignment(query: LogicalPlan, name: String, value: Cast): Boolean =
-    query.exists {
-      case p: Project =>
-        p.projectList.exists {
-          case Alias(c: Cast, `name`) =>
-            c.getTagValue(Compatibility.castByTableInsertionTag).isDefined && c.child == value.child
-          case _ => false
-        }
-      case _ => false
-    }
-
   override def apply(plan: LogicalPlan): LogicalPlan = {
     val withoutHiveDynamicPartitionMarkers = AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      plan.transformDown {
-        case PaimonHiveDynamicPartitionQuery(_, child) => child
-        case o: OverwriteByExpression if isPaimonTable(o.table) =>
-          val rowType = PaimonRelation.unapply(o.table).get.getTable.rowType()
-          val filter = o.deleteExpr.transform {
-            case EqualNullSafe(attr: Attribute, value: Cast)
-                if value.foldable && rowType.containsField(attr.name) &&
-                  DataTypeChecks.isDecimal256(rowType.getField(attr.name).`type`()) &&
-                  isStaticAssignment(o.query, attr.name, value) =>
-              val t = rowType.getField(attr.name).`type`().asInstanceOf[DecimalType]
-              val canonical = Option(value.eval()).map(
-                v => DecimalUtils.parseDecimal(v.toString, t.getPrecision, t.getScale).toString)
-              EqualNullSafe(attr, Literal.create(canonical.orNull, attr.dataType))
-          }
-          if (filter eq o.deleteExpr) o else o.copy(deleteExpr = filter)
-      }
+      plan.transformDown { case PaimonHiveDynamicPartitionQuery(_, child) => child }
     }
 
     withoutHiveDynamicPartitionMarkers match {

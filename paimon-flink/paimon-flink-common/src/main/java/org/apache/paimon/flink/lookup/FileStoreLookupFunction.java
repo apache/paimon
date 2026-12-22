@@ -98,7 +98,6 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
     @Nullable private final int[] outputProjection;
 
     private final List<String> joinKeys;
-    private final DecimalLookupKeyFilter decimalKeyFilter;
     @Nullable private final Predicate predicate;
     @Nullable private final RefreshBlacklist refreshBlacklist;
     @Nullable private final ShuffleStrategy strategy;
@@ -145,8 +144,6 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
                 Arrays.stream(joinKeyIndex)
                         .mapToObj(i -> rowType.getFieldNames().get(projection[i]))
                         .collect(Collectors.toList());
-
-        this.decimalKeyFilter = new DecimalLookupKeyFilter(rowType, joinKeys);
 
         List<String> outputFields =
                 Arrays.stream(projection)
@@ -332,9 +329,6 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
     }
 
     public Collection<RowData> lookup(RowData keyRow) {
-        if (!decimalKeyFilter.canMatch(keyRow)) {
-            return Collections.emptyList();
-        }
         try {
             tryRefresh();
 

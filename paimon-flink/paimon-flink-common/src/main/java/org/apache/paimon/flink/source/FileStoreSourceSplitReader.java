@@ -86,7 +86,7 @@ public class FileStoreSourceSplitReader
             TableRead tableRead,
             @Nullable RecordLimiter limiter,
             FileStoreSourceReaderMetrics metrics,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor) {
         this(tableRead, limiter, metrics, readType, blobAsDescriptor, 0);
     }
@@ -95,7 +95,7 @@ public class FileStoreSourceSplitReader
             TableRead tableRead,
             @Nullable RecordLimiter limiter,
             FileStoreSourceReaderMetrics metrics,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor,
             int maxRecordsPerPoll) {
         checkArgument(maxRecordsPerPoll >= 0, "scan.max-records-per-poll must not be negative.");

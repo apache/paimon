@@ -58,7 +58,7 @@ public class ReadOperator extends AbstractStreamOperator<RowData>
 
     private final SerializableSupplier<TableRead> readSupplier;
     @Nullable private final NestedProjectedRowData nestedProjectedRowData;
-    @Nullable private final RowType readType;
+    private final RowType readType;
     private final boolean blobAsDescriptor;
 
     private transient TableRead read;
@@ -79,15 +79,8 @@ public class ReadOperator extends AbstractStreamOperator<RowData>
     public ReadOperator(
             SerializableSupplier<TableRead> readSupplier,
             @Nullable NestedProjectedRowData nestedProjectedRowData,
-            @Nullable Long limit) {
-        this(readSupplier, nestedProjectedRowData, limit, null, false);
-    }
-
-    public ReadOperator(
-            SerializableSupplier<TableRead> readSupplier,
-            @Nullable NestedProjectedRowData nestedProjectedRowData,
             @Nullable Long limit,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor) {
         this.readSupplier = readSupplier;
         this.nestedProjectedRowData = nestedProjectedRowData;

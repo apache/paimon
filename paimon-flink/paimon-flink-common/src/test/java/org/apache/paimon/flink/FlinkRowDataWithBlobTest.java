@@ -26,14 +26,14 @@ import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.UriReader;
 
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.MapData;
 import org.junit.jupiter.api.Test;
 
-import java.util.Arrays;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -42,6 +42,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link FlinkRowDataWithBlob}. */
 public class FlinkRowDataWithBlobTest {
+
+    private static final RowType MAP_TYPE =
+            RowType.of(DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB()));
 
     @Test
     public void testRawAndArrayBlobAsData() {
@@ -56,8 +59,14 @@ public class FlinkRowDataWithBlobTest {
                                 new Object[] {Blob.fromData(first), null, Blob.fromData(second)}),
                         new GenericArray(new Object[] {normal}));
 
-        FlinkRowDataWithBlob rowData =
-                new FlinkRowDataWithBlob(row, new HashSet<>(Arrays.asList(0, 1)), false);
+        FlinkRowData rowData =
+                new FlinkRowData.Factory(
+                                RowType.of(
+                                        DataTypes.BLOB(),
+                                        DataTypes.ARRAY(DataTypes.BLOB()),
+                                        DataTypes.ARRAY(DataTypes.BYTES())),
+                                false)
+                        .create(row);
 
         assertThat(rowData.getBinary(0)).isEqualTo(raw);
         ArrayData blobArray = rowData.getArray(1);
@@ -80,8 +89,11 @@ public class FlinkRowDataWithBlobTest {
                         new GenericArray(
                                 new Object[] {Blob.fromDescriptor(uriReader, arrayDescriptor)}));
 
-        FlinkRowDataWithBlob rowData =
-                new FlinkRowDataWithBlob(row, new HashSet<>(Arrays.asList(0, 1)), true);
+        FlinkRowData rowData =
+                new FlinkRowData.Factory(
+                                RowType.of(DataTypes.BLOB(), DataTypes.ARRAY(DataTypes.BLOB())),
+                                true)
+                        .create(row);
 
         assertThat(rowData.getBinary(0)).isEqualTo(rawDescriptor.serialize());
         assertThat(rowData.getArray(1).getBinary(0)).isEqualTo(arrayDescriptor.serialize());
@@ -95,9 +107,9 @@ public class FlinkRowDataWithBlobTest {
         map.put(BinaryString.fromString("first"), Blob.fromData(first));
         map.put(BinaryString.fromString("null"), null);
 
-        FlinkRowDataWithBlob dataRow =
-                new FlinkRowDataWithBlob(
-                        GenericRow.of(new GenericMap(map)), new HashSet<>(Arrays.asList(0)), false);
+        FlinkRowData dataRow =
+                new FlinkRowData.Factory(MAP_TYPE, false)
+                        .create(GenericRow.of(new GenericMap(map)));
         MapData dataMap = dataRow.getMap(0);
         assertThat(dataMap.size()).isEqualTo(2);
         assertThat(dataMap.keyArray().getString(0).toString()).isEqualTo("first");
@@ -109,9 +121,8 @@ public class FlinkRowDataWithBlobTest {
         map.put(
                 BinaryString.fromString("descriptor"),
                 Blob.fromDescriptor(UriReader.fromHttp(), descriptor));
-        FlinkRowDataWithBlob descriptorRow =
-                new FlinkRowDataWithBlob(
-                        GenericRow.of(new GenericMap(map)), new HashSet<>(Arrays.asList(0)), true);
+        FlinkRowData descriptorRow =
+                new FlinkRowData.Factory(MAP_TYPE, true).create(GenericRow.of(new GenericMap(map)));
         assertThat(descriptorRow.getMap(0).valueArray().getBinary(0))
                 .isEqualTo(descriptor.serialize());
     }
@@ -120,9 +131,9 @@ public class FlinkRowDataWithBlobTest {
     public void testMapBlobRejectsNullKey() {
         Map<Object, Object> map = new LinkedHashMap<>();
         map.put(null, Blob.fromData(new byte[] {1}));
-        FlinkRowDataWithBlob rowData =
-                new FlinkRowDataWithBlob(
-                        GenericRow.of(new GenericMap(map)), new HashSet<>(Arrays.asList(0)), false);
+        FlinkRowData rowData =
+                new FlinkRowData.Factory(MAP_TYPE, false)
+                        .create(GenericRow.of(new GenericMap(map)));
 
         assertThatThrownBy(() -> rowData.getMap(0))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -136,8 +147,9 @@ public class FlinkRowDataWithBlobTest {
         GenericRow row =
                 GenericRow.of(new GenericArray(new Object[] {Blob.fromView(viewStruct), null}));
 
-        FlinkRowDataWithBlob rowData =
-                new FlinkRowDataWithBlob(row, new HashSet<>(Arrays.asList(0)), false);
+        FlinkRowData rowData =
+                new FlinkRowData.Factory(RowType.of(DataTypes.ARRAY(DataTypes.BLOB())), false)
+                        .create(row);
 
         ArrayData blobArray = rowData.getArray(0);
         assertThat(blobArray.getBinary(0)).isEqualTo(viewStruct.serialize());

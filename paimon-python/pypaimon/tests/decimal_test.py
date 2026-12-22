@@ -108,12 +108,16 @@ class DecimalTest(unittest.TestCase):
         self.assertEqual(data[40:72], (10**76 - 1).to_bytes(32, 'big', signed=True))
         self.assertEqual(GenericRowDeserializer.from_bytes(serialized, fields).values, values)
 
-    def test_decimal256_negative_sign_byte(self):
-        fields = [DataField(0, "value", AtomicType("DECIMAL(76, 38)"))]
-        row = GenericRow([Decimal("-128e-38")], fields)
-        data = GenericRowSerializer.to_bytes(row)[4:]
-        self.assertEqual(struct.unpack_from('<q', data, 8)[0], (16 << 32) | 1)
-        self.assertEqual(data[16:], b'\x80' + bytes(31))
+    def test_decimal_row_encoding(self):
+        # Preserve the Decimal128 encoding and match BigInteger.toByteArray for Decimal256.
+        for precision, size, encoded in [(38, 16, b'\xff\x80'), (39, 32, b'\x80'), (76, 32, b'\x80')]:
+            fields = [DataField(0, "value", AtomicType("DECIMAL(%d, 2)" % precision))]
+            rows = [GenericRow([Decimal(v)], fields) for v in ("-1.28", "-1.280", "-1.284")]
+            data = [GenericRowSerializer.to_bytes(row) for row in rows]
+            self.assertEqual(struct.unpack_from('<q', data[0], 12)[0], (16 << 32) | len(encoded))
+            self.assertEqual(data[0][20:], encoded.ljust(size, b'\x00'))
+            self.assertEqual(data[0], data[1])
+            self.assertEqual(data[0], data[2])
 
     def test_decimal_mixed_with_other_types(self):
         """Test decimal fields mixed with other types in a single row."""

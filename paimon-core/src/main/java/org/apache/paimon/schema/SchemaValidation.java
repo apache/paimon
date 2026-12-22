@@ -1385,11 +1385,6 @@ public class SchemaValidation {
                     "A custom bucket-function.provider requires a fixed positive bucket count.");
             // Validate provider discovery and bucket-key compatibility before creating the table.
             BucketFunction.create(options, schema.logicalBucketKeyType());
-        } else if (options.bucketFunctionType() == CoreOptions.BucketFunctionType.HIVE) {
-            checkArgument(
-                    !DataTypeChecks.containsDecimal256(schema.logicalBucketKeyType()),
-                    "Hive bucket keys do not support DECIMAL precision above %s.",
-                    DecimalType.MAX_DECIMAL128_PRECISION);
         }
         if (bucket == -1) {
             if (options.toMap().get(BUCKET_KEY.key()) != null) {

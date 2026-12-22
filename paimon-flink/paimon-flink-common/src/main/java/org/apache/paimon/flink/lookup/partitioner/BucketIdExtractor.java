@@ -24,7 +24,6 @@ import org.apache.paimon.codegen.CodeGenUtils;
 import org.apache.paimon.codegen.Projection;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.flink.FlinkRowWrapper;
-import org.apache.paimon.flink.lookup.DecimalLookupKeyFilter;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
@@ -45,7 +44,6 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 public class BucketIdExtractor implements Serializable {
 
     private final int numBuckets;
-    private final DecimalLookupKeyFilter decimalKeyFilter;
 
     private final TableSchema tableSchema;
 
@@ -70,16 +68,10 @@ public class BucketIdExtractor implements Serializable {
         this.joinKeyFieldNames = joinKeyFieldNames;
         this.bucketKeyFieldNames = bucketKeyFieldNames;
         this.tableSchema = tableSchema;
-        this.decimalKeyFilter =
-                new DecimalLookupKeyFilter(tableSchema.logicalRowType(), joinKeyFieldNames);
     }
 
     public int extractBucketId(RowData joinKeyRow) {
         checkState(joinKeyRow.getArity() == joinKeyFieldNames.size());
-        if (!decimalKeyFilter.canMatch(joinKeyRow)) {
-            // Any bucket is valid. The lookup will return no match without parsing the key.
-            return 0;
-        }
         if (bucketKeyProjection == null) {
             bucketKeyProjection = generateBucketKeyProjection();
         }

@@ -29,10 +29,12 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VectorType;
 
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.DecimalData;
@@ -45,27 +47,22 @@ import org.apache.flink.types.RowKind;
 import org.apache.flink.types.variant.BinaryVariant;
 import org.apache.flink.types.variant.Variant;
 
-import javax.annotation.Nullable;
-
 import java.io.Serializable;
 import java.util.HashSet;
 import java.util.Set;
 
 import static org.apache.paimon.flink.FlinkRowWrapper.fromFlinkRowKind;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Convert to Flink row data. */
 public class FlinkRowData implements RowData {
 
     protected InternalRow row;
-    @Nullable private final RowType rowType;
+    private final RowType rowType;
 
-    public FlinkRowData(InternalRow row) {
-        this(row, null);
-    }
-
-    public FlinkRowData(InternalRow row, @Nullable RowType rowType) {
+    public FlinkRowData(InternalRow row, RowType rowType) {
         this.row = row;
-        this.rowType = rowType;
+        this.rowType = checkNotNull(rowType);
     }
 
     /** Resolves conversions once for the projected Paimon schema used by a reader. */
@@ -73,22 +70,16 @@ public class FlinkRowData implements RowData {
 
         private static final long serialVersionUID = 1L;
 
-        @Nullable private final RowType rowType;
+        private final RowType rowType;
         private final Set<Integer> blobFields = new HashSet<>();
         private final boolean blobAsDescriptor;
 
-        public Factory(@Nullable RowType readType, boolean blobAsDescriptor) {
+        public Factory(RowType readType, boolean blobAsDescriptor) {
             this.blobAsDescriptor = blobAsDescriptor;
-            // Only wide decimals require type information when Flink calls getString.
-            this.rowType =
-                    readType != null && DataTypeChecks.containsDecimal256(readType)
-                            ? readType
-                            : null;
-            if (readType != null) {
-                for (int i = 0; i < readType.getFieldCount(); i++) {
-                    if (BlobType.isBlobFileField(readType.getTypeAt(i))) {
-                        blobFields.add(i);
-                    }
+            this.rowType = readType;
+            for (int i = 0; i < readType.getFieldCount(); i++) {
+                if (BlobType.isBlobFileField(readType.getTypeAt(i))) {
+                    blobFields.add(i);
                 }
             }
         }
@@ -100,9 +91,8 @@ public class FlinkRowData implements RowData {
         }
     }
 
-    @Nullable
     protected DataType fieldType(int pos) {
-        return rowType == null ? null : rowType.getTypeAt(pos);
+        return rowType.getTypeAt(pos);
     }
 
     public FlinkRowData replace(InternalRow row) {
@@ -214,13 +204,9 @@ public class FlinkRowData implements RowData {
     protected static class FlinkArrayData implements ArrayData {
 
         private final InternalArray array;
-        @Nullable private final DataType elementType;
+        private final DataType elementType;
 
-        protected FlinkArrayData(InternalArray array) {
-            this(array, null);
-        }
-
-        protected FlinkArrayData(InternalArray array, @Nullable DataType elementType) {
+        protected FlinkArrayData(InternalArray array, DataType elementType) {
             this.array = array;
             this.elementType = elementType;
         }
@@ -354,9 +340,9 @@ public class FlinkRowData implements RowData {
     private static class FlinkMapData implements MapData {
 
         private final InternalMap map;
-        @Nullable private final DataType type;
+        private final DataType type;
 
-        private FlinkMapData(InternalMap map, @Nullable DataType type) {
+        private FlinkMapData(InternalMap map, DataType type) {
             this.map = map;
             this.type = type;
         }
@@ -375,24 +361,26 @@ public class FlinkRowData implements RowData {
         public ArrayData valueArray() {
             return new FlinkArrayData(
                     map.valueArray(),
-                    type instanceof MapType ? ((MapType) type).getValueType() : null);
+                    type instanceof MultisetType
+                            ? DataTypes.INT().notNull()
+                            : ((MapType) type).getValueType());
         }
     }
 
-    @Nullable
-    private static DataType arrayElementType(@Nullable DataType type) {
-        return type instanceof ArrayType ? ((ArrayType) type).getElementType() : null;
+    private static DataType arrayElementType(DataType type) {
+        return type instanceof VectorType
+                ? ((VectorType) type).getElementType()
+                : ((ArrayType) type).getElementType();
     }
 
-    @Nullable
-    protected static DataType mapKeyType(@Nullable DataType type) {
+    protected static DataType mapKeyType(DataType type) {
         if (type instanceof MultisetType) {
             return ((MultisetType) type).getElementType();
         }
-        return type instanceof MapType ? ((MapType) type).getKeyType() : null;
+        return ((MapType) type).getKeyType();
     }
 
-    private static StringData readString(DataGetters data, int pos, @Nullable DataType type) {
+    private static StringData readString(DataGetters data, int pos, DataType type) {
         if (DataTypeChecks.isDecimal256(type)) {
             DecimalType decimal = (DecimalType) type;
             return StringData.fromString(

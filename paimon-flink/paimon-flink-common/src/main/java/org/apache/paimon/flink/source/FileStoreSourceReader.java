@@ -52,7 +52,7 @@ public class FileStoreSourceReader
             IOManager ioManager,
             @Nullable Long limit,
             @Nullable NestedProjectedRowData rowData,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor) {
         this(
                 readerContext,
@@ -73,7 +73,7 @@ public class FileStoreSourceReader
             IOManager ioManager,
             @Nullable Long limit,
             @Nullable NestedProjectedRowData rowData,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor,
             int maxRecordsPerPoll) {
         // limiter is created in SourceReader, it can be shared in all split readers

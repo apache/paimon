@@ -29,8 +29,6 @@ import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.MapData;
 
-import javax.annotation.Nullable;
-
 import java.util.Set;
 
 /** Convert to Flink row data with blob. */
@@ -40,15 +38,7 @@ public class FlinkRowDataWithBlob extends FlinkRowData {
     private final boolean blobAsDescriptor;
 
     public FlinkRowDataWithBlob(
-            InternalRow row, Set<Integer> blobFields, boolean blobAsDescriptor) {
-        this(row, null, blobFields, blobAsDescriptor);
-    }
-
-    public FlinkRowDataWithBlob(
-            InternalRow row,
-            @Nullable RowType rowType,
-            Set<Integer> blobFields,
-            boolean blobAsDescriptor) {
+            InternalRow row, RowType rowType, Set<Integer> blobFields, boolean blobAsDescriptor) {
         super(row, rowType);
         this.blobFields = blobFields;
         this.blobAsDescriptor = blobAsDescriptor;
