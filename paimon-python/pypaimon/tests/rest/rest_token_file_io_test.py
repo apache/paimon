@@ -123,6 +123,27 @@ class RESTTokenFileIOTest(unittest.TestCase):
             self.assertEqual(2, len(issued))
             self.assertEqual(b'x', stream.read())
 
+    def test_avro_opens_with_current_filesystem_after_path_resolution(self):
+        import fastavro
+        from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        path = os.path.join(self.temp_dir, 'data.avro')
+        schema = {'type': 'record', 'name': 'row', 'fields': [{'name': 'id', 'type': 'int'}]}
+        with open(path, 'wb') as output:
+            fastavro.writer(output, schema, [{'id': 7}])
+
+        file_io = RESTTokenFileIO(self.identifier, self.warehouse_path, self.catalog_options)
+        current = LocalFileIO()
+        previous = MagicMock(wraps=current)
+        previous.filesystem.open_input_file.side_effect = AssertionError('opened with the previous filesystem')
+        with patch.object(file_io, 'file_io', side_effect=[previous, current]):
+            reader = FormatAvroReader(file_io, path, ['id'], [DataField(0, 'id', AtomicType('INT'))], None)
+            try:
+                self.assertEqual(reader.read_arrow_batch().to_pylist(), [{'id': 7}])
+            finally:
+                reader.close()
+
     def test_file_io_cache_separates_paths_and_options_with_same_token(self):
         token = self._valid_token("shared")
         legacy = Options({OssOptions.OSS_IMPL.key(): "legacy"})

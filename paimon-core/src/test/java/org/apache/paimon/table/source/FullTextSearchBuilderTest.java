@@ -1414,6 +1414,39 @@ public class FullTextSearchBuilderTest extends TableTestBase {
     }
 
     @Test
+    void testFastFullTextSearchKeepsExactOrMatchWithArrayFieldFilter() throws Exception {
+        String name = "full_text_fm_array_field_filter";
+        Identifier identifier = identifier(name);
+        FileStoreTable table =
+                createTable(name, "fast", false)
+                        .copy(
+                                Collections.singletonMap(
+                                        FMGlobalIndexOptions.PARTITION_ROW_COUNT.key(), "1"));
+        String[] documents = {"paimon lake aaaa", "paimon lake bbbb"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitTextColumnIndex(table, documents, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        catalog.alterTable(
+                identifier,
+                SchemaChange.addColumn(
+                        "tags",
+                        DataTypes.ARRAY(RowType.of(new DataField(10, "key", DataTypes.INT())))),
+                false);
+        table = getTable(identifier);
+        table.setGlobalIndexCache(new GlobalIndexCache(1 << 20, 1 << 20));
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate left = builder.contains(1, BinaryString.fromString("aaaa"));
+        Predicate right = builder.contains(1, BinaryString.fromString("bbbb"));
+        Predicate exact = builder.equal(0, 0);
+        // Each FM partition proves one substring is absent before attempting to locate matches.
+        Predicate array = builder.arrayContains("tags.key", 1);
+        Predicate filter = PredicateBuilder.or(PredicateBuilder.and(left, right, array), exact);
+        assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(0L);
+    }
+
+    @Test
     public void testFullTextSearchWithExactBitmapStringPredicates() throws Exception {
         FileStoreTable table = createTable("full_text_bitmap", "fast", false);
         String[] documents = {"paimon alpha", "paimon zeta"};

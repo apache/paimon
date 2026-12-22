@@ -120,6 +120,12 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
     }
 
     @Override
+    public Optional<List<GlobalIndexIOMeta>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<List<GlobalIndexIOMeta>> visitArrayContains(FieldRef fieldRef, Object literal) {
         return Optional.empty();
     }
@@ -221,10 +227,23 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
-        if (from == null || to == null || compareKeys(from, to) > 0) {
+        return selectRange(from, to, true, true);
+    }
+
+    Optional<List<GlobalIndexIOMeta>> selectRange(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        if (from == null || to == null) {
             return Optional.of(Collections.emptyList());
         }
-        return Optional.of(filter(meta -> !meta.onlyNulls() && overlaps(meta, from, to)));
+        int boundsOrder = compareKeys(from, to);
+        if (boundsOrder > 0 || (boundsOrder == 0 && !(fromInclusive && toInclusive))) {
+            return Optional.of(Collections.emptyList());
+        }
+        return Optional.of(
+                filter(
+                        meta ->
+                                !meta.onlyNulls()
+                                        && overlaps(meta, from, to, fromInclusive, toInclusive)));
     }
 
     @Override
@@ -266,13 +285,21 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
     }
 
     protected boolean overlaps(SortedIndexFileMeta meta, Object from, Object to) {
-        if (meta.firstKey() != null && comparator.compare(to, deserialize(meta.firstKey())) < 0) {
+        return overlaps(meta, from, to, true, true);
+    }
+
+    private boolean overlaps(
+            SortedIndexFileMeta meta,
+            Object from,
+            Object to,
+            boolean fromInclusive,
+            boolean toInclusive) {
+        int upper = compareFirstKey(meta, to);
+        if (upper > 0 || (upper == 0 && !toInclusive)) {
             return false;
         }
-        if (meta.lastKey() != null && comparator.compare(from, deserialize(meta.lastKey())) > 0) {
-            return false;
-        }
-        return true;
+        int lower = compareLastKey(meta, from);
+        return lower > 0 || (lower == 0 && fromInclusive);
     }
 
     protected int compareFirstKey(SortedIndexFileMeta meta, Object literal) {

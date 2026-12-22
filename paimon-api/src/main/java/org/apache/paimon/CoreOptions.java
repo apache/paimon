@@ -1640,12 +1640,6 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Define partition by table options, cannot define partition on DDL and table options at the same time.");
 
-    public static final ConfigOption<Float> LOOKUP_HASH_LOAD_FACTOR =
-            key("lookup.hash-load-factor")
-                    .floatType()
-                    .defaultValue(0.75F)
-                    .withDescription("The index load factor for lookup.");
-
     public static final ConfigOption<Long> LOOKUP_CACHE_ROWS =
             key("lookup.cache-rows")
                     .longType()
@@ -2866,6 +2860,28 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to compact blob files when compacting a data evolution table.");
 
+    public static final ConfigOption<Boolean> BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS =
+            key("blob-compaction.remove-deleted-payloads")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether blob compaction replaces the payloads of rows marked as "
+                                    + "deleted by deletion vectors with NULL placeholders, "
+                                    + "preserving row IDs and deletion vectors. Requires "
+                                    + "blob-compaction.enabled and deletion-vectors.enabled.");
+
+    public static final ConfigOption<Double> BLOB_COMPACTION_DELETE_RATIO_THRESHOLD =
+            key("blob-compaction.delete-ratio-threshold")
+                    .doubleType()
+                    .defaultValue(0.3d)
+                    .withDescription(
+                            "Minimum fraction of deleted rows that triggers a single-file rewrite "
+                                    + "when blob-compaction.remove-deleted-payloads is enabled. "
+                                    + "The calculation excludes rows whose payloads were already "
+                                    + "removed. Multi-file merges remove deleted payloads even "
+                                    + "below this threshold. "
+                                    + "Must be finite and in (0.0, 1.0].");
+
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =
             key("snapshot.ignore-empty-commit")
                     .booleanType()
@@ -3133,17 +3149,6 @@ public class CoreOptions implements Serializable {
                     .longType()
                     .defaultValue(100000L)
                     .withDescription("Row count per shard for global index.");
-
-    public static final ConfigOption<Integer> GLOBAL_INDEX_BUILD_MAX_SHARD =
-            key("global-index.build.max-shard")
-                    .intType()
-                    .defaultValue(32)
-                    .withDescription(
-                            "The preferred max number of shards for building global index. "
-                                    + "If the number of shards calculated by 'global-index.row-count-per-shard' "
-                                    + "exceeds this value, max-shard will be automatically increased "
-                                    + "to accommodate the data volume while keeping "
-                                    + "'global-index.row-count-per-shard' unchanged.");
 
     public static final ConfigOption<Integer> GLOBAL_INDEX_BUILD_MAX_PARALLELISM =
             key("global-index.build.max-parallelism")
@@ -4937,6 +4942,19 @@ public class CoreOptions implements Serializable {
 
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
+    }
+
+    public boolean blobCompactionRemoveDeletedPayloads() {
+        return options.get(BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS);
+    }
+
+    public double blobCompactionDeleteRatioThreshold() {
+        double ratio = options.get(BLOB_COMPACTION_DELETE_RATIO_THRESHOLD);
+        checkArgument(
+                Double.isFinite(ratio) && ratio > 0.0d && ratio <= 1.0d,
+                "The option %s must be finite and in (0.0, 1.0].",
+                BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key());
+        return ratio;
     }
 
     public boolean prepareCommitWaitCompaction() {

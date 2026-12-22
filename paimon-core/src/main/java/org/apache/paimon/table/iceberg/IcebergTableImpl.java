@@ -72,6 +72,11 @@ public class IcebergTableImpl implements ReadonlyTable, IcebergTable {
     }
 
     @Override
+    public Identifier identifier() {
+        return identifier;
+    }
+
+    @Override
     public String fullName() {
         return identifier.getFullName();
     }

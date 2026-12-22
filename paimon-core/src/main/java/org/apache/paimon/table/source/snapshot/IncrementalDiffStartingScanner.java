@@ -54,6 +54,14 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
         this.startingSnapshotId = start.id();
     }
 
+    public Snapshot start() {
+        return start;
+    }
+
+    public Snapshot end() {
+        return end;
+    }
+
     @Override
     public Result scan(SnapshotReader reader) {
         return StartingScanner.fromPlan(reader.withSnapshot(end).readIncrementalDiff(start));

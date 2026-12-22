@@ -200,7 +200,9 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                     centroid ? CentroidIndexMeta.fileRowRange(indexMeta) : indexMeta.rowRange();
             if (centroid) {
                 centroidShardRanges
-                        .computeIfAbsent(centroidGroup(indexEntry), ignored -> new HashSet<>())
+                        .computeIfAbsent(
+                                CentroidIndexMeta.centroidGroup(indexEntry),
+                                ignored -> new HashSet<>())
                         .add(range);
             }
             groups.computeIfAbsent(
@@ -212,7 +214,8 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
             IndexManifestEntry router = indexEntries.get(ordinal);
             GlobalIndexMeta meta = router.indexFile().globalIndexMeta();
             Set<Range> populated =
-                    centroidShardRanges.getOrDefault(centroidGroup(router), Collections.emptySet());
+                    centroidShardRanges.getOrDefault(
+                            CentroidIndexMeta.centroidGroup(router), Collections.emptySet());
             long baseline =
                     DataEvolutionIndexSourceMeta.fromIndexFile(router.indexFile()).scanSnapshotId();
             // Only the router records coverage for spans that had no vectors when indexed.
@@ -227,15 +230,6 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
             group.finishAddingIndexes();
         }
         return groups;
-    }
-
-    private static Triple<Pair<BinaryRow, Integer>, Pair<String, Integer>, Range> centroidGroup(
-            IndexManifestEntry entry) {
-        GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-        return Triple.of(
-                Pair.of(entry.partition(), entry.bucket()),
-                Pair.of(entry.indexFile().indexType(), meta.indexFieldId()),
-                meta.rowRange());
     }
 
     private static void collectDeletedIdentifiers(
@@ -393,7 +387,7 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                 IndexManifestEntry entry = indexEntries.get(i);
                 result.add(entry);
                 if (CentroidIndexMeta.isWrapped(entry.indexFile().globalIndexMeta().indexMeta())) {
-                    centroidGroupsToRefresh.add(centroidGroup(entry));
+                    centroidGroupsToRefresh.add(CentroidIndexMeta.centroidGroup(entry));
                 }
             }
         }
@@ -408,7 +402,8 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                     || (entry.kind() == FileKind.ADD
                             && meta != null
                             && CentroidIndexMeta.isWrapped(meta.indexMeta())
-                            && centroidGroupsToRefresh.contains(centroidGroup(entry)))) {
+                            && centroidGroupsToRefresh.contains(
+                                    CentroidIndexMeta.centroidGroup(entry)))) {
                 result.add(entry);
             }
         }

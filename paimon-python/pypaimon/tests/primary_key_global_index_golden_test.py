@@ -24,6 +24,7 @@ import pytest
 
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
+from pypaimon.utils.range import Range
 
 
 GOLDEN_ARCHIVE = os.path.join(
@@ -91,6 +92,51 @@ def test_java_primary_key_vector_index(catalog):
                 .execute_local())
     filtered_rows = _read_search_result(table, filtered)
     assert filtered_rows.column("id").to_pylist() == [3]
+
+
+@pytest.mark.parametrize("deleted,cardinality,ranges,expected,reads", [
+    ([0, 1, 2, 3], 4, None, (), 0),
+    ([1, 3], 2, None, (Range(0, 0), Range(2, 2)), 1),
+    ([0], None, (Range(2, 3), Range(0, 0)), (Range(2, 2),), 1),
+    ([1, 3], 2, (Range(1, 1), Range(3, 3)), (), 1),
+    ([0, 1, 2, 3], None, None, (), 1),
+    ([1, 3], 2, (), (), 0),
+    ([], 0, None, (Range(0, 2),), 0),
+])
+def test_primary_key_vector_pre_filter_deletion_reads(
+        catalog, tmp_path, deleted, cardinality, ranges, expected, reads):
+    from dataclasses import replace
+    from unittest.mock import patch
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read.search.primary_key_vector_scan import _residual_row_ranges
+    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.deletion_file import DeletionFile
+
+    table = catalog.get_table("default.test_pk_vector_golden").copy({
+        "scan.native-plan.enabled": "false", "read.batch-size": "2"})
+    builder = table.new_read_builder()
+    source, = builder.new_scan().plan().splits()
+    file, = source.files
+    vector = BitmapDeletionVector()
+    for position in deleted:
+        vector.delete(position)
+    data = vector.serialize()
+    path = tmp_path / "deleted.dv"
+    path.write_bytes(data)
+    deletion = DeletionFile(str(path), 0, int.from_bytes(data[:4], "big"), cardinality)
+    if not expected:
+        # No predicate column should be read for an excluded file.
+        file = replace(file, file_path=str(tmp_path / "missing.parquet"))
+    split = DataSplit([file], source.partition, source.bucket, True, [deletion])
+
+    # IDs 1 through 4 occupy physical positions 0 through 3.
+    predicate = builder.new_predicate_builder().less_than("id", 4)
+    candidates = {} if ranges is None else {file.file_name: ranges}
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        assert _residual_row_ranges(table, predicate, split, candidates) == {file.file_name: expected}
+    assert read.call_count == reads
+    assert split.data_deletion_files == [deletion]
 
 
 def test_java_primary_key_vector_refinement_uses_persisted_metric(catalog):

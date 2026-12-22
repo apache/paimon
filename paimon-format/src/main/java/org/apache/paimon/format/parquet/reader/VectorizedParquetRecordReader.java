@@ -139,10 +139,11 @@ public class VectorizedParquetRecordReader implements FileRecordReader<InternalR
                                 vectors),
                         fileIO);
         columnVectors = new ParquetColumnVector[fields.size()];
+        ParquetColumnVector.ArrayLevels arrayLevels = new ParquetColumnVector.ArrayLevels();
         for (int i = 0; i < columnVectors.length; i++) {
             columnVectors[i] =
                     new ParquetColumnVector(
-                            fields.get(i), vectors[i], capacity, missingColumns, true);
+                            fields.get(i), vectors[i], capacity, missingColumns, true, arrayLevels);
         }
     }
 
@@ -202,14 +203,13 @@ public class VectorizedParquetRecordReader implements FileRecordReader<InternalR
                             ? defaultBatchSize
                             : readBatchSizer.batchSize().orElse(defaultBatchSize);
             resizeBatchIfNeeded(nextBatchSize);
-            for (ParquetColumnVector vector : columnVectors) {
-                vector.reset();
-            }
             columnarBatch.setNumRows(0);
             checkEndOfRowGroup();
 
             int num = (int) Math.min(nextBatchSize, totalCountLoadedSoFar - rowsReturned);
             for (ParquetColumnVector cv : columnVectors) {
+                // Reset shared levels only after the previous column has been assembled.
+                cv.reset();
                 for (ParquetColumnVector leafCv : cv.getLeaves()) {
                     VectorizedColumnReader columnReader = leafCv.getColumnReader();
                     if (columnReader != null) {

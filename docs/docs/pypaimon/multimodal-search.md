@@ -54,8 +54,9 @@ docs.create_index("content", index_type="full-text")
 
 On a Parquet Data Evolution append table, use `ivf-flat.sharding=centroid`
 to train a router and build a vector shard for each populated centroid.
-Use `extra_fields` to map scalar column names to `bitmap`. For each row-ID range
-with indexed vectors, Paimon writes one Bitmap per configured scalar column.
+Use `extra_fields` to map scalar column names to `bitmap`. Each independent row-ID range
+must contain at least one non-null vector. Paimon writes one Bitmap per configured scalar
+column, even if every value of that column is null.
 Searches can use these Bitmaps for equality, `IN`, null checks, and their `AND`
 and `OR` combinations before ranking.
 Building with `extra_fields` requires `global-index.column-update-action` to

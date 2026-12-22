@@ -137,6 +137,28 @@ public class FileKeyRangesTableTest extends TableTestBase {
     }
 
     @Test
+    public void testBucketFilterOrder() throws Exception {
+        write(table, GenericRow.of(3, 1, 50));
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(1, 0);
+        Predicate upper = builder.lessThan(1, 2);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper)))
+                .containsExactly("{1}-1-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower)))
+                .containsExactly("{1}-1-0");
+    }
+
+    @Test
+    public void testLevelFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(5, 0);
+        Predicate upper = builder.lessThan(5, 3);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower))).isEmpty();
+    }
+
+    @Test
     public void testLevelFilter() throws Exception {
         // compact to produce level-5 files
         compact(table, row(1), 0);

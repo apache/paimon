@@ -217,6 +217,30 @@ public class SortedFileMetaSelectorTest {
     }
 
     @Test
+    void testRangePrunesExclusiveEndpointsBeforeCheckingBudget() {
+        FieldRef ref = new FieldRef(1, "testField", new IntType());
+        KeySerializer serializer = KeySerializer.create(ref.type());
+        SortedFileMetaSelector selector = new SortedFileIndexPlanner(files, serializer, 1);
+
+        // File 1 ends at 10 and file 2 starts at 15. Only one file fits the budget.
+        Assertions.assertThat(selector.visitBetween(ref, 10, 15)).isEmpty();
+        Assertions.assertThat(selector.selectRange(10, 15, true, false).get())
+                .containsExactly(files.get(0));
+        Assertions.assertThat(selector.selectRange(10, 15, false, true).get())
+                .containsExactly(files.get(1));
+        Assertions.assertThat(selector.selectRange(10, 15, false, false))
+                .hasValue(java.util.Collections.emptyList());
+        Assertions.assertThat(selector.selectRange(10, 10, true, true).get())
+                .containsExactly(files.get(0));
+        Assertions.assertThat(selector.selectRange(null, 15, false, true)).isEmpty();
+        Assertions.assertThat(selector.selectRange(10, null, true, false)).isEmpty();
+        Assertions.assertThat(
+                        new SortedFileIndexPlanner(files, serializer, 0)
+                                .selectRange(10, 15, true, false))
+                .isEmpty();
+    }
+
+    @Test
     public void testReaderSelectorLikeSupport() {
         FieldRef ref = new FieldRef(1, "testField", new VarCharType());
         KeySerializer serializer = KeySerializer.create(ref.type());

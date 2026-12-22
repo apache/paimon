@@ -208,13 +208,12 @@ function pytest_check() {
     # the return value of a pipeline is the status of the last command to exit
     # with a non-zero status or zero if no command exited with a non-zero status
     set -o pipefail
-    ($PYTEST_PATH $TEST_DIR) 2>&1 | tee -a $LOG_FILE
+    "$PYTEST_PATH" $TEST_DIR 2>&1 | tee -a "$LOG_FILE"
 
-    PYCODESTYLE_STATUS=$?
-    if [ $PYCODESTYLE_STATUS -ne 0 ]; then
-        print_function "STAGE" "pytest checks... [FAILED]"
-        # Stop the running script.
-        exit 1;
+    local pytest_status=$?
+    if [ "$pytest_status" -ne 0 ]; then
+        print_function "STAGE" "pytest checks... [FAILED] (exit $pytest_status)"
+        exit "$pytest_status"
     else
         print_function "STAGE" "pytest checks... [SUCCESS]"
     fi

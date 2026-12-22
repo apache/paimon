@@ -20,8 +20,7 @@
 import re
 from typing import Optional
 
-from pypaimon.api.api_response import PagedList, Partition
-from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.catalog import Catalog, _responses
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.table import Table
 
@@ -69,7 +68,7 @@ def list_partitions_from_file_system(
         max_results: Optional[int] = None,
         page_token: Optional[str] = None,
         partition_name_pattern: Optional[str] = None,
-) -> PagedList[Partition]:
+) -> '_responses.PagedList[_responses.Partition]':
     """Compute partitions from a table's own metadata (manifest entries).
 
     Mirrors Java ``CatalogUtils.listPartitionsFromFileSystem``: the aggregation
@@ -77,6 +76,7 @@ def list_partitions_from_file_system(
     back to it when the server does not implement the partition-listing
     endpoint.
     """
+    from pypaimon.api.api_response import PagedList, Partition
     from pypaimon.manifest.manifest_file_manager import ManifestFileManager
     from pypaimon.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.table.row.generic_row import GenericRowSerializer

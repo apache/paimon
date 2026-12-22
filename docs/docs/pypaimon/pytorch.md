@@ -71,8 +71,8 @@ positions, including sampling with replacement. For example, `[2, 0, 2]`
 returns `[dataset[2], dataset[0], dataset[2]]`. DataLoader uses this batch
 interface for sampler output. Empty input returns an empty list; out-of-range
 positions raise `IndexError`. These indices are Dataset positions, not Paimon
-`_ROW_ID` values. To fetch an ordered batch of Paimon row IDs directly, use
-[`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
+`_ROW_ID` values. For repeated reads by row ID, see
+[Sampling by Paimon row ID](#sampling-by-paimon-row-id).
 
 **`prefetch_concurrency`** (default: 1): In streaming row mode, controls
 reader threads per DataLoader worker. It has no effect in non-streaming mode.
@@ -85,6 +85,20 @@ It does not change the sampler, DataLoader workers, or streaming prefetch.
 The default (`None`) keeps the underlying Arrow reader's policy. Use `1`
 for serial reads within each split, for example with a throttled HTTP origin.
 When the dataset materializes at construction, the setting applies then.
+
+For aligned Python Data Evolution batches, each Dataset can reuse range
+workers and BLOB input streams across requests. Concurrent first reads of
+the same Dataset share one session. Call `dataset.close()` after the last
+batch to release its resources. A subsequent batch can reopen them.
+
+Each process retains at most 64 idle streams across all datasets. Where
+the file descriptor soft limit is available, the reader reserves 128
+descriptors for active BLOB and scalar reads, reducing the idle limit
+to zero on processes with a soft limit of 128 or less. To lower the limit
+further, set `PYPAIMON_TORCH_MAX_IDLE_STREAMS` before the first read.
+Set it to `0` to disable stream reuse while keeping the range workers.
+Each Dataset keeps its own streams and never waits for an idle slot.
+Idle streams are drained before a fork where Python supports fork hooks.
 
 ### Named nested projections
 
@@ -131,6 +145,28 @@ repeated sources, extracted values and nulls follow the same Arrow request.
 `variant_get` cast errors propagate during construction, while `try_variant_get`
 returns null for failed casts. Initialization retains the Arrow result in memory.
 Batch formats (`"pyarrow"` and `"torch"`) still require `streaming=True`.
+
+### Sampling by Paimon row ID
+
+If a sampler already has Paimon `_ROW_ID` values from the same snapshot,
+reuse the Dataset's split plan across requests. For example, if the
+Dataset contains rows 7 and 12 in that order, their positions are 0 and 1.
+
+```python
+dataset = table_read.to_torch(splits, streaming=False)
+rows = dataset.get_by_row_ids([12, 7, 12])
+```
+
+The result is a list of projected row dictionaries in request order,
+including repeats. Empty input returns `[]`. An ID outside the selected
+ranges raises `KeyError` before reading the batch. Negative IDs do not
+count backwards from the end.
+
+This method requires a lazy Data Evolution Dataset with row tracking
+and disjoint row ID ranges. Materialized datasets, limits, row filters,
+deletion vectors and authorization wrappers raise `ValueError`.
+For an Arrow table or an explicit snapshot or tag, use
+[`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
 
 ### Distributed Sharding
 

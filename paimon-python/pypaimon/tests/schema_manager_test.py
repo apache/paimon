@@ -1503,5 +1503,58 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
         self.assertEqual(0, self.manager.latest().id)
 
 
+class TestOssSchemaLookup(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from pypaimon.filesystem.oss_file_io import OssFileIO
+
+        self.io = Mock(spec=OssFileIO)
+        self.io._legacy_oss_mode.return_value = False
+        self.manager = SchemaManager(self.io, "oss://test/table")
+        self.io.list_status.return_value = [Mock(path="schema/schema-2"), Mock(path="schema/schema-10")]
+
+    def test_latest_reads_listed_version_once(self):
+        with patch.object(TableSchema, 'from_json', return_value=object()) as decode:
+            self.assertIs(self.manager.latest(), self.manager.latest())
+            decode.assert_called_once()
+        self.assertEqual(2, self.io.list_status.call_count)
+        self.io.read_file_utf8.assert_called_once_with('oss://test/table/schema/schema-10')
+        self.io.exists.assert_not_called()
+
+    def test_other_schemes_keep_directory_probe(self):
+        from unittest.mock import Mock
+
+        io = Mock(spec=FileIO)
+        io.exists.return_value = False
+        local = SchemaManager(io, "file:///tmp/table")
+        with patch.dict("sys.modules", {"pypaimon.filesystem.oss_file_io": None}):
+            self.assertIsNone(local.latest())
+        io.exists.assert_called_once_with('file:///tmp/table/schema')
+        io.list_status.assert_not_called()
+
+    def test_explicit_schema_id_still_checks_existence(self):
+        self.io.exists.return_value = False
+        self.assertIsNone(self.manager.get_schema(10))
+        self.io.exists.assert_called_once_with('oss://test/table/schema/schema-10')
+        self.io.read_file_utf8.assert_not_called()
+
+    def test_missing_and_concurrently_removed_schema(self):
+        self.io.read_file_utf8.side_effect = FileNotFoundError()
+        self.assertIsNone(self.manager.latest())
+        self.assertEqual({}, self.manager.schema_cache)
+        self.io.read_file_utf8.side_effect = PermissionError()
+        with self.assertRaises(RuntimeError):
+            self.manager.latest()
+        self.io.list_status.return_value = []
+        self.assertIsNone(self.manager.latest())
+        self.io.exists.assert_not_called()
+
+    def test_legacy_oss_missing_directory(self):
+        self.io._legacy_oss_mode.return_value = True
+        self.io.exists.return_value = False
+        self.assertIsNone(self.manager.latest())
+        self.io.list_status.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

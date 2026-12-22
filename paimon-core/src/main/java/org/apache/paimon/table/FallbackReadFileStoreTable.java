@@ -119,6 +119,13 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         return other;
     }
 
+    public FileStoreTable branchTable(boolean isFallback) {
+        if (wrappedFirst) {
+            return isFallback ? other : wrapped;
+        }
+        return isFallback ? wrapped : other;
+    }
+
     @Override
     public FileStoreTable copy(Map<String, String> dynamicOptions) {
         return new FallbackReadFileStoreTable(

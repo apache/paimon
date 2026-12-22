@@ -40,7 +40,7 @@ from pypaimon.common.options.config import CatalogOptions, OssOptions, PVFSOptio
 from pypaimon.common.identifier import Identifier
 from pypaimon.filesystem.jindo_file_system_handler import (
     JINDO_AVAILABLE,
-    JINDO_OSSFS_AVAILABLE,
+    _load_jindo_ossfs,
     create_jindo_oss_filesystem,
 )
 from pypaimon.schema.schema import Schema
@@ -48,6 +48,7 @@ from pypaimon.schema.schema import Schema
 logger = logging.getLogger(__name__)
 
 PROTOCOL_NAME = "pvfs"
+JINDO_OSSFS_AVAILABLE = JINDO_AVAILABLE and _load_jindo_ossfs() is not None
 
 
 class StorageType(Enum):
@@ -493,11 +494,10 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
             raise Exception("makedirs is not supported for path: {}".format(path))
         elif isinstance(pvfs_identifier, PVFSDatabaseIdentifier):
             try:
-                rest_api.create_database(pvfs_identifier.catalog, {})
-            except AlreadyExistsException as e:
-                if exist_ok:
-                    pass
-                raise e
+                rest_api.create_database(pvfs_identifier.database, {})
+            except AlreadyExistsException:
+                if not exist_ok:
+                    raise
         elif isinstance(pvfs_identifier, PVFSTableIdentifier):
             if pvfs_identifier.sub_path is None:
                 try:
