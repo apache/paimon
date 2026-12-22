@@ -19,6 +19,8 @@
 package org.apache.paimon.format;
 
 import org.apache.paimon.data.BinaryArray;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
@@ -37,6 +39,8 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.memory.MemorySegment;
+import org.apache.paimon.memory.MemorySegmentUtils;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.types.ArrayType;
@@ -61,6 +65,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.IntStream;
 
 import static org.apache.paimon.data.BinaryString.fromString;
+import static org.apache.paimon.statistics.SimpleColStatsCollector.createFullStatsFactories;
 import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -155,6 +160,64 @@ public abstract class FormatReadWriteTest {
             assertThat(blobs.isNullAt(1)).isTrue();
             assertThat(blobs.getBlob(2).toDescriptor()).isEqualTo(second);
         }
+    }
+
+    protected void testReusedStringBuffersRoundTrip() throws IOException {
+        FileFormat format = fileFormat();
+        RowType rowType = DataTypes.ROW(DataTypes.STRING());
+        List<String> expected = new ArrayList<>();
+        try (PositionOutputStream out = fileIO.newOutputStream(file, false)) {
+            FormatWriter writer = format.createWriterFactory(rowType).create(out, compression());
+
+            // Rows read from a sort buffer share one buffer, so the writer must not keep
+            // references to the string bytes.
+            BinaryRow row = new BinaryRow(1);
+            BinaryRowWriter rowWriter = new BinaryRowWriter(row);
+            for (int i = 0; i < 100; i++) {
+                String value = String.format("value-%02d", i * 37 % 100);
+                rowWriter.reset();
+                rowWriter.writeString(0, fromString(value));
+                rowWriter.complete();
+                writer.addElement(row);
+                expected.add(value);
+            }
+
+            byte[] split = "value-42 in two segments".getBytes(StandardCharsets.UTF_8);
+            MemorySegment[] segments = {
+                MemorySegment.wrap(new byte[16]), MemorySegment.wrap(new byte[16])
+            };
+            MemorySegmentUtils.copyFromBytes(segments, 3, split, 0, split.length);
+            writer.addElement(GenericRow.of(BinaryString.fromAddress(segments, 3, split.length)));
+            expected.add("value-42 in two segments");
+
+            byte[] offHeap = "value-17 off heap".getBytes(StandardCharsets.UTF_8);
+            MemorySegment offHeapSegment = MemorySegment.allocateOffHeapMemory(32);
+            offHeapSegment.put(5, offHeap, 0, offHeap.length);
+            writer.addElement(
+                    GenericRow.of(
+                            BinaryString.fromAddress(
+                                    new MemorySegment[] {offHeapSegment}, 5, offHeap.length)));
+            expected.add("value-17 off heap");
+
+            writer.close();
+        }
+
+        List<String> actual = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReader(
+                                new FormatReaderContext(
+                                        fileIO, file, fileIO.getFileSize(file), null, null))) {
+            reader.forEachRemaining(r -> actual.add(r.getString(0).toString()));
+        }
+        assertThat(actual).isEqualTo(expected);
+
+        SimpleColStats stats =
+                format.createStatsExtractor(rowType, createFullStatsFactories(1))
+                        .get()
+                        .extract(fileIO, file, fileIO.getFileSize(file))[0];
+        assertThat(stats.min()).isEqualTo(fromString("value-00"));
+        assertThat(stats.max()).isEqualTo(fromString("value-99"));
     }
 
     @Test

@@ -63,6 +63,11 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
         testArrayBlobDescriptorRoundTrip();
     }
 
+    @Test
+    public void testReusedStringBuffers() throws Exception {
+        testReusedStringBuffersRoundTrip();
+    }
+
     private final FileFormat legacyFormat =
             new OrcFileFormat(
                     new FileFormatFactory.FormatContext(
