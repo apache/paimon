@@ -72,6 +72,11 @@ public class CdcMultiplexRecord implements Serializable {
     }
 
     @Override
+    public int hashCode() {
+        return Objects.hash(databaseName, tableName, record);
+    }
+
+    @Override
     public String toString() {
         return databaseName + "." + tableName + " " + record.toString();
     }
