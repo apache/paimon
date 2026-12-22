@@ -859,6 +859,41 @@ class RangeReadSessionTest(unittest.TestCase):
         parent.release('b', fresh)
         self.assertFalse(fresh.closed)
 
+    def test_auto_oss_small_batch_spans(self):
+        from io import BytesIO
+        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        mib = 1 << 20
+        data = b''.join(bytes([i]) * (mib // 4) for i in range(36))
+        batch = [('a', i * (mib // 4), mib // 4) for i in reversed(range(16))]
+        io = LocalFileIO('file:///tmp', Options({}))
+
+        def reads(ranges, workers=4, auto=True):
+            sizes = []
+
+            class Stream(BytesIO):
+                def read(self, size=-1):
+                    sizes.append(size)
+                    return super().read(size)
+
+            session = RangeReadSession(4, auto_oss=auto)
+            self.addCleanup(session.close)
+            with patch.object(io, 'new_input_stream', side_effect=lambda path: Stream(data)):
+                values = io.read_ranges_coalesced(ranges, workers, _session=session)
+            self.assertEqual([data[start:start + size] for _, start, size in ranges], values)
+            return sorted(sizes)
+
+        self.assertEqual([mib] * 4, reads(batch))
+        self.assertEqual([4 * mib], reads(batch, workers=1))
+        self.assertEqual([4 * mib], reads(batch, auto=False))
+        self.assertEqual([mib, 2 * mib], reads([('a', 0, 2 * mib), ('a', 2 * mib, mib)]))
+        self.assertEqual([mib, 8 * mib], reads([('a', i * mib, mib) for i in range(9)]))
+        io.properties = Options({FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH.key(): '1'})
+        self.assertEqual([4 * mib], reads(batch))
+        io.properties = Options({FileIOOptions.READ_COALESCE_MAX_BLOCK.key(): '8 mb'})
+        self.assertEqual([4 * mib], reads(batch))
+
     def test_exclusive_checkout_eviction_and_close(self):
         from io import BytesIO
         from pypaimon.common.range_read_session import RangeReadSession

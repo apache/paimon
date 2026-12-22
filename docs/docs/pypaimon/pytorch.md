@@ -98,6 +98,12 @@ workers and BLOB input streams across requests. Concurrent first reads of
 the same Dataset share one session. Call `dataset.close()` after the last
 batch to release its resources. A subsequent batch can reopen them.
 
+For automatic parallel OSS reads of up to 8 MiB of payloads per batch,
+the reader limits merged spans to 1 MiB so adjacent images can be read
+concurrently. A larger individual image stays intact. This can increase
+the request count. Set `file-io.read-coalesce.max-block` to specify a
+fixed limit instead.
+
 Each process retains at most 64 idle streams across all datasets. Where
 the file descriptor soft limit is available, the reader reserves 128
 descriptors for active BLOB and scalar reads, reducing the idle limit
