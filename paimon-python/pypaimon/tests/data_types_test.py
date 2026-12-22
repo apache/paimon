@@ -25,6 +25,16 @@ from pypaimon.schema.data_types import (DataField, AtomicType, ArrayType, Multis
 
 
 class DataTypesTest(unittest.TestCase):
+    def test_decimal_arrow_precision(self):
+        from pypaimon.common.transform_schema import _paimon_type_to_arrow
+
+        for arrow_type in (pa.decimal128(38, 2), pa.decimal256(39, 0), pa.decimal256(76, 38)):
+            data_type = PyarrowFieldParser.to_paimon_type(arrow_type, True)
+            self.assertEqual(PyarrowFieldParser.from_paimon_type(data_type), arrow_type)
+            self.assertEqual(_paimon_type_to_arrow(str(data_type)), arrow_type)
+        self.assertEqual(PyarrowFieldParser.from_paimon_type(AtomicType("DECIMAL(76)")),
+                         pa.decimal256(76, 0))
+
     def test_large_string_schema_preserves_field_contract(self):
         from pypaimon.schema.schema import Schema
 

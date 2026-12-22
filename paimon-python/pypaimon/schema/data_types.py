@@ -29,6 +29,14 @@ from pyarrow import types
 # number, value kind, row id, ...). User field ids stay strictly below it, so
 # the highest-user-field-id computation can ignore anything from here up.
 SYSTEM_FIELD_ID_START = 2147483647 // 2
+MAX_DECIMAL128_PRECISION = 38
+_DECIMAL_TYPE = re.compile(r'DECIMAL\((\d+)(?:,\s*(\d+))?\)')
+
+
+def decimal_arrow_type(precision: int, scale: int) -> pyarrow.DataType:
+    if precision <= MAX_DECIMAL128_PRECISION:
+        return pyarrow.decimal128(precision, scale)
+    return pyarrow.decimal256(precision, scale)
 
 
 def is_system_field_id(field_id: int) -> bool:
@@ -274,6 +282,19 @@ class MapType(DataType):
     def __str__(self) -> str:
         null_suffix = "" if self.nullable else " NOT NULL"
         return "MAP<{}, {}>{}".format(self.key, self.value, null_suffix)
+
+
+def contains_decimal256(data_type: DataType) -> bool:
+    if isinstance(data_type, RowType):
+        return any(contains_decimal256(field.type) for field in data_type.fields)
+    if isinstance(data_type, (ArrayType, MultisetType, VectorType)):
+        return contains_decimal256(data_type.element)
+    if isinstance(data_type, MapType):
+        return contains_decimal256(data_type.key) or contains_decimal256(data_type.value)
+    if isinstance(data_type, AtomicType):
+        match = _DECIMAL_TYPE.fullmatch(data_type.type.upper())
+        return match is not None and int(match.group(1)) > MAX_DECIMAL128_PRECISION
+    return False
 
 
 def is_blob_type(data_type: DataType) -> bool:
@@ -689,14 +710,9 @@ class PyarrowFieldParser:
             elif type_name.startswith('DECIMAL'):
                 if type_name == 'DECIMAL':
                     return pyarrow.decimal128(10, 0)  # default to 10, 0
-                match_ps = re.fullmatch(r'DECIMAL\((\d+),\s*(\d+)\)', type_name)
-                if match_ps:
-                    precision, scale = map(int, match_ps.groups())
-                    return pyarrow.decimal128(precision, scale)
-                match_p = re.fullmatch(r'DECIMAL\((\d+)\)', type_name)
-                if match_p:
-                    precision = int(match_p.group(1))
-                    return pyarrow.decimal128(precision, 0)
+                match = _DECIMAL_TYPE.fullmatch(type_name)
+                if match:
+                    return decimal_arrow_type(int(match.group(1)), int(match.group(2) or 0))
             if type_name.startswith('TIMESTAMP'):
                 is_ltz = type_name.startswith('TIMESTAMP_LTZ') or 'WITH LOCAL TIME ZONE' in type_name
                 tz = 'UTC' if is_ltz else None

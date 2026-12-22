@@ -419,7 +419,7 @@ public class SparkZOrderUDF implements Serializable {
      * enough for any value of the column's precision, so values past the long range keep distinct
      * keys.
      */
-    static byte[] decimalToOrderedBytes(BigInteger unscaled, int width) {
+    public static byte[] decimalToOrderedBytes(BigInteger unscaled, int width) {
         byte[] buffer = new byte[width];
         Arrays.fill(buffer, 0, width, unscaled.signum() < 0 ? (byte) 0xFF : (byte) 0x00);
         byte[] magnitude = unscaled.toByteArray();

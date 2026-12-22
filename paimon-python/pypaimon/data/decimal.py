@@ -218,10 +218,8 @@ class Decimal:
         If the resulting precision exceeds the specified precision, None is returned.
 
         Note:
-            Java ``BigDecimal`` provides arbitrary precision. Paimon supports
-            DECIMAL precision up to 38 digits, so a temporary context with
-            precision >= 38 is used here to match Java semantics without
-            modifying the global decimal context.
+            A temporary context sized for the input and target precision
+            supports up to 76 digits without changing the global context.
         """
 
         if not value.is_finite():
