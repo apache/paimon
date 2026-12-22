@@ -123,7 +123,7 @@ The following table lists the type mapping from Paimon type to Orc type.
 | STRING | bytes | STRING |
 | BOOLEAN | long | BOOLEAN |
 | BYTES | bytes | BINARY |
-| DECIMAL | decimal | DECIMAL |
+| DECIMAL(P, S), P <= 38 | decimal | DECIMAL |
 | TINYINT | long | BYTE |
 | SMALLINT | long | SHORT |
 | INT | long | INT |
@@ -239,7 +239,8 @@ The following table lists the type mapping from Paimon type to Lance (Arrow) typ
 | CHAR / VARCHAR / STRING | UTF8 |
 | BOOLEAN | BOOL |
 | BINARY / VARBINARY | BINARY |
-| DECIMAL(P, S) | DECIMAL128(P, S) |
+| DECIMAL(P, S), P <= 38 | DECIMAL128(P, S) |
+| DECIMAL(P, S), 39 <= P <= 76 | DECIMAL256(P, S) |
 | TINYINT | INT8 |
 | SMALLINT | INT16 |
 | INT | INT32 |

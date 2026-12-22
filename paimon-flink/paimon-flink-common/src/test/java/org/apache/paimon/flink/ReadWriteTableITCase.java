@@ -19,6 +19,8 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.sink.FlinkTableSink;
 import org.apache.paimon.flink.util.AbstractTestBase;
 import org.apache.paimon.fs.Path;
@@ -27,6 +29,7 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.BlockingIterator;
 
@@ -60,6 +63,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -125,6 +129,53 @@ public class ReadWriteTableITCase extends AbstractTestBase {
     // ----------------------------------------------------------------------------------------------------------------
     // Batch Read & Write
     // ----------------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void testReadWideDecimalAsString() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        WideDecimalTestData.createTable(
+                catalog, Identifier.create(bEnv.getCurrentDatabase(), "wide_decimal"));
+
+        testBatchRead(
+                "SELECT items[1], attrs['k'].tiny, price, amount FROM wide_decimal WHERE amount < '2'",
+                Collections.singletonList(
+                        Row.of(
+                                "10",
+                                WideDecimalTestData.TINY,
+                                new BigDecimal("12.30"),
+                                WideDecimalTestData.AMOUNT)));
+        testBatchRead(
+                "SELECT amount, id FROM wide_decimal WHERE id = 3",
+                Collections.singletonList(Row.of(null, 3)));
+    }
+
+    @Test
+    public void testWriteWideDecimalFromString() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        Identifier identifier = Identifier.create(bEnv.getCurrentDatabase(), "write_wide_decimal");
+        WideDecimalTestData.createEmptyTable(catalog, identifier);
+        bEnv.executeSql(
+                        "INSERT INTO write_wide_decimal VALUES (1, '"
+                                + WideDecimalTestData.AMOUNT
+                                + "', 12.30, ARRAY['10', CAST(NULL AS STRING)], MAP['k', ROW('-1E-38')]), "
+                                + "(2, CAST(NULL AS STRING), CAST(NULL AS DECIMAL(38, 2)), "
+                                + "CAST(NULL AS ARRAY<STRING>), CAST(NULL AS MAP<STRING, ROW<tiny STRING>>))")
+                .await();
+        WideDecimalTestData.assertWrittenRows(catalog.getTable(identifier));
+    }
+
+    @Test
+    public void testWideDecimalBucketKey() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        WideDecimalTestData.createBucketedTable(
+                catalog, Identifier.create(bEnv.getCurrentDatabase(), "wide_decimal_pk"));
+        bEnv.executeSql("INSERT INTO wide_decimal_pk VALUES ('1.0', 1)").await();
+        bEnv.executeSql("INSERT INTO wide_decimal_pk VALUES ('1.00', 2)").await();
+        testBatchRead("SELECT id FROM wide_decimal_pk", Collections.singletonList(Row.of(2)));
+    }
 
     @Test
     public void testBatchReadWriteWithPartitionedRecordsWithPk() throws Exception {

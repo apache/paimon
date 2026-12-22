@@ -33,7 +33,9 @@ import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.rest.HttpClientUtils;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.DecimalUtils;
 import org.apache.paimon.utils.SensitiveConfigUtils;
 import org.apache.paimon.utils.UriReaderFactory;
 
@@ -265,6 +267,9 @@ public class FlinkRowWrapper implements InternalRow {
 
     @Override
     public Decimal getDecimal(int pos, int precision, int scale) {
+        if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+            return DecimalUtils.parseDecimal(row.getString(pos).toString(), precision, scale);
+        }
         return fromFlinkDecimal(row.getDecimal(pos, precision, scale));
     }
 
@@ -472,6 +477,9 @@ public class FlinkRowWrapper implements InternalRow {
 
         @Override
         public Decimal getDecimal(int pos, int precision, int scale) {
+            if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+                return DecimalUtils.parseDecimal(array.getString(pos).toString(), precision, scale);
+            }
             return fromFlinkDecimal(array.getDecimal(pos, precision, scale));
         }
 

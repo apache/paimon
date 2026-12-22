@@ -44,7 +44,8 @@ Use these mappings when defining a `pyarrow.Schema` for a Paimon table. See [Cat
 | `bytes`             | `pyarrow.binary()`                     | `BYTES`, `VARBINARY(n)`           |
 | `bytes`             | `pyarrow.binary(length)`               | `BINARY(length)`                  |
 | `bytes`             | `pyarrow.large_binary()`               | `BLOB`                            |
-| `decimal.Decimal`   | `pyarrow.decimal128(precision, scale)` | `DECIMAL(precision, scale)`       |
+| `decimal.Decimal`   | `pyarrow.decimal128(p, s)`             | `DECIMAL(p, s)` for `1 <= p <= 38` |
+| `decimal.Decimal`   | `pyarrow.decimal256(p, s)`             | `DECIMAL(p, s)` for `39 <= p <= 76` |
 | `datetime.datetime` | `pyarrow.timestamp(unit, tz=None)`     | `TIMESTAMP(p)` — unit: `'s'` p=0, `'ms'` p=1–3, `'us'` p=4–6, `'ns'` p=7–9 |
 | `datetime.datetime` | `pyarrow.timestamp(unit, tz='UTC')`    | `TIMESTAMP_LTZ(p)` — same unit/p mapping as above                             |
 | `datetime.date`     | `pyarrow.date32()`                     | `DATE`                            |

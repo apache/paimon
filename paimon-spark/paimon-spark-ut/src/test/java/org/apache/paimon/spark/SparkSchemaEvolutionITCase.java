@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark;
 
+import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.utils.StringUtils;
 
 import org.apache.spark.sql.AnalysisException;
@@ -1096,6 +1097,34 @@ public class SparkSchemaEvolutionITCase extends SparkReadTestBase {
                                 .map(Row::toString))
                 .containsExactlyInAnyOrder(
                         "[1,APPLE,1000000000000]", "[2,cat,200]", "[3,FLOWER,3000000000000]");
+    }
+
+    @Test
+    public void testWideDecimalDirective() {
+        spark.sql(
+                "CREATE TABLE wide_ddl (amount STRING NOT NULL COMMENT '__DECIMAL_FIELD;76,38; order amount')");
+        spark.sql("ALTER TABLE wide_ddl ADD COLUMN units STRING COMMENT '__DECIMAL_FIELD;39,0'");
+        WideDecimalTestData.assertDirectiveSchema(getTable("wide_ddl"));
+
+        String ddl = spark.sql("SHOW CREATE TABLE wide_ddl").first().getString(0);
+        assertThat(ddl).contains("__DECIMAL_FIELD;76,38; order amount", "__DECIMAL_FIELD;39,0");
+        // FileSystemCatalog assigns the new table's path. Replay the exported column definitions.
+        String createSql = ddl.split("\nLOCATION|\nTBLPROPERTIES", 2)[0];
+        spark.sql(createSql.replace("wide_ddl", "wide_copy"));
+        WideDecimalTestData.assertDirectiveSchema(getTable("wide_copy"));
+        spark.sql("INSERT INTO wide_copy VALUES ('" + WideDecimalTestData.AMOUNT + "', '10')");
+        Row row = spark.sql("SELECT * FROM wide_copy").first();
+        assertThat(row.getString(0)).isEqualTo(WideDecimalTestData.AMOUNT);
+        assertThat(row.getString(1)).isEqualTo("10");
+
+        spark.sql("ALTER TABLE wide_copy ALTER COLUMN units COMMENT 'quantity'");
+        assertThat(spark.sql("SHOW CREATE TABLE wide_copy").first().getString(0))
+                .contains("__DECIMAL_FIELD;39,0; quantity");
+        assertThatThrownBy(
+                        () ->
+                                spark.sql(
+                                        "ALTER TABLE wide_copy ALTER COLUMN units COMMENT '__DECIMAL_FIELD;76,38'"))
+                .hasStackTraceContaining("Should not alter existing field's type");
     }
 
     private static final String BLOB_TABLE_PROPS =

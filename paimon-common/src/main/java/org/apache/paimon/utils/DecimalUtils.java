@@ -113,7 +113,33 @@ public class DecimalUtils {
     }
 
     public static Decimal castFrom(String string, int precision, int scale) {
-        return fromBigDecimal(new BigDecimal(string), precision, scale);
+        BigDecimal value = new BigDecimal(string);
+        // Check the exponent before setScale can materialize a very large power of ten.
+        long digits = (long) value.precision() - value.scale() + scale;
+        if (value.signum() == 0 || digits < 0) {
+            return Decimal.zero(precision, scale);
+        }
+        return digits > precision ? null : fromBigDecimal(value, precision, scale);
+    }
+
+    /**
+     * Parses a non-null string for a decimal field. Row adapters report nulls separately via
+     * isNullAt, so an overflowing value must fail the write instead of returning null.
+     */
+    public static Decimal parseDecimal(String value, int precision, int scale) {
+        Decimal decimal;
+        try {
+            decimal = castFrom(value, precision, scale);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    String.format("Invalid value for DECIMAL(%d, %d): %s", precision, scale, value),
+                    e);
+        }
+        if (decimal == null) {
+            throw new IllegalArgumentException(
+                    String.format("Value %s overflows DECIMAL(%d, %d)", value, precision, scale));
+        }
+        return decimal;
     }
 
     public static Decimal castFrom(BinaryString string, int precision, int scale) {

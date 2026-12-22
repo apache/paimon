@@ -18,6 +18,10 @@
 
 package org.apache.paimon.spark;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
@@ -26,6 +30,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.apache.spark.sql.Row;
@@ -40,6 +45,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -88,6 +94,37 @@ public class SparkWriteITCase {
     @AfterEach
     public void afterEach() {
         spark.sql("DROP TABLE IF EXISTS T");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testWriteWideDecimalFromString(boolean useV2Write) throws Exception {
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehousePath))) {
+            spark.conf().set("spark.paimon.write.use-v2-write", String.valueOf(useV2Write));
+            Identifier identifier = Identifier.create("db", "T");
+            WideDecimalTestData.createEmptyTable(catalog, identifier);
+            spark.sql(
+                            "INSERT INTO T VALUES (1, '"
+                                    + WideDecimalTestData.AMOUNT
+                                    + "', 12.30, array('10', NULL), map('k', named_struct('tiny', '-1E-38'))), "
+                                    + "(2, NULL, NULL, NULL, NULL)")
+                    .collectAsList();
+            WideDecimalTestData.assertWrittenRows(catalog.getTable(identifier));
+        } finally {
+            spark.conf().unset("spark.paimon.write.use-v2-write");
+        }
+    }
+
+    @Test
+    public void testWideDecimalBucketKey() throws Exception {
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehousePath))) {
+            WideDecimalTestData.createBucketedTable(catalog, Identifier.create("db", "T"));
+        }
+
+        // Both strings represent the same Paimon key and must be assigned to the same bucket.
+        spark.sql("INSERT INTO T VALUES ('1.0', 1)").collectAsList();
+        spark.sql("INSERT INTO T VALUES ('1.00', 2)").collectAsList();
+        assertThat(spark.sql("SELECT id FROM T").collectAsList().toString()).isEqualTo("[[2]]");
     }
 
     @Test
