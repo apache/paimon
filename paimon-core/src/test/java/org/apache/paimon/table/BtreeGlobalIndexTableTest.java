@@ -35,12 +35,14 @@ import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
+import org.apache.paimon.index.FileIndexProcessor;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -116,6 +118,55 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
         createIndex("f1");
 
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        Predicate predicate =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("a1"));
+        assertThat(globalIndexScan(table, predicate).toRangeList())
+                .containsExactly(new Range(1, 1));
+    }
+
+    @Test
+    public void testBTreeBuildAllowsConcurrentFileIndexRewrite() throws Exception {
+        write(2L);
+        FileStoreTable table = getTableDefault();
+        ScanResult<DataSplit> source =
+                new SortedGlobalIndexScanner(table, "btree")
+                        .withIndexFields(Collections.singletonList("f1"))
+                        .scan()
+                        .get();
+        List<CommitMessage> btree =
+                SortedGlobalIndexTestUtils.buildIndex(
+                        table, "btree", "f1", source.entries().get(0), source.scanSnapshotId());
+
+        ManifestEntry entry =
+                table.store().newScan().plan().files().stream()
+                        .filter(file -> file.file().writeCols().contains("f0"))
+                        .findFirst()
+                        .get();
+        FileStoreTable withFileIndex =
+                table.copy(Collections.singletonMap("file-index.bitmap.columns", "f0"));
+        DataFileMeta rewritten =
+                new FileIndexProcessor(withFileIndex)
+                        .process(entry.partition(), entry.bucket(), entry);
+        assertThat(rewritten).isNotEqualTo(entry.file());
+        CommitMessage rewrite =
+                new CommitMessageImpl(
+                        entry.partition(),
+                        entry.bucket(),
+                        entry.totalBuckets(),
+                        DataIncrement.emptyIncrement(),
+                        new CompactIncrement(
+                                Collections.singletonList(entry.file()),
+                                Collections.singletonList(rewritten),
+                                Collections.emptyList()));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(rewrite));
+        }
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(btree);
+        }
         Predicate predicate =
                 new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("a1"));
         assertThat(globalIndexScan(table, predicate).toRangeList())

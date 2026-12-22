@@ -54,6 +54,7 @@ import org.apache.paimon.operation.commit.CommitRollback;
 import org.apache.paimon.operation.commit.CommitScanner;
 import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
+import org.apache.paimon.operation.commit.DataEvolutionConflictDetection;
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.operation.commit.DiscardingCompactChangesProvider;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
@@ -1082,18 +1083,38 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             CommitKind commitKind,
             Set<Pair<BinaryRow, Integer>> materializedBuckets) {
         if (materializedBuckets.isEmpty()) {
-            Long lastSafeSnapshot = options.commitLastSafeSnapshot().orElse(null);
+            boolean indexBuild =
+                    commitKind == CommitKind.APPEND
+                            && changes.tableFiles.isEmpty()
+                            && changes.changelogFiles.isEmpty()
+                            && !changes.indexFiles.isEmpty();
             if (options.dataEvolutionEnabled()
-                    && (commitKind == CommitKind.COMPACT
-                            || (commitKind == CommitKind.APPEND
-                                    && changes.tableFiles.isEmpty()
-                                    && changes.changelogFiles.isEmpty()
-                                    && !changes.indexFiles.isEmpty()))
-                    && !conflictDetection.shouldCheckRowIdFromSnapshot(CommitKind.COMPACT)
-                    && lastSafeSnapshot != null
-                    && lastSafeSnapshot >= 0) {
-                return new DataEvolutionChangesProvider(
-                        fileIO, pathFactory, snapshotManager, lastSafeSnapshot, changes);
+                    && (indexBuild || commitKind == CommitKind.COMPACT)) {
+                Long lastSafeSnapshot =
+                        conflictDetection.shouldCheckRowIdFromSnapshot(CommitKind.COMPACT)
+                                ? null
+                                : options.commitLastSafeSnapshot()
+                                        .filter(id -> id >= 0)
+                                        .orElse(null);
+                DataEvolutionConflictDetection btreeSourceCheck =
+                        indexBuild
+                                        && conflictDetection
+                                                instanceof DataEvolutionConflictDetection
+                                        && changes.indexFiles.stream()
+                                                .anyMatch(
+                                                        DataEvolutionConflictDetection
+                                                                ::isBTreeBuild)
+                                ? (DataEvolutionConflictDetection) conflictDetection
+                                : null;
+                if (lastSafeSnapshot != null || btreeSourceCheck != null) {
+                    return new DataEvolutionChangesProvider(
+                            fileIO,
+                            pathFactory,
+                            snapshotManager,
+                            lastSafeSnapshot,
+                            changes,
+                            btreeSourceCheck);
+                }
             }
             return CommitChangesProvider.provider(
                     changes.tableFiles, changes.changelogFiles, changes.indexFiles);

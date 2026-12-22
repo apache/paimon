@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
@@ -30,24 +31,26 @@ import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
-import org.apache.paimon.io.CompactIncrement;
-import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableTestBase;
-import org.apache.paimon.table.sink.BatchTableCommit;
-import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.SnapshotManager;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,7 +98,7 @@ public class TableIndexesTableTest extends TableTestBase {
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                         .build();
         catalog.createTable(identifier, schema, false);
-        Table table = catalog.getTable(identifier);
+        FileStoreTable table = getTable(identifier);
 
         write(
                 table,
@@ -170,16 +173,21 @@ public class TableIndexesTableTest extends TableTestBase {
                         new IndexFileMeta(
                                 HASH_INDEX, "hash.idx", 16L, 1L, (GlobalIndexMeta) null, null));
 
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.commit(
-                    Collections.singletonList(
-                            new CommitMessageImpl(
-                                    BinaryRow.EMPTY_ROW,
-                                    0,
-                                    null,
-                                    DataIncrement.indexIncrement(indexFiles),
-                                    CompactIncrement.emptyIncrement())));
+        // Seed the manifest to test reading indexes with unsupported or corrupted source metadata.
+        List<IndexManifestEntry> entries = new ArrayList<>();
+        for (IndexFileMeta file : indexFiles) {
+            entries.add(new IndexManifestEntry(FileKind.ADD, BinaryRow.EMPTY_ROW, 0, file));
         }
+        String indexManifest =
+                table.store().indexManifestFileFactory().create().writeWithoutRolling(entries);
+        SnapshotManager snapshotManager = table.snapshotManager();
+        Snapshot snapshot = snapshotManager.latestSnapshot();
+        ObjectNode snapshotJson = JsonSerdeUtil.fromJson(snapshot.toJson(), ObjectNode.class);
+        snapshotJson.put("indexManifest", indexManifest);
+        table.fileIO()
+                .overwriteFileUtf8(
+                        snapshotManager.snapshotPath(snapshot.id()), snapshotJson.toString());
+        snapshotManager.invalidateCache();
 
         Table indexesTable = catalog.getTable(identifier("T_DE$table_indexes"));
         PredicateBuilder builder = new PredicateBuilder(indexesTable.rowType());
