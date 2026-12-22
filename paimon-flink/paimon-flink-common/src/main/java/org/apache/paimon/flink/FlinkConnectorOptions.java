@@ -180,10 +180,12 @@ public class FlinkConnectorOptions {
                     .defaultValue(0)
                     .withDescription(
                             "Maximum rows emitted by one poll of the native streaming Flink source. "
-                                    + "Zero preserves whole-batch emission; positive values allow yielding within "
-                                    + "a physical read batch without changing read.batch-size or split state. "
+                                    + "Zero preserves whole-batch emission. Positive values allow checkpoints "
+                                    + "within a read batch, including between UPDATE_BEFORE and UPDATE_AFTER, "
+                                    + "without changing read.batch-size. "
                                     + "With consumer-id, requires consumer.mode=at-least-once. "
-                                    + "Not supported by bounded, dedicated-split or checkpoint-aligned sources. "
+                                    + "Supports streaming reads with scan.bounded.watermark. "
+                                    + "Static batch, dedicated-split and checkpoint-aligned sources are unsupported. "
                                     + "A blocking single record can still delay a checkpoint.");
 
     public static final ConfigOption<SplitAssignMode> SCAN_SPLIT_ENUMERATOR_ASSIGN_MODE =

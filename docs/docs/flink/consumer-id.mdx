@@ -104,10 +104,13 @@ records already emitted from each split. With a consumer ID, select `consumer.mo
 to use this source rather than the snapshot-exact MonitorSource / ReadOperator topology.
 
 By default, one source poll emits a complete physical reader batch. Set
-`scan.max-records-per-poll` to a positive integer to limit that emission; `1` returns control
-to Flink after each emitted row. The default `0` preserves whole-batch emission. Negative
-values are rejected. This option is supported only by the native streaming source, not
-bounded reads, dedicated split generation or checkpoint-aligned reads.
+`scan.max-records-per-poll` to a positive integer to limit the number of rows per poll.
+For example, `1` returns control to Flink after each emitted row. The default `0` preserves
+whole-batch emission. Negative values are rejected.
+
+The native streaming source supports this option even when `scan.bounded.watermark` stops
+the stream at a specified watermark. Static batch reads, dedicated split generation and
+checkpoint-aligned reads do not support this option.
 
 ```sql
 SELECT * FROM t /*+ OPTIONS(
@@ -116,6 +119,14 @@ SELECT * FROM t /*+ OPTIONS(
     'scan.max-records-per-poll' = '1'
 ) */;
 ```
+
+:::warning
+
+With a positive limit, a checkpoint can fall between `UPDATE_BEFORE` and `UPDATE_AFTER`
+in the same batch. A sink that commits on checkpoints may expose the retraction before
+the replacement becomes visible. Restoring from that checkpoint resumes at `UPDATE_AFTER`.
+
+:::
 
 This setting is independent of `read.batch-size`, snapshot limits and split planning. It
 retains the same physical batch until consumption finishes, and reuses the existing split

@@ -204,12 +204,28 @@ public class FlinkSourceBuilderTest {
     }
 
     @Test
-    void testEmissionBudgetRejectsBoundedSource() throws Exception {
+    void testEmissionBudgetSupportsStreamingSourceWithBoundedWatermark() throws Exception {
+        Table table =
+                createTableWithOptions(
+                        "budget_watermark",
+                        true,
+                        1,
+                        "scan.max-records-per-poll",
+                        "1",
+                        "scan.bounded.watermark",
+                        "1234");
+        Source<RowData, ?, ?> source =
+                new FlinkSourceBuilder(table).sourceBounded(false).buildSource();
+        assertThat(source.getBoundedness()).isEqualTo(Boundedness.BOUNDED);
+    }
+
+    @Test
+    void testEmissionBudgetRejectsStaticSource() throws Exception {
         Table table =
                 createTableWithOptions("budget_bounded", true, 1, "scan.max-records-per-poll", "1");
         assertThatThrownBy(() -> new FlinkSourceBuilder(table).sourceBounded(true).buildSource())
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("requires the native streaming source");
+                .hasMessageContaining("Static batch");
     }
 
     @Test

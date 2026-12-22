@@ -296,7 +296,7 @@ public class FlinkSourceBuilder {
                                         == CoreOptions.ConsumerMode.EXACTLY_ONCE),
                 "scan.max-records-per-poll requires the native streaming source. "
                         + "With consumer-id, set consumer.mode=at-least-once. "
-                        + "Bounded, dedicated-split and checkpoint-aligned sources are not supported.");
+                        + "Static batch, dedicated-split and checkpoint-aligned sources are not supported.");
     }
 
     private @Nullable DataStream<RowData> buildPostponeMergeSource() {
