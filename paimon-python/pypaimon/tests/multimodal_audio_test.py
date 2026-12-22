@@ -63,18 +63,18 @@ class _CountingIO:
         return _CountingStream(self.file_io_impl.new_input_stream(uri), self.reads)
 
 
-def _table(path):
+def _table(path, field_option="blob-field"):
     conn = pmm.connect(options={"warehouse": str(path)})
     return conn.create_table(
         "recordings", schema=pa.schema([("id", pa.int64()), ("audio", pa.large_binary())]),
-        options={"blob-field": "audio", "blob-as-descriptor": "true", "bucket": "-1",
+        options={field_option: "audio", "blob-as-descriptor": "true", "bucket": "-1",
                  "row-tracking.enabled": "true", "data-evolution.enabled": "true", "file.format": "parquet"})
 
 
-def _wav(samples):
+def _wav(samples, rate=16000):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as writer:
-        writer.setparams((1, 2, 16000, 0, "NONE", ""))
+        writer.setparams((1, 2, rate, 0, "NONE", ""))
         writer.writeframes(samples.astype("<i2").tobytes())
     return buf.getvalue()
 
@@ -271,3 +271,61 @@ def test_audio_batch_cached_ranges(tmp_path, monkeypatch):
         samples, rate = results[i]
         assert rate == 16000
         np.testing.assert_array_equal(samples[:, 0], np.array(values) / 32768)
+
+
+@pytest.mark.parametrize("cache_size", [0, 2])
+def test_audio_storage_identity(tmp_path, cache_size):
+    class Reader:
+        def __init__(self, sample, rate):
+            self.wav = _wav(np.array([sample]), rate)
+
+        def new_input_stream(self, uri):
+            return io.BytesIO(self.wav)
+
+    desc = pmm.BlobDescriptor("same.wav", 0, -1)
+    a = pmm.Blob.from_descriptor(Reader(100, 16000), desc)
+    b = pmm.Blob.from_descriptor(Reader(200, 8000), desc)
+    reader = pmm.AudioBlobReader(_table(tmp_path), header_cache_size=cache_size)
+    reader.read(a)
+    results = reader.read_batch([pmm.AudioWindowRequest(a), pmm.AudioWindowRequest(b)])
+    for (samples, rate), expected, hz in zip(results, [100, 200], [16000, 8000]):
+        assert rate == hz and samples[0, 0] == expected / 32768
+    assert reader.read(b)[1] == 8000
+
+
+def test_audio_hdfs():
+    from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+
+    wav = _wav(np.arange(4))
+
+    class HdfsIO:
+        def new_input_stream(self, uri):
+            return _HdfsReaderAdapter(io.BytesIO(wav))
+
+    desc = pmm.BlobDescriptor("hdfs://cluster/audio", 0, len(wav))
+    samples, rate = pmm.AudioBlobReader(HdfsIO()).read(desc, start_sample=2)
+    assert rate == 16000
+    np.testing.assert_array_equal(samples[:, 0], np.array([2, 3]) / 32768)
+
+
+def test_audio_http_descriptor(tmp_path, monkeypatch):
+    import requests
+
+    wav = _wav(np.arange(4))
+    desc = pmm.BlobDescriptor("https://example.org/clip.wav", 0, len(wav))
+
+    def get(uri):
+        assert uri == desc.uri
+        response = requests.Response()
+        response.status_code = 200
+        response._content = wav
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    table = _table(tmp_path, "blob-descriptor-field")
+    table.add([{"id": 1, "audio": desc.serialize()}])
+    reader = pmm.AudioBlobReader(table)
+    for blob in (desc, table.scan().to_list()[0]["audio"]):
+        samples, rate = reader.read(blob)
+        assert rate == 16000
+        np.testing.assert_array_equal(samples[:, 0], np.arange(4) / 32768)

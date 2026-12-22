@@ -29,7 +29,7 @@ import pyarrow as pa
 from cachetools import LRUCache
 
 from pypaimon.common.file_io import pread, supports_pread
-from pypaimon.common.uri_reader import FileUriReader
+from pypaimon.common.uri_reader import FileUriReader, UriReaderFactory
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobDescriptorSerde, BlobRef, OffsetInputStream
 
 
@@ -198,6 +198,19 @@ def _scatter(block, start, parts, results):
         results[i][0][pad:pad + right - left] = block[left - start:right - start]
 
 
+class _StorageScope:
+    """Keep the storage alive while its identity is used as a cache key."""
+
+    def __init__(self, reader):
+        self.storage = reader.file_io if type(reader) is FileUriReader else reader
+
+    def __hash__(self):
+        return id(self.storage)
+
+    def __eq__(self, other):
+        return isinstance(other, _StorageScope) and self.storage is other.storage
+
+
 class AudioBlobReader:
     """Read float32 [samples, channels] windows. Only immutable header metadata is cached."""
 
@@ -227,14 +240,14 @@ class AudioBlobReader:
         desc = blob.to_descriptor() if isinstance(blob, BlobRef) else blob
         if type(desc) is not BlobDescriptor:
             raise TypeError("Expected an audio BLOB descriptor, serialized descriptor or BlobRef.")
-        key = (desc.uri, desc.offset, desc.length)
         if not isinstance(blob, BlobRef):
-            blob = Blob.from_file(self._file_io, *key)
-        return key, blob
+            factory = UriReaderFactory.from_file_io(self._file_io)
+            blob = Blob.from_descriptor(factory.create(desc.uri), desc)
+        return (_StorageScope(blob.uri_reader), desc.uri, desc.offset, desc.length), blob
 
     @contextmanager
     def _open(self, key, ref):
-        uri, offset, length = key
+        _, uri, offset, length = key
         header = self._headers.get(key)
         with ref.uri_reader.new_input_stream(uri) as source:
             view = OffsetInputStream(source, offset, length)
@@ -288,10 +301,10 @@ class AudioBlobReader:
                 info = self._headers.get(key)
                 if info is None or info.data_offset is None:
                     continue
-                if type(ref.uri_reader) is not FileUriReader or ref.uri_reader.file_io is not self._file_io:
+                scope, uri, offset, _ = key
+                if scope.storage is not self._file_io:
                     continue
                 del groups[key]
-                uri, offset, _ = key
                 for start, end, parts in _windows(info, group, results):
                     ranges.append((uri, *_pcm_range(info, offset + info.data_offset, start, end - start)))
                     pending.append((info, start, parts))
