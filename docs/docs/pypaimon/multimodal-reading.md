@@ -308,7 +308,6 @@ from pypaimon.multimodal import AudioBlobReader, AudioWindowRequest
 
 reader = AudioBlobReader(recordings)
 blob = recordings.scan().select(["audio"]).limit(1).to_list()[0]["audio"]
-info = reader.probe(blob)
 samples, rate, valid = reader.read_window(
     blob, start_s=10, duration_s=3, pad_mode="zero", return_valid_samples=True
 )

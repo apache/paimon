@@ -32,14 +32,14 @@ from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobDescriptorSerde, B
 
 
 @dataclass(frozen=True)
-class AudioInfo:
+class _AudioHeader:
     """Decoded stream properties. One sample includes all channels."""
 
-    format: str
-    subtype: str
     sample_rate: int
     channels: int
     num_samples: int
+    subtype: Optional[str] = None
+    data_offset: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +118,7 @@ def _wav_header(stream, length):
             offset, size = data
             if not channels or not rate or width != channels * (bits // 8) or size % width:
                 raise ValueError("Invalid WAV sample layout.")
-            return AudioInfo("WAV", subtype, rate, channels, size // width), offset
+            return _AudioHeader(rate, channels, size // width, subtype, offset)
         stream.seek(pos + size + (size & 1))
     raise ValueError("Missing WAV format or data chunk.")
 
@@ -210,24 +210,16 @@ class AudioBlobReader:
                 if header and self._headers.maxsize:
                     self._headers[key] = header
 
-            if header and header[1] is not None:
-                yield header[0], source, offset + header[1]
+            if header and header.data_offset is not None:
+                yield header, source, offset + header.data_offset
                 return
 
             with io.BufferedReader(view, self._buffer_size) as stream, _decoder(stream) as decoder:
-                info = AudioInfo(decoder.format, decoder.subtype, decoder.samplerate,
-                                 decoder.channels, len(decoder))
-                if self._headers.maxsize:
-                    self._headers[key] = info, None
-                yield info, decoder, None
-
-    def probe(self, blob) -> AudioInfo:
-        """Inspect a recording without decoding its waveform."""
-        key, ref = self._ref(blob)
-        if key in self._headers:
-            return self._headers[key][0]
-        with self._open(key, ref) as (info, _, _):
-            return info
+                if header is None:
+                    header = _AudioHeader(decoder.samplerate, decoder.channels, len(decoder))
+                    if self._headers.maxsize:
+                        self._headers[key] = header
+                yield header, decoder, None
 
     def read_window(self, blob, *, start_sample=None, sample_count=None, start_s=None,
                     duration_s=None, pad_mode="raise", return_valid_samples=False):
@@ -267,10 +259,6 @@ class AudioBlobReader:
                     for left, right, i, pad in parts:
                         results[i][0][pad:pad + right - left] = block[left - start:right - start]
         return results
-
-
-def probe_audio(table_or_file_io, blob):
-    return AudioBlobReader(table_or_file_io).probe(blob)
 
 
 def read_audio_window(table_or_file_io, blob, **kwargs):
