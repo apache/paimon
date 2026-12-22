@@ -299,32 +299,22 @@ Notes:
 
 ### Reading audio windows
 
-Store each recording in an ordinary BLOB column. With `blob-as-descriptor=true`,
-scan the descriptors and choose windows at read time. Reuse the reader to cache
-recording headers.
+Set `blob-as-descriptor=true` to read a window from an audio BLOB. This example reads seconds 10 to 13:
 
 ```python
-from pypaimon.multimodal import AudioBlobReader, AudioWindowRequest
+from pypaimon.multimodal import AudioBlobReader
 
 reader = AudioBlobReader(recordings)
 blob = recordings.scan().select(["audio"]).limit(1).to_list()[0]["audio"]
-samples, rate, valid = reader.read_window(
-    blob, start_s=10, duration_s=3, pad_mode="zero", return_valid_samples=True
-)
-windows = reader.read_windows([
-    AudioWindowRequest(blob, start_sample=0, sample_count=16000),
-    AudioWindowRequest(blob, start_sample=8000, sample_count=16000),
-])
+samples, rate = reader.read_window(blob, start_s=10, duration_s=3)
 ```
 
-Each result contains a writable `float32[samples, channels]` array and the sample
-rate. Supply samples or seconds. Seconds round to the nearest sample. Out-of-bounds
-windows raise by default. Use `truncate` to clip or `zero` to pad. The optional
-valid count excludes padding. Batches merge overlapping or adjacent windows from
-the same recording and preserve request order and nulls.
+The result is a `float32[samples, channels]` array and the original sample rate.
+Use `start_sample` and `sample_count` for exact sample positions. Out-of-bounds
+windows raise by default. Set `pad_mode="zero"` to pad or `"truncate"` to clip.
 
-PCM WAV (16, 24 or 32 bits) and 32-bit float WAV support direct range reads.
-Install `pip install 'pypaimon[audio]'` for FLAC and other libsndfile formats.
+`read_windows()` merges adjacent or overlapping requests for the same recording.
+For FLAC and other libsndfile formats, run `pip install 'pypaimon[audio]'`.
 
 ### Contiguous windows for PyTorch
 
