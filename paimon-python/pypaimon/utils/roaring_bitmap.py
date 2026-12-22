@@ -107,6 +107,10 @@ class RoaringBitmap64:
 
         return ranges
 
+    def intersection_cardinality(self, other: 'RoaringBitmap64') -> int:
+        """Count common rows without materializing a new bitmap."""
+        return self._data.intersection_cardinality(other._data)
+
     @staticmethod
     def and_(a: 'RoaringBitmap64', b: 'RoaringBitmap64') -> 'RoaringBitmap64':
         """Return the intersection of two bitmaps."""

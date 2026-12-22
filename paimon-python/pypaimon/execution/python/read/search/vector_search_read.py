@@ -213,7 +213,8 @@ class AbstractVectorSearchReadImpl:
         from pypaimon.execution.python.read.search.global_index_row_filter import scalar_index_result
 
         files = {file.file_name: file for split in splits for file in split.scalar_index_files}
-        return scalar_index_result(self._table, self._filter, list(files.values()), self._partition_filter, snapshot)
+        return scalar_index_result(self._table, self._filter, list(files.values()), self._partition_filter,
+                                   snapshot, keep_exact_or_matches=True)
 
     def _refine_scalar_result(self, splits, result, snapshot=None):
         if result is not None and result.is_exact():

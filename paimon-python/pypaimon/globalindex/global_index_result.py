@@ -38,8 +38,7 @@ class GlobalIndexResult(ABC):
         return None if self.is_exact() else self.results()
 
     def has_partial_candidates(self) -> bool:
-        candidates = self._candidate_rows()
-        return candidates is not None and 0 < len(candidates) < len(self.results())
+        return False
 
     def offset(self, start_offset: int) -> 'GlobalIndexResult':
         """Returns a new result with row IDs offset by the given amount."""
@@ -67,10 +66,7 @@ class GlobalIndexResult(ABC):
     def and_(self, other: 'GlobalIndexResult') -> 'GlobalIndexResult':
         """Returns the intersection of this result and the other result."""
         rows = RoaringBitmap64.and_(self.results(), other.results())
-        candidates = self._union_candidates(other)
-        if candidates is not None:
-            candidates = RoaringBitmap64.and_(candidates, rows)
-        return SimpleGlobalIndexResult(rows, candidates=candidates)
+        return SimpleGlobalIndexResult(rows, candidates=self._union_candidates(other))
 
     def or_(self, other: 'GlobalIndexResult') -> 'GlobalIndexResult':
         """Returns the union of this result and the other result."""
@@ -78,8 +74,8 @@ class GlobalIndexResult(ABC):
         return SimpleGlobalIndexResult(rows, candidates=self._union_candidates(other))
 
     def _union_candidates(self, other):
-        # A BTree can return a superset alongside exact bitmap shards. Keep
-        # their candidates separate until later conjuncts restrict the hits.
+        # Keep candidate coverage for every nonempty branch. A sibling OR
+        # can add hits on a BTree shard excluded by an earlier conjunction.
         left, right = self._candidate_rows(), other._candidate_rows()
         if left is None:
             return right
@@ -124,10 +120,20 @@ class SimpleGlobalIndexResult(GlobalIndexResult):
         self._candidates = candidates if is_exact else result
 
     def _candidate_rows(self):
-        return self._candidates
+        return None if self.is_empty() else self._candidates
+
+    def _candidate_count(self):
+        if self._candidates is None:
+            return 0
+        if self._candidates is self._result:
+            return len(self._result)
+        return self._result.intersection_cardinality(self._candidates)
+
+    def has_partial_candidates(self) -> bool:
+        return 0 < self._candidate_count() < len(self._result)
 
     def is_exact(self) -> bool:
-        return self._candidates is None or self._candidates.is_empty()
+        return self._candidate_count() == 0
 
     def results(self) -> RoaringBitmap64:
         return self._result

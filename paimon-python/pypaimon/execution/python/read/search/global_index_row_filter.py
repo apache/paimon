@@ -24,7 +24,7 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import l
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
-def scalar_index_result(table, predicate, files, partition_filter, snapshot):
+def scalar_index_result(table, predicate, files, partition_filter, snapshot, *, keep_exact_or_matches=False):
     """Decide exactness after intersecting predicates and excluding deleted candidates."""
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
         DataEvolutionGlobalIndexScanner,
@@ -36,15 +36,32 @@ def scalar_index_result(table, predicate, files, partition_filter, snapshot):
         table, index_files=files, snapshot=snapshot, partition_filter=partition_filter)
     if scanner is None:
         return None
+
+    def evaluate(term):
+        result = scanner.scan(term)
+        if result is not None and result.has_partial_candidates():
+            live = live_rows(table, partition_filter, snapshot)
+            if live is not None:
+                result = result.and_(GlobalIndexResult.create(live))
+        return result
+
     try:
-        result = scanner.scan(predicate)
+        if (keep_exact_or_matches and predicate.method == 'or'
+                and not table.options.global_index_filter_refine_from_data()):
+            # Vector search keeps independently proven OR arms even when a
+            # different arm would need a data read. A declined arm still
+            # requires the normal fallback for an unsupported predicate.
+            confirmed = RoaringBitmap64()
+            for child in predicate.literals:
+                result = evaluate(child)
+                if result is None:
+                    return None
+                if result.is_exact():
+                    confirmed.or_inplace(result.results())
+            return GlobalIndexResult.create(confirmed)
+        return evaluate(predicate)
     finally:
         scanner.close()
-    if result is not None and result.has_partial_candidates():
-        live = live_rows(table, partition_filter, snapshot)
-        if live is not None:
-            result = result.and_(GlobalIndexResult.create(live))
-    return result
 
 
 def matching_rows(table, predicate, candidates, partition_filter=None, snapshot=None):

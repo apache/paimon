@@ -174,13 +174,21 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
 
     executor = MapExecutor(lambda tasks, ordered: ((i, run(task)) for i, task in enumerate(tasks)))
     contains = pb.contains('label', 'eep')
-    for predicate, expected in [
-        (pb.and_predicates([contains, pb.equal('id', 1)]), {1}),
-        (pb.and_predicates([contains, pb.equal('id', 5)]), set()),
-        (contains, set()),
-        (pb.or_predicates([pb.and_predicates([contains, pb.equal('id', 99)]), pb.equal('id', 1)]), {1}),
+
+    def by_id(row_id):
+        return pb.and_predicates([contains, pb.equal('id', row_id)])
+
+    # Full-text refinement applies to the final hit set. Vector search can
+    # independently recover proven OR arms before ranking.
+    for predicate, vector, text in [
+        (by_id(1), {1}, {1}),
+        (by_id(5), set(), set()),
+        (contains, set(), set()),
+        (pb.or_predicates([by_id(99), pb.equal('id', 1)]), {1}, {1}),
+        (pb.or_predicates([by_id(1), pb.equal('id', 5)]), {1, 5}, set()),
+        (pb.or_predicates([contains, pb.equal('id', 1)]), {1}, set()),
     ]:
-        for routes in ['vector', 'text', 'mixed']:
+        for routes, expected in [('vector', vector), ('text', text), ('mixed', vector | text)]:
             scores = _compare(table, predicate=predicate, routes=routes)
             assert set(scores) == expected
             distributed = _builder(table, predicate=predicate, routes=routes).execute(executor)
