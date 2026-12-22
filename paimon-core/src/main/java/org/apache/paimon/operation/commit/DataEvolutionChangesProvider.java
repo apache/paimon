@@ -44,14 +44,16 @@ import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Reuses immutable outputs after verified, metadata-only row-id reassignments. */
+/** Validates index builds and reuses outputs across metadata-only row-id reassignments. */
 public final class DataEvolutionChangesProvider implements CommitChangesProvider {
 
     private final FileIO fileIO;
     private final FileStorePathFactory paths;
     private final SnapshotManager snapshots;
     private final Set<Long> reassignments = new HashSet<>();
-    private long checkedSnapshot;
+    private final @Nullable DataEvolutionConflictDetection btreeSourceCheck;
+    private @Nullable Long checkedSnapshot;
+    private long checkedBTreeSnapshot;
     private CommitChanges changes;
 
     public DataEvolutionChangesProvider(
@@ -60,22 +62,46 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
             SnapshotManager snapshots,
             long scanSnapshotId,
             CommitChanges changes) {
+        this(fileIO, paths, snapshots, scanSnapshotId, changes, null);
+    }
+
+    public DataEvolutionChangesProvider(
+            FileIO fileIO,
+            FileStorePathFactory paths,
+            SnapshotManager snapshots,
+            @Nullable Long scanSnapshotId,
+            CommitChanges changes,
+            @Nullable DataEvolutionConflictDetection btreeSourceCheck) {
         this.fileIO = fileIO;
         this.paths = paths;
         this.snapshots = snapshots;
         this.checkedSnapshot = scanSnapshotId;
         this.changes = changes;
+        this.btreeSourceCheck = btreeSourceCheck;
     }
 
     @Override
     public CommitChanges provide(@Nullable Snapshot latest) {
-        checkState(
-                latest != null && latest.id() >= checkedSnapshot,
-                "Compaction planning snapshot %s is ahead of the current table.",
-                checkedSnapshot);
+        if (checkedSnapshot != null) {
+            checkState(
+                    latest != null && latest.id() >= checkedSnapshot,
+                    "Compaction planning snapshot %s is ahead of the current table.",
+                    checkedSnapshot);
+            rebaseChanges(latest.id(), checkedSnapshot);
+        }
+        if (btreeSourceCheck != null) {
+            checkState(
+                    latest != null && latest.id() >= checkedBTreeSnapshot,
+                    "Cannot validate BTree index against the current table. Rebuild the index.");
+            checkBTreeChanges(latest.id());
+        }
+        return changes;
+    }
+
+    private void rebaseChanges(long latestSnapshotId, long previousSnapshotId) {
         // Like strict mode, only history after the boundary is needed. The boundary
         // snapshot itself may already have expired.
-        for (long id = checkedSnapshot + 1; id <= latest.id(); id++) {
+        for (long id = previousSnapshotId + 1; id <= latestSnapshotId; id++) {
             checkState(
                     snapshots.snapshotExists(id),
                     "Cannot reuse compaction with missing snapshot %s.",
@@ -98,12 +124,22 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
                                 && Objects.equals(snapshot.nextRowId(), assignment.nextRowId()),
                         "Reassignment plan does not match snapshot %s.",
                         id);
+                // Check preceding writes in the old row-ID space before moving the index ranges.
+                checkBTreeChanges(id - 1);
                 changes = mapChanges(assignment);
                 reassignments.add(id);
+                checkedBTreeSnapshot = id;
             }
             checkedSnapshot = id;
         }
-        return changes;
+    }
+
+    private void checkBTreeChanges(long latestSnapshotId) {
+        if (btreeSourceCheck != null && latestSnapshotId > checkedBTreeSnapshot) {
+            btreeSourceCheck.checkBTreeSourceChanges(
+                    latestSnapshotId, changes.indexFiles, checkedBTreeSnapshot);
+            checkedBTreeSnapshot = latestSnapshotId;
+        }
     }
 
     @Override

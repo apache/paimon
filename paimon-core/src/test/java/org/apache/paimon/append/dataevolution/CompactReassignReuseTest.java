@@ -41,6 +41,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.operation.commit.CommitChanges;
 import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
@@ -389,10 +390,63 @@ public class CompactReassignReuseTest extends TableTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testIndexBuildKeepsExistingColumnUpdateBehavior(boolean reassign) throws Exception {
+    void testIndexBuildRejectsUpdatedIndexedColumn(boolean reassign) throws Exception {
         FileStoreTable table = prepare();
         long scanSnapshot = table.snapshotManager().latestSnapshotId();
         List<CommitMessage> messages = buildIndex(table, "id", null);
+        updateFirstId(table);
+        if (reassign) {
+            assertThat(new DataEvolutionRowIdReassigner(table).reassign().reassigned).isTrue();
+        }
+        long snapshot = table.snapshotManager().latestSnapshotId();
+        FileStoreTable committingTable =
+                reassign
+                        ? table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                        Long.toString(scanSnapshot)))
+                        : table;
+        try (BatchTableCommit commit = committingTable.newBatchWriteBuilder().newCommit()) {
+            assertThatThrownBy(() -> commit.commit(messages))
+                    .hasMessageContaining("BTree index source rows changed");
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshot);
+        assertThat(read(table))
+                .extracting(row -> row.getInt(1))
+                .containsExactlyInAnyOrder(100, 1, 2, 3);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"id,true", "pt,false"})
+    void testIndexBuildAfterColumnRollback(String indexColumn, boolean reject) throws Exception {
+        FileStoreTable table = prepare();
+        Snapshot original = table.snapshotManager().latestSnapshot();
+        updateFirstId(table);
+        List<CommitMessage> messages = buildIndex(table, indexColumn, "a");
+
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+        long rolledBackSnapshot = table.snapshotManager().latestSnapshotId();
+        assertThat(read(table))
+                .extracting(row -> row.getInt(1))
+                .containsExactlyInAnyOrder(0, 1, 2, 3);
+
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            if (reject) {
+                assertThatThrownBy(() -> commit.commit(messages))
+                        .hasMessageContaining(
+                                "BTree index source rows changed in snapshot "
+                                        + rolledBackSnapshot);
+            } else {
+                commit.commit(messages);
+            }
+        }
+        assertThat(table.snapshotManager().latestSnapshotId())
+                .isEqualTo(rolledBackSnapshot + (reject ? 0 : 1));
+    }
+
+    private void updateFirstId(FileStoreTable table) throws Exception {
         BatchWriteBuilder builder = table.newBatchWriteBuilder();
         try (BatchTableWrite write =
                         builder.newWrite()
@@ -408,23 +462,6 @@ public class CompactReassignReuseTest extends TableTestBase {
             }
             commit.commit(updates);
         }
-        if (reassign) {
-            new DataEvolutionRowIdReassigner(table).reassign();
-        }
-        long snapshot = table.snapshotManager().latestSnapshotId();
-        try (BatchTableCommit commit =
-                table.copy(
-                                Collections.singletonMap(
-                                        CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
-                                        Long.toString(scanSnapshot)))
-                        .newBatchWriteBuilder()
-                        .newCommit()) {
-            commit.commit(messages);
-        }
-        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshot + 1);
-        assertThat(read(table))
-                .extracting(row -> row.getInt(1))
-                .containsExactlyInAnyOrder(100, 1, 2, 3);
     }
 
     @ParameterizedTest
