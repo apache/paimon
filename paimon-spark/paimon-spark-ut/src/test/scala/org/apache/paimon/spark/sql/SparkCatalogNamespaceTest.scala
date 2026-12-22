@@ -32,6 +32,24 @@ class SparkCatalogNamespaceTest extends PaimonSparkTestWithRestCatalogBase {
       .set("spark.sql.catalog.fs.warehouse", tempDBDir.getCanonicalPath + "/fs")
   }
 
+  test("presigned URL source accepts the owning catalog with different case") {
+    checkAnswer(
+      sql(
+        "SELECT sys.try_descriptor_to_presigned_url('PAIMON.sales.orders', CAST(NULL AS BINARY), INTERVAL '1' SECOND)"),
+      Row(null))
+  }
+
+  test("orphan cleanup accepts a literal database name containing a hyphen") {
+    sql("CREATE NAMESPACE fs.`sales-cn`")
+    sql("CREATE TABLE fs.`sales-cn`.orders (id INT) USING paimon")
+    Seq("remove_orphan_files", "remove_orphan_blobs").foreach {
+      procedure =>
+        checkAnswer(
+          sql(s"CALL fs.sys.$procedure(table => 'sales-cn.*', dry_run => true, mode => 'local')"),
+          Row(0L, 0L))
+    }
+  }
+
   test("two-part procedure and function arguments always include a database") {
     sql("CREATE NAMESPACE fs.paimon")
     sql("CREATE TABLE fs.paimon.orders (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
@@ -44,6 +62,9 @@ class SparkCatalogNamespaceTest extends PaimonSparkTestWithRestCatalogBase {
           "SELECT sys.try_descriptor_to_presigned_url('paimon.orders', CAST(NULL AS BINARY), INTERVAL '1' SECOND)"),
         Row(null))
       sql("CALL sys.remove_orphan_files(table => 'paimon.*', dry_run => true, mode => 'local')")
+        .collect()
+      sql(
+        "CALL sys.remove_orphan_files(table => 'paimon.orders', dry_run => true, mode => 'local')")
         .collect()
     } finally {
       sql("USE paimon.default")

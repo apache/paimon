@@ -65,9 +65,16 @@ abstract class BaseProcedure implements Procedure {
 
     /** Resolve a database wildcard using the same catalog rules as a single table. */
     protected Identifier toIdentifierOrWildcard(String name, String argName) {
+        if (!name.endsWith(".*")) {
+            return toIdentifier(name, argName);
+        }
+        // Historically db.* accepted literal database names such as sales-cn.
+        String database = name.substring(0, name.length() - 2);
+        if (!database.isEmpty() && !database.contains(".") && !database.contains("`")) {
+            return Identifier.of(new String[] {database}, "*");
+        }
         // Spark's multipart identifier parser requires a quoted star.
-        return toIdentifier(
-                name.endsWith(".*") ? name.substring(0, name.length() - 1) + "`*`" : name, argName);
+        return toIdentifier(database + ".`*`", argName);
     }
 
     protected SparkUtils.CatalogAndIdentifier toCatalogAndIdentifier(

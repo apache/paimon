@@ -58,7 +58,12 @@ object ReplacePaimonFunctions {
       throw new UnsupportedOperationException(
         "sourceTable must be database.table or catalog.database.table")
     }
-    val resolved = SparkUtils.catalogAndIdentifier(spark, parts.asJava, functionCatalog)
+    // Preserve the case-insensitive owning catalog prefix accepted by this function.
+    val normalizedParts =
+      if (parts.size >= 3 && parts.head.equalsIgnoreCase(functionCatalog.name())) {
+        functionCatalog.name() +: parts.tail
+      } else parts
+    val resolved = SparkUtils.catalogAndIdentifier(spark, normalizedParts.asJava, functionCatalog)
     if (resolved.catalog() != functionCatalog) {
       throw new UnsupportedOperationException(
         s"Source table catalog '${parts.head}' must match function catalog " +

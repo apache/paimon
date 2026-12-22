@@ -95,7 +95,7 @@ public class RemoveUnexistingFilesProcedure extends BaseProcedure {
                 SparkRemoveUnexistingFiles.execute(
                         sparkCatalog.paimonCatalog(),
                         identifier.getDatabaseName(),
-                        identifier.getTableName(),
+                        identifier.getObjectName(),
                         !args.isNullAt(1) && args.getBoolean(1),
                         args.isNullAt(2) ? null : args.getInt(2));
         return Arrays.stream(result)
