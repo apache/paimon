@@ -188,6 +188,401 @@ def _get_rename_mappings(changes: List[SchemaChange]) -> dict:
     return rename_mappings
 
 
+def _is_partial_update_table(primary_keys: List[str], options: dict) -> bool:
+    """Return whether the schema defines a primary-key table with the partial-update merge engine."""
+    return bool(primary_keys) and CoreOptions.from_dict(options).merge_engine() == MergeEngine.PARTIAL_UPDATE
+
+
+def _field_aggregation_keys(name: str):
+    """Yield the aggregate function key and its companion option keys for a top-level field."""
+    for suffix in ("aggregate-function", "ignore-retract", CoreOptions.LIST_AGG_DELIMITER, CoreOptions.DISTINCT,
+                   CoreOptions.SUM_FAIL_ON_OVERFLOW, CoreOptions.PRODUCT_FAIL_ON_OVERFLOW,
+                   CoreOptions.MERGE_MAP_TS_FIELD, CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS,
+                   CoreOptions.NESTED_KEY, CoreOptions.NESTED_SEQUENCE_FIELD,
+                   CoreOptions.NESTED_KEY_NULL_STRATEGY, CoreOptions.COUNT_LIMIT):
+        yield f"{CoreOptions.FIELDS_PREFIX}.{name}.{suffix}"
+
+
+def _trim_group_field(name: str) -> str:
+    """Trim a group entry like DataFusion, preserving the U+001C to U+001F separators."""
+    return re.sub(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$", "", name)
+
+
+def _split_group_key(key: str):
+    """Return the raw ordering field list and option suffix, or ``(None, None)`` for other keys."""
+    prefix = CoreOptions.FIELDS_PREFIX + "."
+    if key.startswith(prefix):
+        for suffix in (".sequence-group", ".sequence-group.sort-order"):
+            if key.endswith(suffix):
+                return key[len(prefix):-len(suffix)], suffix
+    return None, None
+
+
+def _renamed_option_key(key: str, old_fields: List[DataField], new_fields: List[DataField],
+                        dropped_field_names: dict) -> str:
+    """Resolve a REMOVE when the original option key is missing after a rename.
+
+    Group and sort-order keys follow the original ordering field IDs, even
+    if another field takes the old name. An aggregation key follows a
+    renamed field only while its old name remains unused.
+    """
+    current_names = {field.id: field.name for field in new_fields}
+    ordering, suffix = _split_group_key(key)
+    if ordering is not None:
+        original_ids = {field.name: field.id for field in old_fields}
+        names = ordering.split(",")
+        for i, entry in enumerate(names):
+            old = entry if entry in original_ids else _trim_group_field(entry)
+            # A group keeps the name at DROP until the batch removes the group and its sort order.
+            field_id = original_ids.get(old)
+            new = current_names.get(field_id, dropped_field_names.get(field_id))
+            if new is None:
+                return key
+            if new != old:
+                names[i] = new
+        return f"fields.{','.join(names)}{suffix}"
+
+    for field in old_fields:
+        name = current_names.get(field.id)
+        if name is None or name == field.name:
+            continue
+        for old_key, new_key in zip(_field_aggregation_keys(field.name), _field_aggregation_keys(name)):
+            if key == old_key and field.name not in current_names.values():
+                return new_key
+    return key
+
+
+_GROUP_DELETE_OPTION = "partial-update.remove-record-on-sequence-group"
+
+
+def _group_field_references(key: str, value):
+    """Yield ``((part, index), name)`` for field references in a group option's key or value.
+
+    Java uses literal names and DataFusion trims them. Yield both spellings
+    at the same position when they differ so a DROP can track either binding.
+    """
+    ordering_fields, suffix = _split_group_key(key)
+    if suffix == ".sequence-group.sort-order":
+        value = None  # Only the ordering columns in the key are field references.
+    if suffix is None and key != _GROUP_DELETE_OPTION:
+        return
+    for part, names in (("key", ordering_fields), ("value", value)):
+        if isinstance(names, str):
+            for index, name in enumerate(names.split(",")):
+                yield (part, index), name
+                trimmed = _trim_group_field(name)
+                if trimmed != name:
+                    yield (part, index), trimmed
+
+
+def historical_partial_update_options(historical: TableSchema, current: TableSchema, dynamic_option_keys: set) -> dict:
+    """Resolve partial-update options for a snapshot. None removes an option.
+
+    Compare field IDs to distinguish a rename from reuse of a dropped name.
+    Follow affected groups in both schemas so a replacement column's
+    aggregation cannot change the result of a historical read. Preserve
+    explicit read overrides and removals.
+    """
+    if not _is_partial_update_table(historical.primary_keys, historical.options):
+        return {}
+
+    # A replacement can change both the field ID and its final name in one ALTER.
+    old_ids = {f.name: f.id for f in historical.fields}
+    new_ids = {f.name: f.id for f in current.fields}
+    affected = {name for name in old_ids.keys() | new_ids.keys() if old_ids.get(name) != new_ids.get(name)}
+    if not affected:
+        return {}
+
+    def group_references(options, field_ids):
+        references, bindings, groups = set(), {}, {}
+        for key, value in options.items():
+            if value is None:
+                continue
+            ordering, suffix = _split_group_key(key)
+            order_ids = ()
+            if suffix == ".sequence-group":
+                order_ids = tuple(field_ids.get(_trim_group_field(f)) for f in ordering.split(","))
+            for (part, _), name in _group_field_references(key, value):
+                references.add((key, part, name))
+                if part == "value" and order_ids and None not in order_ids:
+                    bindings[name] = order_ids
+                    groups[order_ids] = key
+        return references, bindings, groups
+
+    before, old_bindings, old_groups = group_references(historical.options, old_ids)
+    after, new_bindings, new_groups = group_references(current.options, new_ids)
+    # An ordering column can change names without moving its members to a different group.
+    # Compare the ordered field IDs so reusing an ordering name still changes the binding.
+    stable_members = {name for name, ids in old_bindings.items()
+                      if old_ids.get(name) == new_ids.get(name) and new_bindings.get(name) == ids}
+    fields_by_key, keys_by_field = {}, {}
+    for key, part, name in before | after:
+        if part == "value" and key.endswith(".sequence-group") and name in stable_members:
+            continue
+        fields_by_key.setdefault(key, set()).add(name)
+        keys_by_field.setdefault(name, set()).add(key)
+
+    keys = set()
+    pending = list(affected)
+    while pending:
+        name = pending.pop()
+        keys.update(_field_aggregation_keys(name))
+        for key in keys_by_field.get(name, ()):
+            if key not in keys:
+                keys.add(key)
+                pending.extend(fields_by_key[key] - affected)
+                affected.update(fields_by_key[key])
+
+    restored = {key: historical.options.get(key) for key in keys}
+    # Materialize an inherited default only for affected members. Restoring the
+    # table-wide default would change the aggregate of unrelated columns.
+    default_key = "fields.default-aggregate-function"
+    default = historical.options.get(default_key)
+    current_default = current.options.get(default_key)
+    default_changed = default != current_default and default_key not in dynamic_option_keys
+    if default is not None and default_changed:
+        for name in affected.intersection(old_ids, old_bindings):
+            key = f"fields.{name}.aggregate-function"
+            if key not in historical.options:
+                restored[key] = default
+
+    # A field first grouped after the snapshot still needs its group for the
+    # current default aggregate. Project only surviving IDs into the old schema.
+    old_names = {field_id: name for name, field_id in old_ids.items()}
+    removed = dynamic_option_keys - current.options.keys()
+    restored_ordering_ids = {
+        i for ids, key in old_groups.items() if key in restored and key not in removed for i in ids
+    }
+    for name, order_ids in new_bindings.items():
+        key = new_groups[order_ids]
+        old = old_names.get(new_ids.get(name))
+        if key not in keys or old is None or old in old_bindings or not all(i in old_names for i in order_ids):
+            continue
+        # An existing group can gain members, but a different group cannot share its ordering fields.
+        if order_ids not in old_groups and not restored_ordering_ids.isdisjoint(order_ids):
+            continue
+        ordering = ",".join(old_names[i] for i in order_ids)
+        target = old_groups.get(order_ids, f"fields.{ordering}.sequence-group")
+        members = restored.get(target)
+        restored[target] = f"{members},{old}" if members else old
+        if order_ids not in old_groups:
+            restored[target + ".sort-order"] = current.options.get(key + ".sort-order")
+        for source, dest in zip(_field_aggregation_keys(name), _field_aggregation_keys(old)):
+            restored[dest] = current.options.get(source)
+        affected.discard(old)
+
+    # A read override takes precedence over the historical declaration.
+    # Removing a field option still lets it inherit the current table default.
+    for key in dynamic_option_keys:
+        restored.pop(key, None)
+    if default_changed and current_default is not None and default in (None, "last_non_null_value"):
+        # A former ordering field can be a value in a group kept from the current schema.
+        effective = {**current.options, **restored}
+        _, _, groups = group_references(effective, old_ids)
+        ordering_ids = {i for ids in groups for i in ids}
+
+        # An ungrouped value can only inherit no aggregate or last_non_null_value.
+        # Keep the current default on other values that inherit it.
+        inherited = set()
+        for field_id, name in old_names.items():
+            if field_id in ordering_ids or name in historical.primary_keys:
+                continue
+            key = f"fields.{name}.aggregate-function"
+            if effective.get(key) is None:
+                inherited.add(key)
+        historical_keys = {f"fields.{name}.aggregate-function" for name in affected} - dynamic_option_keys
+        if inherited & historical_keys:
+            restored[default_key] = default
+            for key in inherited - historical_keys:
+                restored[key] = current_default
+    return restored
+
+
+def _rename_partial_update_options(options: dict, old: str, new: str, field_names: set, is_primary_key: bool,
+                                   explicit_options: dict, dropped_group_refs: dict):
+    """Rewrite partial-update options in place for one top-level column rename.
+
+    In ``fields.ts.sequence-group=amount``, renaming ``ts`` changes the key
+    and renaming ``amount`` changes the value. Move the corresponding
+    sort-order, deletion and aggregation references with the column.
+    Reject ambiguous names and conflicting keys before publishing the schema.
+    """
+    def rename_fields(key: str, part: str, names: str) -> str:
+        """Rewrite live list entries while leaving dropped references for a later SET or REMOVE."""
+        fields = names.split(",")
+        dropped = dropped_group_refs.get(key, {})
+        for i, field in enumerate(fields):
+            stripped = _trim_group_field(field)
+            if old not in (field, stripped):
+                continue
+            if (part, i) in dropped:
+                # Keep the dropped field's reference available for an explicit SET or REMOVE.
+                continue
+            # Java uses the literal name while DataFusion trims the list entry.
+            if field != stripped and field in field_names and stripped in field_names:
+                raise ValueError(f"Cannot rename {old!r}: sequence-group field {field!r} is ambiguous "
+                                 f"because the schema also contains {stripped!r}.")
+            if not new or new != _trim_group_field(new) or "," in new:
+                raise ValueError(f"Cannot represent column {new!r} in a sequence-group field list.")
+            fields[i] = new
+        return ",".join(fields)
+
+    def rename_key(key: str, new_key: str):
+        """Move the option together with its explicit SET and any dropped field references."""
+        if new_key == key:
+            return
+        if new_key in options:
+            raise ValueError(f"Cannot rename '{key}' to '{new_key}': target already configured.")
+        for mapping in (options, explicit_options, dropped_group_refs):
+            if key in mapping:
+                mapping[new_key] = mapping.pop(key)
+
+    delete_groups = options.get(_GROUP_DELETE_OPTION)
+    if isinstance(delete_groups, str):
+        options[_GROUP_DELETE_OPTION] = rename_fields(_GROUP_DELETE_OPTION, "value", delete_groups)
+
+    inherited_keys = []
+    for key, new_key in zip(_field_aggregation_keys(old), _field_aggregation_keys(new)):
+        if key in options:
+            rename_key(key, new_key)
+        elif new_key in options and new_key not in explicit_options:
+            inherited_keys.append(new_key)
+
+    # Primary keys and group ordering fields do not inherit the default value aggregate.
+    uses_default_aggregate = not is_primary_key and "fields.default-aggregate-function" in options
+    for key, value in list(options.items()):
+        ordering_fields, suffix = _split_group_key(key)
+        if not ordering_fields:
+            continue
+        new_key = "fields." + rename_fields(key, "key", ordering_fields) + suffix
+        rename_key(key, new_key)
+        if suffix == ".sequence-group" and new_key != key:
+            uses_default_aggregate = False
+        # Group values name protected columns. Sort-order values are literals.
+        if suffix == ".sequence-group" and isinstance(value, str):
+            options[new_key] = rename_fields(new_key, "value", value)
+
+    if inherited_keys and (f"fields.{new}.aggregate-function" in options or uses_default_aggregate):
+        conflicts = ", ".join(repr(key) for key in inherited_keys)
+        raise ValueError(f"Cannot rename {old!r} to {new!r}: target already configured with {conflicts}.")
+
+
+def _retraction_group_orders(schema, renamed_ids: set) -> dict:
+    """Identify pairs of groups whose processing order can change a native retraction.
+
+    One group sets a shared field as an ordering column and the other clears
+    it as a protected column. Match the pair across renames by field IDs
+    and return the raw option keys that determine the native reader's visit order.
+    """
+    ignore_delete = schema.options.get("ignore-delete", schema.options.get("partial-update.ignore-delete"))
+    if str(ignore_delete).lower() == "true":
+        return {}
+
+    field_ids = {f.name: f.id for f in schema.fields}
+    ordering, protected = {}, {}
+    for key, value in schema.options.items():
+        if not (key.startswith("fields.") and key.endswith(".sequence-group") and isinstance(value, str)):
+            continue
+        names = key[len("fields."):-len(".sequence-group")].split(",")
+        group_ids = tuple(field_ids.get(_trim_group_field(name)) for name in names)
+        if None in group_ids:
+            continue
+        for field_id in group_ids:
+            ordering[field_id] = (group_ids, key)
+        for name in value.split(","):
+            protected[field_ids.get(_trim_group_field(name))] = (group_ids, key)
+
+    orders = {}
+    for field_id in ordering.keys() & protected.keys():
+        order_ids, order_key = ordering[field_id]
+        protect_ids, protect_key = protected[field_id]
+        if order_key != protect_key and not renamed_ids.isdisjoint(order_ids + protect_ids):
+            orders[field_id, order_ids, protect_ids] = (order_key, protect_key)
+    return orders
+
+
+def _finalize_renamed_groups(old_schema: TableSchema, schema: Schema, renamed_fields: set,
+                             dropped_group_refs: dict, explicit_options: dict):
+    """Validate affected sequence groups after the entire ALTER batch.
+
+    A later SET or REMOVE can resolve a conflict introduced by a rename
+    or drop. Reject remaining ownership conflicts, dangling references
+    and changes to retraction order. Remove an implicit aggregate from a
+    displaced field only when the batch explicitly assigns both the group
+    and the aggregate to its replacement.
+    """
+    if not _is_partial_update_table(schema.primary_keys, schema.options):
+        return
+
+    old_names = {f.id: f.name for f in old_schema.fields}
+    new_names = {f.id: f.name for f in schema.fields}
+    renamed_ids = {i for i in old_names.keys() & new_names.keys() if new_names[i] != old_names[i]}
+    affected_fields = renamed_fields | {old_names[i] for i in renamed_ids}
+    # An ADD can reuse a renamed column's old name or be renamed itself in this ALTER.
+    added_ids = {i for i in new_names.keys() - old_names.keys() if new_names[i] in affected_fields}
+    group_refs = {}
+    for key, value in schema.options.items():
+        if not key.endswith(".sequence-group") or not isinstance(value, str):
+            continue
+        refs = list(_group_field_references(key, value))
+        group_refs[key] = refs
+        # Moving a group key can give an unchanged column a second owner.
+        if any(part == "key" and name in renamed_fields for (part, _), name in refs):
+            affected_fields.update(name for _, name in refs)
+
+    ordering_owners = {}
+    protected_owners = {}
+    for key, refs in group_refs.items():
+        for (part, _), name in refs:
+            if name not in affected_fields:
+                continue
+            if part == "key":
+                previous = ordering_owners.setdefault(name, key)
+                if previous != key:
+                    raise ValueError(f"Ordering field {name!r} is shared by sequence groups {previous!r} and {key!r}.")
+            elif name in protected_owners:
+                raise ValueError(
+                    f"Field {name!r} is protected more than once in sequence-group definitions "
+                    f"({protected_owners[name]!r}, {key!r}).")
+            else:
+                protected_owners[name] = key
+
+    # ADD can reuse a name with a new field ID even when the rename targets another column.
+    # Only explicit option changes can clear the old binding.
+    for key, dropped_positions in dropped_group_refs.items():
+        if dropped_positions:
+            name = next(iter(dropped_positions.values()))
+            raise ValueError(f"Option {key!r} still references dropped field {name!r}.")
+
+    # A later SET can move protection to a replacement column. Only discard an implicit
+    # aggregate when the replacement was explicitly given both the group and the function.
+    default = schema.options.get("fields.default-aggregate-function")
+    for field_id in renamed_ids | added_ids:
+        name = new_names[field_id]
+        if name in schema.primary_keys or name in ordering_owners or name in protected_owners:
+            continue
+        key = f"fields.{name}.aggregate-function"
+        function = schema.options.get(key, default)
+        if function in (None, "last_non_null_value"):
+            continue
+        old = old_names.get(field_id)
+        if (old is not None and old in new_names.values() and key not in explicit_options
+                and default in (None, "last_non_null_value")
+                and protected_owners.get(old) in explicit_options
+                and f"fields.{old}.aggregate-function" in explicit_options):
+            schema.options.pop(key)
+        else:
+            raise ValueError(f"Aggregate function '{function}' on field '{name}' requires a sequence group.")
+
+    if renamed_ids and _is_partial_update_table(old_schema.primary_keys, old_schema.options):
+        before = _retraction_group_orders(old_schema, renamed_ids)
+        if before:
+            for pair, (order, protect) in _retraction_group_orders(schema, renamed_ids).items():
+                previous = before.get(pair)
+                if previous and (previous[0] < previous[1]) != (order < protect):
+                    raise ValueError(f"Rename would change the retraction order of {order!r} and {protect!r}.")
+
+
 def _handle_update_column_default_value(
     change: UpdateColumnDefaultValue, new_fields: List[DataField]
 ):
@@ -297,7 +692,7 @@ def _drop_column_validation(schema: 'TableSchema', change: DropColumn):
 
 
 def _handle_drop_column(change: DropColumn, new_fields: List[DataField],
-                        new_options: dict):
+                        new_options: dict, dropped_field_names: dict):
     field_names = change.field_names
 
     def update_last(depth, fields, field_name):
@@ -306,6 +701,7 @@ def _handle_drop_column(change: DropColumn, new_fields: List[DataField],
             raise ColumnNotExistException(field_name)
         if len(field_names) == 1:
             field = fields[field_index]
+            dropped_field_names[field.id] = field.name
             type_root = _get_type_root(field.type)
             remove_dropped_directive_options(field_name, type_root, new_options)
         fields.pop(field_index)
@@ -918,7 +1314,9 @@ def _contains_blob_type(data_type: DataType) -> bool:
     return False
 
 
-def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):
+def _handle_rename_column(change: RenameColumn, new_fields: List[DataField], new_options: dict,
+                          partial_update_primary_key_ids: set, renamed_fields: set, explicit_options: dict,
+                          dropped_group_refs: dict):
     new_name = change.new_name
 
     def update_last(depth, fields, field_name):
@@ -928,6 +1326,12 @@ def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):
         if _find_field_index(fields, new_name) is not None:
             raise ColumnAlreadyExistException(new_name)
         field = fields[field_index]
+        if partial_update_primary_key_ids and len(change.field_names) == 1:
+            _rename_partial_update_options(new_options, field_name, new_name, {f.name for f in fields},
+                                           field.id in partial_update_primary_key_ids, explicit_options,
+                                           dropped_group_refs)
+            renamed_fields.discard(field_name)
+            renamed_fields.add(new_name)
         fields[field_index] = DataField(
             field.id, new_name, field.type, field.description, field.default_value
         )
@@ -1251,6 +1655,25 @@ class SchemaManager:
     ) -> TableSchema:
         old_options = dict(old_table_schema.options)
         new_options = dict(old_table_schema.options)
+        rename_mappings = _get_rename_mappings(changes)
+        partial_update_primary_key_ids = set()
+        if rename_mappings and old_table_schema.primary_keys:
+            # Group references follow the merge engine of the schema being committed.
+            engine_options = old_options
+            for change in reversed(changes):
+                if isinstance(change, (SetOption, RemoveOption)) and change.key == CoreOptions.MERGE_ENGINE.key():
+                    engine_options = {change.key: change.value} if isinstance(change, SetOption) else {}
+                    break
+            if _is_partial_update_table(old_table_schema.primary_keys, engine_options):
+                partial_update_primary_key_ids = {
+                    f.id for f in old_table_schema.fields if f.name in old_table_schema.primary_keys
+                }
+        renamed_fields = set()
+        resolved_removals = set()
+        # Map each current key to the spelling used by the last SET, even across multiple renames.
+        explicit_options = {}
+        dropped_field_names = {}
+        dropped_group_refs = {}
         new_fields = []
         for field in old_table_schema.fields:
             from pypaimon.schema.data_types import DataTypeParser
@@ -1292,12 +1715,22 @@ class SchemaManager:
 
         for change in changes:
             if isinstance(change, SetOption):
+                # An explicit SET after DROP applies to the reused name, even with the same value.
+                explicit_options[change.key] = change.key
+                resolved_removals.discard(change.key)
                 # compare against the accumulated options so repeated changes to
                 # the same key in one batch apply in order
                 old_value = new_options.get(change.key)
                 unchanged = (_option_text(old_value) == _option_text(change.value)
                              or _is_unchanged_normalized_key(
                                  change.key, old_value, change.value, old_table_schema))
+                # SET rebinds the value (including an explicit sort direction), but not a group's ordering columns.
+                # Replaying an immutable delete option is a no-op.
+                if change.key in dropped_group_refs and (change.key != _GROUP_DELETE_OPTION or not unchanged):
+                    dropped_group_refs[change.key] = {
+                        pos: name for pos, name in dropped_group_refs[change.key].items()
+                        if pos[0] == "key" and change.key.endswith(".sequence-group")
+                    }
                 if unchanged:
                     continue
                 # the type decides the table implementation, and table kinds like
@@ -1318,7 +1751,21 @@ class SchemaManager:
                     raise NotImplementedError(f"Change '{change.key}' is not supported yet.")
                 if _has_snapshots():
                     _check_reset_table_option(old_options, change.key)
-                new_options.pop(change.key, None)
+                key = change.key
+                # After ts -> old_ts and ts2 -> ts, REMOVE ts may have already removed
+                # the second group. REMOVE ts2 must then follow ts to old_ts.
+                # Resolve each alias once so swaps cannot form a cycle.
+                while (renamed_fields and key not in new_options and key in old_options
+                       and key not in resolved_removals):
+                    resolved_removals.add(key)
+                    target = _renamed_option_key(key, old_table_schema.fields, new_fields, dropped_field_names)
+                    # Removing the original key must not undo a SET on a later name.
+                    if explicit_options.get(target, key) != key:
+                        break
+                    key = target
+                new_options.pop(key, None)
+                explicit_options.pop(key, None)
+                dropped_group_refs.pop(key, None)
             elif isinstance(change, UpdateComment):
                 new_comment = change.comment
             elif isinstance(change, AddColumn):
@@ -1332,10 +1779,22 @@ class SchemaManager:
                     old_table_schema, change.field_names, "rename"
                 )
                 _assert_not_renaming_blob_column(new_fields, change.field_names)
-                _handle_rename_column(change, new_fields)
+                _handle_rename_column(change, new_fields, new_options, partial_update_primary_key_ids,
+                                      renamed_fields, explicit_options, dropped_group_refs)
             elif isinstance(change, DropColumn):
                 _drop_column_validation(old_table_schema, change)
-                _handle_drop_column(change, new_fields, new_options)
+                _handle_drop_column(change, new_fields, new_options, dropped_field_names)
+                if partial_update_primary_key_ids and len(change.field_names) == 1:
+                    dropped_name = change.field_names[0]
+                    # A later ADD or RENAME can reuse the name, but only a new SET can bind its aggregation.
+                    for key in _field_aggregation_keys(dropped_name):
+                        new_options.pop(key, None)
+                        explicit_options.pop(key, None)
+                    # Renames preserve list positions, even when two names end up spelled alike.
+                    for key, value in new_options.items():
+                        for pos, name in _group_field_references(key, value):
+                            if name == dropped_name:
+                                dropped_group_refs.setdefault(key, {})[pos] = dropped_name
             elif isinstance(change, UpdateColumnType):
                 _assert_not_updating_partition_keys(
                     old_table_schema, change.field_names, "update"
@@ -1361,7 +1820,6 @@ class SchemaManager:
             else:
                 raise NotImplementedError(f"Unsupported change: {type(change)}")
 
-        rename_mappings = _get_rename_mappings(changes)
         new_primary_keys = SchemaManager._apply_not_nested_column_rename(
             old_table_schema.primary_keys, rename_mappings
         )
@@ -1376,6 +1834,9 @@ class SchemaManager:
             options=new_options,
             comment=new_comment
         )
+        # A later change in the same ALTER may remove a conflicting group.
+        if renamed_fields:
+            _finalize_renamed_groups(old_table_schema, new_schema, renamed_fields, dropped_group_refs, explicit_options)
         # Java's Schema runs the same checks when an alter builds it, which
         # rejects, for example, renaming a primary key twice in one alter.
         _validate_columns_and_keys(new_schema)

@@ -132,6 +132,14 @@ The SQL engine is powered by Apache DataFusion, which supports a rich set of SQL
 
 For the DataFusion query syntax (JOINs, aggregations, subqueries, CTEs, window functions, etc.), see the [DataFusion SQL documentation](https://datafusion.apache.org/user-guide/sql/index.html).
 
+:::warning
+
+With `pypaimon-rust` 0.5.0, SQL time travel on a partial-update table can fail or apply an aggregate to the
+wrong column after a sequence-group column is renamed. To read a snapshot from before the rename with this
+runtime, use `table.copy({"scan.version": "2"})` with the snapshot ID or tag and read through its Python read builder.
+
+:::
+
 ## SQL Command
 
 Execute SQL queries on Paimon tables directly from the command line. This feature is powered by pypaimon-rust and DataFusion.

@@ -225,6 +225,36 @@ class TestTimeTravelSchemaEvolution:
         assert sorted(self._read(historical), key=lambda row: row['id']) == [
             {'id': 1, 'count': 1}, {'id': 3, 'count': 3000000000}]
 
+    @pytest.mark.parametrize('selector, value', [('scan.snapshot-id', '2'), ('scan.tag-name', 'wide')])
+    def test_partial_update_branch_after_clearing_selector(self, selector, value):
+        schema = Schema(
+            fields=[DataField(0, 'id', AtomicType('INT')), DataField(1, 'count', AtomicType('INT'))],
+            primary_keys=['id'], options={'bucket': '1', 'merge-engine': 'partial-update'})
+        self.catalog.create_table('test.t', schema, False)
+        main = self.catalog.get_table('test.t')
+        self._write(main, {'id': 1, 'count': 1})
+        main.create_tag('base', 1)
+        self.catalog.create_branch('test.t', 'dev', tag_name='base')
+        self.catalog.alter_table('test.t$branch_dev', [
+            SchemaChange.update_column_type('count', AtomicType('BIGINT')),
+            SchemaChange.set_option('read.batch-size', '17'),
+            SchemaChange.set_option('read.parallelism', '3')])
+        dev = self.catalog.get_table('test.t$branch_dev')
+        self._write(dev, {'id': 2, 'count': 3000000000})
+        dev.create_tag('wide', 2)
+        self._write(dev, {'id': 3, 'count': 3})
+
+        selected = main.copy({'read.parallelism': None}).copy({'branch': 'dev', selector: value})
+        expected = [{'id': 1, 'count': 1}, {'id': 2, 'count': 3000000000}, {'id': 3, 'count': 3}]
+        assert sorted(self._read(selected), key=lambda row: row['id']) == expected[:2]
+
+        latest = selected.copy({selector: None})
+        assert latest.current_branch() == 'dev'
+        assert sorted(self._read(latest), key=lambda row: row['id']) == expected
+        assert latest.fields == dev.fields
+        assert latest.table_schema.options['read.batch-size'] == '17'
+        assert 'read.parallelism' not in latest.table_schema.options
+
     @pytest.mark.parametrize('branch', ['main', None])
     def test_branch_time_travel_back_to_main(self, branch):
         self._create_branched_table([
