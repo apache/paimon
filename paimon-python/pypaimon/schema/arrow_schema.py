@@ -138,7 +138,7 @@ def cast_arrow_read_table(table, schema):
             # e.g. an overflowing decimal inside an array after schema evolution.
             try:
                 column = column.cast(field.type)
-            except (pa.ArrowInvalid, pa.ArrowTypeError):
+            except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
                 if not pa.types.is_nested(column.type):
                     raise
                 column = normalize_arrow_write_nullability(table.select([i]), pa.schema([field])).column(0)

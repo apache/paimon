@@ -57,7 +57,7 @@ class ArrowSchemaTest(unittest.TestCase):
         t = pa.decimal128(3, 2)
         table = pa.table({"x": pa.array([[None]], type=pa.list_(t))})
         target = pa.schema([("x", pa.list_(pa.field("item", t, nullable=False)))])
-        self.assertEqual([{"x": [None]}], cast_arrow_read_table(table, target).to_pylist())
+        self.assertEqual({"x": [[None]]}, cast_arrow_read_table(table, target).to_pydict())
 
     def test_compatibility_keeps_non_string_contracts(self):
         target = pa.schema([
