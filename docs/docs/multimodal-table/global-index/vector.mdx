@@ -259,6 +259,12 @@ pa_table = table_read.to_arrow(plan.splits())
 print(pa_table)
 ```
 
+With native reads enabled and a `pypaimon-rust` build supporting range search,
+call `.with_distance_range(min_distance=0.1, max_distance=0.5)` on a single or
+batch vector search builder before planning. Bounds are inclusive. Supply one
+or both bounds and optionally use `.with_limit(k)` to keep the nearest k matches
+per vector. Unsupported backends reject range searches.
+
 </TabItem>
 
 </Tabs>

@@ -30,6 +30,10 @@ from pypaimon.table.source.search_types import BatchVectorSearchRead  # noqa: F4
 class BatchVectorSearchBuilder(ABC):
     """Builder to build batch vector search; result ``i`` matches vector ``i``."""
 
+    def with_distance_range(self, min_distance=None, max_distance=None):
+        """Match inclusive metric distances for each query, before any per-query limit."""
+        raise NotImplementedError("This builder does not support distance ranges.")
+
     @abstractmethod
     def with_limit(self, limit):
         # type: (int) -> BatchVectorSearchBuilder
@@ -116,7 +120,7 @@ class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
     def new_batch_vector_search_read(self):
         # type: () -> BatchVectorSearchRead
         reject_search_under_query_auth(self._table)
-        if self._limit <= 0:
+        if self._limit <= 0 and self._distance_range is None:
             raise ValueError("Limit must be positive, set via with_limit()")
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")

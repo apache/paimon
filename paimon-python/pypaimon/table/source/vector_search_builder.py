@@ -32,6 +32,10 @@ from pypaimon.globalindex.vindex_options import is_multi_vector_type
 class VectorSearchBuilder(ABC):
     """Builder to build vector search."""
 
+    def with_distance_range(self, min_distance=None, max_distance=None):
+        """Match inclusive metric distances. A separate limit caps the ranked matches."""
+        raise NotImplementedError("This builder does not support distance ranges.")
+
     @abstractmethod
     def with_limit(self, limit):
         # type: (int) -> VectorSearchBuilder
@@ -108,14 +112,27 @@ class AbstractVectorSearchBuilderImpl:
     def __init__(self, table):
         self._table = table
         self._limit = 0
+        self._limit_set = False
+        self._distance_range = None
         self._vector_column = None
         self._filter = None
         self._partition_filter = None
         self._options = {}
 
+    def with_distance_range(self, min_distance=None, max_distance=None):
+        if min_distance is None and max_distance is None:
+            raise ValueError("Specify at least one distance bound")
+        if any(v is not None and not isfinite(v) for v in (min_distance, max_distance)):
+            raise ValueError("Distance bounds must be finite")
+        if min_distance is not None and max_distance is not None and min_distance > max_distance:
+            raise ValueError("min_distance must not exceed max_distance")
+        self._distance_range = (min_distance, max_distance)
+        return self
+
     def with_limit(self, limit):
         # type: (int) -> VectorSearchBuilder
         self._limit = limit
+        self._limit_set = True
         return self
 
     def with_vector_column(self, name):
@@ -284,7 +301,7 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
     def new_vector_search_read(self):
         # type: () -> VectorSearchRead
         reject_search_under_query_auth(self._table)
-        if self._limit <= 0:
+        if self._limit <= 0 and self._distance_range is None:
             raise ValueError("Limit must be positive, set via with_limit()")
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")

@@ -279,7 +279,11 @@ class NativeSearchScan:
         if self._scan is None:
             native = _builder_to_native(self._builder, self._full_text, self._batch, scan=True)
             self._scan = native.new_full_text_scan() if self._full_text else native.new_vector_search_scan()
-        return _plan_from_native(self._table, self._scan.scan(), self._full_text, self._primary_key)
+        plan = _plan_from_native(self._table, self._scan.scan(), self._full_text, self._primary_key)
+        if not self._full_text and not self._primary_key:
+            # Rebuilding a native plan from SDK splits otherwise loses this distinction.
+            plan._planned_for_range = getattr(self._builder, '_distance_range', None) is not None
+        return plan
 
 
 class NativeSearchRead:
@@ -314,6 +318,9 @@ class NativeSearchRead:
                 raise ValueError('Captured search snapshot %s is unavailable' % plan.snapshot_id)
             plan = copy(plan)
             plan._snapshot = snapshot
+        planned = getattr(plan, '_planned_for_range', None)
+        if planned is not None and planned != (getattr(self._builder, '_distance_range', None) is not None):
+            raise ValueError("Cannot reuse a vector scan plan across Top-K and range searches")
         return _plan_to_native(plan, self._full_text)
 
     def read_plan(self, plan, executor=None):
@@ -346,7 +353,7 @@ class NativeSearchRead:
             finally:
                 callback.cancel()
                 callback.raise_if_failed()
-        return [_result(self._table, result, False)
+        return [_result(self._table, result, self._primary_key)
                 for result in results]
 
     def _validate_task_execution(self):

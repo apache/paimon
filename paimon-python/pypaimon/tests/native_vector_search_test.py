@@ -72,6 +72,37 @@ def vector_table(rest_catalog):
     return table
 
 
+def test_distance_range_requires_native_support(vector_table):
+    classic = vector_table.copy({'read.native.enabled': 'false'})
+    builder = _single(classic)
+    with pytest.raises(ValueError):
+        builder.with_distance_range()
+    with pytest.raises(ValueError):
+        builder.with_distance_range(2, 1)
+    with pytest.raises(NotImplementedError, match='native'):
+        builder.with_distance_range(max_distance=1).execute_local()
+
+
+def test_distance_range_native_plans_and_batch(vector_table):
+    table = vector_table.copy({'read.native.enabled': 'true'})
+    if not hasattr(_native_table(table).new_vector_search_builder(), 'with_distance_range'):
+        pytest.skip('requires pypaimon-rust with range search')
+    search = (table.new_vector_search_builder().with_vector_column('embedding')
+              .with_query_vector([1, 0]).with_option('ivf-flat.metric', 'l2').with_distance_range(2, 2))
+    assert sorted(search.execute_local().results()) == [1, 4]
+    plan = search.new_vector_search_scan().scan()
+    assert sorted(search.new_vector_search_read().read_plan(plan).results()) == [1, 4]
+    with pytest.raises(ValueError, match="Top-K"):
+        _single(table).new_vector_search_read().read_plan(plan)
+    assert len(list(search.with_limit(1).execute_local().results())) == 1
+    with pytest.raises(ValueError, match="Limit"):
+        search.with_limit(0).execute_local()
+    batch = (table.new_batch_vector_search_builder().with_vector_column('embedding')
+             .with_query_vectors([[1, 0], [0, 1]]).with_option('ivf-flat.metric', 'l2')
+             .with_distance_range(max_distance=0))
+    assert [sorted(r.results()) for r in batch.execute_batch_local()] == [[0, 3], [1, 4]]
+
+
 def _single(table, query=(1, 0), limit=3):
     return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector(query).with_limit(limit)
 
@@ -195,6 +226,22 @@ def pk_vector_table(rest_catalog, golden_catalog):
     assert table.table_path == destination.as_uri()
     assert table.catalog_environment.catalog_loader is not None
     return table
+
+
+def test_distance_range_primary_key_vectors(pk_vector_table):
+    table = pk_vector_table.copy({'read.native.enabled': 'true',
+                                  'fields.embedding.index-options': '{"metric":"inner_product"}'})
+    if not hasattr(_native_table(table).new_vector_search_builder(), 'with_distance_range'):
+        pytest.skip('requires pypaimon-rust with range search')
+    query = [1, 0, 0, 0]
+    result = _single(table, query).with_distance_range(max_distance=-0.95).execute_local()
+    assert isinstance(result, PrimaryKeyScoredResult)
+    assert len(result.positions) == 1
+    batch = (table.new_batch_vector_search_builder().with_vector_column('embedding')
+             .with_query_vectors([query]).with_distance_range(max_distance=-0.95))
+    batched, = batch.execute_batch_local()
+    assert isinstance(batched, PrimaryKeyScoredResult)
+    assert batched.positions == result.positions
 
 
 @pytest.mark.parametrize('filtered', [False, True])

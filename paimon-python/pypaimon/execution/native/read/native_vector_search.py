@@ -21,7 +21,6 @@ from importlib import import_module
 
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vector_table_supported, _native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -76,10 +75,13 @@ def _native_vector_builder(builder, batch=False):
         return None
     loader = getattr(getattr(table, 'catalog_environment', None), 'catalog_loader', None)
     catalog = _catalog_metastore(loader)
-    if catalog != 'rest' and not _filesystem_vector_search_supported(table):
+    bounds = getattr(builder, '_distance_range', None)
+    pk_range = (bounds is not None and builder._is_primary_key_vector_search()
+                and _filesystem_vector_table_supported(table) and native_runtime_available())
+    if catalog != 'rest' and not pk_range and not _filesystem_vector_search_supported(table):
         return None
-    # Python's batch reader currently supports only global row-ID results.
-    if batch and builder._is_primary_key_vector_search():
+    # Keep the existing dispatch for unbounded PK batch requests.
+    if batch and bounds is None and builder._is_primary_key_vector_search():
         return None
     if catalog == 'rest' and (not native_runtime_available()
                               or (_multi_vector_requested(builder) and not _has_vector_layout_api())):
@@ -89,7 +91,15 @@ def _native_vector_builder(builder, batch=False):
               native_table.new_vector_search_builder())
     if builder._vector_column is not None:
         native.with_vector_column(builder._vector_column.name)
-    native.with_limit(builder._limit).with_options(_native_prefilter_options(table, builder._options))
+    if bounds is not None:
+        if getattr(builder, '_limit_set', False) and builder._limit <= 0:
+            raise ValueError("Limit must be positive, set via with_limit()")
+        if not hasattr(native, 'with_distance_range'):
+            raise NotImplementedError("Upgrade pypaimon-rust to use vector distance ranges")
+        native.with_distance_range(*bounds)
+    if bounds is None or builder._limit:
+        native.with_limit(builder._limit)
+    native.with_options(_native_prefilter_options(table, builder._options))
     try:
         if builder._filter is not None:
             native.with_filter(_predicate_to_native(builder._filter))
@@ -120,5 +130,5 @@ def try_native_vector_search(builder, queries, batch=False):
     _set_native_query(native, builder, queries, batch)
     result = native.execute()
     if batch:
-        return [DictBasedScoredIndexResult(item.row_ids()) for item in result]
+        return [_result(table, item, builder._is_primary_key_vector_search()) for item in result]
     return _result(table, result, builder._is_primary_key_vector_search())

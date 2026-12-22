@@ -50,11 +50,15 @@ def _python_search_request(request):
 
 
 def _python_vector_scan(execution):
+    if getattr(execution, '_distance_range', None) is not None:
+        raise NotImplementedError("Distance ranges require a supported native vector scan")
     from pypaimon.execution.python.read.search.factories import new_vector_scan
     return new_vector_scan(_python_search_request(execution))
 
 
 def _python_vector_read(builder, batch):
+    if getattr(builder, '_distance_range', None) is not None:
+        raise NotImplementedError("Distance ranges require a supported native vector reader")
     from pypaimon.execution.python.read.search.factories import new_batch_vector_read, new_vector_read
     builder = _python_search_request(builder)
     return new_batch_vector_read(builder) if batch else new_vector_read(builder)
@@ -187,7 +191,8 @@ def _filesystem_vector_layout_dispatch(builder):
     from pypaimon.execution.native.read.native_vector_search import (
         _filesystem_vector_search_supported, _multi_vector_requested,
     )
-    return (not getattr(builder, '_native_hybrid_route', False)
+    return (getattr(builder, '_distance_range', None) is None
+            and not getattr(builder, '_native_hybrid_route', False)
             and not _multi_vector_requested(builder) and _filesystem_vector_search_supported(builder._table))
 
 
