@@ -443,7 +443,7 @@ def test_local_raw_search_reads_index_metrics_on_caller_thread(table, batch):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_empty_row_id_filter_preserves_metric_for_raw_bucket(table, ray_cluster, batch):
+def test_empty_row_id_filter_uses_table_metric_for_raw_bucket(table, ray_cluster, batch):
     table = table.copy({"fields.embedding.pk-vector.distance.metric": "cosine"})
     plan = two_bucket_plan(table)
     indexed, raw = plan.splits()
@@ -456,8 +456,8 @@ def test_empty_row_id_filter_preserves_metric_for_raw_bucket(table, ray_cluster,
         results = (reader.read_batch_plan(plan, executor=executor) if batch
                    else [reader.read_plan(plan, executor=executor)])
         assert {p.bucket for result in results for p in result.positions} == {1}
-        # The persisted inner product is 0.9, while cosine would give ~0.994.
-        assert results[0].positions[1].score == pytest.approx(0.9)
+        # This bucket contains raw rows, so use the table's cosine metric.
+        assert results[0].positions[1].score == pytest.approx(0.9 / (0.82 ** 0.5))
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -510,7 +510,7 @@ def test_worker_failure_propagates_and_reader_can_be_reused(table, ray_cluster, 
 
 @pytest.mark.parametrize("refine", [False, True])
 @pytest.mark.parametrize("batch", [False, True])
-def test_mixed_index_and_raw_buckets_share_persisted_metric(table, ray_cluster, refine, batch):
+def test_mixed_index_and_raw_buckets_match_local_search(table, ray_cluster, refine, batch):
     table = table.copy({"fields.embedding.distance.metric": "cosine"})
     original = two_bucket_plan(table)
     first, second = original.splits()

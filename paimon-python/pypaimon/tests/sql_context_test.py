@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import os
 import unittest
 
@@ -97,17 +98,26 @@ class SQLContextTest(unittest.TestCase):
         self.assertEqual(table.column("cnt").to_pylist(), [3])
 
 
-def _create_sequence_field_table(tmp_path, sequence_fields, other_column="other_ts", sequence_column="ts"):
+def _create_sequence_field_table(tmp_path, sequence_fields, other_column="other_ts", *, legacy_empty_name=False):
     options = {"warehouse": str(tmp_path)}
     catalog = CatalogFactory.create(options)
     catalog.create_database("db", False)
     ctx = SQLContext()
     ctx.register_catalog("paimon", options)
     ctx.sql(
-        f'CREATE TABLE paimon.db.t (id INT, t0 INT, "{sequence_column}" INT, "{other_column}" INT, amount INT, '
+        f'CREATE TABLE paimon.db.t (id INT, t0 INT, ts INT, "{other_column}" INT, amount INT, '
         "PRIMARY KEY (id)) "
         f"WITH ('bucket'='1', 'merge-engine'='partial-update', 'sequence.field'='{sequence_fields}')"
     )
+    if legacy_empty_name:
+        # Reproduce a legacy schema. Java and recent Rust catalogs reject empty names on CREATE.
+        path = tmp_path / "db.db" / "t" / "schema" / "schema-0"
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        next(field for field in schema["fields"] if field["name"] == "ts")["name"] = ""
+        schema["options"]["sequence.field"] = "t0,"
+        path.write_text(json.dumps(schema), encoding="utf-8")
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", options)
     ctx.sql("INSERT INTO paimon.db.t VALUES (1, 5, 10, 1, 100)")
     ctx.sql("INSERT INTO paimon.db.t VALUES (1, 5, 9, 99, 900)")
     return catalog, options
@@ -133,7 +143,8 @@ def test_rename_sequence_field(tmp_path, sequence_fields, reuse_old_name):
 
 
 def test_rename_trailing_empty_sequence_field(tmp_path):
-    catalog, options = _create_sequence_field_table(tmp_path, "t0,", sequence_column="")
+    catalog, options = _create_sequence_field_table(tmp_path, "t0,ts", legacy_empty_name=True)
+    assert catalog.get_table("db.t").field_names == ["id", "t0", "", "other_ts", "amount"]
     catalog.alter_table("db.t", [SchemaChange.rename_column("", "stamp")])
     assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
     assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0,stamp"
@@ -183,11 +194,11 @@ def test_rename_non_sequence_column_matching_padded_entry(tmp_path):
     assert _read_sequence_field_table(options, "ts") == [{"ts": 10, "amount": 100}]
 
 
-def test_rename_sequence_field_keeps_native_control_character(tmp_path):
+def test_rename_sequence_field_uses_java_control_character_trimming(tmp_path):
     other_column = "\x1cts"
     catalog, options = _create_sequence_field_table(tmp_path, f"t0, {other_column}", other_column)
     catalog.alter_table("db.t", [SchemaChange.rename_column("ts", "stamp")])
-    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 9, "amount": 900}]
+    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
 
 
 def test_rename_control_character_column_preserves_python_sequence_order(tmp_path):
@@ -206,14 +217,14 @@ def test_rename_control_character_column_preserves_python_sequence_order(tmp_pat
     assert read.new_read().to_arrow(splits).to_pylist() == [{"ts": 10, "amount": 100}]
 
 
-def test_rename_sequence_field_to_native_control_character(tmp_path):
+def test_rename_sequence_field_rejects_unrepresentable_control_character(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
-    new_name = "\x1cstamp"
-    catalog.alter_table("db.t", [
-        SchemaChange.rename_column("ts", " ts"),
-        SchemaChange.rename_column(" ts", new_name),
-    ])
-    assert _read_sequence_field_table(options, f'"{new_name}"') == [{new_name: 10, "amount": 100}]
+    with pytest.raises(RuntimeError, match="Cannot represent column"):
+        catalog.alter_table("db.t", [
+            SchemaChange.rename_column("ts", " ts"),
+            SchemaChange.rename_column(" ts", "\x1cstamp"),
+        ])
+    assert _read_sequence_field_table(options, "ts") == [{"ts": 10, "amount": 100}]
 
 
 if __name__ == "__main__":

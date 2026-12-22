@@ -408,7 +408,6 @@ def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, f
 def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
         pk_vector_table, mode, monkeypatch):
     import sys
-    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
     from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
     from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.table.source.search_types import (
@@ -458,17 +457,6 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
 
     expected = classic.new_vector_search_read().read_plan(transported)
     assert vectors._rows(pk_vector_table, expected).column('id').to_pylist() == [3]
-    uncovered_expected = None
-    if mode == 'detail' and not native_pk_vector_pruned_sources_supported():
-        uncovered_split = PrimaryKeyVectorSearchSplit(
-            base_split.data_split,
-            (),
-            tuple(f.file_name for f in base_split.data_split.files),
-            base_split.row_ranges_by_file,
-        )
-        uncovered_expected = classic.new_vector_search_read().read_plan(
-            PrimaryKeyVectorScanPlan(
-                base_plan.snapshot_id, [uncovered_split], base_plan.snapshot()))
 
     # Native consumer must work without optional paimon_vindex installed or repeating the filter.
     for name in [k for k in sys.modules if k == 'paimon_vindex' or k.startswith('paimon_vindex.')]:
@@ -478,17 +466,9 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     with _native_only():
         actual = native_reader.read_plan(transported)
         actual_from_splits = native_reader.read(transported.splits())
-    if native_pk_vector_pruned_sources_supported():
-        _assert_results([actual], [expected])
-        _assert_results([actual_from_splits], [expected])
-        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
-    elif mode == 'detail':
-        _assert_results([actual], [uncovered_expected])
-        _assert_results([actual_from_splits], [uncovered_expected])
-        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
-    else:
-        assert actual.positions == ()
-        assert actual_from_splits.positions == ()
+    _assert_results([actual], [expected])
+    _assert_results([actual_from_splits], [expected])
+    assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
 
 
 @pytest.mark.parametrize('family', ['vector', 'full-text'])

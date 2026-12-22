@@ -139,23 +139,23 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     assert split.data_deletion_files == [deletion]
 
 
-def test_java_primary_key_vector_refinement_uses_persisted_metric(catalog):
+@pytest.mark.parametrize("metric,scores", [
+    ("l2", [1.0, 1 / 1.02, 1 / 3]),
+    ("inner_product", [1.0, 0.9, 0.0]),
+    ("cosine", [1.0, 0.9 / (0.82 ** 0.5), 0.0]),
+])
+def test_java_primary_key_vector_refinement_uses_table_metric(catalog, metric, scores):
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden")
-
-    def search(read_table):
-        return (read_table.new_vector_search_builder()
-                .with_vector_column("embedding")
-                .with_query_vector([1.0, 0.0, 0.0, 0.0])
-                .with_limit(3)
-                .with_option("ivf.refine_factor", "2")
-                .execute_local())
-
-    expected = search(table).positions
-    assert expected
-    for metric in ("l2", "inner_product", "cosine"):
-        changed = table.copy({"fields.embedding.distance.metric": metric})
-        assert search(changed).positions == expected
+    table = catalog.get_table("default.test_pk_vector_golden").copy({
+        "fields.embedding.distance.metric": metric})
+    result = (table.new_vector_search_builder()
+              .with_vector_column("embedding")
+              .with_query_vector([1.0, 0.0, 0.0, 0.0])
+              .with_limit(3)
+              .with_option("ivf.refine_factor", "2")
+              .execute_local())
+    assert [p.row_position for p in result.positions] == [0, 1, 2]
+    assert [p.score for p in result.positions] == pytest.approx(scores)
 
 
 def test_java_primary_key_full_text_index(catalog):

@@ -40,7 +40,8 @@ _NATIVE_READ_FILE_FORMATS = frozenset({
     CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
     CoreOptions.FILE_FORMAT_MOSAIC,
 })
-_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
+_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS) + (
+    '.vector.vortex',)
 _NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
 
 
@@ -66,10 +67,6 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
         native_builder._native_read_builder(table), predicate, limit, projection,
         read_type=read_type,
         include_row_kind=include_row_kind)
-    if blob_parallelism is None and not runtime.native_http_blob_retry_supported():
-        # Older runtimes fail immediately on HTTP 429. Preserve their serial
-        # default until the installed extension can retry throttled origins.
-        blob_parallelism = 1
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     reader = builder.new_read()

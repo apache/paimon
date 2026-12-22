@@ -678,7 +678,7 @@ def is_variant_struct(pa_type: pyarrow.StructType) -> bool:
 class PyarrowFieldParser:
 
     @staticmethod
-    def from_paimon_type(data_type: DataType) -> pyarrow.DataType:
+    def from_paimon_type(data_type: DataType, array_element_name: str = "item") -> pyarrow.DataType:
         # Based on Paimon DataTypes Doc: https://paimon.apache.org/docs/master/concepts/data-types/
         if isinstance(data_type, AtomicType):
             type_name = data_type.type.upper()
@@ -735,10 +735,10 @@ class PyarrowFieldParser:
             if type_name.startswith('TIME'):
                 return pyarrow.time32('ms')
         elif isinstance(data_type, ArrayType):
-            element_type = PyarrowFieldParser.from_paimon_type(data_type.element)
+            element_type = PyarrowFieldParser.from_paimon_type(data_type.element, array_element_name)
             return pyarrow.list_(
                 pyarrow.field(
-                    "item",
+                    array_element_name,
                     element_type,
                     nullable=data_type.element.nullable,
                 )
@@ -746,8 +746,8 @@ class PyarrowFieldParser:
         elif isinstance(data_type, VectorType):
             return pyarrow.list_(PyarrowFieldParser.from_paimon_type(data_type.element), data_type.length)
         elif isinstance(data_type, MapType):
-            key_type = PyarrowFieldParser.from_paimon_type(data_type.key)
-            value_type = PyarrowFieldParser.from_paimon_type(data_type.value)
+            key_type = PyarrowFieldParser.from_paimon_type(data_type.key, array_element_name)
+            value_type = PyarrowFieldParser.from_paimon_type(data_type.value, array_element_name)
             return pyarrow.map_(
                 pyarrow.field("key", key_type, nullable=False),
                 pyarrow.field(
@@ -759,7 +759,7 @@ class PyarrowFieldParser:
         elif isinstance(data_type, RowType):
             pa_fields = []
             for field in data_type.fields:
-                pa_field_type = PyarrowFieldParser.from_paimon_type(field.type)
+                pa_field_type = PyarrowFieldParser.from_paimon_type(field.type, array_element_name)
                 pa_fields.append(pyarrow.field(field.name, pa_field_type, nullable=field.type.nullable))
             return pyarrow.struct(pa_fields)
         raise ValueError("Unsupported data type: {}".format(data_type))

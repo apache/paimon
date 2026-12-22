@@ -30,6 +30,10 @@ from pypaimon.common.options.config_options import ConfigOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
+# Java String.trim() leaves non-breaking spaces in column names intact.
+JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
+
+
 class ExternalPathStrategy(str, Enum):
     """
     Strategy for selecting external paths.
@@ -1803,7 +1807,7 @@ class CoreOptions:
         segments = raw.split(",")
         while segments and segments[-1] == "":
             segments.pop()
-        return [name.strip() for name in segments]
+        return [name.strip(JAVA_TRIM_CHARACTERS) for name in segments]
 
     def sequence_field_sort_order_is_ascending(self) -> bool:
         """Whether ``sequence.field.sort-order`` is ascending (the default).
