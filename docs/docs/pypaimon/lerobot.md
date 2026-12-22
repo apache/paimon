@@ -544,7 +544,7 @@ snapshot. Without an explicit version each table resolves independently.
   zero-based `dataset_index` in dataset ID order. A single source needs no selector.
 - Episode indices are local to the source. Omit `episodes` to read all Episodes.
   An empty list returns an empty result. Row order is unspecified.
-  The scan checks `episode_index` for duplicates across batches even when
+  The local reader checks `episode_index` for duplicates across batches even when
   the projection omits it. A streaming reader reports duplicates as it
   encounters them and missing requested indices at the end of the scan.
 - Skip the projection to keep all original Episode fields. A projection keeps
@@ -554,15 +554,26 @@ snapshot. Without an explicit version each table resolves independently.
   A clip is an Arrow struct with a serialized `first_frame` descriptor
   (binary) and `frame_count` (int64). The existing `videos` metadata field
   retains its value. Exclude conflicting metadata columns with `select()`.
-- Without `video_columns`, the scan skips reading frame rows. With videos, the
-  local reader groups Episode keys into bounded windows, looks up frame spans
-  and checks each video covers the complete trajectory in one MP4. It returns
-  at most `batch_size` rows per batch. Close the reader when stopping early.
+- Omit `video_columns` to read only Episode metadata. With videos, the reader
+  resolves all requested views in bounded windows. Each view must cover the
+  complete Episode in one MP4. The local streaming reader returns at most
+  `batch_size` rows per batch. Close the reader when stopping early.
 
-Scanning requires only the base PyPaimon dependencies. The scan reads
+On Data Evolution frame tables with row tracking, the reader can use BTree
+indexes on `dataset_id` and `index` to locate the source-local interval
+`[dataset_from_index, dataset_to_index)`. It checks each key and physical row
+ID before building clip descriptors from the video indexes. If the indexes
+are unavailable, coverage is incomplete or the rows are out of order, it
+reads the matching frame rows. Keep the Episode boundaries and frame
+numbering from the same import.
+
+Local scans require only the base PyPaimon dependencies. The scan reads
 metadata and video indexes without decoding video, signing URLs or creating
 temporary copies. Binding a descriptor gives you a `VideoClip`. Its existing
 format and keyframe requirements apply when you materialize a clip.
+With `pypaimon[video]`, call [`clip.iter_frames()`](./video#decode-frames-from-a-video-clip)
+inside the context manager to decode the selected Episode directly.
+For distributed execution use [`scan.to_ray()`](./ray-data#read-lerobot-episodes).
 
 ## Export a LeRobot Dataset
 
