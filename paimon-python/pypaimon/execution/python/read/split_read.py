@@ -1717,11 +1717,12 @@ class DataEvolutionSplitRead(SplitRead):
                     system_columns[SpecialFields.ROW_ID.name] = (
                         i for r in selected for i in range(r.from_, r.to + 1))
                 seq = SpecialFields.SEQUENCE_NUMBER
-                if seq.id in read_ids:
-                    # Java takes tracking fields from the first covering bunch.
-                    # BLOB columns precede vectors, including unprojected columns.
+                if seq.id in read_ids and (not fields_files or len(need_merge_files) == 1):
+                    # A lone file supplies its own sequence. With multiple BLOB
+                    # versions the fallback reader must resolve placeholders first.
                     sequence_plan = self._vector_read_ranges(
-                        [(f, {seq.id}) for f in need_merge_files], logical_range, tracking=True)
+                        [(f, {seq.id}) for f in need_merge_files], logical_range,
+                        preferred=self._tracking_vectors(need_merge_files, vector_files))
                     system_columns[seq.name] = (
                         providers[0][0].max_sequence_number
                         for ranges, providers in self._distribute_row_ranges(sequence_plan, selected)
@@ -1831,15 +1832,33 @@ class DataEvolutionSplitRead(SplitRead):
     def _vector_file_order(file: DataFileMeta) -> Tuple[int, str]:
         return -file.max_sequence_number, file.file_name
 
-    @staticmethod
+    def _tracking_vectors(self, files, projected):
+        """Select the vector providers for row tracking as in DataEvolutionVectorReadPlanner."""
+        if len(files) == 1:
+            return None
+        groups = {}
+        providers = {}
+        for file in files:
+            names = set(file.write_cols)
+            fields = [f for f in self._resolve_schema(file.schema_id).fields if f.name in names]
+            columns = tuple(f.name.encode('utf-16-be') for f in fields)
+            key = file.schema_id, format_identifier(file.file_name), columns
+            for field in fields:
+                if providers.setdefault(field.id, key) != key:
+                    # The same column occurs in different bunches. Prefer the
+                    # newest projected provider, or the newest file if unprojected.
+                    return {f.file_name for f, _ in projected}
+            groups.setdefault(key, set()).add(file.file_name)
+        # Independent bunches are ordered by Java's VectorStoreBunchKey.
+        return groups[min(groups)]
+
     def _vector_read_ranges(
-            vector_files: List[Tuple[DataFileMeta, Set[int]]],
-            logical_range: Range, tracking=False) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
+            self, vector_files: List[Tuple[DataFileMeta, Set[int]]],
+            logical_range: Range, preferred=None) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
         """Plan row ranges over which each vector field has the same newest file."""
         def priority(entry):
             file = entry[0]
-            return (tracking and DataFileMeta.is_vector_file(file.file_name),
-                    DataEvolutionSplitRead._vector_file_order(file))
+            return (preferred is not None and file.file_name not in preferred, self._vector_file_order(file))
 
         candidates = sorted(vector_files, key=priority)
         projected_ids = set().union(*(field_ids for _, field_ids in candidates))
@@ -1885,6 +1904,9 @@ class DataEvolutionSplitRead(SplitRead):
         partition_ids = [field.id for field in self.table.fields if field.name in self.table.partition_keys]
         file_bunches = {}
         fixed_sources = {}
+        seq = SpecialFields.SEQUENCE_NUMBER
+        if system_columns is not None and seq.id in read_ids and seq.name not in system_columns:
+            fixed_sources[seq.id] = bunches[0]
         for bunch in bunches:
             if isinstance(bunch, DataBunch):
                 file_bunches[bunch.files()[0].file_name] = bunch
@@ -2097,9 +2119,11 @@ class DataEvolutionSplitRead(SplitRead):
         names = self._remove_partition_fields(read_fields)
         files = bunch.files()
         batch_size = self.table.options.read_batch_size()
-        if isinstance(bunch, BlobBunch) and (len(files) != 1 or not bunch.sequential_read_optimize()):
+        include_sequence = read_fields[-1].id == SpecialFields.SEQUENCE_NUMBER.id
+        if isinstance(bunch, BlobBunch) and (
+                include_sequence or len(files) != 1 or not bunch.sequential_read_optimize()):
             return BlobFallbackBatchReader(
-                [(file, partial(reader._create_raw_blob_file_reader, file, names)) for file in files],
+                [(file, partial(reader._create_raw_blob_file_reader, file, names[:1])) for file in files],
                 read_fields[0].name,
                 PyarrowFieldParser.from_paimon_schema([read_fields[0]]).field(0).type,
                 self.row_ranges,
@@ -2108,6 +2132,7 @@ class DataEvolutionSplitRead(SplitRead):
                 batch_size=batch_size,
                 blob_parallelism=self._blob_parallelism,
                 logical_ranges=[bunch.logical_range()],
+                include_sequence=include_sequence,
             )
 
         if isinstance(bunch, VectorBunch) and len(files) > 1 and self.row_ranges is not None:
@@ -2157,7 +2182,9 @@ class DataEvolutionSplitRead(SplitRead):
             read_fields,
             self.read_fields,
             None,
-            self._read_blob_as_descriptor(read_fields),
+            # Metadata-only tracking needs the placeholder markers in the
+            # BLOB index, never the payload.
+            read_fields == [SpecialFields.SEQUENCE_NUMBER.name] or self._read_blob_as_descriptor(read_fields),
             batch_size=self.table.options.read_batch_size(),
             row_indices=row_indices,
             blob_parallelism=blob_parallelism,
@@ -2171,11 +2198,16 @@ class DataEvolutionSplitRead(SplitRead):
 
         fields_files = []
         blob_bunch_map = {}
+        capacity = 16
         row_count = -1
         row_id_push_down = self.row_ranges is not None
 
         for file in need_merge_files:
             if DataFileMeta.is_blob_file(file.file_name):
+                # Java HashMap.computeIfAbsent checks for growth before
+                # every lookup, including another file of an existing column.
+                if len(blob_bunch_map) > capacity * 3 // 4:
+                    capacity *= 2
                 field_id = self._get_field_id_from_write_cols(file)
                 if field_id not in blob_bunch_map:
                     blob_bunch_map[field_id] = BlobBunch(
@@ -2186,6 +2218,15 @@ class DataEvolutionSplitRead(SplitRead):
                 row_count = file.row_count
                 row_range = file.row_id_range()
 
+        if not fields_files and len(blob_bunch_map) > 1:
+            # The first BLOB bunch supplies tracking for a dedicated-only
+            # group. Java prepends new fields within each hash bucket.
+            def bucket(field_id):
+                return (field_id ^ (field_id >> 16)) & (capacity - 1)
+
+            first = min(reversed(list(blob_bunch_map)), key=bucket)
+            fields_files.append(blob_bunch_map.pop(first))
+            fields_files[0].finish()
         for bunch in blob_bunch_map.values():
             bunch.finish()
             fields_files.append(bunch)

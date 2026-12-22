@@ -1384,7 +1384,8 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
             'vector.file.format': vector_format,
-            'read.batch-size': '1',
+            # Keep each Vortex file within a single RC2 native batch.
+            'read.batch-size': '2' if vector_format == 'vortex' else '1',
         })
         name = 'default.incremental_vector_blob_' + vector_format
         if partitioned:
@@ -1500,6 +1501,20 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                            'embedding': [None, [1., 2.], [3., 4.]], 'image': [None, b'a', b'b']})
             check('9,11', {'_ROW_ID': [1, 2, 3, 4], 'id': [None, None, 10, 11],
                            'image': [b'a', b'b', None, None]})
+            # The first BLOB supplies tracking even when only the newer field is projected.
+            commit(data.select(['image']), first_row_id=1)
+            commit(data.select(['image2']), first_row_id=1)
+            check('11,13', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [12, 12], 'image2': [b'c', b'd']})
+            delta = table.copy({'incremental-between': '11,13'})
+            rb = delta.new_read_builder().with_projection(['image2']).with_filter(pb.equal('_SEQUENCE_NUMBER', 12))
+            self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pydict(),
+                             {'image2': [b'c', b'd']})
+            commit(data.select(['embedding']), first_row_id=1)
+            commit(data.select(['v2']), first_row_id=1)
+            check('13,15', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [14, 14], 'v2': [[5., 6.], [7., 8.]]})
+            commit(data.select(['embedding', 'v2']), first_row_id=1)
+            commit(data.select(['v2']), first_row_id=1)
+            check('15,17', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [17, 17], 'v2': [[5., 6.], [7., 8.]]})
         else:
             commit(data.select(['image']).slice(0, 1), first_row_id=1)
             commit(data.select(['image']).slice(1, 1), first_row_id=1)

@@ -18,7 +18,7 @@
 """Compare committed timestamp windows, including cross-snapshot change events."""
 
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -635,6 +635,56 @@ def test_timestamp_auto_reads_physical_changelog(native, catalog):
     assert all(split.snapshot_id == 3 for split in plan.splits())
     assert all(file.file_name.startswith('changelog-') for split in plan.splits() for file in split.files)
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'new'), (2, 'insert')]
+
+
+def test_blob_sequence_tracks_the_selected_value(catalog, native):
+    data = pa.table({'id': [1, 2, 3], 'image': pa.array([b'a', b'b', b'c'], pa.large_binary())})
+    catalog.create_table('default.images', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.images')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    for ids, values in [([0, 1, 2], [b'x', b'y', b'z']), ([0, 2], [b'last', None])]:
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_commit()) as commit:
+            update = builder.new_update().new_update_by_row_id()
+            changes = pa.table({'_ROW_ID': ids, 'image': pa.array(values, pa.large_binary())})
+            commit.commit(update.update_columns(changes, ['image']))
+
+    delta = table.copy({'incremental-between': '1,3'})
+    for fields in [['_SEQUENCE_NUMBER'], ['image', '_SEQUENCE_NUMBER']]:
+        reader = delta.new_read_builder().with_projection(fields)
+        result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        assert result['_SEQUENCE_NUMBER'].to_pylist() == [3, 2, 3]
+        if 'image' in fields:
+            assert result['image'].to_pylist() == [b'last', b'y', None]
+
+
+def test_sequence_source_after_blob_bunch_map_growth(catalog, native):
+    # With a capacity of 16 field 16 comes first. After growth field 4 comes first.
+    data = pa.table({str(i): [0] if i < 4 else pa.array([b'x'], pa.large_binary()) for i in range(17)})
+    catalog.create_table('default.wide', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.wide')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    for fields in [[16], [4], range(5, 17)]:
+        columns = [str(i) for i in fields]
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_commit()) as commit:
+            update = builder.new_update().new_update_by_row_id()
+            changes = pa.table({'_ROW_ID': [0], **{col: pa.array([b'v'], pa.large_binary()) for col in columns}})
+            commit.commit(update.update_columns(changes, columns))
+    reader = table.copy({'incremental-between': '1,4'}).new_read_builder().with_projection(['_SEQUENCE_NUMBER'])
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'_SEQUENCE_NUMBER': 3}]
 
 
 def _read_incremental_options(table, options, configure_scanner=False):

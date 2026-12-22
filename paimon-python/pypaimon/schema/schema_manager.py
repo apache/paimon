@@ -1435,11 +1435,6 @@ class SchemaManager:
                 field.name: final_names[field.id] for field in sequence_option_fields
                 if field.id in final_names
             }
-            # SQLContext can bind a single trailing empty entry to a real column.
-            if (len(sequence_fields) == len(parsed_names) + 1
-                    and "" not in parsed_names and sequence_names.get("")):
-                parsed_names.append("")
-
             for i, old_name in enumerate(parsed_names):
                 new_name = sequence_names.get(old_name, old_name)
                 if new_name == old_name:
@@ -1448,8 +1443,6 @@ class SchemaManager:
                     raise ValueError(f"Cannot represent column '{new_name}' in '{sequence_field}'.")
                 # A space keeps an empty field name even at the end of a legacy schema's list.
                 sequence_fields[i] = new_name or " "
-            # Java drops all trailing empty tokens. A list containing only
-            # separators has no fields, while "" can name a legacy column.
             if parsed_names:
                 new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
 

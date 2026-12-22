@@ -122,7 +122,7 @@ class NativeTableRead:
             return self._fallback(str(e), e, log=True)
         rust_splits = []
         legacy_batch_size = None
-        legacy_vortex = None
+        prefer_python_vortex = None
         for split in splits:
             for data_file in split.files:
                 name = data_file.file_name.lower()
@@ -130,15 +130,15 @@ class NativeTableRead:
                         and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
                     return self._fallback("a split contains a file unsupported by the native reader")
                 if name.endswith('.vortex'):
-                    if legacy_vortex is None:
-                        legacy_vortex = not runtime.supports('SUPPORTS_VORTEX_RANGE_READ')
-                    if legacy_vortex:
+                    if prefer_python_vortex is None:
                         # RC2 materializes the entire file. Prefer vortex-data
                         # for multi-batch or large files when available.
-                        legacy_batch_size = max(1, read.table.options.read_batch_size())
-                        if ((data_file.row_count > legacy_batch_size or data_file.file_size > 8 * 1024 * 1024)
-                                and find_spec('vortex') is not None):
-                            return self._fallback("the native Vortex reader requires a whole-file read")
+                        if not runtime.supports('SUPPORTS_VORTEX_RANGE_READ'):
+                            legacy_batch_size = max(1, read.table.options.read_batch_size())
+                        prefer_python_vortex = legacy_batch_size is not None and find_spec('vortex') is not None
+                    if prefer_python_vortex and (
+                            data_file.row_count > legacy_batch_size or data_file.file_size > 8 * 1024 * 1024):
+                        return self._fallback("the native Vortex reader requires a whole-file read")
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
                 try:

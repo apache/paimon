@@ -151,12 +151,13 @@ def test_unrelated_rename_preserves_empty_sequence_list(tmp_path, option):
     assert _read_sequence_field_table(options, "ts") == before
 
 
-def test_rename_trailing_empty_sequence_field(tmp_path):
+def test_rename_ignores_trailing_sequence_separator(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0,ts", legacy_empty_name=True)
     assert catalog.get_table("db.t").field_names == ["id", "t0", "", "other_ts", "amount"]
+    before = _read_sequence_field_table(options, "t0")
     catalog.alter_table("db.t", [SchemaChange.rename_column("", "stamp")])
-    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
-    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0,stamp"
+    assert _read_sequence_field_table(options, "t0") == before
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0"
 
 
 def test_rename_sequence_field_to_trailing_empty_name(tmp_path):

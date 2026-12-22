@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests import native_plan_rest_test
@@ -222,6 +223,14 @@ def test_partition_delete_supports_append_and_pk_tables_without_row_tracking(nat
     predicate = table.new_read_builder().new_predicate_builder().equal('p', 'a')
     _delete(table, predicate, stream)
     assert _ids(table) == [2, 3]
+
+
+def test_partition_delete_rejects_empty_and_inside_or(native_rest_catalog):
+    table = _table(native_rest_catalog, mode='append')
+    pb = table.new_read_builder().new_predicate_builder()
+    predicate = Predicate('or', None, None, [pb.equal('p', 'a'), Predicate('and', None, None, [])])
+    with pytest.raises(ValueError, match='Empty AND cannot be used inside OR'):
+        table.new_batch_write_builder().new_update().delete_by_predicate(predicate)
 
 
 def test_partition_delete_includes_pending_pk_files(native_rest_catalog):

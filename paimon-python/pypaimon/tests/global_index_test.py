@@ -430,6 +430,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
         predicate = Predicate(method="equal", index=0, field="id", literals=[1])
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.is_streaming = False
         scanner.predicate = predicate
         scanner.partition_key_predicate = None
@@ -466,6 +467,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner, _GlobalIndexPlanningResult)
 
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.idx_of_this_subtask = None
         scanner.start_pos_of_this_subtask = None
         scanner.manifest_scanner = unittest.mock.MagicMock(
@@ -517,6 +519,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             fields = [DataField(0, 'id', AtomicType('INT'))]
 
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.is_streaming = False
         scanner.predicate = Predicate(
             method="equal", index=0, field="id", literals=[1])

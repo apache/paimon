@@ -133,6 +133,7 @@ def test_latest_delta_blob_only_positions(tmp_path, native):
     with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
+    table.create_global_index('id', index_type='bitmap')
     builder = table.new_batch_write_builder()
     with closing(builder.new_commit()) as commit:
         commit.commit(builder.new_update().new_update_by_row_id().update_columns(
@@ -142,6 +143,15 @@ def test_latest_delta_blob_only_positions(tmp_path, native):
     for scan, row_id in [(reader.new_scan().with_slice(0, 1), 0), (reader.new_scan().with_shard(1, 2), 1)]:
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
             '_ROW_ID': [row_id], 'image': [[b'x', b'y'][row_id]]}
+
+    # Accessing the public file scanner must not enable snapshot index pruning.
+    reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder()
+    reader.with_filter(reader.new_predicate_builder().is_null('id'))
+    scan = reader.new_scan()
+    scan.file_scanner.limit = 2
+    assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
+        'id': [None, None], 'image': [b'x', b'y']}
+    assert scan.file_scanner.is_streaming and not scan.file_scanner.skip_level0
 
 
 def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path, native):

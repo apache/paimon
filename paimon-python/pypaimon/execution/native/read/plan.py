@@ -68,25 +68,8 @@ def native_plan(
     if not runtime.native_runtime_available():
         raise RuntimeError(
             "scan.native-plan.enabled needs the pypaimon-rust extension")
-    planning_table = table
-    scan_options = None
-    if (predicate is not None and incremental_range is None
-            and row_ranges is None and global_index_result is None
-            and table.options.data_evolution_enabled() and table.options.global_index_enabled()
-            and not table.options.options.contains(CoreOptions.SCALAR_INDEX_SEARCH_MODE)
-            and not table.options.options.contains(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)):
-        # Older runtimes default to fast. Apply full to the scan so planning
-        # and reading share the same resolved table and its FileIO cache.
-        scan_options = {
-            CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): table.options.scalar_scan_search_mode().value,
-        }
-        if '_read_snapshot' in vars(table) or any(
-                table.options.options.contains_key(k) for k in _NATIVE_TIME_TRAVEL_OPTIONS):
-            # Builder options can re-resolve time travel. Keep the captured view.
-            planning_table = table.copy_without_time_travel(scan_options)
-            scan_options = None
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(planning_table, scan_options), predicate, limit, projection)
+        native_builder._native_read_builder(table), predicate, limit, projection)
     if partition_predicate is not None:
         builder = builder.with_partition_filter(native_builder._predicate_to_native(partition_predicate))
     if row_ranges is not None:
@@ -281,7 +264,8 @@ class NativeTableScan:
         if ((options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
              or options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS))
                 and scan.table.options.data_evolution_enabled()
-                and (scan.table.options.deletion_vectors_enabled() or request.predicate is not None)
+                and (scan.table.options.deletion_vectors_enabled()
+                     or (request.predicate is not None and scan.table.options.global_index_enabled()))
                 and not runtime.supports('SUPPORTS_DE_CREATION_TIME_FILTER')):
             return False
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS

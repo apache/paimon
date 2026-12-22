@@ -230,6 +230,13 @@ def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, nat
         chunks = reader.new_scan().with_chunk_shuffle(42, 1).plan().splits()
         assert len(chunks) == 1
         assert reader.new_read().to_arrow(chunks).to_pydict() == rows
+    elif native_plan:
+        unindexed = table.copy({'scan.file-creation-time-millis': str(cutoff), 'global-index.enabled': 'false'})
+        reader = unindexed.new_read_builder().with_projection(['id', 'v', '_ROW_ID'])
+        reader.with_filter(reader.new_predicate_builder().is_null('id'))
+        scan = reader.new_scan()
+        assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == rows
+        assert scan._execution._is_native
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):

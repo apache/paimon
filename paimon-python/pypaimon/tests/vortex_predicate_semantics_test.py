@@ -107,8 +107,12 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
             'read.batch-size': '2', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
         reader = table.new_read_builder().with_projection(['id'])
         splits = reader.new_scan().plan().splits()
-        with reader.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
+        with mock.patch('pypaimon.execution.native.runtime.supports', return_value=False), \
+                mock.patch('pypaimon.execution.native.read.table_read.native_read',
+                           side_effect=AssertionError('RC2 would load the entire Vortex file')) as native, \
+                reader.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
             self.assertEqual([[1, 2], [3, 4]], [batch.column(0).to_pylist() for batch in batches])
+        native.assert_not_called()
 
     @pytest.mark.python_read
     def test_float_filters_reach_vortex(self):
