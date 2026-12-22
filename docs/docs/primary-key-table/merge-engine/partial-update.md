@@ -292,3 +292,18 @@ An older update or a group with all-null ordering fields cannot restore the row.
 
 `partial-update.remove-record-on-delete` cannot be combined with sequence groups. Neither
 whole-row removal option can be combined with `ignore-delete`.
+
+With `partial-update.remove-record-on-delete = true`, an ignored `UPDATE_BEFORE` (`-U`) record
+does not provide values for a later insert of the same key; the later insert starts from an
+empty row instead of inheriting the `-U` record's non-null fields.
+
+By default, a record written after a removing delete of the same key still inherits the deleted
+values in its null fields. To start a new row instead, also enable
+`partial-update.reset-on-delete`. The reset is carried by an internal `UPDATE_AFTER` marker in
+the data files, so the result does not depend on whether the records are merged in the write
+buffer, by a minor compaction, or at read time; user written `UPDATE_AFTER` records are treated
+as ordinary partial updates and the marker is never returned to readers. It can only be enabled
+when creating a table, because existing files may contain ordinary `UPDATE_AFTER` records. It
+does not support `sequence.field`, postpone bucket (`bucket = -2`), deletion vectors, lookup, or
+a changelog producer other than `none`, local merge is disabled, and all clients of the table must be upgraded before using it, because older versions treat the
+marker as an ordinary partial update.

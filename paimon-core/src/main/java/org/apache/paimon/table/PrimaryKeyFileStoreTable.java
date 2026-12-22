@@ -42,6 +42,7 @@ import org.apache.paimon.table.source.KeyValueTableRead;
 import org.apache.paimon.table.source.MergeTreeSplitGenerator;
 import org.apache.paimon.table.source.PrimaryKeyBatchScan;
 import org.apache.paimon.table.source.SplitGenerator;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.RowKindFilter;
@@ -222,6 +223,9 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
         }
         KeyValue kv = new KeyValue();
         List<String> deleteNotNullFields = deleteNotNullFields(options);
+        // with reset-on-delete, an UPDATE_AFTER from the write buffer or compactor is an internal
+        // marker meaning "row rebuilt after a delete", so user input must not be confused with it
+        boolean normalizeUpdateAfter = options.partialUpdateResetOnDelete();
         return new TableWriteImpl<>(
                 rowType(),
                 storeWrite,
@@ -230,7 +234,9 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                         kv.replace(
                                 record.primaryKey(),
                                 KeyValue.UNKNOWN_SEQUENCE,
-                                rowKind,
+                                normalizeUpdateAfter && rowKind == RowKind.UPDATE_AFTER
+                                        ? RowKind.INSERT
+                                        : rowKind,
                                 record.row()),
                 rowKindGenerator(),
                 RowKindFilter.of(options),

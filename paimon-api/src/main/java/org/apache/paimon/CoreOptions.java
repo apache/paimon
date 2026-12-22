@@ -1296,6 +1296,27 @@ public class CoreOptions implements Serializable {
                                     + "but not back to false, and not through dynamic options.");
 
     @Immutable
+    public static final ConfigOption<Boolean> PARTIAL_UPDATE_RESET_ON_DELETE =
+            key("partial-update.reset-on-delete")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether a record written after a -D record of the same key starts from "
+                                    + "an empty row instead of inheriting the deleted values, in "
+                                    + "partial-update engine. The reset is carried by an internal "
+                                    + "UPDATE_AFTER marker stored in the data files, so the result "
+                                    + "does not depend on compaction scheduling. Can only be "
+                                    + "enabled when creating a table, because existing files may "
+                                    + "contain ordinary UPDATE_AFTER records. Only supported when "
+                                    + "'partial-update.remove-record-on-delete' is enabled, no "
+                                    + "sequence-group or sequence.field is defined, deletion "
+                                    + "vectors and lookup are disabled, changelog-producer is "
+                                    + "none, and bucket is not postpone bucket (-2). Local merge "
+                                    + "is disabled when enabled. All readers and writers of the "
+                                    + "table must be upgraded before using the table, because "
+                                    + "older versions do not understand the marker.");
+
+    @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
             key("partial-update.remove-record-on-sequence-group")
                     .stringType()
@@ -4765,6 +4786,14 @@ public class CoreOptions implements Serializable {
 
     public boolean forceLookup() {
         return options.get(FORCE_LOOKUP);
+    }
+
+    public boolean partialUpdateRemoveRecordOnDelete() {
+        return options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
+    }
+
+    public boolean partialUpdateResetOnDelete() {
+        return options.get(PARTIAL_UPDATE_RESET_ON_DELETE);
     }
 
     public boolean deletionVectorsMergeOnRead() {
