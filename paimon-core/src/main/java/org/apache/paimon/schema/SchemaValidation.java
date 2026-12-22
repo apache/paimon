@@ -914,7 +914,8 @@ public class SchemaValidation {
                                 for (String field : fields) {
                                     checkArgument(
                                             DEFAULT_AGG_FUNCTION.equals(field)
-                                                    || fieldNames.contains(field),
+                                                    || fieldNames.contains(field)
+                                                    || isColumnStatsMode(k, fieldNames),
                                             String.format(
                                                     "Field %s can not be found in table schema.",
                                                     field));
@@ -943,6 +944,17 @@ public class SchemaValidation {
                                 }
                             }
                         });
+    }
+
+    private static boolean isColumnStatsMode(String key, List<String> fieldNames) {
+        // StatsCollectorFactories looks up the entire column name, including literal dots.
+        String prefix = FIELDS_PREFIX + ".";
+        String suffix = "." + CoreOptions.STATS_MODE_SUFFIX;
+        return key.startsWith(prefix)
+                && key.endsWith(suffix)
+                && key.length() > prefix.length() + suffix.length()
+                && fieldNames.contains(
+                        key.substring(prefix.length(), key.length() - suffix.length()));
     }
 
     private static void validateSequenceGroupSortOrder(TableSchema schema, CoreOptions options) {
