@@ -280,7 +280,7 @@ Format Options:
 | `vortex.write.edition` | core2025.10.0 | String | The Vortex edition that writers use. An edition sets the encodings and layouts that a file can contain. The default is readable by Paimon 2.0 and 2.1 in Java and in PyPaimon. See the upgrade order below before you set a newer edition. |
 
 Java writers hand at least 8192 rows to Vortex in each batch, because every batch costs a native
-call and becomes a separate chunk. `write-batch-memory` still limits the memory of each batch.
+call and becomes a separate chunk. `write.batch-memory` still limits the memory of each batch.
 
 Upgrade and rollback:
 

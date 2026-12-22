@@ -20,6 +20,7 @@ from typing import Any, Iterator, List, Optional
 import pandas
 import pyarrow
 
+from pypaimon.common.predicate import Predicate
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.format.format_table import FormatTable
 
@@ -32,10 +33,12 @@ class FormatTableRead:
         table: FormatTable,
         projection: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        predicate: Optional[Predicate] = None,
     ):
         self.table = table
         self.projection = projection
         self.limit = limit
+        self.predicate = predicate
 
     def to_arrow(self, splits: List[FormatDataSplit]) -> pyarrow.Table:
         from pypaimon.execution.python.read.format_table_read import to_arrow

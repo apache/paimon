@@ -36,6 +36,7 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import t
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
+from pypaimon.utils.roaring_bitmap import RoaringBitmap
 
 
 class PrimaryKeyVectorScan(VectorSearchScan):
@@ -250,6 +251,7 @@ def _select_bucket_payloads(split, active, payloads, allow_pruned_sources):
 
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
+    from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
     from pypaimon.read.push_down_utils import (
         predicate_field_names, rewrite_predicate_indices)
 
@@ -263,36 +265,37 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
     result = {}
     deletions = split.data_deletion_files or []
     for index, data_file in enumerate(split.files):
-        ranges = candidate_ranges.get(data_file.file_name)
-        if ranges is not None:
-            ranges = tuple(Range.sort_and_merge_overlap(list(ranges), True))
-            if not ranges:
-                result[data_file.file_name] = tuple()
-                continue
+        result[data_file.file_name] = ()
         deletion_file = deletions[index] if index < len(deletions) else None
-        deleted = set()
-        if deletion_file is not None:
-            deleted = set(DeletionVector.read(
-                table.file_io, deletion_file).bit_map())
+        if data_file.row_count == 0 or (
+                deletion_file is not None and deletion_file.cardinality == data_file.row_count):
+            continue
 
-        def physical_positions():
-            range_index = 0
-            for position in range(data_file.row_count):
-                while (ranges is not None and range_index < len(ranges)
-                       and ranges[range_index].to < position):
-                    range_index += 1
-                if position in deleted:
-                    continue
-                if (ranges is None or (range_index < len(ranges)
-                                       and ranges[range_index].contains(position))):
-                    yield position
+        ranges = candidate_ranges.get(data_file.file_name)
+        selected = [Range(0, data_file.row_count - 1)]
+        if ranges is not None:
+            selected = Range.sort_and_merge_overlap(Range.and_(selected, ranges))
+            if not selected:
+                continue
 
-        single = DataSplit(
-            [data_file], split.partition, split.bucket, True,
-            [deletion_file] if deletion_file is not None else None)
-        read_split = IndexedSplit(single, list(ranges), None) \
-            if ranges is not None else single
-        positions = physical_positions()
+        if deletion_file is not None and deletion_file.cardinality != 0:
+            # Use the same deletion vector for the predicate reader and the
+            # physical positions of the rows it returns, in file order.
+            vector = DeletionVector.read(table.file_io, deletion_file)
+            candidates = RoaringBitmap()
+            for r in selected:
+                candidates.add_range(r.from_, r.to)
+            live = RoaringBitmap.remove_all(candidates, vector.bit_map())
+            if live.is_empty():
+                continue
+            positions = iter(live)
+            single = _PreloadedDeletionVectorSplit(
+                data_file, split.partition, split.bucket, deletion_file, vector)
+        else:
+            positions = (pos for r in selected for pos in range(r.from_, r.to + 1))
+            single = DataSplit([data_file], split.partition, split.bucket, True)
+
+        read_split = IndexedSplit(single, selected, None) if ranges is not None else single
         matched = []
         for batch in reader.to_arrow([read_split]).to_batches():
             for row in batch.to_pylist():

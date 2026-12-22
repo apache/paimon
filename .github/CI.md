@@ -55,6 +55,7 @@ or run both `test` and `verify`. Normal Maven checks remain enabled.
 
 Java dependency caches are isolated by suite, JDK and Scala. This prevents a
 small group's cache from permanently starving other groups of their dependencies.
+Pull requests only restore these caches; pushes save them.
 Failed Java jobs upload Surefire reports with a seven-day retention period.
 Python builds only the Java modules used by the mixed-language tests and their
 dependencies; its Python version and compatibility coverage is preserved.

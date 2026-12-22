@@ -49,9 +49,11 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
@@ -71,6 +73,16 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
      * <p>Not use fs.oss because this FileIO also access dlf/dls scheme.
      */
     private static final String[] CONFIG_PREFIXES = {"fs."};
+
+    private static final String[] HADOOP_CONF_PREFIXES = {
+        "fs.",
+        "jindo.",
+        "assume.role.",
+        "aliyun.",
+        "dlf.catalog.",
+        "hadoop.security.credential.",
+        "hadoop.security.credstore."
+    };
 
     private static final String OSS_ACCESS_KEY_ID = "fs.oss.accessKeyId";
     private static final String OSS_ACCESS_KEY_SECRET = "fs.oss.accessKeySecret";
@@ -133,9 +145,7 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
             for (String prefix : CONFIG_PREFIXES) {
                 if (key.startsWith(prefix)) {
                     String value = context.options().get(key);
-                    if (CASE_SENSITIVE_KEYS.containsKey(key.toLowerCase(Locale.ROOT))) {
-                        key = CASE_SENSITIVE_KEYS.get(key.toLowerCase(Locale.ROOT));
-                    }
+                    key = normalizeKey(key);
                     hadoopOptions.set(key, value);
 
                     LOG.debug(
@@ -158,9 +168,24 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
             hadoopOptions.set("fs.oss.credentials.provider", SimpleCredentialsProvider.NAME);
         } else {
             LOG.info("Using hadoop conf init Jindo.");
-            context.hadoopConf()
-                    .iterator()
-                    .forEachRemaining(entry -> hadoopOptions.set(entry.getKey(), entry.getValue()));
+            Configuration hadoopConf = context.hadoopConf();
+            Set<String> explicitKeys = new HashSet<>(hadoopOptions.keySet());
+            for (Map.Entry<String, String> entry : hadoopConf) {
+                String rawKey = entry.getKey();
+                if (!isJindoHadoopConfKey(rawKey)) {
+                    continue;
+                }
+                String key = normalizeKey(rawKey);
+                if (explicitKeys.contains(key)) {
+                    continue;
+                }
+                if (!hadoopOptions.containsKey(key) || rawKey.equals(key)) {
+                    String value = hadoopConf.get(rawKey);
+                    if (value != null) {
+                        hadoopOptions.set(key, value);
+                    }
+                }
+            }
         }
 
         // Resolving a timestamp for every listed directory is expensive in Jindo.
@@ -363,13 +388,27 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
         void close();
     }
 
-    private static class CacheKey {
+    private static String normalizeKey(String key) {
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        return CASE_SENSITIVE_KEYS.getOrDefault(lowerKey, key);
+    }
+
+    private static boolean isJindoHadoopConfKey(String key) {
+        for (String prefix : HADOOP_CONF_PREFIXES) {
+            if (key.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static class CacheKey {
 
         private final Options options;
         private final String scheme;
         private final String authority;
 
-        private CacheKey(Options options, String scheme, String authority) {
+        CacheKey(Options options, String scheme, String authority) {
             this.options = options;
             this.scheme = scheme;
             this.authority = authority;

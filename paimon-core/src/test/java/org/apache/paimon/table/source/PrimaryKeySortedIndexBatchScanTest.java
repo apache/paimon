@@ -48,7 +48,7 @@ import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.SnapshotManager;
@@ -68,6 +68,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
@@ -109,9 +110,7 @@ class PrimaryKeySortedIndexBatchScanTest {
         when(fixture.scan
                         .snapshotReader
                         .indexFileHandler()
-                        .scan(
-                                any(Snapshot.class),
-                                org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any()))
+                        .scanBucketEntries(any(Snapshot.class), anySet(), any()))
                 .thenThrow(new RuntimeException("corrupt index"));
 
         assertThatThrownBy(fixture.scan::plan)
@@ -220,9 +219,7 @@ class PrimaryKeySortedIndexBatchScanTest {
                 .thenReturn(new PlanImpl(null, 11L, snapshot, Arrays.asList(split0, split1)));
         IndexFileHandler indexFileHandler = mock(IndexFileHandler.class);
         when(snapshotReader.indexFileHandler()).thenReturn(indexFileHandler);
-        when(indexFileHandler.scan(
-                        eq(snapshot),
-                        org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any()))
+        when(indexFileHandler.scanBucketEntries(eq(snapshot), anySet(), any()))
                 .thenReturn(
                         Arrays.asList(
                                 new IndexManifestEntry(
@@ -293,6 +290,11 @@ class PrimaryKeySortedIndexBatchScanTest {
         assertThat(mixedOrSplits.get(0)).isSameAs(split0);
         assertThat(mixedOrSplits.get(1)).isInstanceOf(IndexedSplit.class);
         assertThat(reader0Created).hasValue(0);
+        verify(indexFileHandler)
+                .scanBucketEntries(
+                        eq(snapshot),
+                        eq(Collections.singleton(Pair.of(BinaryRow.EMPTY_ROW, 1))),
+                        any());
         verify(orReader1).visitEqual(any(), eq(42));
     }
 
@@ -343,9 +345,10 @@ class PrimaryKeySortedIndexBatchScanTest {
                                 123L, 11L, snapshot, Collections.<Split>singletonList(dataSplit)));
         IndexFileHandler indexFileHandler = mock(IndexFileHandler.class);
         when(snapshotReader.indexFileHandler()).thenReturn(indexFileHandler);
-        when(indexFileHandler.scan(
+        when(indexFileHandler.scanBucketEntries(
                         eq(snapshot),
-                        org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any()))
+                        eq(Collections.singleton(Pair.of(BinaryRow.EMPTY_ROW, 0))),
+                        any()))
                 .thenReturn(
                         Collections.singletonList(
                                 new IndexManifestEntry(

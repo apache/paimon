@@ -36,13 +36,62 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static org.apache.paimon.utils.ObjectsCache.Filters;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link ObjectsCache}. */
 public class ObjectsCacheTest {
+
+    @Test
+    void testConcurrentMissLoadsOnceAndFailedLoadCanRetry() throws Exception {
+        CountDownLatch misses = new CountDownLatch(2);
+        AtomicInteger loads = new AtomicInteger();
+        SimpleObjectsCache<String, String> cache =
+                new SimpleObjectsCache<>(
+                        new SegmentsCache<>(1024, MemorySize.ofKibiBytes(5), Long.MAX_VALUE),
+                        new StringSerializer(),
+                        RowType.of(DataTypes.STRING()),
+                        key -> {
+                            misses.countDown();
+                            try {
+                                assertThat(misses.await(10, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException(e);
+                            }
+                            return 1L;
+                        },
+                        (key, size) -> {
+                            if (loads.incrementAndGet() == 1) {
+                                throw new IOException("failed load");
+                            }
+                            return CloseableIterator.adapterForIterator(
+                                    Collections.<InternalRow>singletonList(
+                                                    GenericRow.of(BinaryString.fromString(key)))
+                                            .iterator());
+                        });
+        Filters<String> all = new Filters<>(Filter.alwaysTrue(), Filter.alwaysTrue());
+        assertThatThrownBy(() -> cache.read("key", 1L, all)).hasRootCauseMessage("failed load");
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<String>> first = executor.submit(() -> cache.read("key", null, all));
+            Future<List<String>> second = executor.submit(() -> cache.read("key", null, all));
+            assertThat(first.get(20, TimeUnit.SECONDS)).containsExactly("key");
+            assertThat(second.get(20, TimeUnit.SECONDS)).containsExactly("key");
+            assertThat(loads).hasValue(2);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
 
     @Test
     public void testObjectsCacheAndMetrics() throws IOException {

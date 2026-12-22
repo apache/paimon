@@ -186,6 +186,20 @@ class TimeTravelUtilTest(unittest.TestCase):
         )
         self.assertIs(result, snap1)
 
+    def test_resolves_timestamp_string_exact_millis(self):
+        from datetime import datetime
+
+        # Format in the system zone so the parsed timestamp is 1001 ms since the epoch.
+        timestamp = datetime.fromtimestamp(1).strftime('%Y-%m-%d %H:%M:%S.001')
+        previous = _StubSnapshot(1, time_millis=1000)
+        exact = _StubSnapshot(2, time_millis=1001)
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            Options({'scan.timestamp': timestamp}),
+            _StubTagManager({}),
+            _StubSnapshotManager([previous, exact]),
+        )
+        self.assertIs(result, exact)
+
     def test_timestamp_string_invalid_format_raises(self):
         snap1 = _StubSnapshot(1, time_millis=1000)
         mgr = _StubSnapshotManager([snap1])

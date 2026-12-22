@@ -18,8 +18,6 @@
 
 package org.apache.paimon.predicate;
 
-import org.apache.paimon.casting.CastExecutor;
-import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalSerializers;
@@ -28,10 +26,6 @@ import org.apache.paimon.data.serializer.NullableSerializer;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeCasts;
-import org.apache.paimon.types.DataTypeChecks;
-import org.apache.paimon.types.DataTypeFamily;
-import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.utils.TypeCheckUtils;
@@ -153,74 +147,9 @@ public class LeafPredicate implements Predicate {
         }
     }
 
-    @SuppressWarnings("unchecked")
+    /** Rebinds the inputs of the transform. Literals must already match the target type. */
     public LeafPredicate copyWithNewInputs(List<Object> newInputs) {
-        Transform newTransform = transform.copyWithNewInputs(newInputs);
-        List<Object> newLiterals = literals;
-        if (transform instanceof ArrayFieldTransform && literals != null && !literals.isEmpty()) {
-            DataType from = function.literalType(transform.outputType());
-            DataType to = function.literalType(newTransform.outputType());
-            if (!from.equalsIgnoreNullable(to)) {
-                checkArgument(
-                        preservesArrayFieldEquality(from, to),
-                        "Cannot safely remap array field literals from %s to %s",
-                        from,
-                        to);
-                CastExecutor<Object, Object> cast =
-                        (CastExecutor<Object, Object>)
-                                (DataTypeCasts.supportsCompatibleCast(from, to)
-                                        ? CastExecutors.identityCastExecutor()
-                                        : CastExecutors.resolve(from, to));
-                checkArgument(
-                        cast != null,
-                        "Cannot safely remap array field literals from %s to %s",
-                        from,
-                        to);
-                newLiterals = new ArrayList<>(literals.size());
-                for (Object literal : literals) {
-                    newLiterals.add(literal == null ? null : cast.cast(literal));
-                }
-            }
-        }
-        return new LeafPredicate(newTransform, function, newLiterals);
-    }
-
-    /** Casts must preserve equality across the source type's entire value range. */
-    private static boolean preservesArrayFieldEquality(DataType from, DataType to) {
-        if (from.is(DataTypeFamily.INTEGER_NUMERIC) && to.is(DataTypeFamily.INTEGER_NUMERIC)) {
-            return DataTypeCasts.supportsCast(from.nullable(), to.nullable(), false);
-        }
-        switch (to.getTypeRoot()) {
-            case FLOAT:
-                return from.isAnyOf(DataTypeRoot.TINYINT, DataTypeRoot.SMALLINT);
-            case DOUBLE:
-                return from.isAnyOf(
-                        DataTypeRoot.TINYINT,
-                        DataTypeRoot.SMALLINT,
-                        DataTypeRoot.INTEGER,
-                        DataTypeRoot.FLOAT);
-            case DECIMAL:
-                if (!(from instanceof DecimalType)) {
-                    return false;
-                }
-                DecimalType source = (DecimalType) from;
-                DecimalType target = (DecimalType) to;
-                return target.getScale() >= source.getScale()
-                        && target.getPrecision() - target.getScale()
-                                >= source.getPrecision() - source.getScale();
-            case VARCHAR:
-                return from.is(DataTypeFamily.CHARACTER_STRING)
-                        && DataTypeChecks.getLength(to) >= DataTypeChecks.getLength(from);
-            case VARBINARY:
-                return from.is(DataTypeFamily.BINARY_STRING)
-                        && DataTypeChecks.getLength(to) >= DataTypeChecks.getLength(from);
-            case TIMESTAMP_WITHOUT_TIME_ZONE:
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-                return from.getTypeRoot() == to.getTypeRoot()
-                        && DataTypeChecks.getPrecision(to) >= DataTypeChecks.getPrecision(from);
-            default:
-                return false;
-        }
+        return new LeafPredicate(transform.copyWithNewInputs(newInputs), function, literals);
     }
 
     @JsonGetter(FIELD_TRANSFORM)

@@ -204,7 +204,7 @@ public class StoreCompactOperator extends PrepareCommitOperator<RowData, Committ
     public void close() throws Exception {
         super.close();
         if (write != null) {
-            write.close();
+            closeWrite(write);
         }
     }
 

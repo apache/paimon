@@ -16,15 +16,6 @@
  * limitations under the License.
  */
 
-package org.apache.paimon.spark.sql;
+package org.apache.paimon.spark.sql
 
-import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
-
-/** Test-only non-native backend for the fixed primary-key full-text SPI identifier. */
-public class TestPrimaryKeyFullTextGlobalIndexerFactory extends TestFullTextGlobalIndexerFactory {
-
-    @Override
-    public String identifier() {
-        return "full-text";
-    }
-}
+class VariantSpark3Test extends VariantSpark3TestBase {}

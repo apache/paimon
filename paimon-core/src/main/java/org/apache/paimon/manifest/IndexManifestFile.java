@@ -18,6 +18,7 @@
 
 package org.apache.paimon.manifest;
 
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
@@ -29,7 +30,9 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.FileUtils;
+import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.ObjectsFile;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.PathFactory;
 import org.apache.paimon.utils.SegmentsCache;
 
@@ -40,6 +43,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /** Index manifest file. */
 public class IndexManifestFile extends ObjectsFile<IndexManifestEntry> {
@@ -67,6 +71,32 @@ public class IndexManifestFile extends ObjectsFile<IndexManifestEntry> {
                 cache);
         this.fileFormat = fileFormat;
         this.manifestType = schema;
+    }
+
+    @Override
+    protected IndexManifestEntryCache createCache(SegmentsCache<Path> cache, RowType formatType) {
+        return new IndexManifestEntryCache(cache, serializer, formatType, this);
+    }
+
+    public List<IndexManifestEntry> readBuckets(
+            String fileName,
+            Set<Pair<BinaryRow, Integer>> buckets,
+            Filter<InternalRow> rowFilter,
+            Filter<IndexManifestEntry> entryFilter) {
+        return readBuckets(fileName, buckets, rowFilter, entryFilter, false);
+    }
+
+    public List<IndexManifestEntry> readBuckets(
+            String fileName,
+            Set<Pair<BinaryRow, Integer>> buckets,
+            Filter<InternalRow> rowFilter,
+            Filter<IndexManifestEntry> entryFilter,
+            boolean prefetchPartitions) {
+        return read(
+                fileName,
+                null,
+                new IndexManifestEntryCache.BucketFilter(buckets, rowFilter, prefetchPartitions),
+                entryFilter);
     }
 
     public Path indexManifestFilePath(String fileName) {

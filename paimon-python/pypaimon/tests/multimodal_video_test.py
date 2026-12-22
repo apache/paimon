@@ -163,6 +163,18 @@ class _FailingCloseDecoder(_Decoder):
 
 class RawVideoRemuxTest(unittest.TestCase):
 
+    def test_missing_frame_stops_before_end_of_input(self):
+        from fractions import Fraction
+        from pypaimon.multimodal.video import _hevc_packets
+
+        def packets(video):
+            for _ in range(1000):
+                yield SimpleNamespace(size=1, decode=lambda: [])
+            self.fail("unbounded buffering")
+
+        with self.assertRaisesRegex(ValueError, "pending raw HEVC"):
+            list(_hevc_packets(SimpleNamespace(demux=packets), Fraction(1, 30)))
+
     def test_read_only_packet_duration(self):
         from fractions import Fraction
         from unittest.mock import MagicMock, patch
@@ -186,29 +198,39 @@ class RawVideoRemuxTest(unittest.TestCase):
             def video(self):
                 return self
 
-        for duration in (48000, 0):
+        for duration in (48000, 0, None):
             with self.subTest(duration=duration), tempfile.TemporaryDirectory() as directory:
                 packets = [Packet(24000), Packet(duration)]
-                first, second, output = MagicMock(), MagicMock(), MagicMock()
-                for container in (first, second, output):
+                source, output = MagicMock(), MagicMock()
+                for container in (source, output):
                     container.__enter__.return_value = container
                     container.streams = Streams([SimpleNamespace()])
-                first.format.name = "hevc"
-                first.demux.return_value = [Packet(24000), Packet(48000)]
-                second.demux.return_value = packets
+                output.add_stream_from_template.return_value.time_base = Fraction(1, 30)
+                source.format.name = "hevc"
+
+                def demux(video):
+                    yield packets[0]
+                    output.mux.assert_called_once_with(packets[0])
+                    yield packets[1]
+
+                source.demux.side_effect = demux
                 av = MagicMock()
-                av.open.side_effect = [first, second, output]
+                mp4 = MagicMock()
+                mp4.__enter__.return_value.streams.video[0].frames = len(packets)
+                av.open.side_effect = [source, output, mp4]
                 with patch("pypaimon.multimodal.video._require_video_av", return_value=av):
-                    if duration == 0:
+                    if duration in (0, None):
                         with self.assertRaisesRegex(ValueError, "no duration"):
                             _remux_raw_hevc(io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30))
                     else:
                         self.assertEqual(2, _remux_raw_hevc(
                             io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30)))
                         self.assertEqual(2, output.mux.call_count)
+                        first_dts = packets[0].dts * packets[0].time_base
                         for i, packet in enumerate(packets):
                             self.assertEqual(Fraction(i, 30), packet.pts * packet.time_base)
-                            self.assertEqual(Fraction(i, 30), packet.dts * packet.time_base)
+                            self.assertLessEqual(packet.dts, packet.pts)
+                            self.assertEqual(Fraction(i, 30), packet.dts * packet.time_base - first_dts)
                             self.assertEqual(Fraction(1, 30), packet.duration * packet.time_base)
                 output.__exit__.assert_called_once()
 

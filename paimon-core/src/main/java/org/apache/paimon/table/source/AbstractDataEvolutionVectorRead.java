@@ -89,6 +89,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
@@ -111,6 +112,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     private final GlobalIndexSearchMode scalarPrefilterMode;
     // Serialized with Spark/Flink worker closures; reset for each new read.
     private boolean postFiltering;
+
+    /** Proven OR matches to rank alongside the bounded post-filter candidates. */
+    @Nullable private transient RoaringNavigableMap64 postFilterMatches;
 
     /** Snapshot the plan was built against; pins filters and raw reads to it. */
     @Nullable protected Snapshot planSnapshot;
@@ -221,7 +225,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     private GlobalIndexer createGlobalIndexer(String indexType, GlobalIndexMeta meta) {
-        if (meta.extraFieldIds() == null || CentroidIndexMeta.hasBitmapFields(meta)) {
+        if (meta.extraFieldIds() == null || CentroidIndexMeta.hasScalarFields(meta)) {
             return createGlobalIndexer(indexType);
         }
         return GlobalIndexer.createForRead(
@@ -231,9 +235,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     /**
-     * Prefer an exact scalar pre-filter. If it cannot be evaluated, retain index work for one ANN
-     * query followed by exact candidate filtering. Raw sources retain their requested exact
-     * scoring.
+     * Prefer an exact scalar pre-filter. Otherwise, combine proven matches with post-filtered ANN
+     * candidates. Raw sources retain their requested exact scoring.
      */
     protected void prepareSplits(
             List<? extends VectorSearchSplit> splits,
@@ -242,6 +245,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         splitSearchSplits(splits, indexSplits, rawSplits);
         scalarPreFilter = null;
         postFiltering = false;
+        postFilterMatches = null;
         shardFilters = new IdentityHashMap<>();
         shardBuildSchemas = new HashMap<>();
         indexedLiveRows = null;
@@ -260,7 +264,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         List<IndexVectorSearchSplit> otherSplits = new ArrayList<>();
         for (IndexVectorSearchSplit split : indexSplits) {
             IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
-                    CentroidBitmapFilter.create(
+                    CentroidScalarFilter.create(
                             table, filter, split.vectorIndexFiles(), shardBuildSchemas);
             shardFilters.put(split.vectorIndexFiles(), shardFilter);
             if (shardFilter == null) {
@@ -288,7 +292,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         if (shardBuildSchemas == null) {
             shardBuildSchemas = new HashMap<>();
         }
-        return CentroidBitmapFilter.create(table, filter, files, shardBuildSchemas);
+        return CentroidScalarFilter.create(table, filter, files, shardBuildSchemas);
     }
 
     protected List<RoaringNavigableMap64> preFilters(List<IndexVectorSearchSplit> splits) {
@@ -380,6 +384,15 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             Optional<GlobalIndexEvaluator.Evaluation> evaluation =
                     scanner.scanWithCoverage(filter, splitRows);
             if (!evaluation.isPresent()) {
+                // A partial OR proves some matches but cannot exclude nearer unindexed rows.
+                postFilterMatches =
+                        FilteredRowIdReader.exactOrMatches(
+                                scanner,
+                                table.rowType(),
+                                filter,
+                                scalarIndexFiles,
+                                splitRows,
+                                schema);
                 return null;
             }
             RoaringNavigableMap64 matched = evaluation.get().result().results();
@@ -388,8 +401,19 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return matched;
             }
             if (!FilteredRowIdReader.shouldRefine(table, filter)) {
-                FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
-                return new RoaringNavigableMap64();
+                // Exclude unverified candidates, but keep independently proven OR matches.
+                RoaringNavigableMap64 exactMatches =
+                        FilteredRowIdReader.exactOrMatches(
+                                scanner,
+                                table.rowType(),
+                                filter,
+                                scalarIndexFiles,
+                                splitRows,
+                                schema);
+                if (!exactMatches.equals(matched)) {
+                    FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
+                }
+                return exactMatches;
             }
             RoaringNavigableMap64 candidates = RoaringNavigableMap64.and(matched, splitRows);
             return new FilteredRowIdReader(table, planSnapshot, partitionFilter, filter)
@@ -444,6 +468,18 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return include;
     }
 
+    /** Keep global row IDs, but send each worker only the proven matches in its split. */
+    @Nullable
+    protected RoaringNavigableMap64 postFilterMatches(IndexVectorSearchSplit split) {
+        if (postFilterMatches == null || postFilterMatches.isEmpty()) {
+            return null;
+        }
+        RoaringNavigableMap64 rows =
+                bitmapOf(new Range(split.rowRangeStart(), split.rowRangeEnd()));
+        rows.and(postFilterMatches);
+        return rows.isEmpty() ? null : rows;
+    }
+
     protected CompletableFuture<Optional<ScoredGlobalIndexResult>> eval(
             GlobalIndexer globalIndexer,
             IndexPathFactory indexPathFactory,
@@ -453,9 +489,11 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             float[] vector,
             int searchLimit,
             @Nullable RoaringNavigableMap64 includeRowIds,
+            @Nullable RoaringNavigableMap64 exactMatches,
             ExecutorService executor) {
         if (queryMatrix != null) {
-            return evalBatch(
+            return VectorSearchPostFilter.mapBatchResult(
+                    evalBatch(
                             globalIndexer,
                             indexPathFactory,
                             rowRangeStart,
@@ -464,15 +502,15 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                             queryMatrix,
                             searchLimit,
                             includeRowIds,
-                            executor)
-                    .thenApply(
-                            perToken -> {
-                                List<ScoredGlobalIndexResult> candidates = new ArrayList<>();
-                                for (Optional<ScoredGlobalIndexResult> hits : perToken) {
-                                    hits.ifPresent(candidates::add);
-                                }
-                                return Optional.of(mergeIndexedCandidates(candidates));
-                            });
+                            exactMatches,
+                            executor),
+                    perToken -> {
+                        List<ScoredGlobalIndexResult> candidates = new ArrayList<>();
+                        for (Optional<ScoredGlobalIndexResult> hits : perToken) {
+                            hits.ifPresent(candidates::add);
+                        }
+                        return Optional.of(mergeIndexedCandidates(candidates));
+                    });
         }
         if (vectorIndexFiles.isEmpty()) {
             return CompletableFuture.completedFuture(Optional.empty());
@@ -497,22 +535,16 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                             rowRangeEnd,
                             new float[][] {vector},
                             searchLimit,
-                            includeRowIds);
-            CompletableFuture<Optional<ScoredGlobalIndexResult>> single =
-                    batch.thenApply(results -> results.get(0));
-            single.whenComplete(
-                    (result, failure) -> {
-                        if (single.isCancelled()) {
-                            batch.cancel(false);
-                        }
-                    });
-            return single;
+                            includeRowIds,
+                            exactMatches);
+            return VectorSearchPostFilter.mapBatchResult(batch, results -> results.get(0));
         }
         VectorSearch vectorSearch =
                 new VectorSearch(vector, searchLimit, vectorColumn.name(), options)
                         .withIncludeRowIds(includeRowIds);
         return reader.visitVectorSearch(vectorSearch)
-                .whenComplete((r, t) -> IOUtils.closeQuietly(reader));
+                .whenComplete((r, t) -> IOUtils.closeQuietly(reader))
+                .thenApply(Function.identity());
     }
 
     protected CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> evalBatch(
@@ -524,6 +556,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             float[][] vectors,
             int searchLimit,
             @Nullable RoaringNavigableMap64 includeRowIds,
+            @Nullable RoaringNavigableMap64 exactMatches,
             ExecutorService executor) {
         if (vectorIndexFiles.isEmpty()) {
             return CompletableFuture.completedFuture(emptyOptionalResults(vectors.length));
@@ -542,13 +575,21 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                         executor);
         if (postFiltering && shardFilter == null) {
             return evalPostFilter(
-                    reader, rowRangeStart, rowRangeEnd, vectors, searchLimit, includeRowIds);
+                    reader,
+                    rowRangeStart,
+                    rowRangeEnd,
+                    vectors,
+                    searchLimit,
+                    includeRowIds,
+                    exactMatches);
         }
         BatchVectorSearch batchVectorSearch =
                 new BatchVectorSearch(vectors, searchLimit, vectorColumn.name(), options)
                         .withIncludeRowIds(includeRowIds);
+        // Keep cleanup upstream of the cancellable stage while the native request is in flight.
         return reader.visitBatchVectorSearch(batchVectorSearch)
-                .whenComplete((r, t) -> IOUtils.closeQuietly(reader));
+                .whenComplete((r, t) -> IOUtils.closeQuietly(reader))
+                .thenApply(Function.identity());
     }
 
     protected GlobalIndexReader createVectorReader(
@@ -583,7 +624,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             long to,
             float[][] vectors,
             int searchLimit,
-            @Nullable RoaringNavigableMap64 include) {
+            @Nullable RoaringNavigableMap64 include,
+            @Nullable RoaringNavigableMap64 exactMatches) {
         try {
             int candidates =
                     VectorSearchPostFilter.candidateLimit(
@@ -594,14 +636,12 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                     searchLimit,
                     new Range(from, to),
                     include,
-                    queries ->
+                    exactMatches,
+                    (queries, count, rows) ->
                             reader.visitBatchVectorSearch(
                                     new BatchVectorSearch(
-                                                    queries,
-                                                    candidates,
-                                                    vectorColumn.name(),
-                                                    options)
-                                            .withIncludeRowIds(include)),
+                                                    queries, count, vectorColumn.name(), options)
+                                            .withIncludeRowIds(rows)),
                     rows ->
                             new FilteredRowIdReader(
                                             table,

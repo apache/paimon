@@ -18,12 +18,14 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
@@ -41,6 +43,8 @@ import org.apache.paimon.utils.IteratorRecordReader;
 import org.apache.paimon.utils.ProjectedRow;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
+
+import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -80,6 +84,11 @@ public class OptionsTable implements ReadonlyTable {
     @Override
     public String name() {
         return location.getName() + SYSTEM_TABLE_SPLITTER + OPTIONS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, OPTIONS);
     }
 
     @Override
@@ -162,6 +171,8 @@ public class OptionsTable implements ReadonlyTable {
 
         private final FileIO fileIO;
         private RowType readType;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
 
         public OptionsRead(FileIO fileIO) {
             this.fileIO = fileIO;
@@ -169,12 +180,19 @@ public class OptionsTable implements ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.predicate = predicate;
             return this;
         }
 
         @Override
         public InnerTableRead withReadType(RowType readType) {
             this.readType = readType;
+            return this;
+        }
+
+        @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
             return this;
         }
 
@@ -198,6 +216,13 @@ public class OptionsTable implements ReadonlyTable {
                                     .entrySet()
                                     .iterator(),
                             this::toRow);
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            if (rowFilter != null) {
+                rows = Iterators.filter(rows, rowFilter::test);
+            }
             if (readType != null) {
                 rows =
                         Iterators.transform(

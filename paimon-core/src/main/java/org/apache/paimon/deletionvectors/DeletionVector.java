@@ -59,6 +59,18 @@ public interface DeletionVector extends DeletionVectorJudger {
     void merge(DeletionVector deletionVector);
 
     /**
+     * Merges two {@link DeletionVector}s into a single one. If one is 32-bit and the other is
+     * 64-bit, widens the 32-bit vector to {@link Bitmap64DeletionVector}.
+     */
+    static DeletionVector merge(DeletionVector first, DeletionVector second) {
+        if (first instanceof BitmapDeletionVector && second instanceof Bitmap64DeletionVector) {
+            first = Bitmap64DeletionVector.fromBitmapDeletionVector((BitmapDeletionVector) first);
+        }
+        first.merge(second);
+        return first;
+    }
+
+    /**
      * Marks the row at the specified position as deleted.
      *
      * @param position The position of the row to be marked as deleted.
@@ -83,8 +95,16 @@ public interface DeletionVector extends DeletionVectorJudger {
     /** @return the number of distinct integers added to the DeletionVector. */
     long getCardinality();
 
+    /** Estimates the retained heap bytes of this decoded deletion vector for bounded caches. */
+    default long estimatedMemoryBytes() {
+        return 0L;
+    }
+
     /** Returns whether every position in the given non-negative, half-open range is deleted. */
     boolean isRangeDeleted(long startInclusive, long endExclusive);
+
+    /** Returns the number of deleted positions in the given non-negative, half-open range. */
+    long rangeCardinality(long startInclusive, long endExclusive);
 
     /** Iterates over all deleted positions in this deletion vector. */
     void forEachDeletedPosition(LongConsumer consumer);

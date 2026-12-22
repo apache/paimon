@@ -70,6 +70,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.DATE_TO_STRING;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TIMESTAMP_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_STRING;
 import static org.apache.paimon.utils.TypeUtils.OBJECT_MAPPER;
 
@@ -148,6 +150,16 @@ public class DebeziumSchemaUtils {
             return Base64.getEncoder().encodeToString(bytes);
         }
 
+        if (rawValue != null) {
+            // schema might not carry the connect name, for example when it is produced by a
+            // custom avro converter. Only format the value when the field is actually mapped to
+            // STRING by the new options, otherwise keep the original value to avoid regressions.
+            String transformed = formatTemporalAvroValue(origin, schema, typeMapping);
+            if (transformed != null) {
+                return transformed;
+            }
+        }
+
         return transformRawValue(
                 rawValue,
                 debeziumType,
@@ -155,12 +167,109 @@ public class DebeziumSchemaUtils {
                 typeMapping,
                 () -> (ByteBuffer) ((GenericRecord) origin).get(Geometry.WKB_FIELD),
                 origin,
-                serverTimeZone);
+                serverTimeZone,
+                schema);
     }
 
     /** Plain binary values, excluding logical types such as BIT, DECIMAL and geometry. */
     public static boolean isPlainBinaryType(String debeziumType, @Nullable String schemaName) {
         return "bytes".equals(debeziumType) && schemaName == null;
+    }
+
+    /**
+     * Format temporal values only when they are mapped to STRING by {@code date-to-string} or
+     * {@code timestamp-to-string}. Returns null otherwise, then the caller should keep the original
+     * value, so that jobs without the options keep their previous output.
+     */
+    @Nullable
+    private static String formatTemporalAvroValue(
+            @Nullable Object value, @Nullable Schema schema, @Nullable TypeMapping typeMapping) {
+        return formatTemporalAvroValue(value, schema, typeMapping, false);
+    }
+
+    /**
+     * Format the temporal value only when the effective type inferred for it is {@code STRING}. The
+     * effective type must be the same as the one produced by the schema conversion: nested fields
+     * ignore {@code connect.parameters} during inference, so they must ignore them here as well.
+     */
+    @Nullable
+    private static String formatTemporalAvroValue(
+            @Nullable Object value,
+            @Nullable Schema schema,
+            @Nullable TypeMapping typeMapping,
+            boolean nested) {
+        if (value == null || schema == null || typeMapping == null) {
+            return null;
+        }
+
+        Schema actualSchema = unwrapNullableUnion(schema);
+        LogicalType logicalType = actualSchema.getLogicalType();
+        boolean dateMode =
+                logicalType instanceof LogicalTypes.Date
+                        && typeMapping.containsMode(DATE_TO_STRING);
+        boolean timestampMode =
+                isTimestampLogicalType(logicalType)
+                        && typeMapping.containsMode(TIMESTAMP_TO_STRING);
+        if (!dateMode && !timestampMode) {
+            return null;
+        }
+
+        // The field might still be mapped to a non-string type, for example an avro int annotated
+        // as date but with connect.parameters only carrying the column name.
+        DataType inferredType =
+                nested
+                        ? fromDebeziumAvroType(actualSchema, typeMapping)
+                        : avroToPaimonDataType(actualSchema, typeMapping);
+        if (!DataTypes.STRING().equals(inferredType)) {
+            return null;
+        }
+
+        return formatTemporalValue(value, logicalType);
+    }
+
+    private static boolean isTimestampLogicalType(@Nullable LogicalType logicalType) {
+        return logicalType instanceof LogicalTypes.TimestampMillis
+                || logicalType instanceof LogicalTypes.TimestampMicros
+                || logicalType instanceof LogicalTypes.LocalTimestampMillis
+                || logicalType instanceof LogicalTypes.LocalTimestampMicros;
+    }
+
+    @Nullable
+    private static String formatTemporalValue(Object value, LogicalType logicalType) {
+        if (!(value instanceof Number)) {
+            return null;
+        }
+
+        Number number = (Number) value;
+        if (logicalType instanceof LogicalTypes.Date) {
+            return DateTimeUtils.toLocalDate(number.intValue()).toString();
+        } else if (logicalType instanceof LogicalTypes.TimestampMillis
+                || logicalType instanceof LogicalTypes.LocalTimestampMillis) {
+            return DateTimeUtils.formatLocalDateTime(
+                    DateTimeUtils.toLocalDateTime(number.longValue(), ZoneOffset.UTC), 3);
+        } else if (logicalType instanceof LogicalTypes.TimestampMicros
+                || logicalType instanceof LogicalTypes.LocalTimestampMicros) {
+            long microseconds = number.longValue();
+            long seconds = microseconds / 1_000_000;
+            long nanoAdjustment = (microseconds % 1_000_000) * 1_000;
+            LocalDateTime localDateTime =
+                    Instant.ofEpochSecond(seconds, nanoAdjustment)
+                            .atZone(ZoneOffset.UTC)
+                            .toLocalDateTime();
+            return DateTimeUtils.formatLocalDateTime(localDateTime, 6);
+        }
+        return null;
+    }
+
+    private static Schema unwrapNullableUnion(Schema schema) {
+        if (schema.getType() == Schema.Type.UNION) {
+            for (Schema unionType : schema.getTypes()) {
+                if (unionType.getType() != Schema.Type.NULL) {
+                    return unionType;
+                }
+            }
+        }
+        return schema;
     }
 
     /** Collect Base64-encoded source fields before computed and metadata outputs are added. */
@@ -198,6 +307,26 @@ public class DebeziumSchemaUtils {
             Supplier<ByteBuffer> geometryGetter,
             Object origin,
             ZoneId serverTimeZone) {
+        return transformRawValue(
+                rawValue,
+                debeziumType,
+                className,
+                typeMapping,
+                geometryGetter,
+                origin,
+                serverTimeZone,
+                null);
+    }
+
+    private static String transformRawValue(
+            @Nullable String rawValue,
+            String debeziumType,
+            @Nullable String className,
+            TypeMapping typeMapping,
+            Supplier<ByteBuffer> geometryGetter,
+            Object origin,
+            ZoneId serverTimeZone,
+            @Nullable Schema avroSchema) {
         if (rawValue == null) {
             return null;
         }
@@ -302,7 +431,8 @@ public class DebeziumSchemaUtils {
                 || (origin instanceof GenericData.Array)
                 || (origin instanceof Map)
                 || (origin instanceof List)) {
-            Object convertedObject = convertAvroObjectToJsonCompatible(origin);
+            Object convertedObject =
+                    convertAvroObjectToJsonCompatible(origin, avroSchema, typeMapping);
             try {
                 transformed = OBJECT_MAPPER.writer().writeValueAsString(convertedObject);
             } catch (JsonProcessingException e) {
@@ -315,54 +445,58 @@ public class DebeziumSchemaUtils {
     }
 
     public static Object convertAvroObjectToJsonCompatible(Object avroObject) {
+        return convertAvroObjectToJsonCompatible(avroObject, null, null);
+    }
+
+    private static Object convertAvroObjectToJsonCompatible(
+            Object avroObject, @Nullable Schema schema, @Nullable TypeMapping typeMapping) {
+        String temporal = formatTemporalAvroValue(avroObject, schema, typeMapping, true);
+        if (temporal != null) {
+            return temporal;
+        }
+
         if (avroObject instanceof GenericData.Record) {
-            return convertRecord((GenericData.Record) avroObject);
+            GenericData.Record record = (GenericData.Record) avroObject;
+            Map<String, Object> map = new HashMap<>();
+            for (Schema.Field field : record.getSchema().getFields()) {
+                map.put(
+                        field.name(),
+                        convertAvroObjectToJsonCompatible(
+                                record.get(field.pos()), field.schema(), typeMapping));
+            }
+            return map;
         } else if (avroObject instanceof GenericData.Array) {
-            return convertArray((GenericData.Array<?>) avroObject);
+            GenericData.Array<?> array = (GenericData.Array<?>) avroObject;
+            Schema elementSchema =
+                    array.getSchema() == null ? null : array.getSchema().getElementType();
+            List<Object> list = new ArrayList<>();
+            for (Object element : array) {
+                list.add(convertAvroObjectToJsonCompatible(element, elementSchema, typeMapping));
+            }
+            return list;
         } else if (avroObject instanceof Utf8) {
             return avroObject.toString();
         } else if (avroObject instanceof Map) {
-            return convertMap((Map<Object, Object>) avroObject);
+            Schema valueSchema = schema == null ? null : unwrapNullableUnion(schema).getValueType();
+            Map<Object, Object> newMap = new HashMap<>();
+            for (Map.Entry<Object, Object> entry : ((Map<Object, Object>) avroObject).entrySet()) {
+                newMap.put(
+                        convertAvroObjectToJsonCompatible(entry.getKey(), null, typeMapping),
+                        convertAvroObjectToJsonCompatible(
+                                entry.getValue(), valueSchema, typeMapping));
+            }
+            return newMap;
         } else if (avroObject instanceof List) {
-            return convertList((List<Object>) avroObject);
+            Schema elementSchema =
+                    schema == null ? null : unwrapNullableUnion(schema).getElementType();
+            List<Object> newList = new ArrayList<>();
+            for (Object element : (List<Object>) avroObject) {
+                newList.add(convertAvroObjectToJsonCompatible(element, elementSchema, typeMapping));
+            }
+            return newList;
         } else {
             return avroObject;
         }
-    }
-
-    private static Map<Object, Object> convertMap(Map<Object, Object> map) {
-        Map<Object, Object> newMap = new HashMap<>();
-        for (Map.Entry<Object, Object> entry : map.entrySet()) {
-            Object key = convertAvroObjectToJsonCompatible(entry.getKey());
-            Object value = convertAvroObjectToJsonCompatible(entry.getValue());
-            newMap.put(key, value);
-        }
-        return newMap;
-    }
-
-    private static List<Object> convertList(List<Object> list) {
-        List<Object> newList = new ArrayList<>();
-        for (Object element : list) {
-            newList.add(convertAvroObjectToJsonCompatible(element));
-        }
-        return newList;
-    }
-
-    private static Map<String, Object> convertRecord(GenericData.Record record) {
-        Map<String, Object> map = new HashMap<>();
-        for (Schema.Field field : record.getSchema().getFields()) {
-            Object value = record.get(field.pos());
-            map.put(field.name(), convertAvroObjectToJsonCompatible(value));
-        }
-        return map;
-    }
-
-    private static List<Object> convertArray(GenericData.Array<?> array) {
-        List<Object> list = new ArrayList<>();
-        for (Object element : array) {
-            list.add(convertAvroObjectToJsonCompatible(element));
-        }
-        return list;
     }
 
     public static DataType toDataType(
@@ -490,18 +624,24 @@ public class DebeziumSchemaUtils {
         }
 
         // Mapping by avro schema type
-        return fromDebeziumAvroType(schema);
+        return fromDebeziumAvroType(schema, typeMapping);
     }
 
-    private static DataType fromDebeziumAvroType(Schema schema) {
+    private static DataType fromDebeziumAvroType(Schema schema, TypeMapping typeMapping) {
         LogicalType logicalType = schema.getLogicalType();
         if (logicalType != null) {
             if (logicalType instanceof LogicalTypes.Date) {
-                return DataTypes.DATE();
+                return typeMapping.containsMode(DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.DATE();
             } else if (logicalType instanceof LogicalTypes.TimestampMillis) {
-                return DataTypes.TIMESTAMP_MILLIS();
+                return typeMapping.containsMode(TIMESTAMP_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP_MILLIS();
             } else if (logicalType instanceof LogicalTypes.TimestampMicros) {
-                return DataTypes.TIMESTAMP();
+                return typeMapping.containsMode(TIMESTAMP_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP();
             } else if (logicalType instanceof LogicalTypes.Decimal) {
                 LogicalTypes.Decimal decimalType = (LogicalTypes.Decimal) logicalType;
                 return DataTypes.DECIMAL(decimalType.getPrecision(), decimalType.getScale());
@@ -510,9 +650,13 @@ public class DebeziumSchemaUtils {
             } else if (logicalType instanceof LogicalTypes.TimeMicros) {
                 return DataTypes.TIME(6);
             } else if (logicalType instanceof LogicalTypes.LocalTimestampMicros) {
-                return DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE();
+                return typeMapping.containsMode(TIMESTAMP_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE();
             } else if (logicalType instanceof LogicalTypes.LocalTimestampMillis) {
-                return DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3);
+                return typeMapping.containsMode(TIMESTAMP_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3);
             } else {
                 throw new UnsupportedOperationException(
                         String.format("Don't support logical avro type '%s' yet.", logicalType));
@@ -539,16 +683,16 @@ public class DebeziumSchemaUtils {
             case RECORD:
                 List<DataField> fields = new ArrayList<>();
                 for (Schema.Field field : schema.getFields()) {
-                    DataType fieldType = fromDebeziumAvroType(field.schema());
+                    DataType fieldType = fromDebeziumAvroType(field.schema(), typeMapping);
                     fields.add(DataTypes.FIELD(field.pos(), field.name(), fieldType, field.doc()));
                 }
                 return DataTypes.ROW(fields.toArray(new DataField[0]));
             case ARRAY:
                 Schema elementSchema = schema.getElementType();
-                DataType elementType = fromDebeziumAvroType(elementSchema);
+                DataType elementType = fromDebeziumAvroType(elementSchema, typeMapping);
                 return DataTypes.ARRAY(elementType);
             case MAP:
-                DataType valueType = fromDebeziumAvroType(schema.getValueType());
+                DataType valueType = fromDebeziumAvroType(schema.getValueType(), typeMapping);
                 return DataTypes.MAP(DataTypes.STRING(), valueType);
             case UNION:
                 List<Schema> unionTypes = schema.getTypes();
@@ -563,7 +707,7 @@ public class DebeziumSchemaUtils {
                                             () ->
                                                     new IllegalStateException(
                                                             "Union type does not contain a non-null type"));
-                    return fromDebeziumAvroType(actualSchema)
+                    return fromDebeziumAvroType(actualSchema, typeMapping)
                             .copy(true); // Return nullable version of the non-null type
                 }
                 // Handle generic unions or throw an exception

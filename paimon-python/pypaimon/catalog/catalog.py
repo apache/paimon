@@ -16,9 +16,8 @@
 # under the License.
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
-from pypaimon.api.api_response import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.rest.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -30,6 +29,18 @@ from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import Instant
 from pypaimon.table.table import Table
+
+if TYPE_CHECKING:
+    from pypaimon.api import api_response as _responses
+else:
+    # Resolve forward references for get_type_hints without importing the
+    # REST request and response models on every filesystem catalog open.
+    class _LazyResponses:
+        def __getattr__(self, name):
+            from pypaimon.api import api_response
+            return getattr(api_response, name)
+
+    _responses = _LazyResponses()
 
 
 class Catalog(ABC):
@@ -271,7 +282,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ) -> PagedList[Partition]:
+    ) -> '_responses.PagedList[_responses.Partition]':
         """List partitions of a table with pagination.
 
         Args:
@@ -425,7 +436,7 @@ class Catalog(ABC):
             self,
             identifier: Union[str, Identifier],
             tag_name: str,
-    ) -> GetTagResponse:
+    ) -> '_responses.GetTagResponse':
         """Get a tag of a table.
 
         Args:
@@ -448,7 +459,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             tag_name_prefix: Optional[str] = None,
-    ) -> PagedList[str]:
+    ) -> '_responses.PagedList[str]':
         """List tags of a table with pagination.
 
         Args:

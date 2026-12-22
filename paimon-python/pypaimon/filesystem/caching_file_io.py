@@ -221,8 +221,9 @@ class LocalDiskCacheManager:
 
         need_evict = False
         with self._lock:
+            # Another reader may have filled this block while we wrote the temporary file.
+            self._current_size += len(data) - self._entry_index.get(path, 0)
             self._entry_index[path] = len(data)
-            self._current_size += len(data)
             need_evict = (self._max_size_bytes < (2 ** 63 - 1)
                           and self._current_size > self._max_size_bytes)
         if need_evict:

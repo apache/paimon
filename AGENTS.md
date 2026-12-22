@@ -2,6 +2,16 @@
 
 Guidelines for AI coding assistants working with the Apache Paimon codebase.
 
+## Project Principles
+
+- Do not propose or implement fixes for `FLOAT` or `DOUBLE` edge cases involving `NaN`,
+  signed zero (`-0` and `+0`), or `±Infinity`. These fixes have no practical value in production.
+- In Data Evolution tables, versions of the same column within a file group are aligned by
+  row ID. Do not add fallback logic to reconcile misaligned versions at read time.
+- Operators must manually restart affected processes after a table rollback. Do not add
+  cache validation checks or bypass the cache solely because a later commit could reuse
+  a snapshot ID with different snapshot file contents.
+
 ## Architecture and Table Modes
 
 Identify the table mode before explaining storage, reads, updates, or compaction. Paimon shares

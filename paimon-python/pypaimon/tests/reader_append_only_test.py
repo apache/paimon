@@ -112,6 +112,20 @@ class AoReaderTest(unittest.TestCase):
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
 
+    @pytest.mark.python_read
+    def test_avro_reader_with_resolving_file_io(self):
+        from pypaimon.table.file_store_table import FileStoreTable
+
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
+        name = 'default.resolved_avro'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        self._write_test_table(table)
+
+        resolved = FileStoreTable.from_path(table.table_path, {'resolving-file-io.enabled': 'true'})
+        read_builder = resolved.copy({'read.native.enabled': 'false'}).new_read_builder()
+        self.assertEqual(self._read_test_table(read_builder).sort_by('user_id'), self.expected)
+
     @parameterized.expand(['row', 'avro', 'parquet', 'orc', 'vortex', 'mosaic'])
     @pytest.mark.python_plan
     @pytest.mark.python_read
