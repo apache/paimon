@@ -899,11 +899,13 @@ _TableKey = Union[str, Tuple[str, str]]
 def _table_key(identifier: Identifier) -> _TableKey:
     if "." in identifier.database:
         return identifier.database, identifier.object
-    return identifier.get_full_name()
+    return "{}.{}".format(identifier.database, identifier.object)
 
 
 def _table_identifier(key: _TableKey) -> Identifier:
-    return Identifier(*key) if isinstance(key, tuple) else Identifier.from_string(key)
+    # String fixture keys store literal names, not SQL expressions. Only the first
+    # dot separates the components, and backticks belong to the stored names.
+    return Identifier(*(key.split(".", 1) if isinstance(key, str) else key))
 
 
 class RESTCatalogServer:
