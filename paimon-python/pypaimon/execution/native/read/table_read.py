@@ -28,20 +28,16 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField, MapType
-from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
+from pypaimon.schema.data_types import DataField
 
 _NATIVE_READ_FILE_FORMATS = frozenset({
     CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
     CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
-    CoreOptions.FILE_FORMAT_MOSAIC,
+    CoreOptions.FILE_FORMAT_MOSAIC, CoreOptions.FILE_FORMAT_VORTEX,
 })
-_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS) + (
-    '.vector.vortex',)
+_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
 _NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
 
 
@@ -119,23 +115,12 @@ class NativeTableRead:
             return self._fallback(
                 "the table uses an unsupported BLOB view")
         try:
-            if not self._orc_shared_shredding_supported(splits):
-                return self._fallback("ORC shared-shredding MAP columns require the Python reader")
             from pypaimon.execution.native.read.split_adapter import native_split_from_python
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
             return self._fallback(str(e), e, log=True)
         rust_splits = []
         for split in splits:
-            # A normal file in a different row range cannot anchor a dedicated update.
-            if read.table.options.data_evolution_enabled() and any(map(is_dedicated, split.files)):
-                if len(split.files) == 1:
-                    needs_merge = (DataFileMeta.is_vector_file(split.files[0].file_name)
-                                   or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read._scan_read_type))
-                else:
-                    needs_merge = any(all(map(is_dedicated, group)) for group in row_id_groups(split.files))
-                if needs_merge:
-                    return self._fallback("unanchored BLOB or vector updates require the Python reader")
             if not self._split_files_supported(split):
                 return self._fallback(
                     "a split contains a file unsupported by the native reader")
@@ -187,25 +172,6 @@ class NativeTableRead:
             file_name = data_file.file_name.lower()
             if (not file_name.endswith(_NATIVE_READ_FILE_SUFFIXES)
                     and not file_name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                return False
-        return True
-
-    def _orc_shared_shredding_supported(self, splits):
-        # Rust 0.5.0 cannot restore Java's ORC shared-shredding MAP metadata.
-        # Check retained files and schemas: current write options may have changed.
-        table = self._read.table
-        if not any(isinstance(field.type, MapType) for field in table.fields):
-            return True
-        schema_ids = {file.schema_id for split in splits for file in split.files
-                      if file.file_name.lower().endswith('.orc')}
-        if not schema_ids:
-            return True
-        if any(table.options.map_storage_layout(field.name) == 'shared-shredding' for field in table.fields):
-            return False
-        for schema_id in schema_ids:
-            schema = table.schema_manager.get_schema(schema_id)
-            options = CoreOptions.from_dict(schema.options)
-            if any(options.map_storage_layout(field.name) == 'shared-shredding' for field in schema.fields):
                 return False
         return True
 

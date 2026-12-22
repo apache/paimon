@@ -111,22 +111,6 @@ class ScanRequest:
             partition_keys=self.partition_keys,
         )
 
-    def apply_push_down_limit(self, splits: List[DataSplit]) -> List[DataSplit]:
-        non_partition_filter = (
-            self.limit is not None
-            and not (self.data_evolution and self.deletion_vectors_enabled)
-            and has_non_partition_filter(self.predicate, self.partition_keys))
-        return apply_push_down_limit(
-            splits,
-            limit=self.limit,
-            data_evolution=self.data_evolution,
-            deletion_vectors_enabled=self.deletion_vectors_enabled,
-            non_partition_filter=non_partition_filter,
-            auth_has_non_partition_filter=self.auth_has_non_partition_filter,
-            explicit_partition_filter=self.explicit_partition_filter,
-            predicate=self.predicate,
-        )
-
 
 def validate_chunk_shuffle_compat(
         *, is_primary_key_table, start_pos_of_this_subtask, limit,

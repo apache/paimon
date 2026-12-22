@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
@@ -108,13 +109,15 @@ def test_extract_array_preserves_null_parent():
     assert extract_array(batch, ['payload', 'value']).to_pylist() == [1, None, 3]
 
 
-def test_native_read_falls_back_before_opening_primary_file_with_row_sidecar():
+def test_native_read_keeps_primary_file_with_row_sidecar():
     read = _table_read()
     split = _Split()
+    split._native_split = object()
     split.files[0].extra_files = ['point-read.row']
-    with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())])) is None
-    native.assert_not_called()
+    batch = _id_batch([1])
+    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[batch]) as native:
+        assert list(NativeTableRead(read).read_batches([split], batch.schema)) == [batch]
+    assert native.call_args[0][1] == [split._native_split]
 
 
 def test_native_read_returns_named_variant_expression_columns():
@@ -737,7 +740,7 @@ def test_native_reader_setup_failure_falls_back_before_batches(ordered):
 
 def test_native_reader_qualifies_all_splits_before_starting_core():
     read = _table_read()
-    splits = [_Split(), _Split('unsupported.vortex')]
+    splits = [_Split(), _Split('data.unsupported')]
     for split in splits:
         split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
@@ -789,7 +792,7 @@ def test_native_read_failure_falls_back():
 
 def test_native_read_falls_back_for_unsupported_file_format():
     read = _table_read()
-    read.table.options.file_format.return_value = 'vortex'
+    read.table.options.file_format.return_value = 'unsupported'
     schema = pa.schema([('id', pa.int32())])
     split = _Split()
     split._native_split = object()
@@ -800,10 +803,11 @@ def test_native_read_falls_back_for_unsupported_file_format():
     native.assert_not_called()
 
 
-def test_native_avro_read_uses_native_path():
+@pytest.mark.parametrize('file_format', ['avro', 'vortex', 'Parquet'])
+def test_native_format_read_uses_native_path(file_format):
     read = _table_read()
-    read.table.options.file_format.return_value = 'avro'
-    split = _Split('data.avro')
+    read.table.options = CoreOptions.from_dict({'file.format': file_format, 'read.native.enabled': 'true'})
+    split = _Split('data.' + file_format.lower())
     split._native_split = object()
 
     with patch('pypaimon.execution.native.read.table_read.native_read',

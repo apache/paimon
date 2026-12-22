@@ -18,23 +18,22 @@
 """Native batch and streaming planning behind the public scan facade."""
 
 import logging
-from dataclasses import replace
 from typing import List, Optional, Tuple
 
 from pypaimon.common.identifier import UNKNOWN_DATABASE
-from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read import split_serializer
 
 logger = logging.getLogger(__name__)
 
 _NATIVE_TIME_TRAVEL_OPTIONS = frozenset({
+    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
     CoreOptions.SCAN_VERSION.key(), CoreOptions.SCAN_SNAPSHOT_ID.key(),
     CoreOptions.SCAN_TAG_NAME.key(), CoreOptions.SCAN_TIMESTAMP.key(),
     CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), CoreOptions.SCAN_WATERMARK.key(),
@@ -276,18 +275,10 @@ class NativeTableScan:
         if getattr(scan.table, 'is_primary_key_table', False) \
                 and not scan.table.trimmed_primary_keys:
             return False
-        if scan.table.options.startup_mode() == StartupMode.LATEST_DELTA:
-            # Latest-delta reads the latest delta manifest; Rust has no
-            # equivalent startup mode.
-            return False
         options = scan.table.options.options
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
-        # Explicit incremental modes use the Python scanner.
-        unsupported_scan_keys.update((
-            CoreOptions.INCREMENTAL_BETWEEN.key(), CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
-            CoreOptions.INCREMENTAL_TO_AUTO_TAG.key(),
-        ))
+        unsupported_scan_keys.add(CoreOptions.INCREMENTAL_TO_AUTO_TAG.key())
         return not any(options.contains_key(k) for k in unsupported_scan_keys)
 
     def _native_global_index_result_supported(self, request: Optional[ScanRequest] = None) -> bool:
@@ -305,12 +296,7 @@ class NativeTableScan:
         return isinstance(result, GlobalIndexResult)
 
     def _plan(self, all_files=False) -> Optional[Plan]:
-        """Plan via pypaimon_rust, then drop partitions the predicate rejects.
-
-        Predicate and limit are pushed into Rust planning and are still enforced
-        by the reader. Snapshot metadata is preserved even when pruning removes
-        every split.
-        """
+        """Let Rust plan and prune the built-in scanner's partitions."""
 
         scan = self._scan
         try:
@@ -345,42 +331,20 @@ class NativeTableScan:
                 # row predicate separate so core can apply Java's override and
                 # masked-partition validation semantics.
                 extra_options['partition_predicate'] = request.partition_key_predicate
-            # Append positions still precede LIMIT. Rust owns PK shards and
-            # source-backed sorted-index refinement before applying LIMIT.
-            defer_limit = has_distribution and not request.is_primary_key_table
             if all_files:
                 extra_options['all_files'] = True
-            plan = native_plan(
+            return native_plan(
                 scan.table,
                 predicate=request.read_predicate,
-                limit=None if defer_limit else request.read_limit,
+                limit=request.read_limit,
                 projection=(
                     [field.name for field in request.read_type]
                     if request.read_type is not None and chunk_shuffle is None else None),
                 row_ranges=row_ranges,
                 **extra_options,
             )
-            splits = plan.splits()
-            partition_predicate = request.partition_key_predicate
-            if (partition_predicate is not None and not (
-                    request.is_primary_key_table and request.global_index_result is not None)
-                    and not any(isinstance(split, QueryAuthSplit) for split in splits)):
-                # Authorized user predicates observe masked partition values;
-                # Rust has already applied only the safe raw partition tests.
-                splits = [s for s in splits
-                          if getattr(s, 'partition', None) is None
-                          or partition_predicate.test(s.partition)]
-            if chunk_shuffle is None and defer_limit:
-                # A partial IndexedSplit plus a file-wide DV cardinality cannot
-                # reveal how many deleted rows lie inside the selected range.
-                # Keep every selected split and let the reader enforce LIMIT.
-                if not (request.deletion_vectors_enabled
-                        and not request.is_primary_key_table):
-                    splits = request.apply_push_down_limit(splits)
-            return replace(plan, _splits=splits, _stats_limit=request.read_limit if defer_limit else None)
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
-            # Any native construction/planning/pruning failure -> fall back.
             logger.warning(
                 "Native plan failed, falling back to the Python scanner: %s", e)
             return None

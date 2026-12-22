@@ -142,6 +142,30 @@ def test_native_composite_bucket_keys_preserve_java_clause_boundaries(rest_catal
         assert native.planning_counters['manifest_entries_after_entry_pruning'] <= 4
 
 
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('configure_scanner', [False, True])
+def test_native_partition_pruning_is_not_repeated_on_python_splits(rest_catalog, explicit, configure_scanner):
+    catalog, _ = rest_catalog
+    schema = pa.schema([('pt', pa.int32()), ('id', pa.int32())])
+    table, _ = _create(catalog, schema, ['pt'], [], {'bucket': '-1'})
+    _append(table, [{'pt': 1, 'id': 10}, {'pt': 2, 'id': 20}], schema)
+    reader = table.new_read_builder()
+    selector = reader.new_predicate_builder().equal('pt', 2)
+    if explicit:
+        reader.with_partition_filter(selector)
+    else:
+        reader.with_filter(selector)
+    scan = reader.new_scan()
+    if configure_scanner:
+        scan.file_scanner.limit = 2
+    with patch('pypaimon.common.predicate.Predicate.test', side_effect=AssertionError('Python partition test')), \
+            patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
+                  side_effect=AssertionError('Python replanning')):
+        split, = scan.plan().splits()
+    assert list(split.partition.values) == [2]
+    assert reader.new_read().to_arrow([split]).column('id').to_pylist() == [20]
+
+
 def test_explicit_partition_filter_does_not_replace_partition_values_in_bucket_predicate(rest_catalog):
     catalog, _ = rest_catalog
     schema = pa.schema([('pt', pa.int32()), ('id', pa.int32()), ('value', pa.int32())])

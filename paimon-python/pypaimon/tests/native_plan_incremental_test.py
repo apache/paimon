@@ -647,6 +647,28 @@ def _read_incremental_options(table, options, configure_scanner=False):
     return plan, builder.new_read().to_arrow(plan.splits()).to_pylist()
 
 
+@pytest.mark.native_plan
+@pytest.mark.parametrize('options', [
+    {'incremental-between': '1,2'},
+    {'incremental-between': 'lo,hi', 'incremental-between-tag-to-snapshot': 'true'},
+    {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'delta'},
+])
+def test_native_event_window_does_not_use_python_scanner(catalog, options):
+    pytest.importorskip('pypaimon_rust')
+    table = _table(catalog, 'native_window', options={
+        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    _write(table, 100, [{'k': 1, 'v': 'base'}])
+    table.create_tag('lo')
+    _write(table, 200, [{'k': 2, 'v': 'change'}])
+    table.create_tag('hi')
+    with patch('pypaimon.read.read_dispatch._python_scan_execution',
+               side_effect=AssertionError('native event window fell back to Python')):
+        plan, rows = _read_incremental_options(table, options)
+    assert plan.snapshot_id == 2
+    assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+    assert rows == [{'k': 2, 'v': 'change'}]
+
+
 @pytest.mark.parametrize('primary_key', [False, True])
 @pytest.mark.parametrize('window,expected', [
     ('1,2', [2]), ('0,1', [1]), ('+1,02', [2]), ('1,2,', [2]),

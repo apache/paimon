@@ -1478,7 +1478,7 @@ class CoreOptions:
         return self.options.get(CoreOptions.MANIFEST_SORT_ENABLED)
 
     def file_format(self, default=None):
-        return self.options.get(CoreOptions.FILE_FORMAT, default)
+        return self.options.get(CoreOptions.FILE_FORMAT, default).lower()
 
     def parquet_write_page_index_enabled(self) -> Optional[bool]:
         return self.options.get(CoreOptions.PARQUET_WRITE_PAGE_INDEX_ENABLED)
@@ -1602,7 +1602,8 @@ class CoreOptions:
         return size
 
     def vector_file_format(self, default=None):
-        return self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
+        value = self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
+        return value.lower() if value is not None else None
 
     def with_vector_format(self) -> bool:
         return self.options.contains(CoreOptions.VECTOR_FILE_FORMAT)

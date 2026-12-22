@@ -28,10 +28,14 @@ from pypaimon.schema.data_types import DataField, RowType
 
 def _predicate_to_native(predicate: Predicate) -> dict:
     """Convert PyPaimon's predicate tree to pypaimon-rust's dict API."""
+    constant = predicate.constant_value()
+    if constant is not None:
+        return {'method': 'alwaysTrue' if constant else 'alwaysFalse'}
+    if predicate.has_null_literal():
+        # Java binary and ternary comparisons with NULL never match, even under negation.
+        return {'method': 'alwaysFalse'}
     if predicate.method in ('and', 'or'):
-        children = predicate.literals or []
-        if not children:
-            raise ValueError("Native compound predicate requires children")
+        children = predicate.literals
         return {
             'method': predicate.method,
             'children': [_predicate_to_native(child) for child in children],
