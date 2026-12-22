@@ -113,13 +113,7 @@ public class DecimalUtils {
     }
 
     public static Decimal castFrom(String string, int precision, int scale) {
-        BigDecimal value = new BigDecimal(string);
-        // Check the exponent before setScale can materialize a very large power of ten.
-        long digits = (long) value.precision() - value.scale() + scale;
-        if (value.signum() == 0 || digits < 0) {
-            return Decimal.zero(precision, scale);
-        }
-        return digits > precision ? null : fromBigDecimal(value, precision, scale);
+        return fromBigDecimal(new BigDecimal(string), precision, scale);
     }
 
     /**

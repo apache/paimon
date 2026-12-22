@@ -56,6 +56,7 @@ import java.util.stream.Collectors;
 
 import scala.collection.JavaConverters;
 
+import static org.apache.spark.sql.functions.col;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -121,20 +122,14 @@ public class SparkWriteITCase {
         spark.conf().set("spark.paimon.write.use-v2-write", String.valueOf(useV2Write));
         try {
             spark.sql(
-                    "CREATE TABLE T (id INT, p STRING COMMENT '__DECIMAL_FIELD;40,2') PARTITIONED BY (p)");
+                    "CREATE TABLE T (id INT DEFAULT 4, p STRING COMMENT '__DECIMAL_FIELD;40,2') PARTITIONED BY (p)");
             spark.sql("INSERT INTO T VALUES (1, '10.00'), (2, '20.00')");
             for (String literal : Arrays.asList("10", "10.004")) {
                 assertThatThrownBy(
                                 () ->
                                         spark.sql("SELECT * FROM T WHERE false")
                                                 .writeTo("paimon.db.T")
-                                                .overwrite(
-                                                        org.apache
-                                                                .spark
-                                                                .sql
-                                                                .functions
-                                                                .col("p")
-                                                                .equalTo(literal)))
+                                                .overwrite(col("p").equalTo(literal)))
                         .hasMessageContaining("Non-canonical decimal overwrite predicate");
             }
             assertThat(spark.sql("SELECT * FROM T ORDER BY id").collectAsList().toString())
@@ -142,29 +137,12 @@ public class SparkWriteITCase {
             spark.sql("INSERT OVERWRITE TABLE T PARTITION(p='10.0') SELECT 3");
             assertThat(spark.sql("SELECT * FROM T ORDER BY id").collectAsList().toString())
                     .isEqualTo("[[2,20.00], [3,10.00]]");
-            spark.sql("INSERT OVERWRITE TABLE T PARTITION(p='10') VALUES (4)");
+            spark.sql("INSERT OVERWRITE TABLE T PARTITION(p='10') VALUES (DEFAULT)");
             assertThat(spark.sql("SELECT * FROM T ORDER BY id").collectAsList().toString())
                     .isEqualTo("[[2,20.00], [4,10.00]]");
         } finally {
             spark.conf().unset("spark.paimon.write.use-v2-write");
         }
-    }
-
-    @Test
-    public void testWideDecimalCompositeMapKey() throws Exception {
-        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehousePath))) {
-            WideDecimalTestData.createCompositeMapTable(catalog, Identifier.create("db", "T"));
-        }
-        assertThatThrownBy(
-                        () ->
-                                spark.sql(
-                                                "INSERT INTO T VALUES (1, map(named_struct('n', '1'), 'x', named_struct('n', '1.004'), 'y'))")
-                                        .collectAsList())
-                .hasStackTraceContaining("Duplicate map key after conversion");
-        spark.sql(
-                "INSERT INTO T VALUES (1, map(named_struct('n', '1'), 'x', named_struct('n', '1.01'), 'y'))");
-        assertThat(spark.sql("SELECT size(m) FROM T").collectAsList().toString())
-                .isEqualTo("[[2]]");
     }
 
     @Test

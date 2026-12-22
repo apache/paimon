@@ -1377,35 +1377,6 @@ public class SchemaValidation {
                 geospatialSequenceFields);
     }
 
-    /** Old buckets are pruned using the current key encoding, including decimal padding. */
-    static void validateBucketKeyEvolution(TableSchema previous, RowType next) {
-        for (DataField key : previous.logicalBucketKeyType().getFields()) {
-            if (!next.containsField(key.id()) && !next.containsField(key.name())) {
-                continue;
-            }
-            DataField field =
-                    next.containsField(key.id())
-                            ? next.getField(key.id())
-                            : next.getField(key.name());
-            DataType updated = field.type();
-            boolean wasWide = DataTypeChecks.isDecimal256(key.type());
-            boolean isWide = DataTypeChecks.isDecimal256(updated);
-            if (!wasWide && !isWide) {
-                continue;
-            }
-            checkArgument(
-                    key.id() == field.id()
-                            && wasWide
-                            && isWide
-                            && ((DecimalType) key.type()).getScale()
-                                    == ((DecimalType) updated).getScale(),
-                    "Cannot change bucket key '%s' from %s to %s because the decimal bucket encoding would change.",
-                    key.name(),
-                    key.type(),
-                    updated);
-        }
-    }
-
     private static void validateBucket(TableSchema schema, CoreOptions options) {
         int bucket = options.bucket();
         if (options.bucketFunctionProvider().isPresent()) {

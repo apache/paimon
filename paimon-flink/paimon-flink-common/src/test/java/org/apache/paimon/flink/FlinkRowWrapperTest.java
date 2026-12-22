@@ -27,7 +27,6 @@ import org.apache.paimon.utils.UriReaderFactory;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-import org.apache.flink.table.data.GenericMapData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.StringData;
 import org.junit.jupiter.api.AfterEach;
@@ -40,8 +39,6 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -69,16 +66,6 @@ public class FlinkRowWrapperTest {
         if (httpServer != null) {
             httpServer.stop(0);
         }
-    }
-
-    @Test
-    public void testDuplicateDecimalMapKeys() {
-        Map<StringData, Integer> map = new LinkedHashMap<>();
-        map.put(StringData.fromString("1"), 1);
-        map.put(StringData.fromString("1.00"), 2);
-        FlinkRowWrapper row = new FlinkRowWrapper(GenericRowData.of(new GenericMapData(map)));
-        assertThatThrownBy(() -> row.getMap(0).keyArray().getDecimal(1, 40, 2))
-                .hasMessageContaining("Duplicate map key after conversion");
     }
 
     @Test

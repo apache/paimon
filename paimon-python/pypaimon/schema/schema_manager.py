@@ -36,7 +36,7 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, Da
                                         VectorType, contains_decimal256,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
-                                        is_map_blob_type, reassign_field_id, wide_decimal_scale)
+                                        is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
@@ -825,20 +825,6 @@ def _validate_decimal_formats(schema: TableSchema):
         raise ValueError("ORC does not support DECIMAL precision above 38.")
 
 
-def _validate_bucket_key_evolution(previous: TableSchema, fields: List[DataField]):
-    # Bucket pruning hashes the current key encoding, including decimal padding and scale.
-    by_id = {field.id: field for field in fields}
-    by_name = {field.name: field for field in fields}
-    for key in previous.logical_bucket_key_fields:
-        updated = by_id.get(key.id) or by_name.get(key.name)
-        if updated is None:
-            continue
-        before, after = wide_decimal_scale(key.type), wide_decimal_scale(updated.type)
-        if (before is not None or after is not None) and (key.id != updated.id or before != after):
-            raise ValueError("Cannot change bucket key '%s' because the decimal bucket encoding "
-                             "would change." % key.name)
-
-
 def _validate_columns_and_keys(schema: Schema):
     """Java's Schema checks that column names are unique and that partition
     and primary keys do not repeat and are columns. A key that is not a column
@@ -1410,8 +1396,6 @@ class SchemaManager:
         # Java's Schema runs the same checks when an alter builds it, which
         # rejects, for example, renaming a primary key twice in one alter.
         _validate_columns_and_keys(new_schema)
-        if any(wide_decimal_scale(f.type) is not None for f in old_table_schema.fields + new_fields):
-            _validate_bucket_key_evolution(old_table_schema, new_fields)
 
         return TableSchema(
             version=old_table_schema.version,

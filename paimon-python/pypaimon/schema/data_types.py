@@ -284,14 +284,6 @@ class MapType(DataType):
         return "MAP<{}, {}>{}".format(self.key, self.value, null_suffix)
 
 
-def wide_decimal_scale(data_type: DataType) -> Optional[int]:
-    if isinstance(data_type, AtomicType) and data_type.type.upper().startswith('DECIMAL'):
-        match = _DECIMAL_TYPE.fullmatch(data_type.type.upper())
-        if match and int(match.group(1)) > MAX_DECIMAL128_PRECISION:
-            return int(match.group(2) or 0)
-    return None
-
-
 def contains_decimal256(data_type: DataType) -> bool:
     if isinstance(data_type, RowType):
         return any(contains_decimal256(field.type) for field in data_type.fields)
@@ -299,7 +291,10 @@ def contains_decimal256(data_type: DataType) -> bool:
         return contains_decimal256(data_type.element)
     if isinstance(data_type, MapType):
         return contains_decimal256(data_type.key) or contains_decimal256(data_type.value)
-    return wide_decimal_scale(data_type) is not None
+    if isinstance(data_type, AtomicType):
+        match = _DECIMAL_TYPE.fullmatch(data_type.type.upper())
+        return match is not None and int(match.group(1)) > MAX_DECIMAL128_PRECISION
+    return False
 
 
 def is_blob_type(data_type: DataType) -> bool:

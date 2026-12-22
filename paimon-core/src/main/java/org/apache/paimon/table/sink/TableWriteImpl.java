@@ -22,7 +22,6 @@ import org.apache.paimon.FileStore;
 import org.apache.paimon.casting.DefaultValueRow;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BlobConsumer;
-import org.apache.paimon.data.DecimalKeyChecks;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.io.BundleRecords;
@@ -50,7 +49,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -74,7 +72,6 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
     private boolean batchCommitted = false;
     private final RowType rowType;
     private RowType writeType;
-    @Nullable private Consumer<InternalRow> mapKeyCheck;
     private int[] notNullFieldIndex;
     private int[] deleteNotNullFieldIndex;
 
@@ -116,7 +113,7 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
         this.rowKindFilter = rowKindFilter;
         this.deleteNotNullFieldNames =
                 deleteNotNullFieldNames == null ? null : new HashSet<>(deleteNotNullFieldNames);
-        updateFieldChecks();
+        updateNotNullFieldIndexes();
         this.defaultValueRow = DefaultValueRow.create(rowType);
         this.generatedColumnRow =
                 GeneratedColumnRow.hasGeneratedColumns(rowType)
@@ -173,22 +170,21 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
                 write.withWriteType(physicalType);
             }
             this.writeType = physicalType;
-            updateFieldChecks();
+            updateNotNullFieldIndexes();
             this.generatedColumnRow = generator;
             this.keyAndBucketExtractor = null;
             return this;
         }
         write.withWriteType(writeType);
         this.writeType = writeType;
-        updateFieldChecks();
+        updateNotNullFieldIndexes();
         this.defaultValueRow = DefaultValueRow.create(writeType, rowType);
         this.generatedColumnRow = null;
         this.keyAndBucketExtractor = null;
         return this;
     }
 
-    private void updateFieldChecks() {
-        mapKeyCheck = DecimalKeyChecks.mapKeys(writeType);
+    private void updateNotNullFieldIndexes() {
         List<String> notNullColumnNames =
                 writeType.getFields().stream()
                         .filter(field -> !field.type().isNullable())
@@ -290,9 +286,6 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
         checkNullability(generatedColumnRow == null ? row : wrappedRow, rowKind);
         if (rowKindFilter != null && !rowKindFilter.test(rowKind)) {
             return null;
-        }
-        if (mapKeyCheck != null) {
-            mapKeyCheck.accept(wrappedRow);
         }
         SinkRecord record =
                 bucket == -1 ? toSinkRecord(wrappedRow) : toSinkRecord(wrappedRow, bucket);

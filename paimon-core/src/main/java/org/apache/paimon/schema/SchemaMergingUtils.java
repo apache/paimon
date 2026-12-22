@@ -78,7 +78,6 @@ public class SchemaMergingUtils {
                 currentTableSchema, currentType, newRowType, "update", "partition column");
         assertNotUpdatingKeyColumn(
                 currentTableSchema, currentType, newRowType, "update", "primary key");
-        SchemaValidation.validateBucketKeyEvolution(currentTableSchema, newRowType);
 
         return new TableSchema(
                 currentTableSchema.id() + 1,

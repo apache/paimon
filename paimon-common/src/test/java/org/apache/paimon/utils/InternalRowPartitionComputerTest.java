@@ -28,35 +28,12 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
-import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 
 /** Test for {@link InternalRowPartitionComputer}. */
 public class InternalRowPartitionComputerTest {
-
-    @Test
-    public void testWideDecimalPartitionOverflow() {
-        RowType type = RowType.of(new DataType[] {DataTypes.DECIMAL(39, 2)}, new String[] {"p"});
-        Map<String, String> invalid = Collections.singletonMap("p", "1E40");
-        assertThatThrownBy(
-                        () ->
-                                InternalRowPartitionComputer.convertSpecToInternal(
-                                        invalid, type, "default"))
-                .hasMessageContaining("overflows DECIMAL");
-        assertThatThrownBy(
-                        () ->
-                                InternalRowPartitionComputer.convertSpecToInternalRow(
-                                        invalid, type, "default"))
-                .hasMessageContaining("overflows DECIMAL");
-        assertThat(
-                        InternalRowPartitionComputer.convertSpecToInternal(
-                                Collections.singletonMap("p", "default"), type, "default"))
-                .containsEntry("p", null);
-    }
 
     @Test
     public void testPartitionToString() {

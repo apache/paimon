@@ -18,9 +18,16 @@
 
 package org.apache.paimon.flink.lookup;
 
-import org.apache.paimon.data.DecimalKeyChecks;
+import org.apache.paimon.data.DataGetters;
+import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.flink.FlinkRowWrapper;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DecimalUtils;
 
 import org.apache.flink.table.data.RowData;
 
@@ -33,26 +40,73 @@ import java.util.Map;
 public final class DecimalLookupKeyFilter implements Serializable {
     private static final long serialVersionUID = 1L;
 
-    private final Map<Integer, DecimalKeyChecks.Check> checks = new HashMap<>();
+    private final Map<Integer, DataType> keys = new HashMap<>();
 
     public DecimalLookupKeyFilter(RowType type, List<String> joinKeys) {
         for (int i = 0; i < joinKeys.size(); i++) {
-            DecimalKeyChecks.Check check =
-                    DecimalKeyChecks.lookup(type.getField(joinKeys.get(i)).type());
-            if (check != null) {
-                checks.put(i, check);
+            DataType key = type.getField(joinKeys.get(i)).type();
+            if (DataTypeChecks.containsDecimal256(key)) {
+                keys.put(i, key);
             }
         }
     }
 
     public boolean canMatch(RowData row) {
-        if (checks.isEmpty()) {
+        if (keys.isEmpty()) {
             return true;
         }
         FlinkRowWrapper wrapped = new FlinkRowWrapper(row);
-        for (Map.Entry<Integer, DecimalKeyChecks.Check> entry : checks.entrySet()) {
-            int pos = entry.getKey();
-            if (!row.isNullAt(pos) && !entry.getValue().test(wrapped, pos)) {
+        for (Map.Entry<Integer, DataType> entry : keys.entrySet()) {
+            if (!canMatch(wrapped, entry.getKey(), entry.getValue())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean canMatch(DataGetters data, int pos, DataType type) {
+        if (data.isNullAt(pos)) {
+            return true;
+        }
+        if (DataTypeChecks.isDecimal256(type)) {
+            DecimalType decimal = (DecimalType) type;
+            String key = data.getString(pos).toString();
+            try {
+                Decimal parsed =
+                        DecimalUtils.castFrom(key, decimal.getPrecision(), decimal.getScale());
+                return parsed != null && key.equals(parsed.toString());
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        if (!DataTypeChecks.containsDecimal256(type)) {
+            return true;
+        }
+        List<DataType> children = DataTypeChecks.getNestedTypes(type);
+        switch (type.getTypeRoot()) {
+            case ROW:
+                DataGetters row = data.getRow(pos, children.size());
+                for (int i = 0; i < children.size(); i++) {
+                    if (!canMatch(row, i, children.get(i))) {
+                        return false;
+                    }
+                }
+                return true;
+            case ARRAY:
+                return canMatch(data.getArray(pos), children.get(0));
+            case MULTISET:
+            case MAP:
+                InternalMap map = data.getMap(pos);
+                return canMatch(map.keyArray(), children.get(0))
+                        && (children.size() == 1 || canMatch(map.valueArray(), children.get(1)));
+            default:
+                return true;
+        }
+    }
+
+    private static boolean canMatch(InternalArray array, DataType type) {
+        for (int i = 0; i < array.size(); i++) {
+            if (!canMatch(array, i, type)) {
                 return false;
             }
         }

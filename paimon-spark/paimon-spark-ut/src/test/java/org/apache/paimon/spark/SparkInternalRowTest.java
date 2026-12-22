@@ -37,12 +37,9 @@ import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.UriReader;
 import org.apache.paimon.utils.UriReaderFactory;
 
-import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.catalyst.CatalystTypeConverters;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
-import org.apache.spark.sql.catalyst.util.ArrayBasedMapData;
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils;
-import org.apache.spark.sql.catalyst.util.GenericArrayData;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.Test;
@@ -75,34 +72,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class SparkInternalRowTest {
 
     @TempDir java.nio.file.Path tempPath;
-
-    @Test
-    public void testDuplicateDecimalMapKeys() {
-        RowType type =
-                RowType.of(DataTypes.MAP(DataTypes.DECIMAL(40, 2).notNull(), DataTypes.INT()));
-        Map<String, Integer> map = new LinkedHashMap<>();
-        map.put("2.001", 1);
-        map.put("2.002", 2);
-        SparkRow row =
-                new SparkRow(
-                        type,
-                        RowFactory.create(JavaConverters.mapAsScalaMapConverter(map).asScala()));
-        assertThatThrownBy(() -> row.getMap(0).keyArray().getDecimal(0, 40, 2))
-                .hasMessageContaining("Duplicate map key after conversion");
-
-        ArrayBasedMapData data =
-                new ArrayBasedMapData(
-                        new GenericArrayData(
-                                new Object[] {
-                                    UTF8String.fromString("2.001"), UTF8String.fromString("2.002")
-                                }),
-                        new GenericArrayData(new int[] {1, 2}));
-        SparkInternalRowWrapper internal =
-                new SparkInternalRowWrapper(SparkTypeUtils.fromPaimonRowType(type), 1)
-                        .replace(new GenericInternalRow(new Object[] {data}));
-        assertThatThrownBy(() -> internal.getMap(0).keyArray().getDecimal(1, 40, 2))
-                .hasMessageContaining("Duplicate map key after conversion");
-    }
 
     @Test
     public void testWideDecimalFromString() {

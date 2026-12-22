@@ -28,7 +28,6 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
-import org.apache.paimon.data.StringDecimalArray;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.Variant;
@@ -407,7 +406,7 @@ public class FlinkRowWrapper implements InternalRow {
         return new FlinkRowWrapper(row.getRow(pos, numFields));
     }
 
-    private static class FlinkArrayWrapper extends StringDecimalArray {
+    private static class FlinkArrayWrapper implements InternalArray {
 
         private final org.apache.flink.table.data.ArrayData array;
         @Nullable private final UriReaderFactory uriReaderFactory;
@@ -477,7 +476,10 @@ public class FlinkRowWrapper implements InternalRow {
         }
 
         @Override
-        protected Decimal getNativeDecimal(int pos, int precision, int scale) {
+        public Decimal getDecimal(int pos, int precision, int scale) {
+            if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+                return DecimalUtils.parseDecimal(array.getString(pos).toString(), precision, scale);
+            }
             return fromFlinkDecimal(array.getDecimal(pos, precision, scale));
         }
 
@@ -598,8 +600,7 @@ public class FlinkRowWrapper implements InternalRow {
 
         @Override
         public InternalArray keyArray() {
-            return new FlinkArrayWrapper(map.keyArray(), uriReaderFactory, carryBlobBytes)
-                    .asMapKeys();
+            return new FlinkArrayWrapper(map.keyArray(), uriReaderFactory, carryBlobBytes);
         }
 
         @Override

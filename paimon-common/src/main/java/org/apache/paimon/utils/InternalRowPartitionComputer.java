@@ -25,8 +25,6 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalRow.FieldGetter;
 import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeChecks;
-import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 
@@ -96,28 +94,16 @@ public class InternalRowPartitionComputer {
         return partSpec;
     }
 
-    private static Object partitionValue(String value, DataType type, String defaultPartValue) {
-        if (defaultPartValue != null && defaultPartValue.equals(value)) {
-            return null;
-        }
-        if (DataTypeChecks.isDecimal256(type)) {
-            // An overflowing spec must never become a filter on the null partition.
-            DecimalType decimal = (DecimalType) type;
-            return DecimalUtils.parseDecimal(value, decimal.getPrecision(), decimal.getScale());
-        }
-        return castFromString(value, type);
-    }
-
     public static Map<String, Object> convertSpecToInternal(
             Map<String, String> spec, RowType partType, String defaultPartValue) {
         Map<String, Object> partValues = new LinkedHashMap<>();
         for (Map.Entry<String, String> entry : spec.entrySet()) {
             partValues.put(
                     entry.getKey(),
-                    partitionValue(
-                            entry.getValue(),
-                            partType.getField(entry.getKey()).type(),
-                            defaultPartValue));
+                    defaultPartValue.equals(entry.getValue())
+                            ? null
+                            : castFromString(
+                                    entry.getValue(), partType.getField(entry.getKey()).type()));
         }
         return partValues;
     }
@@ -133,10 +119,10 @@ public class InternalRowPartitionComputer {
         List<String> fieldNames = partType.getFieldNames();
         for (Map.Entry<String, String> entry : spec.entrySet()) {
             Object value =
-                    partitionValue(
-                            entry.getValue(),
-                            partType.getField(entry.getKey()).type(),
-                            defaultPartValue);
+                    defaultPartValue != null && defaultPartValue.equals(entry.getValue())
+                            ? null
+                            : castFromString(
+                                    entry.getValue(), partType.getField(entry.getKey()).type());
             partRow.setField(fieldNames.indexOf(entry.getKey()), value);
         }
         return partRow;

@@ -31,7 +31,7 @@ def _partition_spec_value(value, data_type):
     """TypeUtils.castFromString for the scalar types accepted as partitions.
 
     Partition specs are not SQL casts: integer text must be integral and
-    DECIMAL uses HALF_UP. Reject Decimal256 overflow before building a filter.
+    DECIMAL uses HALF_UP with precision overflow represented as NULL.
     Already typed Python values retain the existing public API contract.
     """
     if not isinstance(value, str):
@@ -94,10 +94,7 @@ def _partition_spec_value(value, data_type):
             return single
         return result
     if pa.types.is_decimal(target):
-        result = cast_decimal(pa.array([value]), target)[0].as_py()
-        if result is None and pa.types.is_decimal256(target):
-            raise ValueError('Partition value overflows %s' % target)
-        return result
+        return cast_decimal(pa.array([value]), target)[0].as_py()
     if pa.types.is_date32(target):
         if re.fullmatch(r'-?[0-9]+', value):
             days = int(value)

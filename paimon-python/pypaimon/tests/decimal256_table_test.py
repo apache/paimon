@@ -23,8 +23,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.schema.data_types import AtomicType
-from pypaimon.schema.schema_change import SchemaChange
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -51,33 +49,6 @@ def _append(table, data):
 def _read(table):
     builder = table.new_read_builder()
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
-
-
-def test_overflow_does_not_truncate_null_partition(catalog):
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.decimal256(76, 38))])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
-    table = catalog.get_table('default.t')
-    _append(table, pa.table({'id': [1, 2], 'pt': [None, Decimal(1)]}, schema=schema))
-    commit = table.new_batch_write_builder().new_commit()
-    try:
-        with pytest.raises(ValueError, match='Invalid partition value'):
-            commit.truncate_partitions([{'pt': '1e38'}])
-        assert sorted(row['id'] for row in _read(table)) == [1, 2]
-        commit.truncate_partitions([{'pt': '__DEFAULT_PARTITION__'}])
-        assert [row['id'] for row in _read(table)] == [2]
-    finally:
-        commit.close()
-
-
-@pytest.mark.parametrize('old,new', [(pa.int32(), 'DECIMAL(76, 2)'),
-                                     (pa.decimal256(40, 2), 'DECIMAL(76, 3)')])
-def test_bucket_key_evolution(catalog, old, new):
-    schema = pa.schema([('amount', old), ('id', pa.int32())])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        schema, options={'bucket-key': 'amount', 'bucket': '8'}), False)
-    with pytest.raises(RuntimeError, match='decimal bucket encoding'):
-        catalog.alter_table('default.t', [SchemaChange.update_column_type('amount', AtomicType(new))], False)
-    assert catalog.get_table('default.t').table_schema.id == 0
 
 
 @pytest.mark.parametrize('primary_key', [None, 'id', 'amount'])

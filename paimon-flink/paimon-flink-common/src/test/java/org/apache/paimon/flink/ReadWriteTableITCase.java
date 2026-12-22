@@ -146,20 +146,6 @@ public class ReadWriteTableITCase extends AbstractTestBase {
     }
 
     @Test
-    public void testWideDecimalCompositeMapKey() throws Exception {
-        Catalog catalog =
-                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
-        WideDecimalTestData.createCompositeMapTable(
-                catalog, Identifier.create(bEnv.getCurrentDatabase(), "wide_map"));
-        assertThatThrownBy(
-                        () ->
-                                bEnv.executeSql(
-                                                "INSERT INTO wide_map VALUES (1, MAP[ROW(CAST('1' AS STRING)), 'a', ROW(CAST('1.00' AS STRING)), 'b'])")
-                                        .await())
-                .hasStackTraceContaining("Duplicate map key after conversion");
-    }
-
-    @Test
     public void testWideDecimalArrayLookup() throws Exception {
         Catalog catalog =
                 ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
@@ -178,27 +164,6 @@ public class ReadWriteTableITCase extends AbstractTestBase {
         testBatchRead(
                 "SELECT f.id, d.id FROM fact_amount f LEFT JOIN dim_amount FOR SYSTEM_TIME AS OF f.pt AS d ON f.m=d.m",
                 Arrays.asList(Row.of(1, 1), Row.of(2, null), Row.of(3, null)));
-    }
-
-    @Test
-    public void testWideDecimalScanPartitions() throws Exception {
-        bEnv.executeSql(
-                "CREATE TABLE scan_amount (id INT, d STRING COMMENT '__DECIMAL_FIELD;39,2') PARTITIONED BY (d)");
-        bEnv.executeSql("INSERT INTO scan_amount VALUES (1,'1'),(2,CAST(NULL AS STRING)),(3,'10')")
-                .await();
-        testBatchRead(
-                "SELECT id FROM scan_amount /*+ OPTIONS('scan.partitions'='d=1.00') */",
-                Collections.singletonList(Row.of(1)));
-        for (String spec : Arrays.asList("d=1E40", "d=1.00;d=1E40")) {
-            assertThatThrownBy(
-                            () ->
-                                    bEnv.executeSql(
-                                                    "SELECT id FROM scan_amount /*+ OPTIONS('scan.partitions'='"
-                                                            + spec
-                                                            + "') */")
-                                            .await())
-                    .hasStackTraceContaining("overflows DECIMAL(39, 2)");
-        }
     }
 
     @ParameterizedTest

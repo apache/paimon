@@ -19,7 +19,7 @@
 package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.apache.paimon.spark.SparkProcedures
-import org.apache.paimon.spark.catalyst.plans.logical.{PaimonHiveDynamicPartitionQuery, PaimonStaticPartitionQuery}
+import org.apache.paimon.spark.catalyst.plans.logical.PaimonHiveDynamicPartitionQuery
 
 import org.antlr.v4.runtime._
 import org.antlr.v4.runtime.atn.PredictionMode
@@ -434,20 +434,14 @@ object MarkHiveDynamicPartitionWrite extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     AnalysisHelper.allowInvokingTransformsInAnalyzer {
       plan.transformDown {
-        case insert: InsertIntoStatement if insert.partitionSpec.nonEmpty =>
-          val dynamic = insert.partitionSpec.collect { case (name, None) => name }.toSeq
-          // Spark rewrites SQL static assignments and DataFrame overwrite predicates to the
-          // same command. Keep the distinction through resolution, including VALUES queries.
-          val input = if (insert.overwrite && insert.partitionSpec.exists(_._2.isDefined)) {
-            PaimonStaticPartitionQuery(insert.query)
-          } else {
-            insert.query
-          }
-          if (dynamic.nonEmpty && insert.userSpecifiedCols.isEmpty && !isByName(insert)) {
-            withNewQuery(insert, PaimonHiveDynamicPartitionQuery(dynamic, input))
-          } else {
-            withNewQuery(insert, input)
-          }
+        case insert: InsertIntoStatement
+            if insert.userSpecifiedCols.isEmpty && !isByName(insert) &&
+              insert.partitionSpec.exists(_._2.isEmpty) =>
+          val dynamicPartitionColumns =
+            insert.partitionSpec.collect { case (name, None) => name }.toSeq
+          withNewQuery(
+            insert,
+            PaimonHiveDynamicPartitionQuery(dynamicPartitionColumns, insert.query))
       }
     }
   }

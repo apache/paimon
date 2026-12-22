@@ -22,7 +22,7 @@ import org.apache.paimon.options.Options
 import org.apache.paimon.spark.{PaimonSparkTableBase, SparkSource, SparkTable}
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation.isPaimonTable
-import org.apache.paimon.spark.catalyst.plans.logical.{PaimonDropPartitions, PaimonHiveDynamicPartitionQuery, PaimonStaticPartitionQuery}
+import org.apache.paimon.spark.catalyst.plans.logical.{PaimonDropPartitions, PaimonHiveDynamicPartitionQuery}
 import org.apache.paimon.spark.commands.{PaimonAnalyzeFormatTablePartitionsCommand, PaimonAnalyzeTableColumnCommand, PaimonDynamicPartitionOverwriteCommand, PaimonShowColumnsCommand, SchemaEvolutionHelper}
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.util.OptionUtils
@@ -33,7 +33,7 @@ import org.apache.paimon.utils.{DecimalUtils, GeneratedColumn}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.ResolvedTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, EqualNullSafe, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, EqualNullSafe, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, _}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -381,29 +381,40 @@ object PaimonAnalysis {
 
 case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[LogicalPlan] {
 
+  // Spark tags the cast for an assigned partition column. Its overwrite filter has a
+  // separate cast of the same literal, which can use a different ANSI mode.
+  private def isStaticAssignment(query: LogicalPlan, name: String, value: Cast): Boolean =
+    query.exists {
+      case p: Project =>
+        p.projectList.exists {
+          case Alias(c: Cast, `name`) =>
+            c.getTagValue(Compatibility.castByTableInsertionTag).isDefined && c.child == value.child
+          case _ => false
+        }
+      case _ => false
+    }
+
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    val withoutPartitionMarkers = AnalysisHelper.allowInvokingTransformsInAnalyzer {
+    val withoutHiveDynamicPartitionMarkers = AnalysisHelper.allowInvokingTransformsInAnalyzer {
       plan.transformDown {
         case PaimonHiveDynamicPartitionQuery(_, child) => child
-        case PaimonStaticPartitionQuery(child) => child
-        case o: OverwriteByExpression
-            if isPaimonTable(o.table) && o.query.exists(
-              _.isInstanceOf[PaimonStaticPartitionQuery]) =>
+        case o: OverwriteByExpression if isPaimonTable(o.table) =>
           val rowType = PaimonRelation.unapply(o.table).get.getTable.rowType()
           val filter = o.deleteExpr.transform {
-            case EqualNullSafe(attr: Attribute, value)
-                if value.foldable && DataTypeChecks.isDecimal256(
-                  rowType.getField(attr.name).`type`()) =>
+            case EqualNullSafe(attr: Attribute, value: Cast)
+                if value.foldable && rowType.containsField(attr.name) &&
+                  DataTypeChecks.isDecimal256(rowType.getField(attr.name).`type`()) &&
+                  isStaticAssignment(o.query, attr.name, value) =>
               val t = rowType.getField(attr.name).`type`().asInstanceOf[DecimalType]
               val canonical = Option(value.eval()).map(
                 v => DecimalUtils.parseDecimal(v.toString, t.getPrecision, t.getScale).toString)
               EqualNullSafe(attr, Literal.create(canonical.orNull, attr.dataType))
           }
-          o.copy(deleteExpr = filter)
+          if (filter eq o.deleteExpr) o else o.copy(deleteExpr = filter)
       }
     }
 
-    withoutPartitionMarkers match {
+    withoutHiveDynamicPartitionMarkers match {
       // Spark rejects ANALYZE TABLE for every v2 table, so intercept before it does. Unlike a
       // Paimon table, a Format Table has no snapshot to carry statistics and no column statistics
       // to compute: analyzing it measures its partitions, for which PARTITION(...) and NOSCAN both
@@ -436,7 +447,7 @@ case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[Logi
             allColumns) if a.resolved =>
         PaimonAnalyzeTableColumnCommand(catalog, identifier, table, columnNames, allColumns)
 
-      case _ => withoutPartitionMarkers
+      case _ => withoutHiveDynamicPartitionMarkers
     }
   }
 }
