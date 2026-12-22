@@ -296,7 +296,12 @@ class TorchDataset(Dataset):
         with range_read_session.SESSION_INIT_LOCK:
             session = getattr(self, '_io_session', None)
             if session is None or session.pid != pid:
-                session = range_read_session.RangeReadSession(TableRead._MAX_TOTAL_BLOB_WORKERS)
+                from pypaimon.filesystem.oss_file_io import OssFileIO
+                read = getattr(self, 'table_read', None)
+                auto_oss = (read is not None and self._blob_parallelism is None
+                            and isinstance(read.table.file_io, OssFileIO))
+                session = range_read_session.RangeReadSession(
+                    TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
                 self._io_session = session
             return session
 

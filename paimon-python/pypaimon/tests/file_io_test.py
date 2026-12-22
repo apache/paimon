@@ -774,6 +774,25 @@ class GCSFileIOPathTest(unittest.TestCase):
 
 @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='64')
 class RangeReadSessionTest(unittest.TestCase):
+    def test_automatic_oss_range_budget(self):
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        def capacity(limit, auto=True):
+            session = RangeReadSession(limit, auto_oss=auto)
+            self.addCleanup(session.close)
+            return session.capacity
+
+        with patch('os.sched_getaffinity', return_value={1, 2}, create=True):
+            self.assertEqual(16, capacity(64))
+            self.assertEqual(4, capacity(4))
+            self.assertEqual(64, capacity(64, auto=False))
+        with patch('os.sched_getaffinity', return_value=set(range(24)), create=True):
+            self.assertEqual(64, capacity(64))
+        with patch('os.sched_getaffinity', side_effect=OSError, create=True), \
+                patch('os.cpu_count', side_effect=[3, None]):
+            self.assertEqual(24, capacity(64))
+            self.assertEqual(8, capacity(64))
+
     @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='1')
     def test_lower_idle_limit_is_shared_across_sessions(self):
         from io import BytesIO

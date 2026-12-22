@@ -120,12 +120,20 @@ elif hasattr(os, 'fork'):
 class RangeReadSession:
     """Own a process-local executor and a bounded collection of idle streams."""
 
-    def __init__(self, capacity):
+    def __init__(self, capacity, *, auto_oss=False):
         self.pid = os.getpid()
         self._limit = _idle_limit(capacity)
+        self.auto_oss = auto_oss
+        if auto_oss:
+            # Overlap object-store latency without exceeding the reader budget.
+            try:
+                cpus = len(os.sched_getaffinity(0))
+            except (AttributeError, OSError):
+                cpus = os.cpu_count() or 1
+            capacity = min(capacity, 8 * max(1, cpus))
         self.executor = ThreadPoolExecutor(max_workers=capacity)
         self._idle = OrderedDict()
-        self._capacity = capacity
+        self.capacity = capacity
         self._closed = False
         with _pool.condition:
             _pool.sessions.add(self)
@@ -144,7 +152,7 @@ class RangeReadSession:
             if not self._closed and not _pool.forking:
                 # Never wait for an idle slot. If the shared budget is full,
                 # recycle our oldest slot or close the returning stream.
-                if len(self._idle) < self._capacity and _pool.count < self._limit:
+                if len(self._idle) < self.capacity and _pool.count < self._limit:
                     self._idle[(path, id(stream))] = stream
                     _pool.count += 1
                     return

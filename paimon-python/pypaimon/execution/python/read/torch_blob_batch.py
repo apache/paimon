@@ -66,7 +66,9 @@ def _payloads(read, files, name, parallelism, session):
     from pypaimon.common.file_io import FileIO
 
     table = read.table
-    budget = read._MAX_TOTAL_BLOB_WORKERS
+    budget = session.capacity
+    if session.auto_oss:
+        parallelism = budget
     workers = min(budget, len(files), read._resolve_parallelism(None, len(files)))
 
     def fetch(refs, limit):
@@ -82,6 +84,8 @@ def _payloads(read, files, name, parallelism, session):
         return fetch(_references(table, name, *pair), read._cap_blob_parallelism(workers, parallelism))
 
     if workers == 1:
+        if session.auto_oss and len(files) > 1:
+            return fetch([ref for pair in files for ref in _references(table, name, *pair)], budget)
         return {k: v for pair in files for k, v in one_file(pair).items()}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if parallelism < budget:
