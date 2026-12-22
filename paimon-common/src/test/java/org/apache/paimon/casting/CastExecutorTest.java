@@ -587,6 +587,11 @@ public class CastExecutorTest {
                 CastExecutors.resolve(new VarCharType(25), new LocalZonedTimestampType(3)),
                 BinaryString.fromString(date),
                 DateTimeUtils.parseTimestampData(date, 3, TimeZone.getDefault()));
+
+        compareCastResult(
+                CastExecutors.resolve(VarCharType.STRING_TYPE, new TimestampType(3)),
+                BinaryString.fromString("0000-01-01 00:00:00.000"),
+                Timestamp.fromLocalDateTime(LocalDateTime.of(0, 1, 1, 0, 0)));
     }
 
     @Test
