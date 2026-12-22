@@ -25,9 +25,11 @@ from operator import index
 from typing import Optional, Sequence, Union
 
 import numpy as np
+import pyarrow as pa
 from cachetools import LRUCache
 
 from pypaimon.common.file_io import pread, supports_pread
+from pypaimon.common.uri_reader import FileUriReader
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobDescriptorSerde, BlobRef, OffsetInputStream
 
 
@@ -41,11 +43,16 @@ class _AudioHeader:
     subtype: Optional[str] = None
     data_offset: Optional[int] = None
 
+    @property
+    def sample_width(self):
+        return 3 if self.subtype == "PCM_24" else np.dtype(_DTYPES[self.subtype]).itemsize
+
 
 class AudioWindowRequest:
     """Select a window in seconds or samples. Omit the length to read to the end."""
 
-    def __init__(self, blob: Optional[Union[BlobDescriptor, BlobRef, bytes]], *,
+    def __init__(self, blob: Optional[Union[BlobDescriptor, BlobRef, bytes, bytearray, memoryview,
+                                            pa.BinaryScalar, pa.LargeBinaryScalar]], *,
                  offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
         if (offset is not None or duration is not None) and (start_sample is not None or sample_count is not None):
             raise ValueError("Specify samples or seconds, not both.")
@@ -124,24 +131,30 @@ def _wav_header(stream, length):
     raise ValueError("Missing WAV format or data chunk.")
 
 
-def _read_pcm(stream, info, offset, start, count):
-    dtype = _DTYPES.get(info.subtype)
-    width = np.dtype(dtype).itemsize if dtype else 3
-    stride = info.channels * width
-    pos = offset + start * stride
+def _pcm_range(info, offset, start, count):
+    stride = info.channels * info.sample_width
+    return offset + start * stride, count * stride
+
+
+def _read_pcm(stream, pos, size):
     if supports_pread(stream):
-        raw = pread(stream, count * stride, pos)
+        raw = pread(stream, size, pos)
     else:
         stream.seek(pos)
-        raw = stream.read(count * stride)
-    if len(raw) != count * stride:
+        raw = stream.read(size)
+    if len(raw) != size:
         raise ValueError("Incomplete WAV window.")
+    return raw
+
+
+def _decode_pcm(raw, info):
+    width = info.sample_width
     if width == 3:
         # Sign-extend little-endian 24-bit samples via the high byte.
         lo, mid, hi = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32).T
         values = lo | (mid << 8) | ((hi << 24) >> 8)
     else:
-        values = np.frombuffer(raw, dtype=dtype)
+        values = np.frombuffer(raw, dtype=_DTYPES[info.subtype])
     samples = values.astype(np.float32, copy=False).reshape(-1, info.channels)
     if info.subtype != "FLOAT":
         samples /= 1 << (width * 8 - 1)
@@ -170,14 +183,32 @@ def _merged(windows):
         pos = stop
 
 
+def _windows(info, group, results):
+    windows = []
+    for i, request in group:
+        left, right, pad, length = request._bounds(info)
+        results[i] = np.zeros((length, info.channels), dtype=np.float32), info.sample_rate
+        if right > left:
+            windows.append((left, right, i, pad))
+    return _merged(windows)
+
+
+def _scatter(block, start, parts, results):
+    for left, right, i, pad in parts:
+        results[i][0][pad:pad + right - left] = block[left - start:right - start]
+
+
 class AudioBlobReader:
     """Read float32 [samples, channels] windows. Only immutable header metadata is cached."""
 
-    def __init__(self, table_or_file_io, *, header_cache_size=1024, stream_buffer_bytes=16384):
+    def __init__(self, table_or_file_io, *, header_cache_size=1024, stream_buffer_bytes=16384, range_parallelism=4):
         table = getattr(table_or_file_io, "raw_table", table_or_file_io)
         self._file_io = getattr(table, "file_io", table)
         if header_cache_size < 0 or stream_buffer_bytes <= 0:
             raise ValueError("Invalid audio cache or buffer size.")
+        if range_parallelism <= 0:
+            raise ValueError("range_parallelism must be positive.")
+        self._range_parallelism = range_parallelism
         self._headers = LRUCache(header_cache_size)
         self._buffer_size = stream_buffer_bytes
 
@@ -185,6 +216,12 @@ class AudioBlobReader:
         return {**self.__dict__, "_headers": LRUCache(self._headers.maxsize)}
 
     def _ref(self, blob):
+        if hasattr(blob, "as_py"):
+            blob = blob.as_py()
+        if blob is None:
+            return None, None
+        if isinstance(blob, (bytearray, memoryview)):
+            blob = bytes(blob)
         if isinstance(blob, bytes):
             blob = BlobDescriptorSerde.parse_if_serialized(blob)
         desc = blob.to_descriptor() if isinstance(blob, BlobRef) else blob
@@ -224,40 +261,54 @@ class AudioBlobReader:
 
     def read(self, blob, *, offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
         """Return (samples, sample_rate) for a window or the entire recording by default."""
-        if blob is None:
-            raise TypeError("Expected a non-null audio BLOB.")
         request = AudioWindowRequest(blob, offset=offset, duration=duration, start_sample=start_sample,
                                      sample_count=sample_count, pad_mode=pad_mode)
-        return self.read_batch([request])[0]
+        result = self.read_batch([request])[0]
+        if result is None:
+            raise TypeError("Expected a non-null audio BLOB.")
+        return result
 
     def read_batch(self, requests: Sequence[AudioWindowRequest]):
         """Merge adjacent and overlapping reads. Return independent arrays in request order."""
         groups = {}
         results = [None] * len(requests)
         for i, request in enumerate(requests):
-            if request is None or request.blob is None:
+            if request is None:
                 continue
             key, ref = self._ref(request.blob)
+            if ref is None:
+                continue
             _, group = groups.setdefault(key, (ref, []))
             group.append((i, request))
 
+        read_ranges = getattr(self._file_io, "read_ranges_coalesced", None)
+        if read_ranges and len(groups) > 1:
+            ranges, pending = [], []
+            for key, (ref, group) in list(groups.items()):
+                info = self._headers.get(key)
+                if info is None or info.data_offset is None:
+                    continue
+                if type(ref.uri_reader) is not FileUriReader or ref.uri_reader.file_io is not self._file_io:
+                    continue
+                del groups[key]
+                uri, offset, _ = key
+                for start, end, parts in _windows(info, group, results):
+                    ranges.append((uri, *_pcm_range(info, offset + info.data_offset, start, end - start)))
+                    pending.append((info, start, parts))
+            if ranges:
+                for raw, (info, start, parts) in zip(read_ranges(ranges, self._range_parallelism), pending):
+                    _scatter(_decode_pcm(raw, info), start, parts, results)
+
         for key, (ref, group) in groups.items():
             with self._open(key, ref) as (info, stream, offset):
-                windows = []
-                for i, request in group:
-                    left, right, pad, length = request._bounds(info)
-                    samples = np.zeros((length, info.channels), dtype=np.float32)
-                    results[i] = samples, info.sample_rate
-                    if right > left:
-                        windows.append((left, right, i, pad))
-                for start, end, parts in _merged(windows):
+                for start, end, parts in _windows(info, group, results):
                     if offset is None:
                         stream.seek(start)
                         block = stream.read(end - start, dtype="float32", always_2d=True)
                         if len(block) != end - start:
                             raise ValueError("Incomplete audio window.")
                     else:
-                        block = _read_pcm(stream, info, offset, start, end - start)
-                    for left, right, i, pad in parts:
-                        results[i][0][pad:pad + right - left] = block[left - start:right - start]
+                        raw = _read_pcm(stream, *_pcm_range(info, offset, start, end - start))
+                        block = _decode_pcm(raw, info)
+                    _scatter(block, start, parts, results)
         return results

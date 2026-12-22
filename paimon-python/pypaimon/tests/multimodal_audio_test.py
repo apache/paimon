@@ -231,3 +231,43 @@ def test_header_lru(tmp_path):
         counter.reads.clear()
         reader.read(blob, sample_count=1)
         assert [size for _, size in counter.reads] == sizes
+
+
+def test_audio_batch_cached_ranges(tmp_path, monkeypatch):
+    file_io = _table(tmp_path).raw_table.file_io
+    counter = _CountingIO(file_io)
+    calls = []
+
+    def read_ranges(ranges, parallelism):
+        calls.append((ranges, parallelism))
+        return file_io.read_ranges_coalesced(ranges, parallelism)
+
+    monkeypatch.setattr(counter, "read_ranges_coalesced", read_ranges, raising=False)
+    reader = pmm.AudioBlobReader(counter, range_parallelism=2)
+    data = np.arange(16, dtype=np.int16)
+    clips = []
+    for i in range(3):
+        path = tmp_path / str(i)
+        path.mkdir()
+        clips.append(_blob(path, _wav(data + i * 100)))
+    a, b, cold = clips
+    arrow = pa.table({"audio": [a.serialize(), None]})
+    reader.read(arrow["audio"][0], sample_count=1)
+    reader.read(bytearray(b.serialize()), sample_count=1)
+    counter.reads.clear()
+
+    request = pmm.AudioWindowRequest
+    results = reader.read_batch([
+        request(memoryview(b.serialize()), start_sample=14, sample_count=4, pad_mode="zero"),
+        request(cold, sample_count=1),
+        request(arrow["audio"][0], start_sample=4, sample_count=3),
+        request(arrow["audio"][1]),
+        request(a, start_sample=2, sample_count=4),
+    ])
+    assert calls == [([(b.uri, b.offset + 44 + 28, 4), (a.uri, a.offset + 44 + 4, 10)], 2)]
+    assert counter.reads == [(cold.offset, 44), (cold.offset + 44, 2)]
+    assert results[3] is None
+    for i, values in [(0, [114, 115, 0, 0]), (1, [200]), (2, [4, 5, 6]), (4, [2, 3, 4, 5])]:
+        samples, rate = results[i]
+        assert rate == 16000
+        np.testing.assert_array_equal(samples[:, 0], np.array(values) / 32768)
