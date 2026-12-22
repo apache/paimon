@@ -93,6 +93,11 @@ unavailable), capped at 64. This is not a shared limit across DataLoader
 workers. Set an explicit value to control concurrency per split.
 Other reads keep the underlying Arrow reader's default.
 
+For these automatic OSS batches, the default gap between ranges merged
+into a single read is at most the mean positive payload size in the batch,
+capped at 1 MiB. This can transfer fewer unused bytes at the expense of
+more requests. Set `file-io.read-coalesce.max-gap` to use a fixed gap.
+
 For aligned Python Data Evolution batches, each Dataset can reuse range
 workers and BLOB input streams across requests. Concurrent first reads of
 the same Dataset share one session. Call `dataset.close()` after the last
