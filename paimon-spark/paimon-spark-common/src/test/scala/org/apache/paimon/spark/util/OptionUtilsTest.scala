@@ -69,6 +69,29 @@ class OptionUtilsTest extends AnyFunSuite {
     }
   }
 
+  test("a dotted REST table or branch cannot consume part of an option key") {
+    val sqlConf = new SQLConf
+    sqlConf.setConfString("spark.paimon.cat.*.orders.scan.bucket", "1")
+    sqlConf.setConfString("spark.paimon.cat.db.orders$branch_release.scan.bucket", "2")
+    sqlConf.setConfString("spark.paimon.cat.*.`orders.scan`.branch", "dev")
+
+    def options(name: String) = {
+      OptionUtils.getMergedOptions(
+        "cat",
+        Identifier.create("db", name),
+        Collections.emptyMap(),
+        true)
+    }
+
+    SQLConf.withExistingConf(sqlConf) {
+      assert(options("orders").get("scan.bucket") == "1")
+      assert(!options("orders.scan").containsKey("bucket"))
+      assert(options("orders.scan").get("branch") == "dev")
+      assert(options("orders$branch_release").get("scan.bucket") == "2")
+      assert(!options("orders$branch_release.scan").containsKey("bucket"))
+    }
+  }
+
   test("keep the default branch identifier when a table overrides the session branch with main") {
     val ident = Identifier.create("db", "t")
     val sqlConf = new SQLConf
