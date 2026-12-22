@@ -31,7 +31,7 @@ from pypaimon.catalog.catalog_exception import (
     TableNotExistException,
     TagNotExistException,
 )
-from pypaimon.common.identifier import Identifier
+from pypaimon.common.identifier import Identifier, SYSTEM_BRANCH_PREFIX, SYSTEM_TABLE_SPLITTER
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range
 from pypaimon.multimodal.table import _target_schema
@@ -201,30 +201,25 @@ def _companion_identifier(frames_identifier, suffix):
         identifier.get_table_name() + suffix,
         branch=identifier.get_branch_name(),
     )
-    return "%s.%s" % (
-        _quote_identifier_part(companion.get_database_name()),
-        _quote_identifier_part(companion.get_object_name()),
-    )
-
-
-def _quote_identifier_part(value):
-    return "`%s`" % value if "." in value else value
+    return companion.quoted_name()
 
 
 def _managed_table_options(frames_identifier):
-    identifier = Identifier.from_string(str(frames_identifier))
+    identifier = (frames_identifier if isinstance(frames_identifier, Identifier)
+                  else Identifier.from_string(str(frames_identifier)))
     if identifier.get_branch_name() is not None:
         raise ValueError(
             "LeRobot import does not support table branches.")
     result = {}
     for name, suffix in _TABLE_SUFFIXES.items():
         result[_COMPANION_OPTION_KEYS[name]] = _companion_identifier(
-            frames_identifier, suffix)
+            identifier, suffix)
     return result
 
 
 def _companion_table_identifiers(frames_table):
     options = frames_table.table_schema.options
+    database = frames_table.identifier.get_database_name()
     identifiers = {}
     for name, key in _COMPANION_OPTION_KEYS.items():
         value = options.get(key)
@@ -232,6 +227,11 @@ def _companion_table_identifiers(frames_table):
             raise ValueError(
                 "LeRobot table %s is missing managed option %s."
                 % (frames_table.identifier, key))
+        # Older writers left a single database component containing "$branch_"
+        # unquoted. Only rewrite links with the exact frames database prefix.
+        if (SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX in database
+                and "." not in database and value.startswith(database + ".")):
+            value = Identifier.from_string(value).quoted_name()
         identifiers[name] = value
     return identifiers
 
@@ -340,7 +340,7 @@ def create_lerobot_tag(connection, table_name, tag_name):
         frames = connection.catalog.get_table(frames_identifier)
     except TableNotExistException:
         frames = connection.catalog.get_table(
-            _companion_identifier(frames_identifier, "_frames"))
+            _companion_identifier(connection._table_identifier(table_name), "_frames"))
     identifiers = _companion_table_identifiers(frames)
     identifiers["frames"] = frames.identifier
     snapshots = {}

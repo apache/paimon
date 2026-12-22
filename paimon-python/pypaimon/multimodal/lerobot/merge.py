@@ -219,7 +219,7 @@ def _source_tables(connection, name, tag):
                                      for key in _COMPANION_OPTION_KEYS.values()):
         frames = connection.get_table(name).raw_table
     else:
-        frames = connection.get_table(_companion_identifier(connection._identifier(name), "_frames")).raw_table
+        frames = connection.get_table(_companion_identifier(connection._table_identifier(name), "_frames")).raw_table
     tables = {"frames": frames, **{
         key: connection.catalog.get_table(value)
         for key, value in _companion_table_identifiers(frames).items()}}

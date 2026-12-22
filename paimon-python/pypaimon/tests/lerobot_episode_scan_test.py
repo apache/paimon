@@ -125,6 +125,34 @@ def test_source_selection_and_projection(group):
         conn.scan_lerobot_episodes("robot", dataset_id=dataset_id, episodes=[2]).to_arrow()
 
 
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
+def test_rest_episode_scan_preserves_nested_database(native_rest_catalog, tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import source
+
+    conn = MultimodalConnection(native_rest_catalog)
+    conn.load_from_lerobot("sales.cn.robot", source(tmp_path / "nested", frames=8))
+    conn.load_from_lerobot("sales.`cn.robot`", source(tmp_path / "flat", frames=12))
+    for name, expected in [("sales.cn.robot", [4, 4]), ("sales.`cn.robot`", [6, 6])]:
+        rows = conn.scan_lerobot_episodes(name).select("length").to_arrow()
+        assert rows["length"].to_pylist() == expected
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
+def test_rest_episode_scan_reads_legacy_companion_names(native_rest_catalog, tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import source
+
+    database = "sales$branch_uk"
+    conn = MultimodalConnection(native_rest_catalog, database)
+    conn.load_from_lerobot("robot", source(tmp_path / "legacy", frames=8))
+    # Older writers only quoted database names containing dots.
+    native_rest_catalog.alter_table(conn.get_table("robot_frames").raw_table.identifier, [
+        SchemaChange.set_option(f"pypaimon.lerobot.{name}-table", f"{database}.robot_{name}")
+        for name in ("episodes", "datasets")
+    ])
+    rows = conn.scan_lerobot_episodes("robot").select("length").to_arrow()
+    assert rows["length"].to_pylist() == [4, 4]
+
+
 def test_single_source_default_and_snapshot_after_append(tmp_path):
     if sys.version_info < (3, 10):
         pytest.skip("LeRobot import requires Python 3.10+")

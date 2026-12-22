@@ -363,6 +363,14 @@ table.append(df)
 table.overwrite(df)
 ```
 
+With a REST catalog, Daft resolves table names relative to the catalog.
+If you previously passed `paimon.sales.orders` to access `sales.orders` in
+the catalog named `paimon`, change the argument to `sales.orders` before
+overwriting or dropping the table. The three-part name now targets `orders`
+in the database `paimon.sales`. To keep a literal dot in a table name, pass
+`daft.catalog.Identifier("sales", "cn.orders")` or use the identifier returned
+by `catalog.list_tables()`.
+
 You can also wrap a single table directly:
 
 ```python

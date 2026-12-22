@@ -318,7 +318,7 @@ class PaimonLeRobotWriter:
                 "%s are managed by PaimonLeRobotWriter."
                 % sorted(reserved_options))
         create_options.update(_managed_table_options(
-            connection._identifier(table_name)))
+            connection._table_identifier(table_name)))
         try:
             self._table = connection.get_table(table_name)
             created = False

@@ -27,6 +27,175 @@ from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 class RESTCatalogTest(RESTBaseTest):
 
+    def test_nested_namespaces(self):
+        catalog = self.rest_catalog
+        catalog.create_database("sales.cn", False)
+        self.assertIn("sales.cn", catalog.list_databases())
+        self.assertIn("sales.cn", catalog.list_databases_paged().elements)
+        catalog.create_table("sales.cn.orders", Schema.from_pyarrow_schema(self.pa_schema), False)
+        table = catalog.get_table("sales.cn.orders")
+        identifier = Identifier("sales.cn", "orders")
+        self.assertEqual(table.identifier, identifier)
+        self.assertEqual(catalog.get_table(identifier).table_path, table.table_path)
+        self.assertEqual(catalog.get_table("`sales.cn`.orders").identifier, identifier)
+        self.assertEqual(catalog.get_table_by_id(table.catalog_environment.uuid).identifier, identifier)
+        self.assertEqual(catalog.catalog_loader().load().get_table("sales.cn.orders").identifier, identifier)
+        self.assertEqual(catalog.list_tables_paged("sales.cn").elements, ["orders"])
+        self.assertIsNotNone(catalog.get_table("sales.cn.orders$snapshots"))
+        catalog.create_branch("sales.cn.orders", "release.v1")
+        branch = catalog.get_table("sales.cn.orders$branch_release.v1")
+        self.assertEqual(branch.identifier, Identifier("sales.cn", "orders", "release.v1"))
+        catalog.drop_branch(identifier, "release.v1")
+        catalog.create_database("sales.eu.fr", False)
+        catalog.rename_table("sales.cn.orders", "sales.eu.fr.recent")
+        self.assertEqual(catalog.list_tables("sales.eu.fr"), ["recent"])
+        self.assertEqual(catalog.get_table("sales.eu.fr.recent").catalog_environment.uuid,
+                         table.catalog_environment.uuid)
+        catalog.drop_table("sales.eu.fr.recent")
+        catalog.drop_database("sales.cn")
+        catalog.drop_database("sales.eu.fr")
+
+    def test_quoted_namespace_with_branch_marker(self):
+        catalog = self.rest_catalog
+        identifier = Identifier("sales.region$branch_uk", "orders")
+        catalog.create_database(identifier.database, False)
+        catalog.create_table(identifier, Schema.from_pyarrow_schema(self.pa_schema), False)
+        for name in (identifier, identifier.quoted_name(), "sales.`region$branch_uk`.orders"):
+            self.assertEqual(catalog.get_table(name).identifier, identifier)
+
+    def test_multimodal_copy_preserves_quoted_table_and_branch(self):
+        from pypaimon.multimodal.connection import MultimodalConnection
+
+        conn = MultimodalConnection(self.rest_catalog, "sales")
+        table = conn.create_table("sales.`cn.orders`", schema=self.pa_schema)
+        conn.create_table("sales.cn.orders", schema=self.pa_schema)
+        copied = table.copy({})
+        self.assertEqual(copied.name, table.name)
+        self.assertEqual(conn.get_table(copied.name).raw_table.identifier, Identifier("sales", "cn.orders"))
+        self.rest_catalog.create_branch(table.raw_table.identifier, "release.v1")
+        branched = copied.copy({"branch": "release.v1"})
+        self.assertEqual(conn.get_table(branched.name).raw_table.identifier,
+                         Identifier("sales", "cn.orders", "release.v1"))
+
+    def test_multimodal_default_database_preserves_literal_branch_markers(self):
+        from pypaimon.multimodal.connection import MultimodalConnection
+
+        catalog = self.rest_catalog
+        schema = pa.schema([("id", pa.int32())])
+        other = MultimodalConnection(catalog, "sales")
+        other.create_table("region", schema=schema)
+        catalog.create_branch(Identifier("sales", "region"), "uk.orders")
+        branch = Identifier("sales", "region", branch="uk.orders")
+
+        def rows(identifier):
+            builder = catalog.get_table(identifier).new_read_builder()
+            return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
+
+        for database in ("sales.region$branch_uk", "sales.we`ird"):
+            conn = MultimodalConnection(catalog, database)
+            intended = Identifier(database, "orders")
+            conn.create_table("orders", schema=schema)
+            table = conn.get_table("orders")
+            self.assertEqual(table.raw_table.identifier, intended)
+            self.assertEqual(conn.get_table(table.name).raw_table.identifier, intended)
+            table.add(pa.Table.from_pylist([{"id": 99}], schema=schema))
+            self.assertEqual(rows(intended), [{"id": 99}])
+            self.assertEqual(rows(branch), [])
+            self.assertEqual(conn.get_table("sales.region$branch_uk.orders").raw_table.identifier, branch)
+            conn.create_table("`orders.v2`", schema=schema)
+            self.assertEqual(conn.get_table("`orders.v2`").raw_table.identifier, Identifier(database, "orders.v2"))
+            conn.drop_table("orders")
+            self.assertEqual(catalog.list_tables(database), ["orders.v2"])
+
+    def test_nested_multimodal_and_lerobot_tables(self):
+        from pypaimon.multimodal.connection import MultimodalConnection
+        from pypaimon.multimodal.lerobot.api import _create_target_table, _plan_target_table
+        from pypaimon.multimodal.lerobot.metadata import _companion_table_identifiers
+
+        catalog = self.rest_catalog
+        connection = MultimodalConnection(catalog, "sales.cn")
+        connection.create_table("orders", schema=self.pa_schema)
+        self.assertIn("sales.cn", catalog.list_databases())
+        self.assertNotIn("sales", catalog.list_databases())
+        catalog.create_database("sales", False)
+        for name, expected in [("robot", "robot"), ("sales.cn.`old.v1`", "old.v1"), ("`robot.v2`", "robot.v2")]:
+            frames, schema = _plan_target_table(connection, name, self.pa_schema, {}, [])
+            table = _create_target_table(connection, frames, schema).raw_table
+            self.assertEqual(table.identifier, Identifier("sales.cn", expected + "_frames"))
+            for key, value in _companion_table_identifiers(table).items():
+                catalog.create_table(value, schema, False)
+                self.assertEqual(catalog.get_table(value).identifier, Identifier("sales.cn", expected + "_" + key))
+        self.assertEqual(catalog.list_tables("sales"), [])
+
+    def test_nested_lerobot_writer_reopens_the_same_table_group(self):
+        import numpy as np
+        import pytest
+
+        pytest.importorskip("lerobot.datasets.compute_stats")
+        from pypaimon.multimodal.connection import MultimodalConnection
+        from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
+
+        connection = MultimodalConnection(self.rest_catalog, "sales.cn")
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        for name, task in [("robot", "pick"), ("sales.cn.robot", "move")]:
+            writer = PaimonLeRobotWriter(connection, name, fps=10, features=features)
+            writer.add_frame({"action": np.array([1.0], dtype=np.float32), "task": task})
+            writer.save_episode()
+            writer.finalize()
+
+        self.assertNotIn("sales", self.rest_catalog.list_databases())
+        self.assertCountEqual(self.rest_catalog.list_tables("sales.cn"), ["robot", "robot_episodes", "robot_datasets"])
+        for name, expected_rows in [("robot", 2), ("robot_episodes", 2), ("robot_datasets", 1)]:
+            builder = self.rest_catalog.get_table("sales.cn." + name).new_read_builder()
+            rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+            self.assertEqual(rows.num_rows, expected_rows, name)
+
+    def test_dotted_objects_and_nested_databases_are_distinct(self):
+        catalog = self.rest_catalog
+        catalog.create_database("sales", False)
+        catalog.create_database("sales.cn", False)
+        names = ["sales.cn.orders", "sales.`cn.orders`"]
+        ids = [Identifier("sales.cn", "orders"), Identifier("sales", "cn.orders")]
+        for name in names:
+            catalog.create_table(name, Schema.from_pyarrow_schema(self.pa_schema), False)
+        uuids = [catalog.get_table(name).catalog_environment.uuid for name in names]
+        self.assertNotEqual(*uuids)
+        self.assertEqual([catalog.get_table_by_id(uid).identifier for uid in uuids], ids)
+        self.assertEqual(catalog.list_tables("sales"), ["cn.orders"])
+        self.assertEqual(catalog.list_tables("sales.cn"), ["orders"])
+        catalog.create_branch(names[0], "release.v1")
+        self.assertNotIn("release.v1", catalog.list_branches(names[1]))
+        catalog.rename_table(names[1], "sales.old")
+        catalog.drop_table("sales.old")
+        catalog.drop_database("sales")
+        self.assertEqual(catalog.get_table(names[0]).catalog_environment.uuid, uuids[0])
+        self.assertIn("release.v1", catalog.list_branches(names[0]))
+        catalog.drop_table(names[0])
+        catalog.drop_database("sales.cn")
+
+    def test_escaped_backtick_does_not_alias_another_table(self):
+        catalog = self.rest_catalog
+        catalog.create_database("sales.cn", False)
+        schema = Schema.from_pyarrow_schema(self.pa_schema)
+        quoted = "sales.cn.`we``ird.v1`"
+        literal = Identifier("sales.cn", "we`ird.v1")
+        other = Identifier("sales.cn", "weird.v1")
+        for identifier in (literal, other):
+            catalog.create_table(identifier, schema, False)
+        self.assertEqual(catalog.get_table(quoted).identifier, literal)
+        catalog.drop_table(quoted)
+        self.assertEqual(catalog.list_tables("sales.cn"), [other.object])
+
+    def test_quoted_dots_in_table_names(self):
+        catalog = self.rest_catalog
+        identifier = Identifier("default", "orders.v1")
+        catalog.create_table("default.`orders.v1`", Schema.from_pyarrow_schema(self.pa_schema), False)
+        self.assertEqual(catalog.get_table("default.`orders.v1`").identifier, identifier)
+        self.assertEqual(catalog.get_table(identifier).identifier, identifier)
+        catalog.rename_table("default.`orders.v1`", "default.`orders.v2`")
+        self.assertIn("orders.v2", catalog.list_tables("default"))
+        catalog.drop_table("default.`orders.v2`")
+
     def test_catalog_rollback(self):
         """Test table rollback to snapshot and tag."""
         table_name = "default.table_for_rollback"
@@ -98,6 +267,17 @@ class RESTCatalogTest(RESTBaseTest):
             identifier, Instant.snapshot(2), from_snapshot=3)
         latest_final = snapshot_mgr.get_latest_snapshot()
         self.assertEqual(latest_final.id, 2)
+
+    def test_literal_names_survive_listing_and_lookup_by_id(self):
+        catalog = self.rest_catalog
+        schema = Schema.from_pyarrow_schema(self.pa_schema)
+        for database, name in [("sales", "we`ird.v1"), ("sa`les", "orders"), ("sales.cn", "orders")]:
+            catalog.create_database(database, False)
+            identifier = Identifier(database, name)
+            catalog.create_table(identifier, schema, False)
+            table = catalog.get_table(identifier)
+            self.assertEqual(catalog.list_tables(database), [name])
+            self.assertEqual(catalog.get_table_by_id(table.catalog_environment.uuid).identifier, identifier)
 
     def test_catalog_rollback_to_nonexistent_tag(self):
         """Test that rollback to a non-existent tag raises an error."""

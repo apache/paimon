@@ -176,6 +176,39 @@ PyPaimon supports filesystem, JDBC, and REST catalogs. See [Catalog](../concepts
 
 Use this catalog for the database and table operations below.
 
+## Nested namespaces
+
+A REST catalog automatically treats the last unquoted dot in a table identifier
+before the `$branch_` suffix as the boundary between the database and table names.
+Dots inside a branch name are preserved. Quote a database component containing
+a literal `$branch_`, as in `` catalog.get_table('sales.`region$branch_uk`.orders') ``.
+The following calls use
+the REST catalog created above and the database `sales.cn`.
+
+```python
+table = catalog.get_table('sales.cn.orders')
+tables = catalog.list_tables('sales.cn')
+```
+
+This also applies to `create_table`, `drop_table`, and both names in `rename_table`.
+`list_databases()` returns the full names of stored databases.
+
+A multimodal connection with `database="sales.cn"` creates the database when
+needed and keeps LeRobot frames, episodes and datasets in that database.
+Pass the literal database name to `database`, without SQL quoting. For example,
+with `database="sales.region$branch_uk"`, `connection.get_table("orders")` opens
+the table `orders` in that database. The branch marker is part of the database name.
+`MultimodalTable.copy(options)` preserves quoted table names, including when you
+switch to a branch whose name contains dots.
+
+If an existing table name contains a dot, quote the table name with backticks.
+For example, `` catalog.get_table('sales.`cn.orders`') `` accesses the table
+`cn.orders` in the database `sales`. Explicit `Identifier` objects preserve both
+names. Function names and the standalone `Identifier.from_string()` parser still
+split at the first dot by default. Double a backtick inside a quoted name to
+include a literal backtick. For example, ``` catalog.get_table('sales.`we``ird.v1`') ```
+looks up `` we`ird.v1 `` in `sales`.
+
 ## OSS and custom S3 checksums
 
 OSS rejects PyArrow 22+ optional checksum trailers (checksums sent after the data).
