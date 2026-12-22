@@ -33,6 +33,8 @@ import org.apache.paimon.utils.ExceptionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -179,9 +181,22 @@ public class FileSystemCatalog extends AbstractCatalog {
     @Override
     protected void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        alterTableImpl(identifier, changes, null);
+    }
+
+    @Override
+    protected void alterTableImpl(
+            Identifier identifier, List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
         SchemaManager schemaManager = schemaManager(identifier);
         try {
-            runWithLock(identifier, () -> schemaManager.commitChanges(changes));
+            runWithLock(
+                    identifier,
+                    () ->
+                            expectedBaseSchemaId == null
+                                    ? schemaManager.commitChanges(changes)
+                                    : schemaManager.commitChanges(
+                                            changes, true, expectedBaseSchemaId));
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException

@@ -63,6 +63,7 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PartitionModification;
+import org.apache.paimon.table.SchemaModification;
 import org.apache.paimon.table.sink.CallbackUtils;
 import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitPreCallback;
@@ -250,12 +251,37 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
             boolean typeWidening,
             boolean allowExplicitCast,
             boolean caseSensitive) {
-        return schemaManager.mergeSchema(
-                rowType,
-                typeWidening,
-                allowExplicitCast,
-                caseSensitive,
-                catalogEnvironment.schemaModification());
+        return mergeSchema(rowType, typeWidening, allowExplicitCast, caseSensitive, null);
+    }
+
+    @Override
+    public boolean mergeSchema(
+            RowType rowType,
+            boolean typeWidening,
+            boolean allowExplicitCast,
+            boolean caseSensitive,
+            @Nullable Long expectedBaseSchemaId) {
+        try (SchemaModification schemaModification = catalogEnvironment.schemaModification()) {
+            if (expectedBaseSchemaId == null) {
+                return schemaManager.mergeSchema(
+                        rowType,
+                        typeWidening,
+                        allowExplicitCast,
+                        caseSensitive,
+                        schemaModification);
+            }
+            return schemaManager.mergeSchema(
+                    rowType,
+                    typeWidening,
+                    allowExplicitCast,
+                    caseSensitive,
+                    schemaModification,
+                    expectedBaseSchemaId);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to close schema modification.", e);
+        }
     }
 
     @Override

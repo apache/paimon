@@ -53,7 +53,6 @@ import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.applyDirectives;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
-import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** File system implementation of {@link SchemaManager}. */
 @ThreadSafe
@@ -215,6 +214,16 @@ public class FileSystemSchemaManager implements SchemaManager {
     public TableSchema commitChanges(List<SchemaChange> changes, boolean allowSchemaReuse)
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException {
+        return commitChanges(changes, allowSchemaReuse, null);
+    }
+
+    @Override
+    public TableSchema commitChanges(
+            List<SchemaChange> changes,
+            boolean allowSchemaReuse,
+            @Nullable Long expectedBaseSchemaId)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
         SnapshotManager snapshotManager =
                 new SnapshotManager(fileIO, tableRoot, branch, null, null);
         LazyField<Boolean> hasSnapshots =
@@ -227,6 +236,10 @@ public class FileSystemSchemaManager implements SchemaManager {
                                             new Catalog.TableNotExistException(
                                                     SchemaManager.identifierFromPath(
                                                             tableRoot.toString(), true, branch)));
+            if (expectedBaseSchemaId != null && oldTableSchema.id() != expectedBaseSchemaId) {
+                throw new SchemaEvolutionConflictException(
+                        expectedBaseSchemaId, oldTableSchema.id());
+            }
             LazyField<Identifier> lazyIdentifier =
                     new LazyField<>(
                             () ->
@@ -252,6 +265,12 @@ public class FileSystemSchemaManager implements SchemaManager {
                 if (success) {
                     return newTableSchema;
                 }
+                if (expectedBaseSchemaId != null) {
+                    long latestId = latest().map(TableSchema::id).orElse(-1L);
+                    throw new SchemaEvolutionConflictException(expectedBaseSchemaId, latestId);
+                }
+            } catch (SchemaEvolutionConflictException e) {
+                throw e;
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -264,17 +283,33 @@ public class FileSystemSchemaManager implements SchemaManager {
      * false} if the merge was a no-op. See {@code SchemaMergingUtils} for how {@code typeWidening}
      * / {@code allowExplicitCast} drive existing-column type evolution.
      */
+    @Override
     public boolean mergeSchema(
             RowType rowType,
             boolean typeWidening,
             boolean allowExplicitCast,
             boolean caseSensitive,
             @Nullable SchemaModification schemaModification) {
+        return mergeSchema(
+                rowType, typeWidening, allowExplicitCast, caseSensitive, schemaModification, null);
+    }
+
+    @Override
+    public boolean mergeSchema(
+            RowType rowType,
+            boolean typeWidening,
+            boolean allowExplicitCast,
+            boolean caseSensitive,
+            @Nullable SchemaModification schemaModification,
+            @Nullable Long expectedBaseSchemaId) {
         TableSchema current =
                 latest().orElseThrow(
                                 () ->
                                         new RuntimeException(
                                                 "It requires that the current schema to exist when calling 'mergeSchema'"));
+        if (expectedBaseSchemaId != null && current.id() != expectedBaseSchemaId) {
+            throw new SchemaEvolutionConflictException(expectedBaseSchemaId, current.id());
+        }
         TableSchema update =
                 SchemaMergingUtils.mergeSchemas(
                         current, rowType, typeWidening, allowExplicitCast, caseSensitive);
@@ -285,14 +320,33 @@ public class FileSystemSchemaManager implements SchemaManager {
             if (schemaModification != null) {
                 List<SchemaChange> changes =
                         SchemaMergingUtils.diffSchemaChanges(current, update, caseSensitive);
-                schemaModification.alterSchema(changes);
+                if (expectedBaseSchemaId == null) {
+                    schemaModification.alterSchema(changes);
+                } else {
+                    schemaModification.alterSchema(changes, expectedBaseSchemaId);
+                }
                 return true;
             } else {
-                checkState(
-                        commit(update),
-                        "Failed to publish the merged schema. Please retry the operation.");
+                boolean committed = commit(update);
+                if (!committed) {
+                    if (expectedBaseSchemaId != null) {
+                        long latestId = latest().map(TableSchema::id).orElse(-1L);
+                        throw new SchemaEvolutionConflictException(expectedBaseSchemaId, latestId);
+                    }
+                    throw new IllegalStateException(
+                            "Failed to publish the merged schema. Please retry the operation.");
+                }
                 return true;
             }
+        } catch (SchemaEvolutionConflictException e) {
+            throw e;
+        } catch (Catalog.ColumnAlreadyExistException e) {
+            if (expectedBaseSchemaId != null) {
+                long latestId = latest().map(TableSchema::id).orElse(-1L);
+                throw new SchemaEvolutionConflictException(
+                        e.getMessage(), e, expectedBaseSchemaId, latestId);
+            }
+            throw new RuntimeException("Failed to commit the schema.", e);
         } catch (Exception e) {
             throw new RuntimeException("Failed to commit the schema.", e);
         }

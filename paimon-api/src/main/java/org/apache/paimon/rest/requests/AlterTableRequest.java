@@ -24,8 +24,12 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
 
+import javax.annotation.Nullable;
+
+import java.beans.ConstructorProperties;
 import java.util.List;
 
 /** Request for altering table. */
@@ -33,17 +37,38 @@ import java.util.List;
 public class AlterTableRequest implements RESTRequest {
 
     private static final String FIELD_NEW_UPDATE = "changes";
+    private static final String FIELD_EXPECTED_BASE_SCHEMA_ID = "expectedBaseSchemaId";
 
     @JsonProperty(FIELD_NEW_UPDATE)
     private final List<SchemaChange> changes;
 
+    @Nullable
+    @JsonProperty(FIELD_EXPECTED_BASE_SCHEMA_ID)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private final Long expectedBaseSchemaId;
+
+    public AlterTableRequest(List<SchemaChange> changes) {
+        this(changes, null);
+    }
+
     @JsonCreator
-    public AlterTableRequest(@JsonProperty(FIELD_NEW_UPDATE) List<SchemaChange> changes) {
+    @ConstructorProperties({FIELD_NEW_UPDATE, FIELD_EXPECTED_BASE_SCHEMA_ID})
+    public AlterTableRequest(
+            @JsonProperty(FIELD_NEW_UPDATE) List<SchemaChange> changes,
+            @Nullable @JsonProperty(FIELD_EXPECTED_BASE_SCHEMA_ID) Long expectedBaseSchemaId) {
         this.changes = changes;
+        this.expectedBaseSchemaId = expectedBaseSchemaId;
     }
 
     @JsonGetter(FIELD_NEW_UPDATE)
     public List<SchemaChange> getChanges() {
         return changes;
+    }
+
+    @Nullable
+    @JsonGetter(FIELD_EXPECTED_BASE_SCHEMA_ID)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Long getExpectedBaseSchemaId() {
+        return expectedBaseSchemaId;
     }
 }

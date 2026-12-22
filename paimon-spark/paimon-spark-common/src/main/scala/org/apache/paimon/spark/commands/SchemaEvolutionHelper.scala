@@ -19,20 +19,24 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.options.Options
-import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
+import org.apache.paimon.schema.{SchemaEvolutionConflictException, SchemaManager, SchemaMergingUtils, TableSchema}
 import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
-import org.apache.paimon.spark.catalyst.analysis.PaimonOutputResolver
+import org.apache.paimon.spark.catalog.SparkBaseCatalog
+import org.apache.paimon.spark.catalyst.analysis.{PaimonMergeActionTags, PaimonOutputResolver}
 import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.SparseUpdateSparkWrite
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.LazyField
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, NullType, StructType}
+
+import java.util.{Collections, WeakHashMap}
 
 import scala.collection.JavaConverters._
 
@@ -79,17 +83,41 @@ private[spark] trait SchemaEvolutionHelper extends WithFileStoreTable {
     if (SchemaEvolutionHelper.commitSchemaEvolution(table, dataSchema, sparkSession, options)) {
       val evolved = table.copyWithLatestSchema()
       newTable = Some(evolved)
+      SparkBaseCatalog.invalidateCachedTable(sparkSession, evolved)
       Some(evolved)
     } else {
       None
     }
 
   def updateTableWithOptions(options: Map[String, String]): Unit = {
-    newTable = Some(table.copy(options.asJava))
+    val baseOpt = SchemaEvolutionHelper.pendingBaseSchemaId(table)
+    val copied = table.copy(options.asJava)
+    baseOpt.foreach(baseId => SchemaEvolutionHelper.registerPendingEvolution(copied, baseId))
+    newTable = Some(copied)
   }
 }
 
 private[spark] object SchemaEvolutionHelper {
+
+  /**
+   * Tracks `FileStoreTable` instances created by [[evolvedTableInMemory]] mapped to the persisted
+   * base schema ID they were derived from. Weak keys ensure entries are reclaimed once query
+   * planning/execution finishes without retaining table references.
+   */
+  private val pendingEvolutions =
+    Collections.synchronizedMap(new WeakHashMap[FileStoreTable, java.lang.Long]())
+
+  private[spark] def registerPendingEvolution(
+      evolvedTable: FileStoreTable,
+      baseSchemaId: Long): Unit = {
+    pendingEvolutions.put(evolvedTable, java.lang.Long.valueOf(baseSchemaId))
+  }
+
+  private[spark] def pendingBaseSchemaId(table: FileStoreTable): Option[Long] =
+    Option(pendingEvolutions.get(table)).map(_.longValue())
+
+  private[spark] def isPendingEvolution(table: FileStoreTable): Boolean =
+    pendingEvolutions.containsKey(table)
 
   /**
    * The single side-effect-free merge primitive (drops system columns; `None` when unchanged),
@@ -109,7 +137,25 @@ private[spark] object SchemaEvolutionHelper {
         flags.typeWidening,
         flags.allowExplicitCast,
         flags.caseSensitive)
-    if (merged.equals(current)) None else Some(merged)
+    if (merged.equals(current)) {
+      None
+    } else if (table.catalogEnvironment().catalogLoader() != null) {
+      val changes = SchemaMergingUtils.diffSchemaChanges(current, merged, flags.caseSensitive)
+      if (changes.isEmpty) {
+        Some(merged)
+      } else {
+        val identifier = Option(table.catalogEnvironment().identifier())
+          .getOrElse(SchemaManager.identifierFromPath(table.location().toString, true))
+        val generated = SchemaManager.generateTableSchema(
+          current,
+          changes,
+          new LazyField(() => java.lang.Boolean.valueOf(table.latestSnapshot().isPresent)),
+          new LazyField(() => identifier))
+        if (generated.logicalRowType().equals(current.logicalRowType())) None else Some(generated)
+      }
+    } else {
+      Some(merged)
+    }
   }
 
   /**
@@ -124,9 +170,15 @@ private[spark] object SchemaEvolutionHelper {
       options: Options = new Options()): Boolean = {
     val flags = readFlags(sparkSession, options)
     val dataRowType = toDataRowType(table, dataSchema, flags.caseSensitive)
+    val expectedBaseId = pendingBaseSchemaId(table).map(java.lang.Long.valueOf).orNull
     table
       .store()
-      .mergeSchema(dataRowType, flags.typeWidening, flags.allowExplicitCast, flags.caseSensitive)
+      .mergeSchema(
+        dataRowType,
+        flags.typeWidening,
+        flags.allowExplicitCast,
+        flags.caseSensitive,
+        expectedBaseId)
   }
 
   private def toDataRowType(
@@ -199,13 +251,106 @@ private[spark] object SchemaEvolutionHelper {
       relation: DataSourceV2Relation,
       sparkSession: SparkSession): Unit = {
     if (!OptionUtils.writeMergeSchemaEnabled()) return
-    val evolved = SparkTypeUtils.fromPaimonRowType(table.schema().logicalRowType())
-    if (commitSchemaEvolution(table, evolved, sparkSession)) {
-      // Refresh the catalog cache so later queries see the new schema.
-      for (catalog <- relation.catalog; ident <- relation.identifier) {
-        catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
-      }
+    val schemaManager = table.schemaManager()
+    val targetSchema = table.schema()
+    val expectedBaseOpt = pendingBaseSchemaId(table)
+      .orElse(PaimonMergeActionTags.pendingSchemaEvolutionBaseId(relation))
+    val latestOpt = schemaManager.latest()
+    if (!latestOpt.isPresent) {
+      throw new IllegalStateException(
+        s"Cannot find latest schema for table ${table.fullName()} during MERGE INTO.")
     }
+    val latest = latestOpt.get()
+
+    if (latest.id() == targetSchema.id() && latest.fields().equals(targetSchema.fields())) {
+      SparkBaseCatalog.invalidateStaleCachedTable(sparkSession, table, latest.id())
+      return
+    }
+
+    expectedBaseOpt match {
+      case None =>
+        invalidateCatalogCache(table, relation, sparkSession)
+        throw new IllegalStateException(
+          s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+            s"(expected schema id=${targetSchema.id()} with fields ${targetSchema.fields()}, " +
+            s"but latest schema is id=${latest.id()} with fields ${latest.fields()}). Please retry the query.")
+
+      case Some(expectedBaseId) =>
+        if (latest.id() != expectedBaseId) {
+          invalidateCatalogCache(table, relation, sparkSession)
+          throw new IllegalStateException(
+            s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+              s"(expected base schema id=$expectedBaseId for target schema id=${targetSchema.id()}, " +
+              s"but latest schema is id=${latest.id()} with fields ${latest.fields()}). Please retry the query.")
+        }
+
+        val flags = readFlags(sparkSession, new Options())
+        val committed =
+          try {
+            table
+              .store()
+              .mergeSchema(
+                targetSchema.logicalRowType(),
+                flags.typeWidening,
+                flags.allowExplicitCast,
+                flags.caseSensitive,
+                java.lang.Long.valueOf(expectedBaseId))
+          } catch {
+            case e: SchemaEvolutionConflictException =>
+              invalidateCatalogCache(table, relation, sparkSession)
+              val actualDetail =
+                if (e.actualSchemaId() >= 0) {
+                  s"but current schema id=${e.actualSchemaId()}"
+                } else {
+                  e.getMessage
+                }
+              throw new IllegalStateException(
+                s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+                  s"(expected base schema id=$expectedBaseId for target schema id=${targetSchema.id()}, " +
+                  s"$actualDetail). Please retry the query.",
+                e
+              )
+            case e: IllegalStateException =>
+              invalidateCatalogCache(table, relation, sparkSession)
+              throw new IllegalStateException(
+                s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+                  s"(expected base schema id=$expectedBaseId for target schema id=${targetSchema.id()}): " +
+                  s"${e.getMessage}. Please retry the query.",
+                e
+              )
+            case e: Throwable =>
+              invalidateCatalogCache(table, relation, sparkSession)
+              throw e
+          }
+        invalidateCatalogCache(table, relation, sparkSession)
+        val latestAfter = schemaManager.latest()
+        if (
+          !latestAfter.isPresent ||
+          latestAfter.get().id() != targetSchema.id() ||
+          !latestAfter.get().fields().equals(targetSchema.fields())
+        ) {
+          val latestDesc =
+            if (latestAfter.isPresent) {
+              s"id=${latestAfter.get().id()}, fields=${latestAfter.get().fields()}"
+            } else {
+              "empty"
+            }
+          throw new IllegalStateException(
+            s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+              s"(expected schema id=${targetSchema.id()} with fields ${targetSchema.fields()}, " +
+              s"committed=$committed, latest=($latestDesc)). Please retry the query.")
+        }
+    }
+  }
+
+  private def invalidateCatalogCache(
+      table: FileStoreTable,
+      relation: DataSourceV2Relation,
+      sparkSession: SparkSession): Unit = {
+    for (catalog <- relation.catalog; ident <- relation.identifier) {
+      catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
+    }
+    SparkBaseCatalog.invalidateCachedTable(sparkSession, table)
   }
 
   /**
@@ -217,8 +362,15 @@ private[spark] object SchemaEvolutionHelper {
       table: FileStoreTable,
       dataSchema: StructType,
       sparkSession: SparkSession,
-      options: Options = new Options()): Option[FileStoreTable] =
-    computeMergedSchema(table, dataSchema, readFlags(sparkSession, options)).map(table.copy)
+      options: Options = new Options()): Option[FileStoreTable] = {
+    val baseSchemaId = pendingBaseSchemaId(table).getOrElse(table.schema().id())
+    computeMergedSchema(table, dataSchema, readFlags(sparkSession, options)).map {
+      mergedSchema =>
+        val evolved = table.copy(mergedSchema)
+        registerPendingEvolution(evolved, baseSchemaId)
+        evolved
+    }
+  }
 
   /** Whether schema evolution is enabled, from the per-write options or the session conf. */
   def mergeSchemaEnabled(options: Options): Boolean =

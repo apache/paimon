@@ -24,6 +24,11 @@ import org.apache.paimon.consumer.ConsumerInfo;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaEvolutionConflictException;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -40,6 +45,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -298,6 +304,35 @@ class DelegateCatalogTest {
 
         verify(wrapped).invalidateTable(IDENTIFIER);
         verifyNoMoreInteractions(wrapped);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDefaultAlterTableWithExpectedBaseSchemaId(boolean caching) throws Exception {
+        Catalog wrapped = mock(Catalog.class, CALLS_REAL_METHODS);
+        FileStoreTable table = mock(FileStoreTable.class);
+        TableSchema schema = mock(TableSchema.class);
+        when(schema.id()).thenReturn(2L);
+        when(table.schema()).thenReturn(schema);
+        when(wrapped.getTable(IDENTIFIER)).thenReturn(table);
+
+        List<SchemaChange> changes =
+                Collections.singletonList(SchemaChange.addColumn("c", DataTypes.INT()));
+        doNothing().when(wrapped).alterTable(IDENTIFIER, changes, false);
+
+        Catalog delegating = delegatingCatalog(wrapped, caching);
+        delegating.alterTable(IDENTIFIER, changes, false, 2L);
+        verify(wrapped).alterTable(IDENTIFIER, changes, false);
+
+        assertThatThrownBy(() -> delegating.alterTable(IDENTIFIER, changes, false, 1L))
+                .isInstanceOf(SchemaEvolutionConflictException.class)
+                .satisfies(
+                        t -> {
+                            SchemaEvolutionConflictException conflict =
+                                    (SchemaEvolutionConflictException) t;
+                            assertThat(conflict.expectedBaseSchemaId()).isEqualTo(1L);
+                            assertThat(conflict.actualSchemaId()).isEqualTo(2L);
+                        });
     }
 
     private static Catalog delegatingCatalog(Catalog wrapped, boolean caching) {

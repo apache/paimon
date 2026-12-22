@@ -43,13 +43,8 @@ object PaimonMergeIntoResolver extends ExpressionHelper {
     val resolvedNotMatchedBySource = resolveNotMatchedBySourceActions(merge, resolve)
 
     // Spark checks at most one alias for ACCEPT_ANY_SCHEMA before inserting assignment casts.
-    val resolvedTarget = target match {
-      case alias @ SubqueryAlias(_, nested: SubqueryAlias) =>
-        alias.copy(child = EliminateSubqueryAliases(nested))
-      case _ => target
-    }
     SparkShimLoader.shim.createMergeIntoTable(
-      resolvedTarget,
+      collapseRedundantSubqueryAliases(target),
       merge.sourceTable,
       resolvedCond,
       resolvedMatched,
@@ -57,6 +52,45 @@ object PaimonMergeIntoResolver extends ExpressionHelper {
       resolvedNotMatchedBySource,
       withSchemaEvolution = false
     )
+  }
+
+  /**
+   * Spark's `MergeIntoTable.skipSchemaResolution` only unwraps a single `SubqueryAlias` around a
+   * `NamedRelation`. When SQL aliases the target (`MERGE INTO t AS target`), `ResolveRelations`
+   * produces `SubqueryAlias("target", SubqueryAlias("cat.db.t", DataSourceV2Relation))`, causing
+   * `skipSchemaResolution` to return `false` even though Paimon tables advertise
+   * `ACCEPT_ANY_SCHEMA`. On `SupportsRowLevelOperations` tables (`rewritable = true`), Spark's
+   * `ResolveRowLevelCommandAssignments` then fires on the next `Resolution` pass before Paimon's
+   * merge rules can evolve and align the schema — stripping `FROM_STAR` tags or failing on
+   * unmentioned target / new source columns. Collapsing nested `SubqueryAlias`es preserves the
+   * outer alias qualifier (`output` and `exprId`s are identical) while keeping
+   * `skipSchemaResolution == true`.
+   */
+  private[analysis] def collapseRedundantSubqueryAliases(plan: LogicalPlan): LogicalPlan =
+    plan match {
+      case alias @ SubqueryAlias(_, nested: SubqueryAlias) =>
+        alias.copy(child = EliminateSubqueryAliases(nested))
+      case other => other
+    }
+
+  private[analysis] def ensureSkipSchemaResolution(plan: LogicalPlan): LogicalPlan = plan match {
+    case merge: MergeIntoTable =>
+      val collapsedTarget = collapseRedundantSubqueryAliases(merge.targetTable)
+      if (collapsedTarget eq merge.targetTable) {
+        merge
+      } else {
+        val shim = SparkShimLoader.shim
+        shim.createMergeIntoTable(
+          collapsedTarget,
+          merge.sourceTable,
+          merge.mergeCondition,
+          merge.matchedActions,
+          merge.notMatchedActions,
+          shim.notMatchedBySourceActions(merge),
+          withSchemaEvolution = false
+        )
+      }
+    case other => other
   }
 
   private def resolveMatchedByTargetActions(

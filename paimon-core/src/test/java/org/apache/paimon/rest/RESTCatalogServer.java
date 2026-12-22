@@ -116,6 +116,7 @@ import org.apache.paimon.rest.responses.ListViewsResponse;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaEvolutionConflictException;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
@@ -953,6 +954,16 @@ public class RESTCatalogServer {
                                     e.getMessage(),
                                     409);
                     return mockResponse(response, 409);
+                } catch (SchemaEvolutionConflictException e) {
+                    String tableName =
+                            e.identifier() != null ? e.identifier().getTableName() : null;
+                    return mockResponse(
+                            new ErrorResponse(
+                                    ErrorResponse.RESOURCE_TYPE_TABLE,
+                                    tableName,
+                                    e.getMessage(),
+                                    409),
+                            409);
                 } catch (InvalidRequestException e) {
                     response = new ErrorResponse(null, null, e.getMessage(), 400);
                     return mockResponse(response, 400);
@@ -2040,7 +2051,10 @@ public class RESTCatalogServer {
                 return mockResponse(response, 200);
             case "POST":
                 AlterTableRequest requestBody = parseRequest(data, AlterTableRequest.class);
-                alterTableImpl(identifier, requestBody.getChanges());
+                alterTableImpl(
+                        identifier,
+                        requestBody.getChanges(),
+                        requestBody.getExpectedBaseSchemaId());
                 return new MockResponse().setResponseCode(200);
             case "DELETE":
                 synchronized (tableLifecycleLocks.lock(identifier)) {
@@ -3182,7 +3196,8 @@ public class RESTCatalogServer {
         return new MockResponse().setResponseCode(200);
     }
 
-    protected void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
+    protected void alterTableImpl(
+            Identifier identifier, List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException {
         TableMetadata tableMetadata = tableMetadataStore.get(identifier);
@@ -3194,6 +3209,10 @@ public class RESTCatalogServer {
                 }
                 try {
                     TableSchema schema = current.schema();
+                    if (expectedBaseSchemaId != null && schema.id() != expectedBaseSchemaId) {
+                        throw new SchemaEvolutionConflictException(
+                                identifier, expectedBaseSchemaId, schema.id());
+                    }
                     TableSchema candidateSchema =
                             SchemaManager.generateTableSchema(
                                     schema,
@@ -3216,7 +3235,7 @@ public class RESTCatalogServer {
                                 identifier, current.schema(), candidateSchema);
                         return;
                     }
-                    catalog.alterTable(identifier, changes, false);
+                    catalog.alterTable(identifier, changes, false, expectedBaseSchemaId);
                     FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
                     TableSchema newSchema = table.schema();
                     permissionStore.evolveTableColumns(identifier, current.schema(), newSchema);
