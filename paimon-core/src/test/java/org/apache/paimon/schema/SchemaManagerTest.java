@@ -20,18 +20,26 @@ package org.apache.paimon.schema;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.options.ConfigOption;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.ArrayType;
@@ -39,6 +47,7 @@ import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.MapType;
@@ -46,8 +55,10 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.utils.ChangelogManager;
+import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.FailingFileIO;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TablePublicationLock;
 import org.apache.paimon.utils.TagManager;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
@@ -64,6 +75,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -74,7 +87,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -119,13 +135,13 @@ public class SchemaManagerTest {
 
     @AfterEach
     public void afterEach() {
-        // assert no temp file
+        // assert no temp file in schema directory
         File schema = new File(tempDir.toFile(), "schema");
         if (schema.exists()) {
             String[] versions = schema.list();
             assertThat(versions).isNotNull();
             for (String version : versions) {
-                assertThat(version.startsWith(".")).isFalse();
+                assertThat(version).doesNotStartWith(".");
             }
         }
     }
@@ -1605,6 +1621,637 @@ public class SchemaManagerTest {
                 .doesNotThrowAnyException();
         assertThatCode(() -> table.copy(Collections.singletonMap("type", "table")))
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testRejectPartitionNameChangesAfterData() throws Exception {
+        // These options are part of the partition directory name. An empty table can still change
+        // them; once a snapshot exists the change is rejected and the written files stay readable.
+        SchemaManager stringManager =
+                createPartitionedTable(
+                        "string-part",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        stringManager.commitChanges(
+                SchemaChange.setOption("partition.default-name", "null_part"),
+                SchemaChange.setOption("partition.legacy-name", "false"));
+        assertThat(stringManager.latest().get().options())
+                .containsEntry("partition.default-name", "null_part")
+                .containsEntry("partition.legacy-name", "false");
+        stringManager.commitChanges(
+                SchemaChange.removeOption("partition.default-name"),
+                SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(stringManager.latest().get().options())
+                .doesNotContainKey("partition.default-name")
+                .doesNotContainKey("partition.legacy-name");
+
+        FileStoreTable stringTable = fileStoreTable(stringManager);
+        writeRows(
+                stringTable,
+                tempDir + "/io-string",
+                GenericRow.of(1, null),
+                GenericRow.of(2, BinaryString.fromString("a")));
+
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.setOption("partition.default-name", "null_part"));
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.removeOption("partition.default-name"));
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.setOption("partition.legacy-name", "false"));
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(readRows(stringTable, false)).containsExactlyInAnyOrder("+I 1 null", "+I 2 a");
+
+        // Issue #11459: a DATE partition written with the legacy directory name.
+        SchemaManager dateManager =
+                createPartitionedTable(
+                        "date-part",
+                        RowType.of(new IntType(), new DateType()),
+                        Collections.emptyMap());
+        FileStoreTable dateTable = fileStoreTable(dateManager);
+        int epochDay = DateTimeUtils.toInternal(LocalDate.of(2024, 1, 1));
+        writeRows(dateTable, tempDir + "/io-date", GenericRow.of(1, epochDay));
+        assertPartitionOptionRejected(
+                dateManager, SchemaChange.setOption("partition.legacy-name", "false"));
+        assertPartitionOptionRejected(
+                dateManager, SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(readRows(dateTable, true)).containsExactly("+I 1 " + epochDay);
+
+        // Restating the stored value is not a change. Resetting or replacing it is.
+        Map<String, String> namedOptions = new HashMap<>();
+        namedOptions.put("partition.default-name", "null_part");
+        namedOptions.put("partition.legacy-name", "false");
+        SchemaManager namedManager =
+                createPartitionedTable(
+                        "named-part", RowType.of(new IntType(), new VarCharType()), namedOptions);
+        FileStoreTable namedTable = fileStoreTable(namedManager);
+        writeRows(namedTable, tempDir + "/io-named", GenericRow.of(1, null));
+        assertThatCode(
+                        () ->
+                                namedManager.commitChanges(
+                                        SchemaChange.setOption(
+                                                "partition.default-name", "null_part"),
+                                        SchemaChange.setOption("partition.legacy-name", "false")))
+                .doesNotThrowAnyException();
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.setOption("partition.default-name", "other"));
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.removeOption("partition.default-name"));
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.setOption("partition.legacy-name", "true"));
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(namedManager.latest().get().options())
+                .containsEntry("partition.default-name", "null_part")
+                .containsEntry("partition.legacy-name", "false");
+        assertThat(readRows(namedTable, false)).containsExactly("+I 1 null");
+    }
+
+    private SchemaManager createPartitionedTable(
+            String name, RowType rowType, Map<String, String> options) throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), name);
+        SchemaManager schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        schemaManager.createTable(
+                new Schema(
+                        rowType.getFields(),
+                        Collections.singletonList("f1"),
+                        Collections.emptyList(),
+                        options,
+                        ""));
+        return schemaManager;
+    }
+
+    private static FileStoreTable fileStoreTable(SchemaManager schemaManager) {
+        return FileStoreTableFactory.create(
+                LocalFileIO.create(), schemaManager.schemaDirectory().getParent());
+    }
+
+    private static void writeRows(FileStoreTable table, String ioDir, InternalRow... rows)
+            throws Exception {
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser).withIOManager(IOManager.create(ioDir));
+        TableCommitImpl commit = table.newCommit(commitUser);
+        for (InternalRow row : rows) {
+            write.write(row);
+        }
+        commit.commit(1, write.prepareCommit(false, 1));
+        write.close();
+        commit.close();
+    }
+
+    private static List<String> readRows(FileStoreTable table, boolean datePartition)
+            throws Exception {
+        List<String> actual = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> iterator =
+                new RecordReaderIterator<>(
+                        table.newRead().createReader(table.newSnapshotReader().read()))) {
+            appendFormattedRows(actual, iterator, datePartition);
+        }
+        return actual;
+    }
+
+    private static List<String> readRowsViaBatchScan(FileStoreTable table, boolean datePartition)
+            throws Exception {
+        List<String> actual = new ArrayList<>();
+        org.apache.paimon.table.source.TableScan.Plan plan =
+                table.newReadBuilder().newScan().plan();
+        try (RecordReaderIterator<InternalRow> iterator =
+                new RecordReaderIterator<>(table.newRead().createReader(plan))) {
+            appendFormattedRows(actual, iterator, datePartition);
+        }
+        return actual;
+    }
+
+    private static void appendFormattedRows(
+            List<String> actual, RecordReaderIterator<InternalRow> iterator, boolean datePartition)
+            throws Exception {
+        while (iterator.hasNext()) {
+            InternalRow row = iterator.next();
+            String value;
+            if (row.isNullAt(1)) {
+                value = "null";
+            } else if (datePartition) {
+                value = String.valueOf(row.getInt(1));
+            } else {
+                value = row.getString(1).toString();
+            }
+            actual.add(
+                    String.format(
+                            "%s %d %s", row.getRowKind().shortString(), row.getInt(0), value));
+        }
+    }
+
+    private static void assertPartitionOptionRejected(
+            SchemaManager schemaManager, SchemaChange change) {
+        String key =
+                change instanceof SchemaChange.SetOption
+                        ? ((SchemaChange.SetOption) change).key()
+                        : ((SchemaChange.RemoveOption) change).key();
+        assertThatThrownBy(() -> schemaManager.commitChanges(change))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change '" + key + "' is not supported yet.");
+    }
+
+    @Test
+    public void testRejectStalePartitionLayoutCommit() throws Exception {
+        // A writer opened before ALTER still names directories with the old layout. That commit
+        // must fail before a snapshot is published, for both partition options.
+        assertStaleLayoutCommitRejected(
+                "string-stale",
+                RowType.of(new IntType(), new VarCharType()),
+                GenericRow.of(1, null),
+                SchemaChange.setOption("partition.default-name", "EMPTY"),
+                false);
+        assertStaleLayoutCommitRejected(
+                "date-stale",
+                RowType.of(new IntType(), new DateType()),
+                GenericRow.of(1, DateTimeUtils.toInternal(LocalDate.of(1970, 1, 2))),
+                SchemaChange.setOption("partition.legacy-name", "false"),
+                true);
+    }
+
+    @Test
+    public void testRestorePartitionLayoutWhenLiveFilesAlreadyUseIt() throws Exception {
+        // An older client can commit a schema the new guard would have rejected. Restoring the
+        // layout already used by every live file is allowed; any other layout stays rejected.
+        SchemaManager stringManager =
+                createPartitionedTable(
+                        "string-restore",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        writeRows(
+                fileStoreTable(stringManager),
+                tempDir + "/io-string-restore",
+                GenericRow.of(1, null));
+        Map<String, String> emptyName = new HashMap<>(stringManager.latest().get().options());
+        emptyName.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(stringManager, emptyName);
+        assertThatThrownBy(() -> readRows(fileStoreTable(stringManager), false))
+                .hasStackTraceContaining("EMPTY");
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.setOption("partition.default-name", "other"));
+        stringManager.commitChanges(SchemaChange.removeOption("partition.default-name"));
+        assertThat(readRows(fileStoreTable(stringManager), false)).containsExactly("+I 1 null");
+
+        SchemaManager dateManager =
+                createPartitionedTable(
+                        "date-restore",
+                        RowType.of(new IntType(), new DateType()),
+                        Collections.emptyMap());
+        int epochDay = DateTimeUtils.toInternal(LocalDate.of(1970, 1, 2));
+        writeRows(
+                fileStoreTable(dateManager),
+                tempDir + "/io-date-restore",
+                GenericRow.of(1, epochDay));
+        Map<String, String> castNames = new HashMap<>(dateManager.latest().get().options());
+        castNames.put("partition.legacy-name", "false");
+        commitSchemaBypassingChecks(dateManager, castNames);
+        assertThatThrownBy(() -> readRows(fileStoreTable(dateManager), true))
+                .hasStackTraceContaining("1970-01-02");
+        assertThatCode(
+                        () ->
+                                dateManager.commitChanges(
+                                        SchemaChange.setOption("partition.legacy-name", "false")))
+                .doesNotThrowAnyException();
+        dateManager.commitChanges(SchemaChange.setOption("partition.legacy-name", "true"));
+        assertThat(readRows(fileStoreTable(dateManager), true)).containsExactly("+I 1 " + epochDay);
+    }
+
+    @Test
+    public void testCopyRestatesEffectivePartitionDefaults() throws Exception {
+        SchemaManager manager =
+                createPartitionedTable(
+                        "copy-defaults",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        FileStoreTable empty = fileStoreTable(manager);
+        Map<String, String> restated = new HashMap<>();
+        restated.put("partition.default-name", "__DEFAULT_PARTITION__");
+        restated.put("partition.legacy-name", "true");
+        assertThatCode(() -> empty.copy(restated)).doesNotThrowAnyException();
+        assertThatCode(() -> empty.copy(Collections.singletonMap("partition.legacy-name", "TRUE")))
+                .doesNotThrowAnyException();
+
+        writeRows(empty, tempDir + "/io-copy-defaults", GenericRow.of(1, null));
+        FileStoreTable copied = empty.copy(restated);
+        assertThat(readRows(copied, false)).containsExactly("+I 1 null");
+        assertThatCode(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.setOption(
+                                                "partition.default-name", "__DEFAULT_PARTITION__"),
+                                        SchemaChange.setOption("partition.legacy-name", "TRUE")))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                empty.copy(
+                                        Collections.singletonMap(
+                                                "partition.default-name", "EMPTY")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.default-name' is not supported yet.");
+        assertThatThrownBy(
+                        () ->
+                                empty.copy(
+                                        Collections.singletonMap("partition.legacy-name", "false")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.legacy-name' is not supported yet.");
+    }
+
+    @Test
+    public void testPublicationLockSerializesAlterWithFirstSnapshot() throws Exception {
+        Path warehouse = new Path(tempDir.toString(), "publication-warehouse");
+        LocalFileIO fileIO = LocalFileIO.create();
+        FileSystemCatalog catalog = new FileSystemCatalog(fileIO, warehouse);
+        catalog.createDatabase("db", false);
+        Identifier identifier = Identifier.create("db", "first_snapshot_lock");
+        catalog.createTable(
+                identifier,
+                new Schema(
+                        RowType.of(new IntType(), new VarCharType()).getFields(),
+                        Collections.singletonList("f1"),
+                        Collections.emptyList(),
+                        Collections.emptyMap(),
+                        ""),
+                false);
+        Path tablePath = catalog.getTableLocation(identifier);
+        CountDownLatch publicationStarted = new CountDownLatch(1);
+        CountDownLatch releasePublication = new CountDownLatch(1);
+        CountDownLatch alterEntered = new CountDownLatch(1);
+        LocalFileIO pausingFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path path, String content) throws IOException {
+                        if (path.getName().equals("snapshot-1")) {
+                            publicationStarted.countDown();
+                            try {
+                                if (!releasePublication.await(30, TimeUnit.SECONDS)) {
+                                    throw new IOException(
+                                            "Timed out waiting to release publication");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Publication paused", e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(path, content);
+                    }
+                };
+        // Share one FileIO so catalog alters and commits coordinate on the same lock file.
+        final FileSystemCatalog pausingCatalog = new FileSystemCatalog(pausingFileIO, warehouse);
+        FileStoreTable writer = (FileStoreTable) pausingCatalog.getTable(identifier);
+        String commitUser = UUID.randomUUID().toString();
+        AtomicReference<Exception> alterFailure = new AtomicReference<>();
+        Thread writerThread =
+                new Thread(
+                        () -> {
+                            try (TableWriteImpl<?> write =
+                                            writer.newWrite(commitUser)
+                                                    .withIOManager(
+                                                            IOManager.create(
+                                                                    tempDir + "/pub-lock-write"));
+                                    TableCommitImpl commit = writer.newCommit(commitUser)) {
+                                write.write(GenericRow.of(1, null));
+                                commit.commit(1, write.prepareCommit(false, 1));
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+        Thread alterThread =
+                new Thread(
+                        () -> {
+                            try {
+                                assertThat(publicationStarted.await(30, TimeUnit.SECONDS)).isTrue();
+                                alterEntered.countDown();
+                                pausingCatalog.alterTable(
+                                        identifier,
+                                        Collections.singletonList(
+                                                SchemaChange.setOption(
+                                                        "partition.default-name", "EMPTY")),
+                                        false);
+                            } catch (Exception e) {
+                                alterFailure.set(e);
+                            }
+                        });
+        writerThread.start();
+        alterThread.start();
+        assertThat(publicationStarted.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(alterEntered.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(alterThread.isAlive()).isTrue();
+        releasePublication.countDown();
+        writerThread.join(TimeUnit.SECONDS.toMillis(30));
+        alterThread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(alterFailure.get()).isInstanceOf(UnsupportedOperationException.class);
+        FileStoreTable published = (FileStoreTable) pausingCatalog.getTable(identifier);
+        assertThat(published.options()).doesNotContainEntry("partition.default-name", "EMPTY");
+        assertThat(readRows(published, false)).containsExactly("+I 1 null");
+        java.nio.file.Path tableDir = pausingFileIO.toFile(tablePath).toPath();
+        try (java.util.stream.Stream<java.nio.file.Path> paths = Files.walk(tableDir)) {
+            List<String> relative =
+                    paths.filter(Files::isRegularFile)
+                            .map(tableDir::relativize)
+                            .map(java.nio.file.Path::toString)
+                            .collect(Collectors.toList());
+            assertThat(relative).anyMatch(p -> p.contains("__DEFAULT_PARTITION__"));
+            assertThat(relative).noneMatch(p -> p.contains("f1=EMPTY"));
+        }
+        assertThat(
+                        TablePublicationLock.crossProcessPublicationLockAvailable(
+                                pausingFileIO, tablePath))
+                .isTrue();
+    }
+
+    @Test
+    public void testRejectPartitionLayoutAlterDuringSecondSnapshotWithoutCrossProcessLock()
+            throws Exception {
+        Path warehouse = new Path(tempDir.toUri().toString(), "hadoop-layout-race");
+        CatalogContext hadoopContext = CatalogContext.create(new Options());
+        HadoopFileIO writerFileIO = new HadoopFileIO(warehouse);
+        writerFileIO.configure(hadoopContext);
+        HadoopFileIO alterFileIO = new HadoopFileIO(warehouse);
+        alterFileIO.configure(hadoopContext);
+        assertThat(
+                        TablePublicationLock.crossProcessPublicationLockAvailable(
+                                writerFileIO, warehouse))
+                .isFalse();
+
+        FileSystemCatalog writerCatalog = new FileSystemCatalog(writerFileIO, warehouse);
+        writerCatalog.createDatabase("db", false);
+        Identifier identifier = Identifier.create("db", "layout_race");
+        writerCatalog.createTable(
+                identifier,
+                new Schema(
+                        RowType.of(new IntType(), new VarCharType()).getFields(),
+                        Collections.singletonList("f1"),
+                        Collections.emptyList(),
+                        Collections.emptyMap(),
+                        ""),
+                false);
+        FileStoreTable table = (FileStoreTable) writerCatalog.getTable(identifier);
+        writeRows(
+                table,
+                tempDir + "/hadoop-layout-race-1",
+                GenericRow.of(1, BinaryString.fromString("a")));
+
+        CountDownLatch publicationStarted = new CountDownLatch(1);
+        CountDownLatch releasePublication = new CountDownLatch(1);
+        CountDownLatch alterEntered = new CountDownLatch(1);
+        HadoopFileIO pausingWriter =
+                new HadoopFileIO(warehouse) {
+                    {
+                        configure(hadoopContext);
+                    }
+
+                    @Override
+                    public boolean tryToWriteAtomic(Path path, String content)
+                            throws IOException {
+                        if (path.getName().equals("snapshot-2")) {
+                            publicationStarted.countDown();
+                            try {
+                                if (!releasePublication.await(30, TimeUnit.SECONDS)) {
+                                    throw new IOException(
+                                            "Timed out waiting to release publication");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Publication paused", e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(path, content);
+                    }
+                };
+        FileSystemCatalog pausingCatalog = new FileSystemCatalog(pausingWriter, warehouse);
+        FileSystemCatalog alterCatalog = new FileSystemCatalog(alterFileIO, warehouse);
+        FileStoreTable writer = (FileStoreTable) pausingCatalog.getTable(identifier);
+        String commitUser = UUID.randomUUID().toString();
+        AtomicReference<Exception> alterFailure = new AtomicReference<>();
+        Thread writerThread =
+                new Thread(
+                        () -> {
+                            try (TableWriteImpl<?> write =
+                                            writer.newWrite(commitUser)
+                                                    .withIOManager(
+                                                            IOManager.create(
+                                                                    tempDir
+                                                                            + "/hadoop-layout-race-2"));
+                                    TableCommitImpl commit = writer.newCommit(commitUser)) {
+                                write.write(GenericRow.of(2, BinaryString.fromString("b")));
+                                commit.commit(2, write.prepareCommit(false, 2));
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+        Thread alterThread =
+                new Thread(
+                        () -> {
+                            try {
+                                assertThat(publicationStarted.await(30, TimeUnit.SECONDS)).isTrue();
+                                alterEntered.countDown();
+                                alterCatalog.alterTable(
+                                        identifier,
+                                        Collections.singletonList(
+                                                SchemaChange.setOption(
+                                                        "partition.default-name", "EMPTY")),
+                                        false);
+                            } catch (Exception e) {
+                                alterFailure.set(e);
+                            }
+                        });
+        writerThread.start();
+        alterThread.start();
+        assertThat(publicationStarted.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(alterEntered.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(alterThread.isAlive()).isTrue();
+        releasePublication.countDown();
+        writerThread.join(TimeUnit.SECONDS.toMillis(30));
+        alterThread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(alterFailure.get()).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(alterFailure.get().getMessage()).contains("publication lock");
+        FileStoreTable published = (FileStoreTable) alterCatalog.getTable(identifier);
+        assertThat(published.options()).doesNotContainEntry("partition.default-name", "EMPTY");
+        assertThat(readRows(published, false))
+                .containsExactlyInAnyOrder("+I 1 a", "+I 2 b");
+        assertThat(published.snapshotManager().latestSnapshot().id()).isEqualTo(2);
+    }
+
+    @Test
+    public void testResetRejectedWhenTaggedSnapshotHasDifferentLiveFiles() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("partition.default-name", "EMPTY");
+        SchemaManager manager =
+                createPartitionedTable(
+                        "tagged-overwrite", RowType.of(new IntType(), new VarCharType()), options);
+        FileStoreTable table = fileStoreTable(manager);
+        writeRows(table, tempDir + "/tag-overwrite-1", GenericRow.of(1, null));
+        table.createTag("keep", 1);
+
+        Map<String, String> standardName = new HashMap<>(manager.latest().get().options());
+        standardName.put("partition.default-name", "__DEFAULT_PARTITION__");
+        commitSchemaBypassingChecks(manager, standardName);
+
+        BatchWriteBuilder overwrite =
+                fileStoreTable(manager).newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = overwrite.newWrite();
+                BatchTableCommit commit = overwrite.newCommit()) {
+            write.write(GenericRow.of(2, null));
+            commit.commit(write.prepareCommit());
+        }
+
+        Map<String, String> emptyAgain = new HashMap<>(manager.latest().get().options());
+        emptyAgain.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(manager, emptyAgain);
+
+        assertThat(
+                        readRowsViaBatchScan(
+                                fileStoreTable(manager)
+                                        .copy(
+                                                Collections.singletonMap(
+                                                        CoreOptions.SCAN_TAG_NAME.key(), "keep")),
+                                false))
+                .containsExactly("+I 1 null");
+
+        assertPartitionOptionRejected(manager, SchemaChange.removeOption("partition.default-name"));
+    }
+
+    @Test
+    public void testResetRejectedWhenRetainedTagWouldBreak() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("partition.default-name", "EMPTY");
+        SchemaManager manager =
+                createPartitionedTable(
+                        "retained-tag", RowType.of(new IntType(), new VarCharType()), options);
+        FileStoreTable table = fileStoreTable(manager);
+        writeRows(table, tempDir + "/io-retained-tag", GenericRow.of(1, null));
+        table.createTag("keep", 1);
+
+        Map<String, String> standardName = new HashMap<>(manager.latest().get().options());
+        standardName.put("partition.default-name", "__DEFAULT_PARTITION__");
+        commitSchemaBypassingChecks(manager, standardName);
+        writeRows(fileStoreTable(manager), tempDir + "/io-retained-tag-2", GenericRow.of(2, null));
+
+        Map<String, String> emptyAgain = new HashMap<>(manager.latest().get().options());
+        emptyAgain.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(manager, emptyAgain);
+
+        assertThat(
+                        readRowsViaBatchScan(
+                                fileStoreTable(manager)
+                                        .copy(
+                                                Collections.singletonMap(
+                                                        CoreOptions.SCAN_TAG_NAME.key(), "keep")),
+                                false))
+                .containsExactly("+I 1 null");
+
+        assertPartitionOptionRejected(manager, SchemaChange.removeOption("partition.default-name"));
+    }
+
+    @Test
+    public void testResetAllowsSamePhysicalPathUnderDifferentOptions() throws Exception {
+        SchemaManager manager =
+                createPartitionedTable(
+                        "same-physical-path",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        FileStoreTable table = fileStoreTable(manager);
+        writeRows(table, tempDir + "/io-same-path", GenericRow.of(1, null));
+        Map<String, String> emptyName = new HashMap<>(manager.latest().get().options());
+        emptyName.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(manager, emptyName);
+        // Append only the non-default partition row after diverging. Re-writing null would place a
+        // second null file under the EMPTY layout while snapshot 1 still uses the default name, so
+        // RESET would correctly fail rather than exercise the same-physical-path repair path.
+        writeRows(
+                fileStoreTable(manager),
+                tempDir + "/io-same-path-2",
+                GenericRow.of(2, BinaryString.fromString("a")));
+        manager.commitChanges(SchemaChange.removeOption("partition.default-name"));
+        assertThat(readRows(fileStoreTable(manager), false))
+                .containsExactlyInAnyOrder("+I 1 null", "+I 2 a");
+    }
+
+    private void assertStaleLayoutCommitRejected(
+            String name,
+            RowType rowType,
+            InternalRow row,
+            SchemaChange change,
+            boolean datePartition)
+            throws Exception {
+        SchemaManager manager = createPartitionedTable(name, rowType, Collections.emptyMap());
+        FileStoreTable table = fileStoreTable(manager);
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write =
+                table.newWrite(commitUser).withIOManager(IOManager.create(tempDir + "/" + name));
+        TableCommitImpl commit = table.newCommit(commitUser);
+        try {
+            write.write(row);
+            manager.commitChanges(change);
+            assertThatThrownBy(() -> commit.commit(1, write.prepareCommit(false, 1)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Cannot commit files written with partition layout");
+            assertThat(table.snapshotManager().latestSnapshot()).isNull();
+        } finally {
+            write.close();
+            commit.close();
+        }
+        FileStoreTable refreshed = fileStoreTable(manager);
+        writeRows(refreshed, tempDir + "/" + name + "-new", row);
+        assertThat(readRows(refreshed, datePartition)).hasSize(1);
+    }
+
+    private static void commitSchemaBypassingChecks(
+            SchemaManager manager, Map<String, String> options) throws Exception {
+        TableSchema current = manager.latest().get();
+        TableSchema diverged =
+                new TableSchema(
+                        current.version(),
+                        current.id() + 1,
+                        current.fields(),
+                        current.highestFieldId(),
+                        current.partitionKeys(),
+                        current.primaryKeys(),
+                        new HashMap<>(options),
+                        current.comment(),
+                        current.timeMillis());
+        assertThat(manager.commit(diverged)).isTrue();
     }
 
     @Test
