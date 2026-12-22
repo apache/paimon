@@ -148,7 +148,7 @@ vindex = [
     "paimon-vindex==0.6.0; python_version >= '3.9'",
 ]
 full-text = [
-    "paimon-ftindex==0.1.0; python_version >= '3.8'",
+    "paimon-ftindex==0.3.0; python_version >= '3.8'",
 ]
 theta-sketch = [
     "datasketches>=4,<5; python_version < '3.9'",
