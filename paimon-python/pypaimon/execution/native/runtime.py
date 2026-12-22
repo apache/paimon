@@ -26,6 +26,14 @@ def _raise_if_native_fork_safety_error(error):
     propagate_fork_safety_error(error)
 
 
+def supports(capability: str) -> bool:
+    """Check optional native features without requiring a particular wheel version."""
+    try:
+        return vars(import_module('pypaimon_rust')).get(capability) is True
+    except ImportError:
+        return False
+
+
 def native_runtime_available() -> bool:
     """Whether the optional companion Rust extension is installed.
 

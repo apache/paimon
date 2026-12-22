@@ -31,6 +31,26 @@ class VectorIndexOptions:
     metric: str
 
     @staticmethod
+    def configured_refine_factor(options, column, index_type):
+        """Resolve the first field-specific or table-wide refinement option."""
+        prefixes = []
+        for base in ('fields.%s.' % column, ''):
+            if index_type:
+                prefixes.append(base + index_type + '.')
+                normalized = str(index_type).lower().replace('-', '_')
+                if normalized != index_type:
+                    prefixes.append(base + normalized + '.')
+                if normalized.startswith('ivf'):
+                    prefixes.append(base + 'ivf.')
+            prefixes.append(base)
+        for prefix in prefixes:
+            for suffix in ('refine_factor', 'refine-factor', 'rerank_factor', 'rerank-factor'):
+                value = options.get(prefix + suffix)
+                if value is not None:
+                    return str(value).strip()
+        return None
+
+    @staticmethod
     def columns(options, index_type=None):
         core = CoreOptions(options)
         if index_type is not None:

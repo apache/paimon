@@ -46,6 +46,13 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         return VectorIndexOptions.resolve(
             self._table.options.options, index_type, self._vector_column.name).metric
 
+    def _needs_rerank(self, index_type, exact):
+        # Persisted ANN scores and exact table scores must be comparable
+        # before the two queues compete for the final top K.
+        return (self._configured_refine_factor(index_type) > 0 or
+                (bool(exact) and self._index_metric is not None
+                 and self._index_metric != self._search_metric(index_type)))
+
     def _new_distributed_reader(self, executor):
         if type(self) is not PrimaryKeyVectorRead:
             raise ValueError("Custom vector readers must define their own distributed execution.")
@@ -73,14 +80,14 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         # Match Java's separately bounded indexed and exact queues.  The ANN
         # queue must retain indexed_limit until exact reranking is complete.
         indexed_candidates = self._search_indexed_candidates(plan, indexed_limit)
-        if self._configured_refine_factor(index_type) > 0 and indexed_candidates:
+        exact_candidates = []
+        if self._prepare_exact_search(plan):
+            exact_candidates = self._search_exact_candidates(plan)
+        if indexed_candidates and self._needs_rerank(index_type, exact_candidates):
             indexed_candidates = self._rerank_indexed(
                 plan, indexed_candidates, index_type)
         else:
             indexed_candidates = _top_k(indexed_candidates, self._limit)
-        exact_candidates = []
-        if self._prepare_exact_search(plan):
-            exact_candidates = self._search_exact_candidates(plan)
         candidates = _top_k(
             (candidate
              for group in (indexed_candidates, exact_candidates)

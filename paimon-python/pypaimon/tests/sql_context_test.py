@@ -142,6 +142,15 @@ def test_rename_sequence_field(tmp_path, sequence_fields, reuse_old_name):
     assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
 
 
+@pytest.mark.parametrize("option", [",", ",,"])
+def test_unrelated_rename_preserves_empty_sequence_list(tmp_path, option):
+    catalog, options = _create_sequence_field_table(tmp_path, option)
+    before = _read_sequence_field_table(options, "ts")
+    catalog.alter_table("db.t", [SchemaChange.rename_column("other_ts", "stamp")])
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == option
+    assert _read_sequence_field_table(options, "ts") == before
+
+
 def test_rename_trailing_empty_sequence_field(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0,ts", legacy_empty_name=True)
     assert catalog.get_table("db.t").field_names == ["id", "t0", "", "other_ts", "amount"]

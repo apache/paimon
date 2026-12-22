@@ -72,6 +72,45 @@ def test_java_primary_key_scalar_indexes(catalog):
     assert sorted(category_result.column("id").to_pylist()) == [1, 3, 5]
 
 
+def test_mixed_primary_key_vector_metrics(tmp_path):
+    _require_native("paimon_vindex")
+    with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
+        if sys.version_info >= (3, 12):
+            archive.extractall(tmp_path, filter="data")
+        else:
+            archive.extractall(tmp_path)
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    table = catalog.get_table("default.test_pk_vector_golden").copy({
+        "vector-index.search-mode": "full", "write.native.enabled": "false"})
+    _append_unindexed_vector(table)
+    predicate = table.new_read_builder().new_predicate_builder().is_in("id", [2, 5])
+    query = [0.1, 0., 0., 0.]
+    single = table.new_vector_search_builder().with_query_vector(query)
+    batch = table.new_batch_vector_search_builder().with_query_vectors([query])
+    for search in (single, batch):
+        search.with_vector_column("embedding").with_filter(predicate).with_limit(1)
+    for result in [single.execute_local(), *batch.execute_batch_local()]:
+        assert _read_search_result(table, result).column("id").to_pylist() == [2]
+
+
+def _append_unindexed_vector(table):
+    from contextlib import closing
+
+    import pyarrow as pa
+
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(pa.table({
+            "id": pa.array([5], pa.int32()),
+            "embedding": pa.array([[0., 1., 0., 0.]], pa.list_(pa.float32(), 4)),
+        }))
+        messages = writer.prepare_commit()
+        # Simulate an uncovered compacted file alongside the Java IP index.
+        messages[0].new_files[0].level = 1
+        messages[0].new_files[0].file_source = 1
+        commit.commit(messages)
+
+
 def test_java_primary_key_vector_index(catalog):
     _require_native("paimon_vindex")
     table = catalog.get_table("default.test_pk_vector_golden")

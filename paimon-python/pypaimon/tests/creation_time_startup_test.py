@@ -18,6 +18,7 @@
 """Batch startup modes based on data-file and snapshot creation times."""
 
 import json
+from contextlib import closing
 from dataclasses import replace
 
 import pyarrow as pa
@@ -189,6 +190,46 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
         '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [1, 1],
     }
+
+
+@pytest.mark.parametrize('delete', [False, True])
+def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, native_plan, delete):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(SCHEMA, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'deletion-vectors.enabled': str(delete).lower(),
+        'scan.native-plan.enabled': str(native_plan).lower(),
+        'read.native.enabled': str(native_plan).lower(),
+    }), False)
+    _write(catalog, [{'id': 10, 'v': 'a'}, {'id': 11, 'v': 'b'}], 1_000_000_000_000)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_commit()) as commit:
+        messages = builder.new_update().new_update_by_row_id().update_columns(
+            pa.table({'_ROW_ID': [0, 1], 'v': ['x', 'y']}), ['v'])
+        cutoff = messages[0].new_files[0].creation_time_epoch_millis()
+        commit.commit(messages)
+    if delete:
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_commit()) as commit:
+            predicate = table.new_read_builder().new_predicate_builder().equal('id', 10)
+            commit.commit(builder.new_update().delete_by_predicate(predicate))
+    else:
+        table.create_global_index('id', index_type='bitmap')
+
+    reader = table.copy({'scan.file-creation-time-millis': str(cutoff)}).new_read_builder()
+    reader.with_projection(['id', 'v', '_ROW_ID'])
+    if not delete:
+        reader.with_filter(reader.new_predicate_builder().is_null('id'))
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict()
+    assert rows == ({'id': [None], 'v': ['y'], '_ROW_ID': [1]} if delete else
+                    {'id': [None, None], 'v': ['x', 'y'], '_ROW_ID': [0, 1]})
+    if delete:
+        chunks = reader.new_scan().with_chunk_shuffle(42, 1).plan().splits()
+        assert len(chunks) == 1
+        assert reader.new_read().to_arrow(chunks).to_pydict() == rows
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):

@@ -262,6 +262,10 @@ class NativeSearchRead:
     def read_plan(self, plan, executor=None):
         native = self._get_native_reader()
         plan = self._plan(plan)
+        if self._primary_key and not self._full_text and self._builder is not None:
+            from pypaimon.execution.native.read.native_vector_search import _legacy_mixed_reader, _legacy_pk_search
+            if _legacy_pk_search(self._builder):
+                native = _legacy_mixed_reader(self._builder, plan) or native
         if executor is None:
             result = native.read_plan(plan)
         else:

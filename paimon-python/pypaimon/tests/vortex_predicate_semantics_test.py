@@ -100,6 +100,16 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
             result = reader.new_read().to_arrow(plan.splits())
         self.assertEqual({'id': [2]}, result.to_pydict())
 
+    @pytest.mark.native_plan
+    def test_vortex_projected_batch_size(self):
+        pytest.importorskip('pypaimon_rust')
+        table = self.table.copy({
+            'read.batch-size': '2', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        reader = table.new_read_builder().with_projection(['id'])
+        splits = reader.new_scan().plan().splits()
+        with reader.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
+            self.assertEqual([[1, 2], [3, 4]], [batch.column(0).to_pylist() for batch in batches])
+
     @pytest.mark.python_read
     def test_float_filters_reach_vortex(self):
         from vortex.arrow.expression import arrow_to_vortex

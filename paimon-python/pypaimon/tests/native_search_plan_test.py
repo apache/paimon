@@ -404,6 +404,23 @@ def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, f
     _assert_results(_read(_reader(classic, family), family, transported), expected)
 
 
+def test_pk_native_mixed_metrics_use_table_scores(pk_vector_table):
+    from pypaimon.tests.primary_key_global_index_golden_test import _append_unindexed_vector
+
+    table = pk_vector_table.copy({
+        'write.native.enabled': 'false', 'read.native.enabled': 'true', 'vector-index.search-mode': 'full'})
+    _append_unindexed_vector(table)
+    predicate = table.new_read_builder().new_predicate_builder().is_in('id', [2, 5])
+    search = vectors._single(table, [.1, 0., 0., 0.], 1).with_filter(predicate)
+    with _native_only():
+        plan = search.new_vector_search_scan().scan()
+        assert any(s.uncovered_data_files for s in plan.splits())
+        direct = search.execute_local()
+        captured = search.new_vector_search_read().read_plan(plan)
+    for result in [direct, captured]:
+        assert vectors._rows(table, result).column('id').to_pylist() == [2]
+
+
 @pytest.mark.parametrize('mode', ['fast', 'detail'])
 def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
         pk_vector_table, mode, monkeypatch):

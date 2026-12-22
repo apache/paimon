@@ -689,10 +689,10 @@ class AbstractVectorSearchReadImpl:
         return VectorIndexOptions.resolve(Options(values), index_type, self._vector_column.name).options.to_map()
 
     def _configured_refine_factor(self, index_type):
-        value = _configured_refine_factor(
+        value = VectorIndexOptions.configured_refine_factor(
             self._options, self._vector_column.name, index_type)
         if value is None:
-            value = _configured_refine_factor(
+            value = VectorIndexOptions.configured_refine_factor(
                 self._resolved_index_options(index_type), self._vector_column.name, index_type)
         if value is None:
             return 0
@@ -1070,40 +1070,6 @@ def _check_vector_dimension(query_vector, stored_vector):
         raise ValueError(
             "Query vector dimension mismatch: expected %d, got %d"
             % (len(stored_vector), len(query_vector)))
-
-
-def _configured_refine_factor(options, vector_column_name, index_type):
-    prefixes = []
-    field_prefix = "fields.%s." % vector_column_name
-    _add_refine_prefixes(prefixes, field_prefix, index_type)
-    _add_refine_prefixes(prefixes, "", index_type)
-
-    for prefix in prefixes:
-        for suffix in (
-            "refine_factor",
-            "refine-factor",
-            "rerank_factor",
-            "rerank-factor",
-        ):
-            value = options.get(prefix + suffix)
-            if value is not None:
-                return str(value).strip()
-    return None
-
-
-def _add_refine_prefixes(prefixes, base, index_type):
-    if index_type:
-        prefixes.append(base + index_type + ".")
-        normalized = _normalize_index_type(index_type)
-        if normalized != index_type:
-            prefixes.append(base + normalized + ".")
-        if normalized.startswith("ivf"):
-            prefixes.append(base + "ivf.")
-    prefixes.append(base)
-
-
-def _normalize_index_type(index_type):
-    return str(index_type).lower().replace("-", "_")
 
 
 def _table_options_map(table):

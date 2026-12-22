@@ -375,10 +375,16 @@ def _load_native_table(table, identifier, options, *, use_catalog):
             token_loader=lambda: _rest_data_token(table))
     elif not use_catalog:
         from pypaimon_rust.datafusion import Table
-        # A standalone FileIO cannot see a filesystem catalog's fast-forward.
-        # Keep its cache local to this handle when metadata paths are reused.
-        if _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem':
-            options.pop('local-cache.dir', None)
+        if (options.get('local-cache.dir')
+                and _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem'):
+            # A standalone Rust FileIO misses Python filesystem catalog
+            # fast-forward invalidations. Keep disk/shared caching for immutable
+            # data and indexes, excluding paths such as snapshot-N and schema-N.
+            whitelist = options.get('local-cache.whitelist', 'meta,global-index')
+            kinds = [name.strip() for name in whitelist.split(',')]
+            if '*' in kinds:
+                kinds = ['data', 'bucket-index', 'global-index', 'file-index']
+            options['local-cache.whitelist'] = ','.join(name for name in kinds if name != 'meta')
         resolved = _resolved_schema_json(table)
 
         def create():

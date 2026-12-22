@@ -116,6 +116,34 @@ def test_latest_delta_on_empty_table_is_empty(catalog):
     assert rows == []
 
 
+def test_latest_delta_blob_only_positions(tmp_path, native):
+    from contextlib import closing
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    data = pa.table({'id': [10, 11], 'image': pa.array([b'a', b'b'], pa.large_binary())})
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'scan.native-plan.enabled': str(native).lower(),
+        'read.native.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_commit()) as commit:
+        commit.commit(builder.new_update().new_update_by_row_id().update_columns(
+            pa.table({'_ROW_ID': [0, 1], 'image': pa.array([b'x', b'y'], pa.large_binary())}), ['image']))
+    reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder().with_projection(
+        ['_ROW_ID', 'image'])
+    for scan, row_id in [(reader.new_scan().with_slice(0, 1), 0), (reader.new_scan().with_shard(1, 2), 1)]:
+        assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
+            '_ROW_ID': [row_id], 'image': [[b'x', b'y'][row_id]]}
+
+
 def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path, native):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

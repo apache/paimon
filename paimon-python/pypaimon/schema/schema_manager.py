@@ -1448,6 +1448,9 @@ class SchemaManager:
                     raise ValueError(f"Cannot represent column '{new_name}' in '{sequence_field}'.")
                 # A space keeps an empty field name even at the end of a legacy schema's list.
                 sequence_fields[i] = new_name or " "
-            new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
+            # Java drops all trailing empty tokens. A list containing only
+            # separators has no fields, while "" can name a legacy column.
+            if parsed_names:
+                new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
 
         return new_options

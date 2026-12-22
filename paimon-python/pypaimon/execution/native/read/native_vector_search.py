@@ -20,11 +20,13 @@
 from importlib import import_module
 
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
+from pypaimon.common.options.core_options import GlobalIndexSearchMode
+from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vector_table_supported, _native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.execution.native.runtime import native_runtime_available, supports
 from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
 
 
@@ -110,6 +112,33 @@ def _set_native_query(native, builder, queries, batch):
         native.with_query_vector(queries)
 
 
+def _legacy_pk_search(builder):
+    return (builder._is_primary_key_vector_search()
+            and builder._table.options.vector_index_search_mode() != GlobalIndexSearchMode.FAST
+            and not supports('SUPPORTS_PK_VECTOR_MIXED_METRICS'))
+
+
+def _legacy_mixed_reader(builder, plan):
+    # RC2 can rescore ANN hits using the table metric. Keep the captured
+    # plan and candidate count, including any explicit over-fetch factor.
+    splits = plan.splits()
+    if not (any(s.payloads() for s in splits) and any(s.uncovered_data_files() for s in splits)):
+        return None
+    column = builder._vector_column.name
+    resolved = VectorIndexOptions.resolve(builder._table.options.options, None, column)
+    kind = resolved.index_type
+    factor = VectorIndexOptions.configured_refine_factor(builder._options, column, kind)
+    if factor is None:
+        factor = VectorIndexOptions.configured_refine_factor(resolved.options.to_map(), column, kind)
+    if factor is not None and int(factor) != 0:
+        return None
+    key = 'fields.%s.%s.refine_factor' % (column, kind) if kind else 'refine_factor'
+    native = _native_vector_builder(builder)
+    native.with_options(_native_prefilter_options(builder._table, {**builder._options, key: '1'}))
+    _set_native_query(native, builder, builder._query_vector, False)
+    return native.new_vector_search_read()
+
+
 def try_native_vector_search(builder, queries, batch=False):
     native = _native_vector_builder(builder, batch)
     if native is None:
@@ -118,7 +147,12 @@ def try_native_vector_search(builder, queries, batch=False):
     # Once the Native route is chosen, errors must not trigger another search
     # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)
-    result = native.execute()
+    if not batch and _legacy_pk_search(builder):
+        plan = native.new_vector_search_scan().scan()
+        reader = _legacy_mixed_reader(builder, plan) or native.new_vector_search_read()
+        result = reader.read_plan(plan)
+    else:
+        result = native.execute()
     if batch:
         return [DictBasedScoredIndexResult(item.row_ids()) for item in result]
     return _result(table, result, builder._is_primary_key_vector_search())

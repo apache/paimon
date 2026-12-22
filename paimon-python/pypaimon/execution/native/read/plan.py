@@ -276,6 +276,14 @@ class NativeTableScan:
                 and not scan.table.trimmed_primary_keys:
             return False
         options = scan.table.options.options
+        # RC2 uses the complete snapshot's scalar indexes and drops deletion
+        # vectors attached to files older than a creation-time cutoff.
+        if ((options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
+             or options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS))
+                and scan.table.options.data_evolution_enabled()
+                and (scan.table.options.deletion_vectors_enabled() or request.predicate is not None)
+                and not runtime.supports('SUPPORTS_DE_CREATION_TIME_FILTER')):
+            return False
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
         unsupported_scan_keys.add(CoreOptions.INCREMENTAL_TO_AUTO_TAG.key())

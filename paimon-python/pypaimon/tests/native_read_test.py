@@ -35,7 +35,7 @@ from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
 class _Split:
     def __init__(self, file_name='data.parquet', file_size=1):
-        self.files = [Mock(file_name=file_name, file_size=file_size, extra_files=[], write_cols=None)]
+        self.files = [Mock(file_name=file_name, file_size=file_size, row_count=1, extra_files=[], write_cols=None)]
 
 
 def _table_read(limit=None):
@@ -43,6 +43,7 @@ def _table_read(limit=None):
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.native_read_enabled.return_value = True
+    read.table.options.read_batch_size.return_value = 1024
     read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
     read.table.options.data_file_path_directory.return_value = None
@@ -817,6 +818,19 @@ def test_native_format_read_uses_native_path(file_format):
 
     assert batches[0].column('id').to_pylist() == [7]
     native.assert_called_once()
+
+
+def test_vortex_batches_without_python_vortex():
+    read = _table_read()
+    read.table.options.read_batch_size.return_value = 2
+    split = _Split('data.vortex')
+    split.files[0].row_count = 3
+    split._native_split = object()
+    with patch('pypaimon.execution.native.read.table_read.runtime.supports', return_value=False), \
+            patch('pypaimon.execution.native.read.table_read.find_spec', return_value=None), \
+            patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1, 2, 3])]):
+        batches = NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
+        assert [batch.column(0).to_pylist() for batch in batches] == [[1, 2], [3]]
 
 
 @pytest.mark.parametrize('file_name', [
