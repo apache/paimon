@@ -87,6 +87,9 @@ public class DataEvolutionCompactCoordinator {
     private static final long BLOB_META_BYTES_PER_ROW = 16L;
     private final CompactScanner scanner;
     private final CompactPlanner planner;
+    private long maxPlannedSize = Long.MAX_VALUE;
+    private long plannedSize = 0L;
+    private boolean stoppedMidBatch = false;
 
     public DataEvolutionCompactCoordinator(
             FileStoreTable table, boolean compactBlob, boolean compactVector, Snapshot snapshot) {
@@ -277,12 +280,36 @@ public class DataEvolutionCompactCoordinator {
         return this;
     }
 
+    /**
+     * Stops planning after completing the atomic compaction bin whose emitted tasks reach {@code
+     * maxPlannedSize} bytes (measured as {@code fileSize + openFileCost} per input file).
+     */
+    public DataEvolutionCompactCoordinator withMaxPlannedSize(long maxPlannedSize) {
+        checkArgument(maxPlannedSize > 0L, "Max planned size must be positive.");
+        this.maxPlannedSize = maxPlannedSize;
+        return this;
+    }
+
+    public boolean isBudgetReached() {
+        return maxPlannedSize != Long.MAX_VALUE && plannedSize >= maxPlannedSize;
+    }
+
     public List<DataEvolutionCompactTask> plan() {
+        checkState(
+                !stoppedMidBatch && !isBudgetReached(),
+                "Cannot continue scanning after reaching maxPlannedSize.");
         // scan files in snapshot
         List<ManifestEntry> entries = scanner.scan();
         if (!entries.isEmpty()) {
             // do plan compact tasks
-            return planner.compactPlan(entries);
+            long remainingBudget =
+                    maxPlannedSize == Long.MAX_VALUE
+                            ? Long.MAX_VALUE
+                            : Math.max(1L, maxPlannedSize - plannedSize);
+            CompactPlanResult result = planner.compactPlanWithBudget(entries, remainingBudget);
+            plannedSize = saturatedAdd(plannedSize, result.plannedSize);
+            stoppedMidBatch = result.hasUnprocessed;
+            return result.tasks;
         }
 
         return Collections.emptyList();
@@ -294,7 +321,23 @@ public class DataEvolutionCompactCoordinator {
 
     /** Returns the known scan-completion state without scanning additional manifest groups. */
     public boolean isScanFinished() {
-        return scanner.rangeBatches.isScanFinished();
+        return !stoppedMidBatch && scanner.rangeBatches.isScanFinished();
+    }
+
+    static long minReclaimedBlobEstimatedSize(long rowCount, long blobTargetFileSize) {
+        long minBase = Math.min(MIN_RECLAIMED_BLOB_ESTIMATED_SIZE, blobTargetFileSize / 4L);
+        return Math.max(minBase, blobMetaIndexBytes(rowCount));
+    }
+
+    private static long blobMetaIndexBytes(long rowCount) {
+        return rowCount >= Long.MAX_VALUE / BLOB_META_BYTES_PER_ROW
+                ? Long.MAX_VALUE
+                : rowCount * BLOB_META_BYTES_PER_ROW;
+    }
+
+    private static long saturatedAdd(long a, long b) {
+        long sum = a + b;
+        return sum < 0L ? Long.MAX_VALUE : sum;
     }
 
     /** Scanner to generate sorted ManifestEntries. */
@@ -453,7 +496,12 @@ public class DataEvolutionCompactCoordinator {
         }
 
         List<DataEvolutionCompactTask> compactPlan(List<ManifestEntry> input) {
+            return compactPlanWithBudget(input, Long.MAX_VALUE).tasks;
+        }
+
+        CompactPlanResult compactPlanWithBudget(List<ManifestEntry> input, long maxPlannedSize) {
             List<DataEvolutionCompactTask> tasks = new ArrayList<>();
+            long plannedBytes = 0L;
             Map<BinaryRow, List<DataFileMeta>> partitionedFiles = new LinkedHashMap<>();
             for (ManifestEntry entry : input) {
                 partitionedFiles
@@ -461,8 +509,12 @@ public class DataEvolutionCompactCoordinator {
                         .add(entry.file());
             }
 
-            for (Map.Entry<BinaryRow, List<DataFileMeta>> partitionFiles :
-                    partitionedFiles.entrySet()) {
+            List<Map.Entry<BinaryRow, List<DataFileMeta>>> partitionList =
+                    new ArrayList<>(partitionedFiles.entrySet());
+            for (int partIdx = 0; partIdx < partitionList.size(); partIdx++) {
+                Map.Entry<BinaryRow, List<DataFileMeta>> partitionFiles =
+                        partitionList.get(partIdx);
+                boolean hasMorePartitions = partIdx + 1 < partitionList.size();
                 BinaryRow partition = partitionFiles.getKey();
                 List<DataFileMeta> files = partitionFiles.getValue();
                 Map<String, DeletionFile> partitionDeletionFiles =
@@ -520,78 +572,147 @@ public class DataEvolutionCompactCoordinator {
                                                 // merge adjacent files
                                                 f.nonNullFirstRowId() + f.rowCount()));
 
-                for (List<DataFileMeta> continuousDataFiles :
-                        continuousDataRangeHelper.mergeOverlappingRanges(dataFiles)) {
+                List<List<DataFileMeta>> continuousRanges =
+                        continuousDataRangeHelper.mergeOverlappingRanges(dataFiles);
+                for (int rangeIdx = 0; rangeIdx < continuousRanges.size(); rangeIdx++) {
+                    List<DataFileMeta> continuousDataFiles = continuousRanges.get(rangeIdx);
+                    boolean hasMoreRanges = rangeIdx + 1 < continuousRanges.size();
                     RangeHelper<DataFileMeta> logicalRangeHelper =
                             new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
                     List<List<DataFileMeta>> groupedFiles =
                             logicalRangeHelper.mergeOverlappingRanges(continuousDataFiles);
 
                     CompactBin compactBin = new CompactBin(targetFileSize);
-                    for (List<DataFileMeta> fileGroup : groupedFiles) {
+                    for (int groupIdx = 0; groupIdx < groupedFiles.size(); groupIdx++) {
+                        List<DataFileMeta> fileGroup = groupedFiles.get(groupIdx);
+                        boolean hasMoreGroups = groupIdx + 1 < groupedFiles.size();
                         checkArgument(
                                 logicalRangeHelper.areAllRangesSame(fileGroup),
                                 "Data files %s should be all row id ranges same.",
                                 continuousDataFiles);
                         long groupWeight = groupWeight(fileGroup);
                         if (incrementalPlanner != null && fileGroup.size() > 1) {
-                            tasks.addAll(
-                                    triggerTask(
-                                            compactBin.drain(),
-                                            partition,
-                                            dataFileToBlobFiles,
-                                            dataFileToVectorStoreFiles,
-                                            partitionAnchorDvs));
+                            plannedBytes =
+                                    addPlannedTasks(
+                                            tasks,
+                                            triggerTask(
+                                                    compactBin.drain(),
+                                                    partition,
+                                                    dataFileToBlobFiles,
+                                                    dataFileToVectorStoreFiles,
+                                                    partitionAnchorDvs),
+                                            plannedBytes);
+                            if (reachedBudget(plannedBytes, maxPlannedSize)) {
+                                return new CompactPlanResult(tasks, plannedBytes, true);
+                            }
                             // Retained normal versions forbid merging this range with its
                             // neighbours.
-                            tasks.addAll(
-                                    triggerTask(
-                                            compactBin(fileGroup, groupWeight),
-                                            partition,
-                                            dataFileToBlobFiles,
-                                            dataFileToVectorStoreFiles,
-                                            partitionAnchorDvs));
+                            plannedBytes =
+                                    addPlannedTasks(
+                                            tasks,
+                                            triggerTask(
+                                                    compactBin(fileGroup, groupWeight),
+                                                    partition,
+                                                    dataFileToBlobFiles,
+                                                    dataFileToVectorStoreFiles,
+                                                    partitionAnchorDvs),
+                                            plannedBytes);
+                            if (reachedBudget(plannedBytes, maxPlannedSize)) {
+                                return new CompactPlanResult(
+                                        tasks,
+                                        plannedBytes,
+                                        hasMoreGroups || hasMoreRanges || hasMorePartitions);
+                            }
                             continue;
                         }
                         if (groupWeight > targetFileSize) {
-                            tasks.addAll(
+                            plannedBytes =
+                                    addPlannedTasks(
+                                            tasks,
+                                            triggerTask(
+                                                    compactBin.drain(),
+                                                    partition,
+                                                    dataFileToBlobFiles,
+                                                    dataFileToVectorStoreFiles,
+                                                    partitionAnchorDvs),
+                                            plannedBytes);
+                            if (reachedBudget(plannedBytes, maxPlannedSize)) {
+                                return new CompactPlanResult(tasks, plannedBytes, true);
+                            }
+                            // compact current file group to merge field files
+                            plannedBytes =
+                                    addPlannedTasks(
+                                            tasks,
+                                            triggerTask(
+                                                    compactBin(fileGroup, groupWeight),
+                                                    partition,
+                                                    dataFileToBlobFiles,
+                                                    dataFileToVectorStoreFiles,
+                                                    partitionAnchorDvs),
+                                            plannedBytes);
+                            if (reachedBudget(plannedBytes, maxPlannedSize)) {
+                                return new CompactPlanResult(
+                                        tasks,
+                                        plannedBytes,
+                                        hasMoreGroups || hasMoreRanges || hasMorePartitions);
+                            }
+                        } else {
+                            compactBin.add(fileGroup, groupWeight);
+                            if (compactBin.enoughContent()) {
+                                plannedBytes =
+                                        addPlannedTasks(
+                                                tasks,
+                                                triggerTask(
+                                                        compactBin.drain(),
+                                                        partition,
+                                                        dataFileToBlobFiles,
+                                                        dataFileToVectorStoreFiles,
+                                                        partitionAnchorDvs),
+                                                plannedBytes);
+                                if (reachedBudget(plannedBytes, maxPlannedSize)) {
+                                    return new CompactPlanResult(
+                                            tasks,
+                                            plannedBytes,
+                                            hasMoreGroups || hasMoreRanges || hasMorePartitions);
+                                }
+                            }
+                        }
+                    }
+                    plannedBytes =
+                            addPlannedTasks(
+                                    tasks,
                                     triggerTask(
                                             compactBin.drain(),
                                             partition,
                                             dataFileToBlobFiles,
                                             dataFileToVectorStoreFiles,
-                                            partitionAnchorDvs));
-                            // compact current file group to merge field files
-                            tasks.addAll(
-                                    triggerTask(
-                                            compactBin(fileGroup, groupWeight),
-                                            partition,
-                                            dataFileToBlobFiles,
-                                            dataFileToVectorStoreFiles,
-                                            partitionAnchorDvs));
-                        } else {
-                            compactBin.add(fileGroup, groupWeight);
-                            if (compactBin.enoughContent()) {
-                                tasks.addAll(
-                                        triggerTask(
-                                                compactBin.drain(),
-                                                partition,
-                                                dataFileToBlobFiles,
-                                                dataFileToVectorStoreFiles,
-                                                partitionAnchorDvs));
-                            }
-                        }
+                                            partitionAnchorDvs),
+                                    plannedBytes);
+                    if (reachedBudget(plannedBytes, maxPlannedSize)) {
+                        return new CompactPlanResult(
+                                tasks, plannedBytes, hasMoreRanges || hasMorePartitions);
                     }
-                    tasks.addAll(
-                            triggerTask(
-                                    compactBin.drain(),
-                                    partition,
-                                    dataFileToBlobFiles,
-                                    dataFileToVectorStoreFiles,
-                                    partitionAnchorDvs));
                 }
             }
-            return tasks;
+            return new CompactPlanResult(tasks, plannedBytes, false);
+        }
+
+        private long addPlannedTasks(
+                List<DataEvolutionCompactTask> target,
+                List<DataEvolutionCompactTask> added,
+                long currentPlannedBytes) {
+            long updated = currentPlannedBytes;
+            for (DataEvolutionCompactTask task : added) {
+                target.add(task);
+                for (DataFileMeta file : task.compactBefore()) {
+                    updated = saturatedAdd(updated, saturatedAdd(file.fileSize(), openFileCost));
+                }
+            }
+            return updated;
+        }
+
+        private static boolean reachedBudget(long plannedBytes, long maxPlannedSize) {
+            return maxPlannedSize != Long.MAX_VALUE && plannedBytes >= maxPlannedSize;
         }
 
         private void associateDedicatedFiles(
@@ -651,6 +772,7 @@ public class DataEvolutionCompactCoordinator {
 
             if (compactBlob) {
                 Map<AnchorDeletionFile, DeletionVector> binDvCache = new HashMap<>();
+                List<List<DataFileMeta>> blobScopes = new ArrayList<>();
                 if (triggerNormalFile) {
                     List<DataFileMeta> blobFiles = new ArrayList<>();
                     for (DataFileMeta dataFile : dataFiles) {
@@ -658,34 +780,39 @@ public class DataEvolutionCompactCoordinator {
                                 dataFileToBlobFiles.getOrDefault(
                                         dataFile, Collections.emptyList()));
                     }
-                    preloadDeletionVectors(blobFiles, partitionAnchorDvs, binDvCache);
-                    for (List<DataFileMeta> blobFilesToCompact :
-                            blobFileGroupsToCompact(blobFiles, partitionAnchorDvs, binDvCache)) {
-                        Range taskRange = checkContiguousRowRange(blobFilesToCompact);
-                        tasks.add(
-                                new DataEvolutionBlobCompactTask(
-                                        partition,
-                                        blobFilesToCompact,
-                                        overlappingAnchorDeletionFiles(
-                                                taskRange, partitionAnchorDvs)));
+                    if (!blobFiles.isEmpty()) {
+                        blobScopes.add(blobFiles);
                     }
                 } else {
-                    List<DataFileMeta> binBlobFiles = new ArrayList<>();
-                    for (DataFileMeta dataFile : dataFiles) {
-                        binBlobFiles.addAll(
-                                dataFileToBlobFiles.getOrDefault(
-                                        dataFile, Collections.emptyList()));
-                    }
-                    preloadDeletionVectors(binBlobFiles, partitionAnchorDvs, binDvCache);
                     for (DataFileMeta dataFile : dataFiles) {
                         List<DataFileMeta> fileBlobFiles =
                                 dataFileToBlobFiles.getOrDefault(dataFile, Collections.emptyList());
-                        if (fileBlobFiles.isEmpty()) {
-                            continue;
+                        if (!fileBlobFiles.isEmpty()) {
+                            blobScopes.add(fileBlobFiles);
                         }
+                    }
+                }
+
+                if (!blobScopes.isEmpty()) {
+                    Map<DataFileMeta, BlobReclaimInfo> preResolvedReclaimInfo = new HashMap<>();
+                    List<DataFileMeta> unresolvedBlobFiles = new ArrayList<>();
+                    for (List<DataFileMeta> scopeFiles : blobScopes) {
+                        collectPreResolvedBlobReclaim(
+                                scopeFiles,
+                                partitionAnchorDvs,
+                                preResolvedReclaimInfo,
+                                unresolvedBlobFiles);
+                    }
+                    if (!unresolvedBlobFiles.isEmpty()) {
+                        preloadDeletionVectors(unresolvedBlobFiles, partitionAnchorDvs, binDvCache);
+                    }
+                    for (List<DataFileMeta> scopeFiles : blobScopes) {
                         for (List<DataFileMeta> blobFilesToCompact :
                                 blobFileGroupsToCompact(
-                                        fileBlobFiles, partitionAnchorDvs, binDvCache)) {
+                                        scopeFiles,
+                                        partitionAnchorDvs,
+                                        binDvCache,
+                                        preResolvedReclaimInfo)) {
                             Range taskRange = checkContiguousRowRange(blobFilesToCompact);
                             tasks.add(
                                     new DataEvolutionBlobCompactTask(
@@ -823,10 +950,263 @@ public class DataEvolutionCompactCoordinator {
             return weight;
         }
 
+        private void collectPreResolvedBlobReclaim(
+                List<DataFileMeta> blobFiles,
+                TreeMap<Long, AnchorDeletionFile> anchorDvsByStart,
+                Map<DataFileMeta, BlobReclaimInfo> preResolved,
+                List<DataFileMeta> unresolved) {
+            if (anchorDvsByStart.isEmpty()) {
+                return;
+            }
+            Map<Integer, List<DataFileMeta>> fieldIdToFiles = new LinkedHashMap<>();
+            for (DataFileMeta blobFile : blobFiles) {
+                int fieldId = blobFieldId(blobFile);
+                if (currentBlobFieldIds == null || currentBlobFieldIds.contains(fieldId)) {
+                    fieldIdToFiles.computeIfAbsent(fieldId, key -> new ArrayList<>()).add(blobFile);
+                }
+            }
+            for (List<DataFileMeta> files : fieldIdToFiles.values()) {
+                evaluateAnchorAlignedBlobReclaim(files, anchorDvsByStart, preResolved, unresolved);
+            }
+        }
+
+        /**
+         * Evaluates DV reclaim solely from anchor index-manifest metadata (zero physical DV reads)
+         * whenever a column's blob files contiguously align with an anchor normal file's row-ID
+         * range. Non-aligned / spanning / null-cardinality files are added to {@code unresolved} to
+         * fall back to exact physical DV reads.
+         */
+        private void evaluateAnchorAlignedBlobReclaim(
+                List<DataFileMeta> files,
+                TreeMap<Long, AnchorDeletionFile> anchorDvsByStart,
+                Map<DataFileMeta, BlobReclaimInfo> preResolved,
+                List<DataFileMeta> unresolved) {
+            List<DataFileMeta> sortedFiles = new ArrayList<>(files);
+            sortedFiles.sort(
+                    comparingLong(DataFileMeta::nonNullFirstRowId)
+                            .thenComparingLong(DataFileMeta::maxSequenceNumber));
+
+            RangeHelper<DataFileMeta> rangeHelper =
+                    new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
+            Map<AnchorDeletionFile, List<AlignedBlobRangeGroup>> groupsByAnchor =
+                    new LinkedHashMap<>();
+            List<DataFileMeta> fallbackFiles = new ArrayList<>();
+
+            for (List<DataFileMeta> rowRangeGroup :
+                    rangeHelper.mergeOverlappingRanges(sortedFiles)) {
+                List<Range> rowRanges =
+                        rowRangeGroup.stream()
+                                .map(DataFileMeta::nonNullRowIdRange)
+                                .collect(Collectors.toList());
+                Range groupRange = Range.sortAndMergeOverlap(rowRanges).get(0);
+                List<AnchorDeletionFile> anchors =
+                        overlappingAnchorDeletionFiles(groupRange, anchorDvsByStart);
+                if (anchors.isEmpty()) {
+                    for (DataFileMeta file : rowRangeGroup) {
+                        preResolved.put(file, unchangedBlobReclaimInfo(file, 0L));
+                    }
+                    continue;
+                }
+                if (anchors.size() == 1) {
+                    AnchorDeletionFile anchor = anchors.get(0);
+                    Range anchorRange = anchor.rowIdRange();
+                    if (anchor.deletionFile().cardinality() != null
+                            && groupRange.from >= anchorRange.from
+                            && groupRange.to <= anchorRange.to
+                            && (rowRangeGroup.size() == 1
+                                    || rangeHelper.areAllRangesSame(rowRangeGroup))) {
+                        groupsByAnchor
+                                .computeIfAbsent(anchor, ignored -> new ArrayList<>())
+                                .add(new AlignedBlobRangeGroup(groupRange, rowRangeGroup));
+                        continue;
+                    }
+                }
+                boolean allWholeAnchorsWithCardinality = true;
+                for (AnchorDeletionFile anchor : anchors) {
+                    Range anchorRange = anchor.rowIdRange();
+                    if (anchor.deletionFile().cardinality() == null
+                            || anchorRange.from < groupRange.from
+                            || anchorRange.to > groupRange.to) {
+                        allWholeAnchorsWithCardinality = false;
+                        break;
+                    }
+                }
+                if (allWholeAnchorsWithCardinality && rangeHelper.areAllRangesSame(rowRangeGroup)) {
+                    long totalDeleted = 0L;
+                    for (AnchorDeletionFile anchor : anchors) {
+                        totalDeleted =
+                                Math.addExact(totalDeleted, anchor.deletionFile().cardinality());
+                    }
+                    for (DataFileMeta file : rowRangeGroup) {
+                        preResolved.put(file, blobReclaimInfoForCount(file, totalDeleted));
+                    }
+                } else {
+                    fallbackFiles.addAll(rowRangeGroup);
+                }
+            }
+
+            for (Map.Entry<AnchorDeletionFile, List<AlignedBlobRangeGroup>> entry :
+                    groupsByAnchor.entrySet()) {
+                AnchorDeletionFile anchor = entry.getKey();
+                Range anchorRange = anchor.rowIdRange();
+                List<AlignedBlobRangeGroup> anchorGroups = entry.getValue();
+                if (!contiguouslyCovers(anchorGroups, anchorRange)) {
+                    for (AlignedBlobRangeGroup group : anchorGroups) {
+                        fallbackFiles.addAll(group.files);
+                    }
+                    continue;
+                }
+
+                long anchorRowCount = anchorRange.count();
+                long anchorDeleted = anchor.deletionFile().cardinality();
+                long totalPurged = 0L;
+                List<Map<DataFileMeta, Long>> groupEffectivePurgedList =
+                        new ArrayList<>(anchorGroups.size());
+                for (AlignedBlobRangeGroup group : anchorGroups) {
+                    Map<DataFileMeta, Long> effectivePurgedByFile =
+                            effectivePurgedByFile(group.files);
+                    groupEffectivePurgedList.add(effectivePurgedByFile);
+                    long groupBaselinePurged = Long.MAX_VALUE;
+                    for (long effectivePurged : effectivePurgedByFile.values()) {
+                        groupBaselinePurged = Math.min(groupBaselinePurged, effectivePurged);
+                    }
+                    totalPurged =
+                            Math.addExact(
+                                    totalPurged,
+                                    Math.min(groupBaselinePurged, group.range.count()));
+                }
+
+                long unpurged = Math.max(0L, anchorDeleted - totalPurged);
+                long liveBefore = Math.max(0L, anchorRowCount - totalPurged);
+                boolean groupNeedsReclaim =
+                        needsDvReclaim(anchorRowCount, totalPurged, anchorDeleted);
+                double groupDeleteFraction =
+                        liveBefore > 0L ? (double) unpurged / (double) liveBefore : 0.0d;
+                double remainingFraction = Math.max(0.0d, 1.0d - groupDeleteFraction);
+
+                for (int i = 0; i < anchorGroups.size(); i++) {
+                    AlignedBlobRangeGroup group = anchorGroups.get(i);
+                    Map<DataFileMeta, Long> effectivePurgedByFile = groupEffectivePurgedList.get(i);
+                    for (DataFileMeta file : group.files) {
+                        long rowCount = file.rowCount();
+                        long purged =
+                                Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), rowCount));
+                        long effectivePurged = effectivePurgedByFile.get(file);
+                        if (!groupNeedsReclaim || purged >= rowCount) {
+                            preResolved.put(file, unchangedBlobReclaimInfo(file, effectivePurged));
+                        } else {
+                            long estimatedSize =
+                                    Math.max(
+                                            Math.round(file.fileSize() * remainingFraction),
+                                            minReclaimedBlobEstimatedSize(rowCount));
+                            long fileLiveBefore = Math.max(0L, rowCount - effectivePurged);
+                            long estNewDeleted =
+                                    fileLiveBefore > 0L
+                                            ? Math.max(
+                                                    1L,
+                                                    (long)
+                                                            Math.ceil(
+                                                                    fileLiveBefore
+                                                                            * groupDeleteFraction))
+                                            : 0L;
+                            long estCurrentDeleted =
+                                    Math.min(rowCount, effectivePurged + estNewDeleted);
+                            preResolved.put(
+                                    file,
+                                    new BlobReclaimInfo(true, estimatedSize, estCurrentDeleted));
+                        }
+                    }
+                }
+            }
+
+            unresolved.addAll(fallbackFiles);
+        }
+
+        private boolean contiguouslyCovers(List<AlignedBlobRangeGroup> groups, Range anchorRange) {
+            if (groups.isEmpty() || groups.get(0).range.from != anchorRange.from) {
+                return false;
+            }
+            long expectedFrom = anchorRange.from;
+            for (AlignedBlobRangeGroup group : groups) {
+                if (group.range.from != expectedFrom) {
+                    return false;
+                }
+                if (group.range.to == anchorRange.to) {
+                    return group == groups.get(groups.size() - 1);
+                }
+                if (group.range.to == Long.MAX_VALUE) {
+                    return false;
+                }
+                expectedFrom = group.range.to + 1L;
+            }
+            return false;
+        }
+
+        private Map<DataFileMeta, Long> effectivePurgedByFile(List<DataFileMeta> files) {
+            Map<DataFileMeta, Long> result = new HashMap<>(files.size());
+            if (files.size() == 1) {
+                DataFileMeta file = files.get(0);
+                long purged =
+                        Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), file.rowCount()));
+                result.put(file, purged);
+                return result;
+            }
+            List<DataFileMeta> ordered = new ArrayList<>(files);
+            ordered.sort(
+                    comparingLong(DataFileMeta::maxSequenceNumber)
+                            .thenComparingLong(file -> file.deleteRowCount().orElse(0L)));
+            long maxPurgedSoFar = 0L;
+            for (DataFileMeta file : ordered) {
+                long purged =
+                        Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), file.rowCount()));
+                long effectivePurged = Math.max(purged, maxPurgedSoFar);
+                maxPurgedSoFar = effectivePurged;
+                result.put(file, effectivePurged);
+            }
+            return result;
+        }
+
+        private BlobReclaimInfo unchangedBlobReclaimInfo(
+                DataFileMeta blobFile, long currentDeleted) {
+            long rowCount = blobFile.rowCount();
+            long purged = Math.max(0L, Math.min(blobFile.deleteRowCount().orElse(0L), rowCount));
+            long effectiveFileSize =
+                    purged > 0L
+                            ? Math.max(blobFile.fileSize(), minReclaimedBlobEstimatedSize(rowCount))
+                            : blobFile.fileSize();
+            return new BlobReclaimInfo(false, effectiveFileSize, currentDeleted);
+        }
+
+        private BlobReclaimInfo blobReclaimInfoForCount(
+                DataFileMeta blobFile, long currentDeleted) {
+            long rowCount = blobFile.rowCount();
+            long purged = Math.max(0L, Math.min(blobFile.deleteRowCount().orElse(0L), rowCount));
+            long effectiveFileSize =
+                    purged > 0L
+                            ? Math.max(blobFile.fileSize(), minReclaimedBlobEstimatedSize(rowCount))
+                            : blobFile.fileSize();
+            if (purged >= rowCount) {
+                return new BlobReclaimInfo(false, effectiveFileSize, purged);
+            }
+            if (!needsDvReclaim(rowCount, purged, currentDeleted)) {
+                return new BlobReclaimInfo(false, effectiveFileSize, currentDeleted);
+            }
+            long liveBefore = rowCount - purged;
+            long newDeleted = currentDeleted - purged;
+            double remainingFraction =
+                    Math.max(0.0d, 1.0d - (double) newDeleted / (double) liveBefore);
+            long estimatedSize =
+                    Math.max(
+                            Math.round(blobFile.fileSize() * remainingFraction),
+                            minReclaimedBlobEstimatedSize(rowCount));
+            return new BlobReclaimInfo(true, estimatedSize, currentDeleted);
+        }
+
         private List<List<DataFileMeta>> blobFileGroupsToCompact(
                 List<DataFileMeta> blobFiles,
                 TreeMap<Long, AnchorDeletionFile> anchorDvsByStart,
-                Map<AnchorDeletionFile, DeletionVector> dvCache) {
+                Map<AnchorDeletionFile, DeletionVector> dvCache,
+                Map<DataFileMeta, BlobReclaimInfo> preResolvedReclaimInfo) {
             Map<Integer, List<DataFileMeta>> fieldIdToFiles = new LinkedHashMap<>();
             for (DataFileMeta blobFile : blobFiles) {
                 int fieldId = blobFieldId(blobFile);
@@ -837,7 +1217,9 @@ public class DataEvolutionCompactCoordinator {
 
             List<List<DataFileMeta>> result = new ArrayList<>();
             for (List<DataFileMeta> files : fieldIdToFiles.values()) {
-                result.addAll(fileGroupsToCompact(files, anchorDvsByStart, dvCache));
+                result.addAll(
+                        fileGroupsToCompact(
+                                files, anchorDvsByStart, dvCache, preResolvedReclaimInfo));
             }
             return result;
         }
@@ -845,7 +1227,8 @@ public class DataEvolutionCompactCoordinator {
         private List<List<DataFileMeta>> fileGroupsToCompact(
                 List<DataFileMeta> files,
                 TreeMap<Long, AnchorDeletionFile> anchorDvsByStart,
-                Map<AnchorDeletionFile, DeletionVector> dvCache) {
+                Map<AnchorDeletionFile, DeletionVector> dvCache,
+                Map<DataFileMeta, BlobReclaimInfo> preResolvedReclaimInfo) {
             List<List<DataFileMeta>> result = new ArrayList<>();
             List<DataFileMeta> sortedFiles = new ArrayList<>(files);
             sortedFiles.sort(
@@ -855,7 +1238,12 @@ public class DataEvolutionCompactCoordinator {
             Map<DataFileMeta, BlobReclaimInfo> reclaimInfoByFile =
                     new HashMap<>(sortedFiles.size());
             for (DataFileMeta file : sortedFiles) {
-                reclaimInfoByFile.put(file, evaluateBlobReclaim(file, anchorDvsByStart, dvCache));
+                BlobReclaimInfo preResolved = preResolvedReclaimInfo.get(file);
+                reclaimInfoByFile.put(
+                        file,
+                        preResolved != null
+                                ? preResolved
+                                : evaluateBlobReclaim(file, anchorDvsByStart, dvCache));
             }
 
             RangeHelper<DataFileMeta> rangeHelper =
@@ -1068,14 +1456,8 @@ public class DataEvolutionCompactCoordinator {
         }
 
         private long minReclaimedBlobEstimatedSize(long rowCount) {
-            long minBase = Math.min(MIN_RECLAIMED_BLOB_ESTIMATED_SIZE, blobTargetFileSize / 4L);
-            return Math.max(minBase, blobMetaIndexBytes(rowCount));
-        }
-
-        private static long blobMetaIndexBytes(long rowCount) {
-            return rowCount >= Long.MAX_VALUE / BLOB_META_BYTES_PER_ROW
-                    ? Long.MAX_VALUE
-                    : rowCount * BLOB_META_BYTES_PER_ROW;
+            return DataEvolutionCompactCoordinator.minReclaimedBlobEstimatedSize(
+                    rowCount, blobTargetFileSize);
         }
 
         private void preloadDeletionVectors(
@@ -1235,6 +1617,31 @@ public class DataEvolutionCompactCoordinator {
                     blobFile);
             RowType rowType = schemaFetcher.apply(blobFile.schemaId());
             return rowType.getField(blobFile.writeCols().get(0)).id();
+        }
+    }
+
+    static final class CompactPlanResult {
+
+        final List<DataEvolutionCompactTask> tasks;
+        final long plannedSize;
+        final boolean hasUnprocessed;
+
+        CompactPlanResult(
+                List<DataEvolutionCompactTask> tasks, long plannedSize, boolean hasUnprocessed) {
+            this.tasks = tasks;
+            this.plannedSize = plannedSize;
+            this.hasUnprocessed = hasUnprocessed;
+        }
+    }
+
+    private static final class AlignedBlobRangeGroup {
+
+        private final Range range;
+        private final List<DataFileMeta> files;
+
+        private AlignedBlobRangeGroup(Range range, List<DataFileMeta> files) {
+            this.range = range;
+            this.files = files;
         }
     }
 

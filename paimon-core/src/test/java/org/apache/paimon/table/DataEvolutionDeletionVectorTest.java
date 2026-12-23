@@ -3542,6 +3542,85 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         assertThat(afterBlobB.deleteRowCount()).contains(0L);
     }
 
+    @Test
+    public void testSkewedMultiBlobGroupSkipsHealthyLargeBlobsOnWorkerAndConverges()
+            throws Exception {
+        String tableName = "skewed_multi_blob_worker_skip";
+        int blobPayloadSize = 64 * 1024;
+        // 300 KB rolls 20 x 64 KB rows into 4 large blob files: [0..4], [5..9], [10..14], [15..19].
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "300 KB");
+        writeLargeBlobRows(table, 20, blobPayloadSize);
+
+        assertThat(normalFiles(table)).hasSize(1);
+        List<DataFileMeta> initialBlobs = blobFiles(table);
+        assertThat(initialBlobs).hasSize(4);
+
+        // Delete 100% of blob 0 (rows 0..4) and 0% of blobs 1, 2, 3 -> 5/20 = 25% group deletions.
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 19), 0, 1, 2, 3, 4)));
+
+        // Threshold 20% <= 25% group ratio. Keep blobTargetFileSize = 300 KB so group remaining
+        // fraction (75% -> ~240 KB < 300 KB) pairs [b0, b1] and [b2, b3]. Worker must compact
+        // [b0, b1] (b0 qualifies at 100%) and SKIP [b2, b3] (both >= 300 KB with 0% deletions)!
+        Map<String, String> compactOptions = new HashMap<>();
+        compactOptions.put(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.2");
+        compactOptions.put(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "300 KB");
+        compactDataEvolutionTable(table.copy(compactOptions), true);
+
+        table = getTable(identifier(tableName)).copy(compactOptions);
+        List<DataFileMeta> afterBlobs = blobFiles(table);
+        assertThat(afterBlobs).hasSize(3);
+        // [b0, b1] compacted into one [0..9] file with 5 deleted rows purged.
+        assertThat(afterBlobs.get(0).nonNullRowIdRange()).isEqualTo(new Range(0, 9));
+        assertThat(afterBlobs.get(0).deleteRowCount()).contains(5L);
+        // Healthy large files b2 and b3 were skipped on the worker -> exact original file names!
+        assertThat(afterBlobs.get(1).fileName()).isEqualTo(initialBlobs.get(2).fileName());
+        assertThat(afterBlobs.get(2).fileName()).isEqualTo(initialBlobs.get(3).fileName());
+
+        assertLargeBlobRowsWithRowIds(table, 20, blobPayloadSize, 0, 1, 2, 3, 4);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+    }
+
+    @Test
+    public void testCoordinatorWithMaxPlannedSizeEndsEarlyAndResumesAcrossSnapshots()
+            throws Exception {
+        String tableName = "coordinator_budget_early_stop";
+        int blobPayloadSize = 64 * 1024;
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "128 MB");
+        // Write 3 separate normal + blob file groups ([0..4], [5..9], [10..14]).
+        for (int g = 0; g < 3; g++) {
+            writeLargeBlobRows(table, 5, blobPayloadSize);
+        }
+        assertThat(normalFiles(table)).hasSize(3);
+        assertThat(blobFiles(table)).hasSize(3);
+
+        // Delete 2/5 (40% >= 30%) rows in each of the 3 groups.
+        commitDeletionVectors(
+                table,
+                Arrays.asList(
+                        new DvSpec(new Range(0, 4), 1, 3),
+                        new DvSpec(new Range(5, 9), 6, 8),
+                        new DvSpec(new Range(10, 14), 11, 13)));
+
+        Map<String, String> compactOptions = new HashMap<>();
+        compactOptions.put(CoreOptions.TARGET_FILE_SIZE.key(), "1 b");
+        compactOptions.put(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "100 KB");
+        FileStoreTable compactTable = getTable(identifier(tableName)).copy(compactOptions);
+        Snapshot snapshot = compactTable.latestSnapshot().get();
+
+        // Budget smaller than 2 blob files (~320 KB each) -> stops after first group only!
+        DataEvolutionCompactCoordinator coordinator =
+                new DataEvolutionCompactCoordinator(compactTable, true, false, snapshot)
+                        .withMaxPlannedSize(200L * 1024L);
+        List<DataEvolutionCompactTask> round1Tasks = coordinator.plan();
+        assertThat(round1Tasks).hasSize(1);
+        assertThat(coordinator.isBudgetReached()).isTrue();
+        assertThat(coordinator.isScanFinished()).isFalse();
+        assertThatThrownBy(coordinator::plan)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("maxPlannedSize");
+    }
+
     private static List<DataFileMeta> partitionBlobFiles(
             FileStoreTable table, BinaryRow partition) {
         return table.store().newScan().plan().files().stream()

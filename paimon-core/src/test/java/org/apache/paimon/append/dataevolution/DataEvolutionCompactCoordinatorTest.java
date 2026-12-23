@@ -1679,21 +1679,20 @@ public class DataEvolutionCompactCoordinatorTest {
                         new long[] {0L, 1L, 2L, 3L},
                         new long[] {0L, 1L, 2L, 3L});
 
-        // 3 normal files (10 rows each), each split into 2 blob files ([0..4] 80% deleted and
-        // [5..9] 0% deleted) so intersection != anchorRange forces reading the DV bitmaps.
-        List<ManifestEntry> entries = new ArrayList<>();
+        // Case 1: 3 normal files (10 rows each), each contiguously covered by 2 aligned blob files
+        // ([0..4] and [5..9]). Anchor-aligned evaluation uses index-manifest cardinality directly
+        // without opening the physical DV file at all (openCount == 0).
+        List<ManifestEntry> alignedEntries = new ArrayList<>();
         Map<String, DeletionFile> dvs = new HashMap<>();
         for (int i = 0; i < 3; i++) {
             String normalName = "n" + i + ".parquet";
             long base = i * 10L;
-            entries.add(makeEntry(normalName, base, 10L, 100));
-            entries.add(makeBlobEntry("b" + i + "_a.blob", base, 5L, 64L * mb, "pic"));
-            entries.add(makeBlobEntry("b" + i + "_b.blob", base + 5L, 5L, 64L * mb, "pic"));
+            alignedEntries.add(makeEntry(normalName, base, 10L, 100));
+            alignedEntries.add(makeBlobEntry("b" + i + "_a.blob", base, 5L, 64L * mb, "pic"));
+            alignedEntries.add(makeBlobEntry("b" + i + "_b.blob", base + 5L, 5L, 64L * mb, "pic"));
             dvs.put(normalName, sharedDvs.get(i));
         }
 
-        // Test both triggerNormalFile=false (minFileNum=5) and triggerNormalFile=true
-        // (minFileNum=2): all 3 anchor DVs share one physical file -> opened ONLY ONCE.
         for (long minFileNum : new long[] {5L, 2L}) {
             AtomicInteger openCount = new AtomicInteger();
             FileIO countingFileIO =
@@ -1715,12 +1714,48 @@ public class DataEvolutionCompactCoordinatorTest {
                                             0.3d,
                                             blobRowType,
                                             countingFileIO)
-                                    .compactPlan(entries));
+                                    .compactPlan(alignedEntries));
+            assertThat(blobTasks).hasSize(3);
+            assertThat(openCount.get()).isZero();
+        }
+
+        // Case 2: Non-aligned partial coverage (only [0..4] present under each 10-row normal file)
+        // falls back to reading the physical DV bitmaps, and still reuses a single input stream per
+        // physical DV file (openCount == 1).
+        List<ManifestEntry> partialEntries = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            String normalName = "n" + i + ".parquet";
+            long base = i * 10L;
+            partialEntries.add(makeEntry(normalName, base, 10L, 100));
+            partialEntries.add(makeBlobEntry("b" + i + "_a.blob", base, 5L, 64L * mb, "pic"));
+        }
+        for (long minFileNum : new long[] {5L, 2L}) {
+            AtomicInteger openCount = new AtomicInteger();
+            FileIO countingFileIO =
+                    new LocalFileIO() {
+                        @Override
+                        public SeekableInputStream newInputStream(Path path) throws IOException {
+                            if (path.toString().equals(sharedDvPath.toString())) {
+                                openCount.incrementAndGet();
+                            }
+                            return super.newInputStream(path);
+                        }
+                    };
+            List<DataEvolutionCompactTask> blobTasks =
+                    blobTasksOnly(
+                            blobDvPlanner(
+                                            64L * mb,
+                                            minFileNum,
+                                            dvs,
+                                            0.3d,
+                                            blobRowType,
+                                            countingFileIO)
+                                    .compactPlan(partialEntries));
             assertThat(blobTasks).hasSize(3);
             assertThat(openCount.get()).isEqualTo(1);
         }
 
-        // Already 100%-purged blob files must not open the physical DV file at all.
+        // Case 3: Already 100%-purged blob files must not open the physical DV file at all.
         List<ManifestEntry> fullyPurgedEntries = new ArrayList<>();
         for (int i = 0; i < 3; i++) {
             String normalName = "n" + i + ".parquet";
@@ -1760,6 +1795,89 @@ public class DataEvolutionCompactCoordinatorTest {
                                 .compactPlan(fullyPurgedEntries));
         assertThat(purgedTasks).isEmpty();
         assertThat(purgedOpenCount.get()).isZero();
+    }
+
+    @Test
+    public void testAnchorAlignedGroupReclaimUsesMetadataAndConvergesWithoutPhysicalDvReads() {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        long mb = 1024L * 1024L;
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntry("n0.parquet", 0L, 10L, 20_000),
+                        makeBlobEntry("b0.blob", 0L, 5L, 64L * mb, "pic"),
+                        makeBlobEntry("b1.blob", 5L, 5L, 64L * mb, "pic"));
+        // 2/10 = 20% group deletions, with fileIO == null to prove zero physical DV reads.
+        Map<String, DeletionFile> dvs =
+                Collections.singletonMap("n0.parquet", new DeletionFile("missing-dv", 0L, 16L, 2L));
+
+        // Threshold 30% > 20% group ratio -> no tasks emitted and no physical DV access.
+        assertThat(
+                        blobTasksOnly(
+                                blobDvPlanner(32L * mb, 5L, dvs, 0.3d, blobRowType)
+                                        .compactPlan(entries)))
+                .isEmpty();
+
+        // Threshold 20% <= 20% group ratio -> both standalone files emitted for worker screening.
+        List<DataEvolutionCompactTask> tasks =
+                blobTasksOnly(
+                        blobDvPlanner(32L * mb, 5L, dvs, 0.2d, blobRowType).compactPlan(entries));
+        assertThat(tasks).hasSize(2);
+
+        // Once b0 records deleteRowCount = 2 (sum purged == anchor cardinality 2), unpurged == 0 ->
+        // zero tasks emitted on next plan.
+        ManifestEntry purgedB0 =
+                ManifestEntry.create(
+                        entries.get(1).kind(),
+                        entries.get(1).partition(),
+                        entries.get(1).bucket(),
+                        entries.get(1).totalBuckets(),
+                        entries.get(1).file().assignDeleteRowCount(2L));
+        List<ManifestEntry> afterPurge = Arrays.asList(entries.get(0), purgedB0, entries.get(2));
+        assertThat(
+                        blobTasksOnly(
+                                blobDvPlanner(32L * mb, 5L, dvs, 0.2d, blobRowType)
+                                        .compactPlan(afterPurge)))
+                .isEmpty();
+    }
+
+    @Test
+    public void testCompactPlannerBudgetEarlyStopPreservesAtomicBinsAndTracksUnprocessed() {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        long mb = 1024L * 1024L;
+
+        // 4 oversized normal files (targetFileSize = 10_000, normal size = 20_000 -> 1 normal file
+        // per bin). Normal 0 has 0% deletions (produces no tasks -> consumes 0 budget!). Normals
+        // 1, 2, 3 each have 2 x 64 MiB blobs (128 MiB per bin) with 50% deletions.
+        List<ManifestEntry> entries = new ArrayList<>();
+        Map<String, DeletionFile> dvs = new HashMap<>();
+        for (int i = 0; i < 4; i++) {
+            String normalName = "n" + i + ".parquet";
+            long base = i * 10L;
+            entries.add(makeEntry(normalName, base, 10L, 20_000));
+            entries.add(makeBlobEntry("b" + i + "_0.blob", base, 5L, 64L * mb, "pic"));
+            entries.add(makeBlobEntry("b" + i + "_1.blob", base + 5L, 5L, 64L * mb, "pic"));
+            if (i > 0) {
+                dvs.put(normalName, new DeletionFile("dv-" + i, 0L, 16L, 5L));
+            }
+        }
+
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                blobDvPlanner(16L * mb, 5L, dvs, 0.3d, blobRowType);
+
+        // Budget = 100 MiB: bin 0 produces 0 tasks (must NOT consume budget); bin 1 emits BOTH of
+        // its 64 MiB blob tasks atomically (128 MiB >= 100 MiB) and stops before bins 2 & 3.
+        DataEvolutionCompactCoordinator.CompactPlanResult partial =
+                planner.compactPlanWithBudget(entries, 100L * mb);
+        assertThat(partial.tasks).hasSize(2);
+        assertThat(partial.tasks.get(0).compactBefore().get(0).fileName()).isEqualTo("b1_0.blob");
+        assertThat(partial.tasks.get(1).compactBefore().get(0).fileName()).isEqualTo("b1_1.blob");
+        assertThat(partial.hasUnprocessed).isTrue();
+
+        // Budget = 300 MiB: bins 1, 2, 3 emit 384 MiB on the VERY LAST bin -> hasUnprocessed=false!
+        DataEvolutionCompactCoordinator.CompactPlanResult exactEnd =
+                planner.compactPlanWithBudget(entries, 300L * mb);
+        assertThat(exactEnd.tasks).hasSize(6);
+        assertThat(exactEnd.hasUnprocessed).isFalse();
     }
 
     private static List<DeletionFile> writeSharedDvFile(

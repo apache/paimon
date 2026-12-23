@@ -119,6 +119,14 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         DataFilePathFactory pathFactory =
                 store.pathFactory().createDataFilePathFactory(partition, 0);
 
+        DeletionVectorCursor deletionVectorCursor =
+                deletionFiles.isEmpty()
+                        ? null
+                        : new DeletionVectorCursor(table.fileIO(), deletionFiles);
+        if (shouldSkipCompaction(options, sortedCompactBefore, deletionVectorCursor)) {
+            return commitMessage(Collections.emptyList(), Collections.emptyList());
+        }
+
         DataSplit dataSplit =
                 DataSplit.builder()
                         .withPartition(partition)
@@ -131,10 +139,6 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                 createBlobFileWriter(table, options, blobWriteType, blobField.name(), pathFactory);
 
         GenericRow nullRow = new GenericRow(1);
-        DeletionVectorCursor deletionVectorCursor =
-                deletionFiles.isEmpty()
-                        ? null
-                        : new DeletionVectorCursor(table.fileIO(), deletionFiles);
         long currentRowId = compactBeforeRange.from;
         long deletedRowCount = 0L;
         try (RecordReaderIterator<InternalRow> iterator =
@@ -177,6 +181,72 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         checkSameRowRange("Blob compact files", sortedCompactBefore, compactAfter);
 
         return commitMessage(sortedCompactBefore, compactAfter);
+    }
+
+    /**
+     * When planning uses anchor-level DV metadata without reading physical DV bitmaps on the
+     * coordinator, a skewed delete inside one normal file may emit tasks whose individual blob
+     * files fall below {@code blob-compaction.delete-ratio-threshold}. Skip rewriting them here on
+     * the worker when neither overlapping versions nor normal size-based merging require
+     * compaction.
+     */
+    private static boolean shouldSkipCompaction(
+            CoreOptions options,
+            List<DataFileMeta> sortedCompactBefore,
+            @Nullable DeletionVectorCursor deletionVectorCursor)
+            throws IOException {
+        if (deletionVectorCursor == null
+                || !options.deletionVectorsEnabled()
+                || !options.blobCompactionRemoveDeletedPayloads()) {
+            return false;
+        }
+        for (int i = 1; i < sortedCompactBefore.size(); i++) {
+            Range previous = sortedCompactBefore.get(i - 1).nonNullRowIdRange();
+            Range current = sortedCompactBefore.get(i).nonNullRowIdRange();
+            if (current.from <= previous.to) {
+                return false;
+            }
+        }
+        long blobTargetFileSize = options.blobTargetFileSize();
+        if (sortedCompactBefore.size() >= 2) {
+            int consecutiveSmallFiles = 0;
+            for (DataFileMeta file : sortedCompactBefore) {
+                long rowCount = file.rowCount();
+                long purged = Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), rowCount));
+                long effectiveSize =
+                        purged > 0L
+                                ? Math.max(
+                                        file.fileSize(),
+                                        DataEvolutionCompactCoordinator
+                                                .minReclaimedBlobEstimatedSize(
+                                                        rowCount, blobTargetFileSize))
+                                : file.fileSize();
+                if (effectiveSize < blobTargetFileSize) {
+                    consecutiveSmallFiles++;
+                    if (consecutiveSmallFiles >= 2) {
+                        return false;
+                    }
+                } else {
+                    consecutiveSmallFiles = 0;
+                }
+            }
+        }
+
+        double threshold = options.blobCompactionDeleteRatioThreshold();
+        for (DataFileMeta file : sortedCompactBefore) {
+            long rowCount = file.rowCount();
+            long purged = Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), rowCount));
+            long liveBefore = rowCount - purged;
+            if (liveBefore <= 0L) {
+                continue;
+            }
+            long currentDeleted = deletionVectorCursor.countDeleted(file.nonNullRowIdRange());
+            long newDeleted = currentDeleted - purged;
+            if (newDeleted > 0L && (double) newDeleted / (double) liveBefore >= threshold) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private FileWriter<InternalRow, DataFileMeta> createBlobFileWriter(
@@ -327,6 +397,7 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
 
         private final FileIO fileIO;
         private final List<AnchorDeletionFile> deletionFiles;
+        private final DeletionVector[] cachedDeletionVectors;
 
         private int anchorIndex;
         @Nullable private Range currentRange;
@@ -335,6 +406,48 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         private DeletionVectorCursor(FileIO fileIO, List<AnchorDeletionFile> deletionFiles) {
             this.fileIO = fileIO;
             this.deletionFiles = deletionFiles;
+            this.cachedDeletionVectors = new DeletionVector[deletionFiles.size()];
+        }
+
+        private long countDeleted(Range targetRange) throws IOException {
+            long totalDeleted = 0L;
+            for (int i = 0; i < deletionFiles.size(); i++) {
+                AnchorDeletionFile anchor = deletionFiles.get(i);
+                Range anchorRange = anchor.rowIdRange();
+                if (anchorRange.to < targetRange.from) {
+                    continue;
+                }
+                if (anchorRange.from > targetRange.to) {
+                    break;
+                }
+                Range intersection = Range.intersection(targetRange, anchorRange);
+                if (intersection == null) {
+                    continue;
+                }
+                if (intersection.equals(anchorRange)
+                        && anchor.deletionFile().cardinality() != null) {
+                    totalDeleted += anchor.deletionFile().cardinality();
+                } else {
+                    DeletionVector dv = loadDeletionVector(i);
+                    if (intersection.equals(anchorRange)) {
+                        totalDeleted += dv.getCardinality();
+                    } else {
+                        long startOffset = intersection.from - anchorRange.from;
+                        long endExclusive = intersection.to - anchorRange.from + 1L;
+                        totalDeleted += dv.rangeCardinality(startOffset, endExclusive);
+                    }
+                }
+            }
+            return totalDeleted;
+        }
+
+        private DeletionVector loadDeletionVector(int index) throws IOException {
+            DeletionVector cached = cachedDeletionVectors[index];
+            if (cached == null) {
+                cached = DeletionVector.read(fileIO, deletionFiles.get(index).deletionFile());
+                cachedDeletionVectors[index] = cached;
+            }
+            return cached;
         }
 
         private boolean isDeleted(long rowId) throws IOException {
@@ -354,7 +467,7 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
             }
             if (currentDeletionVector == null) {
                 currentRange = range;
-                currentDeletionVector = DeletionVector.read(fileIO, anchor.deletionFile());
+                currentDeletionVector = loadDeletionVector(anchorIndex);
             }
             return currentDeletionVector.isDeleted(rowId - currentRange.from);
         }
