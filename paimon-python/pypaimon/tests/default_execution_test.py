@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Default execution, explicit Python selection and missing-runtime fallback."""
+"""Default execution, explicit Python selection and missing-runtime errors."""
 
 import sys
 
@@ -37,15 +37,12 @@ pytestmark = pytest.mark.execution_defaults
 @pytest.mark.parametrize('backend', [
     pytest.param('native', marks=pytest.mark.skipif(
         not native_runtime_available(), reason='pypaimon-rust not installed')),
-    'python', 'missing-runtime',
+    'python',
 ])
 def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mode, backend):
     options = {'bucket': '1' if mode == 'primary-key' else '-1'}
     if mode == 'data-evolution':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
-    if backend == 'missing-runtime':
-        monkeypatch.setitem(sys.modules, 'pypaimon_rust', None)
-        monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
 
     # Resolve the catalog after selecting the runtime available to this client.
     client_options = {'native.enabled': False} if backend == 'python' else {}
@@ -93,3 +90,18 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
                             reject_python_read)
     actual = read_builder.new_read().to_arrow(splits).to_pylist()
     assert sorted(actual, key=lambda row: row['id']) == data.to_pylist()
+
+
+def test_missing_runtime_requires_explicit_python(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, 'pypaimon_rust', None)
+    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
+    for options in ({'warehouse': str(tmp_path)}, {'metastore': 'rest', 'uri': 'http://localhost'}):
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            CatalogFactory.create(dict(options, **{'native.enabled': True}))
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        Table.from_path(str(tmp_path), {'native.enabled': True})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = Table.from_path(catalog.get_table('default.t').location(), {'native.enabled': False})
+    assert not isinstance(table, RustTable)

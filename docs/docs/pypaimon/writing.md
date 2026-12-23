@@ -135,7 +135,10 @@ supported by the Native path.
 The same Native selection applies to direct construction of `TableWrite`,
 `BatchTableWrite`, `StreamTableWrite` and `PostponeFixedBucketBatchTableWrite`.
 Their public classes, constructor signatures and Arrow/Pandas batch overrides
-are preserved. Python execution is initialized only when that backend is selected.
+are preserved. An unsupported operation or a failed native write or commit raises
+an error. Select `native.enabled=false` when opening the catalog or table to use
+Python for the entire operation. A failed commit can already have published its
+snapshot. Check its outcome before retrying.
 
 `write_ray()` uses the shared Python coordinator and lets workers select Native
 writers. For postpone fixed-bucket writes, overwrite plans use the new input

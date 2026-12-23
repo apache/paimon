@@ -1683,6 +1683,7 @@ class TableWriteTest(unittest.TestCase):
         actual = self._read_sorted(fixed, 'user_id')
         self.assertEqual([2], actual.column('user_id').to_pylist())
 
+    @pytest.mark.python_commit
     def test_postpone_overwrite_updates_catalog_bucket_count(self):
         table = self._create_postpone_table(
             'default.test_postpone_overwrite_bucket_statistics',
@@ -1724,6 +1725,7 @@ class TableWriteTest(unittest.TestCase):
             [2], self._read_sorted(fixed, 'user_id').column('user_id').to_pylist()
         )
 
+    @pytest.mark.python_commit
     def test_postpone_concurrent_new_partition_bucket_num_conflict(self):
         table_two_buckets = self._create_postpone_table(
             'default.test_postpone_concurrent_bucket_num',
@@ -1798,6 +1800,7 @@ class TableWriteTest(unittest.TestCase):
             commit_two.close()
             commit_three.close()
 
+    @pytest.mark.python_commit
     def test_uncertain_commit_with_unavailable_snapshot_fails_closed(self):
         table = self._create_postpone_table(
             'default.test_uncertain_commit_with_unavailable_snapshot',

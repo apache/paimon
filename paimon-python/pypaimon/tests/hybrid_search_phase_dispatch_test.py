@@ -191,12 +191,16 @@ def test_abstract_builder_executes_public_hooks(search_table, keep_table, entry_
 
     builder = CustomHybridSearch()
     if keep_table:
-        # Keeping a native-enabled table does not opt a public implementation
-        # into HybridSearchBuilderImpl's private configuration protocol.
         builder._table = search_table
     with patch.object(native_hybrid_search, 'native_runtime_available', return_value=True), \
             patch.object(native_hybrid_search, 'try_native_hybrid_search',
                          wraps=native_hybrid_search.try_native_hybrid_search) as native:
+        if keep_table:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                getattr(builder, entry_point)()
+            assert not calls
+            native.assert_not_called()
+            return
         assert getattr(builder, entry_point)() is result
     native.assert_not_called()
     assert calls == ['build routes', 'execute route', 'convert result', 'rank']

@@ -127,15 +127,17 @@ class RustCatalog(Catalog):
         return self._loader.native_catalog()
 
     @staticmethod
-    def try_create(context, config_required=True):
+    def create(context, config_required=True):
+        from pypaimon.execution import unsupported_native
+        from pypaimon.execution.native.runtime import native_runtime_available
         if context.options.get(CatalogOptions.METASTORE) == 'filesystem':
             warehouse = context.options.get(CatalogOptions.WAREHOUSE)
-            if not warehouse or not native_filesystem_supported(warehouse):
-                return None
-        try:
-            from pypaimon_rust.datafusion import PaimonCatalog  # noqa: F401
-        except ImportError:
-            return None
+            if not warehouse:
+                raise ValueError("Filesystem catalog requires a warehouse")
+            if not native_filesystem_supported(warehouse):
+                unsupported_native('filesystem scheme for warehouse')
+        if not native_runtime_available():
+            unsupported_native('pypaimon-rust is unavailable')
         return RustCatalogLoader(context, config_required).load()
 
     def catalog_loader(self):

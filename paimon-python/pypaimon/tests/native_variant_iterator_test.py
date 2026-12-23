@@ -141,10 +141,6 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
 
 
 def variant_read_failure(builder, splits, failure):
-    if failure == 'disabled':
-        return patch.object(builder, 'table', builder.table._python_execution_view())
-    if failure == 'missing_runtime':
-        return patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False)
     if failure == 'setup':
         return patch('pypaimon.execution.native.read.table_read.native_read',
                      side_effect=RuntimeError('Native setup failed'))
@@ -158,7 +154,8 @@ def test_variant_iterator_never_falls_back_to_python(variant_builder, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
     with variant_read_failure(builder, splits, failure):
-        with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
+        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+        with pytest.raises(RuntimeError, match=message):
             _rows(builder.new_read().to_iterator(splits))
 
 

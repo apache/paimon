@@ -68,7 +68,14 @@ def _append(table, rows):
 
 
 def _system(table, name, native):
-    return load(name, table if native else table._python_execution_view())
+    if not native:
+        from pypaimon.table.file_store_table import FileStoreTable
+        original = table
+        table = FileStoreTable(original.file_io, original.identifier, original.table_path,
+                               original.table_schema, original.catalog_environment)
+        if '_read_snapshot' in vars(original):
+            table = table._copy_with_snapshot(original._read_snapshot)
+    return load(name, table)
 
 
 def _read(table, projection=None, predicate=None, limit=None):

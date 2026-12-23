@@ -17,7 +17,6 @@
 
 """Native reads and adaptation to the public Arrow and row contracts."""
 
-from importlib.util import find_spec
 from typing import List, Optional
 
 import pyarrow
@@ -26,6 +25,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
@@ -103,37 +103,30 @@ class NativeTableRead:
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
-        """Return Rust-read batches, or ``None`` when this read must fall back."""
+        """Read batches using the selected Rust table."""
         read = self._read
         if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
-            return self._fallback(
+            unsupported_native(
                 "the table file format is not supported")
         if not splits:
             return []
         if not native_table._native_query_auth_supported(read.table):
-            return self._fallback("authorization is managed by a custom Python catalog")
+            unsupported_native("authorization is managed by a custom Python catalog")
         if not self._blob_view_supported():
-            return self._fallback(
+            unsupported_native(
                 "the table uses an unsupported BLOB view")
         from pypaimon.execution.native.read.split_adapter import native_split_from_python
         rust_splits = []
         vortex_batch_size = None
-        prefer_python_vortex = False
         for split in splits:
             for data_file in split.files:
                 name = data_file.file_name.lower()
                 if (not name.endswith(_NATIVE_READ_FILE_SUFFIXES)
                         and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                    return self._fallback("a split contains a file unsupported by the native reader")
-                if name.endswith('.vortex'):
-                    if vortex_batch_size is None:
-                        # RC2 materializes the entire file. Prefer vortex-data
-                        # for multi-batch or large files when available.
-                        vortex_batch_size = max(1, read.table.options.read_batch_size())
-                        prefer_python_vortex = find_spec('vortex') is not None
-                    if prefer_python_vortex and (
-                            data_file.row_count > vortex_batch_size or data_file.file_size > 8 * 1024 * 1024):
-                        return self._fallback("the native Vortex reader requires a whole-file read")
+                    unsupported_native("a split contains a file unsupported by the native reader")
+                if name.endswith('.vortex') and vortex_batch_size is None:
+                    # RC2 may return a complete file in one batch.
+                    vortex_batch_size = max(1, read.table.options.read_batch_size())
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
                 rust_split = native_split_from_python(split, ranges_use_row_ids=(
@@ -152,10 +145,6 @@ class NativeTableRead:
             runtime._raise_if_native_fork_safety_error(error)
             raise
         return self.convert_batches(batches, schema, vortex_batch_size)
-
-    def _fallback(self, reason):
-        from pypaimon.read.read_dispatch import native_read_fallback
-        return native_read_fallback(self._read, reason)
 
     def _read_kwargs(self, blob_parallelism=None):
         read = self._read
@@ -247,8 +236,6 @@ class NativeTableRead:
         schema = read._add_row_kind_to_schema(read._output_arrow_schema(splits), read._row_kind_column)
         fields = output_fields(read.read_type, read.output_projection)
         batches = NativeTableRead(read).read_batches(splits, schema, parallelism=1, ordered=True)
-        if batches is None:
-            return None
 
         def rows():
             failure = None

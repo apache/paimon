@@ -39,8 +39,7 @@ from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, Primary
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.execution_defaults
 
 
 @contextmanager
@@ -67,7 +66,7 @@ def _write(table, data):
         commit.close()
 
 
-def test_python_blob_view_lookup_keeps_native_upstream_in_python(tmp_path):
+def test_python_blob_view_lookup_keeps_upstream_in_python(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('picture', pa.large_binary())])
@@ -89,8 +88,8 @@ def test_python_blob_view_lookup_keeps_native_upstream_in_python(tmp_path):
         builder = target.new_read_builder()
         result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
     assert result.to_pylist() == [{'id': 2, 'picture': b'upstream payload'}]
-    assert source.options.native_read_enabled()
-    assert source.options.native_plan_enabled()
+    assert not source.options.native_read_enabled()
+    assert not source.options.native_plan_enabled()
     assert not target.options.native_read_enabled()
     assert not target.options.native_plan_enabled()
 
@@ -113,8 +112,7 @@ def search_table(tmp_path, request):
     table = catalog.get_table('default.search')
     _write(table, pa.table({'id': [1, 2], 'text': ['first', 'second'],
                            'embedding': [[0., 0.], [1., 0.]]}, schema=schema))
-    return table.copy_without_time_travel({
-        'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    return table
 
 
 @pytest.mark.parametrize('path', ['vector', 'batch-vector', 'full-text', 'filter', 'live-rows'])
@@ -145,8 +143,8 @@ def test_python_search_dependency_reads_keep_real_rows_in_python(search_table, p
             assert matching_rows(table, predicate, candidates).to_list() == [1]
         else:
             assert global_index_live_row_filter.live_rows(table).to_list() == [0, 1]
-    assert table.options.native_read_enabled()
-    assert table.options.native_plan_enabled()
+    assert not table.options.native_read_enabled()
+    assert not table.options.native_plan_enabled()
 
 
 @pytest.mark.parametrize('search_table', [True], indirect=True)
@@ -186,8 +184,8 @@ def test_python_primary_key_search_dependency_reads_keep_python(search_table, pa
             with patch.object(text_reader, '_build_raw_index', return_value=None) as build_index:
                 assert text_reader._raw_candidates(plan) == []
             build_index.assert_called_once_with([0, 1], ['first', 'second'], 0)
-    assert table.options.native_read_enabled()
-    assert table.options.native_plan_enabled()
+    assert not table.options.native_read_enabled()
+    assert not table.options.native_plan_enabled()
 
 
 @pytest.mark.parametrize('empty', [False, True])
@@ -200,5 +198,5 @@ def test_pinned_view_copies_do_not_load_backend(search_table, empty):
     assert copied._read_snapshot is snapshot
     assert copied.table_schema.fields == pinned.table_schema.fields
     assert copied.current_branch() == pinned.current_branch()
-    assert copied.options.native_read_enabled()
-    assert copied.options.native_plan_enabled()
+    assert not copied.options.native_read_enabled()
+    assert not copied.options.native_plan_enabled()

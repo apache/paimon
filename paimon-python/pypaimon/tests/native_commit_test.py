@@ -17,6 +17,8 @@
 
 from unittest.mock import Mock, patch
 
+import sys
+
 import pyarrow as pa
 import pytest
 
@@ -46,7 +48,7 @@ def requires_native(test):
 
 
 def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
-    options = {'warehouse': str(tmp_path / 'warehouse')}
+    options = {'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': native_runtime_available()}
     if backend == 'jdbc':
         options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
     if catalog is None:
@@ -64,7 +66,7 @@ def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     table = catalog.get_table('default.t')
     if backend == 'path':
         from pypaimon.table.table import Table
-        table = Table.from_path(table.table_path)
+        table = Table.from_path(table.table_path, {'native.enabled': native_runtime_available()})
     if backend == 'jdbc':
         catalog.close()
     return table
@@ -104,11 +106,12 @@ def _seed(table):
 
 @pytest.mark.execution_defaults
 def test_native_commit_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_commit_enabled()
+    assert CoreOptions(Options({})).native_commit_enabled() == (sys.version_info >= (3, 10))
     assert not CoreOptions(Options({'native.enabled': 'false'})).native_commit_enabled()
 
 
 @pytest.mark.parametrize('backend', ['filesystem', 'path', 'jdbc'])
+@pytest.mark.execution_defaults
 def test_commit_follows_table_backend(tmp_path, backend):
     table = _table(tmp_path, backend=backend)
     builder = table.new_batch_write_builder()
@@ -457,6 +460,7 @@ def test_publication_response_loss_does_not_duplicate_or_delete_files(
 
 @pytest.mark.parametrize('properties', [{}, {'source': 'python'}])
 @pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.execution_defaults
 def test_filesystem_snapshot_properties_follow_backend(tmp_path, properties, overwrite):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -466,7 +470,7 @@ def test_filesystem_snapshot_properties_follow_backend(tmp_path, properties, ove
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
                wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': None}]), snapshot_properties=properties)
-        create.assert_called_once()
+        assert create.call_count == int(isinstance(table, RustTable))
         assert (commit._native_commit is not None) == isinstance(table, RustTable)
     assert table.snapshot_manager().get_latest_snapshot().properties == (properties or None)
     commit.close()
@@ -497,18 +501,20 @@ def test_callbacks_added_after_construction_use_native(
     callback.close.assert_called_once()
 
 
-def test_truncate_keeps_python_when_native_publication_is_unavailable(tmp_path):
+def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
     table = _table(tmp_path)
     _seed(table)
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=None) as create:
         for method, args in [('truncate_partitions', ([{'pt': 'a'}],)), ('truncate_table', ())]:
             commit = table.new_batch_write_builder().new_commit()
             try:
-                getattr(commit, method)(*args)
+                with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                    getattr(commit, method)(*args)
+                assert commit._python_commit is None
             finally:
                 commit.close()
         assert create.call_count == 2
-    assert _rows(table) == []
+    assert _rows(table)
 
 
 def test_overwrite_conversion_failure_leaves_all_partitions_unchanged(tmp_path):
@@ -532,6 +538,7 @@ def test_overwrite_conversion_failure_leaves_all_partitions_unchanged(tmp_path):
         commit.close()
 
 
+@pytest.mark.execution_defaults
 def test_filesystem_overwrite_callbacks_follow_backend(tmp_path):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder().overwrite()
@@ -542,7 +549,7 @@ def test_filesystem_overwrite_callbacks_follow_backend(tmp_path):
             'pypaimon.execution.native.write.native_commit.create_native_commit',
             wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
-        create.assert_called_once()
+        assert create.call_count == int(isinstance(table, RustTable))
         assert (commit._native_commit is not None) == isinstance(table, RustTable)
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     callback.call.assert_called_once()
@@ -588,7 +595,7 @@ def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, n
     unused.assert_not_called()
 
 
-def test_missing_runtime_falls_back_without_reconstructing_table(
+def test_missing_runtime_declines_commit_without_reconstructing_table(
         tmp_path, native_rest_catalog):
     table = _table(tmp_path, catalog=native_rest_catalog)
     with patch('pypaimon.execution.native.write.native_commit.native_runtime_available', return_value=False), \

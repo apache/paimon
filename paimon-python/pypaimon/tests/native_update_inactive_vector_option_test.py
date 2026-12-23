@@ -31,7 +31,6 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests import native_plan_rest_test
-from pypaimon.execution.native.write.native_update import _native_update_formats_supported
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
@@ -45,11 +44,12 @@ _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32
 _ROWS = [dict(id=i, pt='a', value=i * 10, payload=('blob-%d' % i).encode()) for i in range(1, 4)]
 
 
-@pytest.mark.parametrize('vector,format_,expected', [
-    (False, 'orc', True), (False, 'parquet', True),
-    (True, 'orc', False), (True, 'parquet', True), (True, 'Parquet', True),
+@_NATIVE
+@pytest.mark.parametrize('vector,format_', [
+    (False, 'orc'), (False, 'parquet'), (True, 'orc'), (True, 'parquet'), (True, 'Parquet'),
 ])
-def test_update_format_gate_checks_only_active_vector_fields(tmp_path, vector, format_, expected):
+def test_update_delegates_vector_formats_to_native_writer(tmp_path, vector, format_):
+    from pypaimon.execution.native.write.native_update import create_native_update
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = (_SCHEMA.append(pa.field('embedding', pa.list_(pa.float32(), 2))) if vector else _SCHEMA)
@@ -57,7 +57,7 @@ def test_update_format_gate_checks_only_active_vector_fields(tmp_path, vector, f
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'file.format': 'parquet', 'vector.file.format': format_,
     }), False)
-    assert _native_update_formats_supported(catalog.get_table('default.t')) is expected
+    assert create_native_update(catalog.get_table('default.t'), 'user', ['value']) is not None
 
 
 def _write(table, rows):
@@ -155,7 +155,7 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, n
     assert all(file.file_name.endswith(('.parquet', '.blob')) and '.vector.' not in file.file_name for file in files)
     retained_row_ids = any(file.first_row_id is not None for file in files)
     assert retained_row_ids == (not operation.endswith('delete'))
-    native_publication = native and not retained_row_ids
+    native_publication = native
     commit = builder.new_commit()
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'

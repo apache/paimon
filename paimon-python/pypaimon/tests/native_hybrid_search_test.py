@@ -153,7 +153,13 @@ def test_candidate_refinement_uses_java_semantics_in_both_routes(rest_catalog, i
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.contains('label', 'eep')
-    scores = _compare(table, predicate=predicate)
+    if index_type == 'bitmap' and not refine:
+        with _core_only(), pytest.raises(NotImplementedError, match='native.enabled=false'):
+            _builder(table, predicate=predicate).execute_local()
+        classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        scores = _scores(_builder(classic, predicate=predicate).execute_local())
+    else:
+        scores = _compare(table, predicate=predicate)
     assert set(scores) == ({1, 5, 7, 9, 11} if refine or index_type == 'bitmap' else {9, 11})
     assert indexes._ids(table) == list(range(12))
 
@@ -177,6 +183,10 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
     def by_id(row_id):
         return pb.and_predicates([contains, pb.equal('id', row_id)])
 
+    with _core_only(), pytest.raises(NotImplementedError, match='native.enabled=false'):
+        _builder(table, predicate=contains).execute_local()
+    table = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+
     # Full-text refinement applies to the final hit set. Vector search can
     # independently recover proven OR arms before ranking.
     for predicate, vector, text in [
@@ -188,7 +198,7 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
         (pb.or_predicates([contains, pb.equal('id', 1)]), {1}, set()),
     ]:
         for routes, expected in [('vector', vector), ('text', text), ('mixed', vector | text)]:
-            scores = _compare(table, predicate=predicate, routes=routes)
+            scores = _scores(_builder(table, predicate=predicate, routes=routes).execute_local())
             assert set(scores) == expected
             distributed = _builder(table, predicate=predicate, routes=routes).execute(executor)
             assert _scores(distributed) == pytest.approx(scores)
@@ -200,7 +210,7 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
         (pb.or_predicates([by_id(5), pb.equal('id', 7)]), {7}),
     ]:
         for routes in ['vector', 'text', 'mixed']:
-            scores = _compare(table, predicate=predicate, routes=routes)
+            scores = _scores(_builder(table, predicate=predicate, routes=routes).execute_local())
             assert set(scores) == expected
             distributed = _builder(table, predicate=predicate, routes=routes).execute(executor)
             assert _scores(distributed) == pytest.approx(scores)
@@ -528,10 +538,10 @@ def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
     classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     expected = _scores(_builder(classic, predicate=predicate).execute_local())
     with patch.object(hybrid_search, 'route_builders', wraps=hybrid_search.route_builders) as fallback:
-        actual = _scores(_builder(table, predicate=predicate).execute_local())
-    fallback.assert_called_once()
-    assert set(actual) == {1}
-    assert actual == pytest.approx(expected, abs=1e-6)
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            _builder(table, predicate=predicate).execute_local()
+    fallback.assert_not_called()
+    assert set(expected) == {1}
     assert indexes._ids(table) == list(range(8))
 
 

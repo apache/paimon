@@ -238,10 +238,10 @@ def test_fixed_writer_is_one_shot(tmp_path):
         writer.close()
 
 
-def test_python_fallback_retains_specialized_writer_and_plan(tmp_path):
+def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
     from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 
-    table = _table(tmp_path)
+    table = _table(tmp_path).copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
     plan = PostponeBucketPlan({('a',): 7})
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
         writer = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan).new_write()
@@ -255,11 +255,11 @@ def test_python_fallback_retains_specialized_writer_and_plan(tmp_path):
 
 
 @pytest.mark.parametrize('clear_factory', [False, True])
-def test_python_fallback_retains_uri_reader_factory_and_bucket_plan(tmp_path, clear_factory):
+def test_explicit_python_retains_uri_reader_factory_and_bucket_plan(tmp_path, clear_factory):
     from pypaimon.common.uri_reader import UriReaderFactory
     from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 
-    table = _table(tmp_path)
+    table = _table(tmp_path).copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
     factory = UriReaderFactory.from_file_io(table.file_io)
     plan = PostponeBucketPlan({('a',): 7})
     builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)

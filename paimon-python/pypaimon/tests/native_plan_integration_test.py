@@ -229,7 +229,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         pb = table.new_read_builder().new_predicate_builder()
         with patch('pypaimon.read.read_dispatch._python_scan_execution',
                    side_effect=AssertionError('Python scan fallback')), \
-                patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+                patch('pypaimon.execution.python.read.table_read.PythonTableRead._materialize',
                       side_effect=AssertionError('Python read fallback')):
             all_splits = table.new_read_builder().new_scan().plan().splits()
             for predicate, expected in [
@@ -253,14 +253,11 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('python_plan_native_read', [
             {'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}, {'k': 3, 'v': 'c'}])
         table = self.cat.get_table('default.python_plan_native_read').copy({
-            'read.native.enabled': 'true',
+            'read.native.enabled': 'true', 'scan.native-plan.enabled': 'false',
         })
         builder = table.new_read_builder().with_projection(['k'])
         scan = builder.new_scan()
-        # Force the capability branch that motivates this bridge: Python owns
-        # planning, while Rust still performs the physical read.
-        with patch.object(NativeTableScan, '_native_plan_supported', return_value=False):
-            plan = scan.plan()
+        plan = scan.plan()
         self.assertTrue(plan.splits())
         self.assertTrue(all(
             getattr(split, '_native_split', None) is None
@@ -291,12 +288,11 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('python_indexed_native_read', [
             {'k': 10, 'v': 'a'}, {'k': 20, 'v': 'b'}, {'k': 30, 'v': 'c'}])
         table = self.cat.get_table('default.python_indexed_native_read').copy({
-            'read.native.enabled': 'true',
+            'read.native.enabled': 'true', 'scan.native-plan.enabled': 'false',
         })
         builder = table.new_read_builder()
         scan = builder.new_scan().with_row_ranges([Range(1, 1)])
-        with patch.object(NativeTableScan, '_native_plan_supported', return_value=False):
-            plan = scan.plan()
+        plan = scan.plan()
 
         with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -333,6 +329,9 @@ class NativePlanIntegrationTest(unittest.TestCase):
             [auth_filter], {'k': json.dumps({'name': 'NULL'})})
         table.catalog_environment.table_query_auth = (
             lambda options, identifier: lambda select: auth)
+        with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
+            table.new_read_builder().with_projection(['k']).with_limit(1).new_scan().plan()
+        table = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
         builder = table.new_read_builder().with_projection(['k']).with_limit(1)
         plan = builder.new_scan().plan()
         self.assertTrue(all(

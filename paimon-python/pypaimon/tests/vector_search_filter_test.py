@@ -30,6 +30,8 @@ import unittest
 from typing import Iterator, List, Optional, Tuple
 from unittest import mock
 
+import pytest
+
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -86,6 +88,10 @@ def boost_query(positive, negative, negative_boost):
 # ----------------------------- table stubs ---------------------------------
 
 
+# These fixtures use Python index readers and synthetic table metadata.
+pytestmark = pytest.mark.python_read
+
+
 class _StubSchema:
     def __init__(self):
         self.options = {}
@@ -127,7 +133,6 @@ class _StubTable:
         from copy import copy
         return copy(self)
 
-    _python_execution_view = FileStoreTable._python_execution_view
     _copy_with_snapshot = FileStoreTable._copy_with_snapshot
 
     def new_vector_search_builder(self):
@@ -425,9 +430,6 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
             table_schema = _StubSchema()
             file_io = object()
 
-            def _python_execution_view(self_inner):
-                return self_inner
-
             def copy_without_time_travel(self_inner, options):
                 calls.setdefault("copy_options", {}).update(options)
                 return self_inner
@@ -506,9 +508,6 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
             _copy_with_snapshot = FileStoreTable._copy_with_snapshot
             options = _Options()
             file_io = object()
-
-            def _python_execution_view(self_inner):
-                return self_inner
 
             def copy_without_time_travel(self_inner, options):
                 return self_inner
@@ -1448,18 +1447,12 @@ class VectorSearchFilterTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
 
-        class _Options:
-            options = Options({"ivf.refine_factor": "2"})
-
-            def vector_index_search_mode(self_inner):
-                return CoreOptions(self_inner.options).vector_index_search_mode()
-
         entry = _entry(None, field_id=1, index_type="ivf-pq",
                        file_name="vec.index", row_range_start=0,
                        row_range_end=9)
         table = _StubTable(fields=[self.id_field, self.embedding_field],
                            entries=[entry])
-        table.options = _Options()
+        table.options = CoreOptions(Options({"ivf.refine_factor": "2"}))
         _patch_snapshot(self, [entry])
         _install_raw_vector_read_builder(
             table, "embedding", {i: [float(i)] for i in range(10)})

@@ -346,9 +346,13 @@ def test_native_write_plan_preserves_custom_authorization(guarded_table):
     from pypaimon.read.plan import Plan
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([])) as planner, \
             patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True):
-        with pytest.raises(TableNoPermissionException):
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
             scan.plan_all()
         planner.assert_not_called()
+        python = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+        python.catalog_environment = custom
+        with pytest.raises(TableNoPermissionException):
+            python.new_read_builder().new_scan().plan_all()
 
 
 @pytest.mark.parametrize('mode', ['pvfs', 'raw'])

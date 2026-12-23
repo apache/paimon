@@ -80,7 +80,7 @@ def test_native_commit_never_constructs_python_resources(native_bridge, operatio
         native_bridge.close.assert_called_once_with()
 
 
-def test_python_committer_is_created_once_only_when_fallback_is_selected(native_bridge):
+def test_unsupported_messages_do_not_switch_committers(native_bridge):
     table = _table()
     pure = Mock()
     callback = Mock()
@@ -92,20 +92,17 @@ def test_python_committer_is_created_once_only_when_fallback_is_selected(native_
         commit.commit([_message()], 1)
         create.assert_not_called()
         with patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=False):
-            commit.commit([_message()], 2)
-        # Once Python was selected, later Core-compatible messages must not
-        # revisit Native selection or allocate another executor.
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                commit.commit([_message()], 2)
         commit.commit([_message()], 3)
-        assert commit._python_commit.file_store_commit is pure
-        native_bridge.commit.assert_called_once()
-        create.assert_called_once()
-        table.new_snapshot_commit.assert_called_once_with()
-        assert create.call_args[1]['close_commit_callbacks'] is False
-        assert [call[1]['commit_identifier'] for call in pure.commit.call_args_list] == [2, 3]
+        assert commit._python_commit is None
+        assert native_bridge.commit.call_count == 2
+        create.assert_not_called()
+        table.new_snapshot_commit.assert_not_called()
         commit.close()
         commit.close()
     callback.close.assert_called_once_with()
-    pure.close.assert_called_once_with()
+    pure.close.assert_not_called()
     native_bridge.close.assert_called_once_with()
 
 

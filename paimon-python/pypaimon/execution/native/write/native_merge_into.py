@@ -23,7 +23,7 @@ from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.write.native_commit import create_native_write_table, from_native_commit_messages
 from pypaimon.execution.native.write.native_update import (
     _dictionary_value_type, _native_row_id_table, _native_update_columns_supported,
-    _native_update_formats_supported, _supported_upsert_key_type,
+    _supported_upsert_key_type,
 )
 from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
@@ -46,7 +46,6 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
         from pypaimon.execution.native.table import (_native_blob_view_supported)
         from pypaimon.table.table_factory import is_rust_table
         if (not is_rust_table(source)
-                or not _native_update_formats_supported(source)
                 or source.options.video_frame_fields()
                 or (source.is_primary_key_table and not source.trimmed_primary_keys)):
             return None
@@ -56,7 +55,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
             return None
         # Core resolves a full snapshot or PyPaimon's existing timestamp window.
         # Use the resolved startup mode so companion options that imply a mode
-        # (such as scan.file-creation-time-millis) also fall back to Python.
+        # (such as scan.file-creation-time-millis) are validated too.
         if (source.options.startup_mode() not in (
                 'default', 'latest', 'latest-full', 'from-snapshot',
                 'from-snapshot-full', 'from-timestamp', 'incremental')

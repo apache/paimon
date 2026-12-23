@@ -26,7 +26,7 @@ from pypaimon.table.table_factory import is_rust_table
 
 _NATIVE_TABLES = frozenset((
     'snapshots', 'schemas', 'options', 'manifests', 'files', 'buckets',
-    'tags', 'branches', 'file_key_ranges', 'table_indexes', 'consumers', 'partitions',
+    'tags', 'branches', 'file_key_ranges', 'file_indexes', 'table_indexes', 'consumers', 'partitions',
 ))
 
 

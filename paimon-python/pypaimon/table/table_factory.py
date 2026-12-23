@@ -36,11 +36,15 @@ def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
     from pypaimon.table.file_store_table import FileStoreTable
 
     options = Options(file_io_options or {})
-    if options.get(CatalogOptions.NATIVE_ENABLED) and native_filesystem_supported(str(table_path)):
+    if options.get(CatalogOptions.NATIVE_ENABLED):
+        from pypaimon.execution import unsupported_native
         from pypaimon.execution.native.runtime import native_runtime_available
-        if native_runtime_available():
-            from pypaimon.table.rust_table import RustTable
-            return RustTable.from_path(table_path, file_io_options)
+        from pypaimon.table.rust_table import RustTable
+        if not native_filesystem_supported(str(table_path)):
+            unsupported_native('filesystem scheme for table path')
+        if not native_runtime_available():
+            unsupported_native('pypaimon-rust is unavailable')
+        return RustTable.from_path(table_path, file_io_options)
     return FileStoreTable.from_path(table_path, file_io_options)
 
 

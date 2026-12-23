@@ -135,7 +135,11 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
         if selection == 'explicit-python':
             writer = backend_dispatch.create_python_write(table, 'selected-python')
         else:
-            writer = BatchTableWrite(table, 'selected-python')
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                BatchTableWrite(table, 'selected-python')
+            native_writer.assert_called_once()
+            native_plan.assert_not_called()
+            return
         assert isinstance(writer._execution, PythonTableWrite)
         assert table.options.native_write_enabled()
         try:
@@ -145,9 +149,8 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             messages = writer.prepare_commit()
         finally:
             writer.close()
-        expected_preparations = int(selection == 'unsupported-table')
-        assert native_preparation.call_count == expected_preparations
-        assert native_writer.call_count == expected_preparations
+        native_preparation.assert_not_called()
+        native_writer.assert_not_called()
         native_plan.assert_not_called()
     commit = table.new_batch_write_builder().new_commit()
     try:

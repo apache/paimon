@@ -24,7 +24,6 @@ from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder
-from pypaimon.schema.data_types import contains_decimal256
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
@@ -51,12 +50,8 @@ class FileStoreTable(Table):
         self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
         self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
 
-        # Native planning, reads and writes currently represent all decimals as Decimal128.
-        # Keep the choice local to this schema, including when copying a historical table.
         from pypaimon.table.table_factory import is_rust_table
-        self.options = TableOptions(
-            Options(table_schema.options), native_execution=is_rust_table(self),
-            native_supported=not any(contains_decimal256(f.type) for f in self.fields))
+        self.options = TableOptions(Options(table_schema.options), native_execution=is_rust_table(self))
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
         self.total_buckets = self.options.bucket()

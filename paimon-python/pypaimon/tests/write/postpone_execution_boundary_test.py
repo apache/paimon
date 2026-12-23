@@ -86,7 +86,7 @@ assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon.execution
 
 
 def _table(tmp_path, partition_name='p'):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), (partition_name, pa.string()), ('value', pa.int64())]),
@@ -186,6 +186,8 @@ def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python
     with patch('pypaimon.execution.native.write.postpone_bucket.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
                   return_value=native_table), \
+            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+                  return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups') as write:
         writer.write_ray(dataset)
@@ -220,6 +222,8 @@ def test_native_ray_execution_failure_does_not_replay_python_planning(tmp_path, 
     failure = TimeoutError('Ray task may have written files')
     with patch('pypaimon.execution.native.write.postpone_bucket.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+                  return_value=_native_table(table)), \
+            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
                   return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups', side_effect=failure) as write:

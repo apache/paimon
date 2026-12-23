@@ -137,7 +137,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         """
         sources = [split.data_split for split in plan.splits()]
         result = PrimaryKeyScoredResult(plan.snapshot_id, sources, candidates)
-        read_table = self._table._python_execution_view()
+        read_table = self._table
         reader = read_table.new_read_builder().with_projection(
             [self._vector_column.name]).new_read()
         for split in result.splits:
@@ -199,7 +199,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
 
     def _raw_batches(self, plan):
         """Read each selected file once, retaining its live physical row positions."""
-        read_table = self._table._python_execution_view()
+        read_table = self._table
         read_builder = read_table.new_read_builder().with_projection(
             [self._vector_column.name])
         reader = read_builder.new_read()

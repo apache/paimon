@@ -670,6 +670,7 @@ class DynamicBucketTest(unittest.TestCase):
             stale_writer.close()
             stale_commit.close()
 
+    @pytest.mark.python_commit
     def test_retry_after_disjoint_hash_index_commit_preserves_prepared_files(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'retry_hash_commit', target_row_num=1)

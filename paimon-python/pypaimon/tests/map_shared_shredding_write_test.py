@@ -36,7 +36,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
-        self.catalog = CatalogFactory.create({"warehouse": self.temp_dir})
+        self.catalog = CatalogFactory.create({"warehouse": self.temp_dir, "native.enabled": False})
         self.catalog.create_database("default", True)
         self.arrow_schema = pa.schema([
             pa.field("id", pa.int32()),
@@ -272,7 +272,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
     def test_streams_physical_batches(self):
         from pypaimon.execution.python.write.map_shared_shredding_writer import _MapFieldConverter
 
-        table = self._create_table('parquet', 256)._python_execution_view()
+        table = self._create_table('parquet', 256)
         data = pa.Table.from_pydict({
             'id': list(range(5000)), 'metrics': [[('a', 1)]] * 4999 + [[('late', 2)]],
         }, schema=self.arrow_schema)
@@ -331,7 +331,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
         for count in (1000, 2500):
             layouts = []
             for by_row in (False, True):
-                table = self._create_table('parquet', 256)._python_execution_view()
+                table = self._create_table('parquet', 256)
                 builder = table.new_batch_write_builder()
                 writer = builder.new_write()
                 if by_row:
@@ -401,7 +401,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
 
         table = self._create_table('parquet', 2, {
             'file.block-size': '4 kb',
-        })._python_execution_view()
+        })
         maps = [[('a', i), ('b', None), ('overflow', i + 1)] for i in range(2500)]
         data = pa.Table.from_pydict(
             {'id': list(range(2500)), 'metrics': maps}, schema=self.arrow_schema)
@@ -447,7 +447,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
                 "row-tracking.enabled": "true",
                 "target-file-row-num": "2",
             },
-        )._python_execution_view()
+        )
         data = pa.Table.from_pydict({
             "id": [1, 2, 3, 4],
             "metrics": [

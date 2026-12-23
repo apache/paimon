@@ -50,10 +50,6 @@ def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     assert original.copy({"native.enabled": not enabled}).options.native_enabled() == enabled
     if enabled:
         tables.append(catalog.catalog_loader().load().get_table("default.t"))
-        view = original.copy_with_snapshot(None)._python_execution_view()
-        assert not isinstance(view, RustTable)
-        assert view._read_snapshot is None
-        assert not view.copy(overrides).options.native_enabled()
     for table in tables:
         assert isinstance(table, RustTable) == enabled
         assert "native.enabled" not in table.options()

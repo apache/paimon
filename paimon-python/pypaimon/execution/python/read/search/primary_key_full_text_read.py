@@ -99,7 +99,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
     def _raw_candidates(self, plan):
         result = []
         column = self._text_columns[0]
-        read_table = self._table._python_execution_view()
+        read_table = self._table
         reader = read_table.new_read_builder().with_projection(
             [column.name]).new_read()
         for split in plan.splits():

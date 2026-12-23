@@ -181,7 +181,7 @@ def test_pure_logical_check_uses_history_without_a_publisher(tmp_path):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('name', pa.string())]), options={
@@ -300,7 +300,7 @@ class Core:
     def close(self):
         self.closed = True
 with TemporaryDirectory() as path:
-    catalog = CatalogFactory.create({'warehouse': path})
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={

@@ -18,7 +18,10 @@ On Python 3.10+, PyPaimon uses Rust by default for supported filesystem and
 REST catalog operations, split planning, reads, writes, updates and commits.
 To use Python, pass `"native.enabled": "false"` to `CatalogFactory.create()`
 or `Table.from_path()`. Copies and branches keep the table's execution backend.
-Older Python versions and unsupported operations use Python.
+Older Python versions default to Python. If the Rust extension is missing or
+an operation is unsupported, native execution raises an error. To use Python,
+reopen the catalog or table with `native.enabled=false`. PyPaimon never
+retries a failed native operation through the Python backend.
 
 # Build
 
@@ -512,10 +515,9 @@ splits, schemas and commit messages remain independent of either backend.
 Python scanners, search readers and committers are initialized only when Python
 execution is selected. Index execution lives under these implementation
 directories too; public index APIs, results and file formats remain shared.
-See the [execution layout](pypaimon/execution/README.md) for the dependency and
-fallback boundaries.
-Authorization captured by an original Native plan is evaluated in Rust;
-Python-planned or serialized authorization rules retain the Python reader.
+See the [execution layout](pypaimon/execution/README.md) for the backend
+selection rules. Rust evaluates authorization captured by a native plan.
+Custom Python authorization policies require a Python catalog.
 For both materialized
 `to_arrow()` and streaming `to_arrow_batch_reader()` reads, the effective split
 parallelism (the method argument, `read.parallelism`, or the automatic default)
@@ -531,9 +533,8 @@ workers still read concurrently.
 An unfiltered row limit also caps reader fan-out to avoid speculative work.
 The split scheduler buffers at most one batch per worker, and closing the batch
 reader interrupts native reads that are still in flight. Limited BLOB reads visit
-splits lazily with the remaining quota, before resolving output payloads. An uninstalled extension,
-unsupported route, or native-reader construction failure falls back to Python;
-I/O and data errors raised after streaming starts surface to the caller.
+splits lazily with the remaining quota, before resolving output payloads. Reader setup, I/O and data
+errors propagate to the caller.
 
 `to_iterator()` also uses Native reads when enabled, yielding the existing
 reusable `InternalRow` view with its row kind, BLOB and VECTOR accessors. It
@@ -562,10 +563,9 @@ filesystem snapshots. REST errors, including HTTP 501, are propagated as in Java
 Rust FileIO supports the existing REST FUSE options (`fuse.enabled`, `fuse.root`,
 `fuse.mode` and `fuse.validation-mode`). It resolves and validates the mount,
 including historical reads, without requesting cloud credentials for mounted data.
-A copied branch retains Python's bound FileIO; if its FUSE mount differs from the
-catalog-resolved mount, planning and reading retain Python execution.
-Custom catalog loaders and arbitrary FileIO implementations require an equivalent
-native provider; contexts that cannot be reproduced retain Python execution.
+Native planning and reads require a FUSE mount consistent with the catalog
+and a supported FileIO implementation. Select `native.enabled=false` when
+using a custom Python FileIO or a Python-only catalog loader.
 
 Explicit row ranges on data-evolution tables require `ReadBuilder.with_row_ranges()`.
 Watermark time travel and branch reads are supported; the resolved branch is
@@ -599,9 +599,7 @@ each split carries the selected ending snapshot ID. Numeric bounds use signed
 64-bit milliseconds and Java's integer syntax. Continuous streaming uses the same native path for initial
 and delta frames. When `changelog-producer` is enabled, follow-up frames request
 Rust's explicit `changelog` mode and read the physical changelog manifests.
-OVERWRITE changelog frames retain per-snapshot Python planning because Java
-streaming reads them while Java and Rust range-based incremental scans skip
-OVERWRITE; the resulting splits can still use native reads.
+Range-based incremental scans skip OVERWRITE snapshots.
 Like Java, readers retain physical change events, including repeated primary
 keys and retracts across commits. They do not merge the window into a final
 table state or apply endpoint deletion vectors or global indexes. The ending
@@ -643,8 +641,8 @@ the current catalog schema and bound to the historical field IDs and names.
 Older data files may retain statistics for dropped columns, as in Java.
 Python-planned and transported authorized splits can use the native reader after
 live REST authorization and snapshot-file, deletion-vector and merge-group
-validation. Transported metadata never supplies a live grant. If restrictions
-changed incompatibly, the captured plan retains Python execution.
+validation. Transported metadata never supplies a live grant. If the current grant
+is incompatible with the captured plan, the native read fails.
 Continuous streaming delegates planning and resume state to Rust core.
 `TableScan.plan_all()` returns a split plan including L0 and every data-evolution column file,
 retaining scan filters and limits and requiring unrestricted query authorization.
@@ -958,9 +956,8 @@ result = (table.new_vector_search_builder()
 Rust plans one snapshot, applies scalar and partition filters before Top-K,
 searches indexes, scans uncovered rows and performs refinement. The returned
 Python result can be passed to `with_global_index_result` as usual, including
-scored physical-position splits for PK tables. An unavailable native backend
-falls back to the Python search reader. Distributed Ray searches keep their
-existing scan/read path.
+scored physical-position splits for PK tables. Distributed Ray searches keep the
+selected backend for planning and reading.
 
 
 # Native local full-text search
@@ -991,10 +988,8 @@ predicates; equality and prefix retain the underlying index's exactness.
 Filtering keeps the complete shard or raw corpus for BM25 scoring.
 
 A full-text index definition must exist even in `full` or `detail` mode.
-Tables outside the supported route, or environments without the Rust
-extension, use the Python implementation. Once native execution starts,
-errors propagate without retrying the search through Python. PK and distributed
-searches retain their existing Python scan/read path.
+Native search errors propagate to the caller. Use `native.enabled=false`
+when opening the catalog or table for Python-only search features.
 
 
 # Vector index range reads

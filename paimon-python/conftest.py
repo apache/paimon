@@ -57,7 +57,9 @@ def native_rest_catalog(tmp_path):
         config=ConfigResponse(defaults={'prefix': 'native-test'}), warehouse='warehouse')
     server.start()
     try:
+        from pypaimon.execution.native.runtime import native_runtime_available
         catalog = CatalogFactory.create({
+            'native.enabled': native_runtime_available(),
             'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
             'token.provider': 'bear', 'token': token, 'data-token.enabled': 'false'})
         catalog.create_database('default', True)
@@ -253,6 +255,11 @@ def enable_native_backends(request, monkeypatch):
     from pypaimon.common.options.core_options import CoreOptions
 
     python_execution = os.environ.get(_EXECUTION_ENV) == "python"
+    if python_execution:
+        from pypaimon.common.options.config import CatalogOptions
+        from pypaimon.common.options.config_options import ConfigOptions
+        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED",
+                            ConfigOptions.key("native.enabled").boolean_type().default_value(False))
     # Backend tests exercise combinations such as a Python writer and a Rust committer.
     # Keep the per-stage switches local to those tests. Product defaults are tested
     # separately with execution_defaults, including tables carrying old options.
@@ -269,7 +276,7 @@ def enable_native_backends(request, monkeypatch):
 
         def enabled(self, default=None):
             if mixed and self.options.contains(option):
-                return self._native_supported and self.options.get(option)
+                return self.options.get(option)
             if python_execution or python_only:
                 return False
             return original(self, default)

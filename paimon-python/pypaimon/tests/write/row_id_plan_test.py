@@ -233,13 +233,14 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, nat
     original = plan.splits()[0]
     grant = TableQueryAuthResult(['restricted-row-filter'], {})
     indexed = Plan([QueryAuthSplit(IndexedSplit(original, [Range(1, 1)]), grant)], plan.snapshot_id)
-    table = table.copy_without_time_travel({'write.native.enabled': 'true'})
+    table = table.copy_without_time_travel({'write.native.enabled': str(native).lower()})
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
                return_value=object() if native else None) as prepare, \
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, QueryAuthSplit(original, grant))]) as native_groups:
         captured = capture_row_id_plan(table, indexed)
-    routed = prepare.call_args[0][1].splits()[0]
+    assert prepare.call_count == int(native)
+    routed = (prepare.call_args[0][1] if native else captured.plan).splits()[0]
     assert isinstance(routed, QueryAuthSplit)
     assert routed.auth_result is grant
     assert routed.split is original

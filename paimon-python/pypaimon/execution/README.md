@@ -99,7 +99,10 @@ Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
 just because it is installed. The factory selects the table implementation once
 using `native.enabled`. The table and its copies retain that choice across
-planning, reading, writing and committing. A captured row-ID plan and its
+planning, reading, writing and committing. When a native factory declines an
+operation, dispatch raises `NotImplementedError` with the option for selecting
+Python. Setup and execution failures propagate to the caller. A captured
+row-ID plan and its
 table must use the same backend, as must the source and target of a table
 MERGE. Shared plans and commit messages keep their public representations.
 The public `TableScan.file_scanner`, `AsyncStreamingTableScan` and
@@ -127,18 +130,15 @@ consumed by the explicitly selected Python workers without per-worker rescans.
 Python Blob View and search readers keep their internal source reads and scans
 in Python, including captured snapshot views. Public table copies only share
 resource containers; backend caches are allocated by the backend that uses them.
-Hybrid queries that select Python keep their default route planning, child
-execution and rank fusion in Python. Explicit subclass and instance hooks retain
-their original owners; standalone public route and rank calls still select their
-own backend. This also applies when hooks call `super()` or saved public methods;
-the query and its route workers retain Python selection until each call exits.
+Hybrid queries use the table's backend for route planning, child execution and
+rank fusion. Custom Python hooks require a Python table.
 Scan selection, including LeRobot's indexed-read preference, belongs
 to `read_dispatch`; public scans do not mirror private Native capability methods.
 Each scan retains its selected executor until its configuration changes. The
 Python executor owns its private file scanner and applies public file-level
 configuration. Installing, replacing or removing scanner execution hooks
-invalidates that executor; explicit instance and subclass hooks select Python
-before any Native capability probe and run after authorization.
+invalidates that executor. Explicit instance and subclass hooks require a
+Python table and run after authorization.
 The Python executor also compares captured requests before reusing its scanner,
 so in-place changes to range containers refresh planning without selecting a
 different backend or retaining an earlier authorization scope.

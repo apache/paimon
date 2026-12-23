@@ -39,7 +39,9 @@ def rest_catalog(tmp_path):
                                ConfigResponse(defaults={'prefix': 'native-test'}), 'warehouse')
     server.start()
     try:
+        from pypaimon.execution.native.runtime import native_runtime_available
         catalog = CatalogFactory.create({
+            'native.enabled': native_runtime_available(),
             'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
             'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
         catalog.create_database('default', True)

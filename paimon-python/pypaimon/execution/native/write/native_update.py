@@ -26,7 +26,7 @@ import pyarrow.compute as pc
 from pypaimon.execution.native.table import _native_query_auth_supported
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
-from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, VectorType, is_blob_file_field
+from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.table_factory import is_rust_table
@@ -37,16 +37,9 @@ from pypaimon.write.row_input import RowIdUpdateInputMixin, normalize_row_ids
 from pypaimon.write.row_utils import _contains_blob_value, value_for_arrow
 
 
-def _native_update_formats_supported(table):
-    return (table.options.file_format() == 'parquet'
-            and (not table.options.with_vector_format() or table.options.vector_file_format() == 'parquet'
-                 or not any(isinstance(field.type, VectorType) for field in table.table_schema.fields)))
-
-
 def _native_update_table(table, *, allow_changelog=False):
     """Resolve common native update prerequisites before preparing changes."""
     if (not is_rust_table(table)
-            or not _native_update_formats_supported(table)
             or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
             or not native_runtime_available()
             or not _native_query_auth_supported(table)):
@@ -307,7 +300,11 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
                 pa.types.is_boolean, pa.types.is_string, pa.types.is_large_string,
                 pa.types.is_binary, pa.types.is_large_binary, pa.types.is_fixed_size_binary)):
             continue
-        encoded = pa.array([row[name] for row in rows], type=key_type)
+        try:
+            encoded = pa.array([row[name] for row in rows], type=key_type)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+            # The key must round-trip exactly before any output can be staged.
+            return None
         # Row constructors can change scalar identity before core sees a key.
         # Qualify all keys before encoding any payload: a later unsafe row
         # must not fall back after an earlier Blob input has been consumed.
@@ -401,7 +398,7 @@ def create_native_predicate_update(table, commit_user, predicate, columns=None):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
     if native_predicate is not None:
-        # Check predicate translation while fallback is still safe. Planning,
+        # Validate predicate translation before reading data. Planning,
         # reading and callback execution belong to the core operation below.
         native_table.new_read_builder().with_filter(native_predicate)
     writer = (native_table.new_batch_write_builder()

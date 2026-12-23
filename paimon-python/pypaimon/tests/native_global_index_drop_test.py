@@ -39,7 +39,8 @@ native_drop = pytest.mark.skipif(
 @native_drop
 def test_preparation_failure_does_not_retry_python_planning():
     table = SimpleNamespace(
-        field_dict={'id': None},
+        field_dict={'id': None}, identifier='default.indexes',
+        catalog_environment=SimpleNamespace(table_query_auth=lambda *_: None),
         options=SimpleNamespace(native_write_enabled=lambda: True, query_auth_enabled=False))
     native = Mock()
     native.with_index_columns.return_value = native
@@ -107,23 +108,25 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
 @pytest.mark.parametrize('native', [pytest.param(True, marks=native_drop, id='default'), False])
 def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind, native):
     catalog, _ = rest_catalog
-    table = indexes._create(catalog, partitioned=True)
     if not native:
-        table = table._python_execution_view()
+        from pypaimon import CatalogFactory
+        catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
+    table = indexes._create(catalog, partitioned=True)
     indexes._append(table, indexes.ROWS)
     pb = table.new_read_builder().new_predicate_builder()
     before = table.snapshot_manager().get_latest_snapshot().id
 
     assert table.create_global_index('name', index_type=kind, partition_filter=pb.always_false()) == 0
     assert table.snapshot_manager().get_latest_snapshot().id == before
-    assert table.create_global_index('name', index_type=kind, partition_filter=pb.always_true()) == 3
+    count = table.create_global_index('name', index_type=kind, partition_filter=pb.always_true())
+    assert count == len(indexes._files(table)) and count > 0
     built = table.snapshot_manager().get_latest_snapshot().id
 
-    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_true(), dry_run=True) == 3
+    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_true(), dry_run=True) == count
     assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_false(), dry_run=True) == 0
     assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_false()) == 0
     assert table.snapshot_manager().get_latest_snapshot().id == built
-    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_true()) == 3
+    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_true()) == count
     assert indexes._files(table) == []
 
 

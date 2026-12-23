@@ -46,11 +46,7 @@ def native_plan(
         global_index_result=None,
         file_filters: Optional[Tuple[bool, bool]] = None,
         all_files: bool = False) -> Plan:
-    """Plan with pypaimon_rust, preserving snapshot metadata.
-
-    Native conversion or planning failures are handled by TableScan, which
-    falls back to the Python planner.
-    """
+    """Plan with pypaimon_rust, preserving snapshot metadata."""
     if all_files and incremental_range is not None:
         raise ValueError('planning all files does not accept incremental ranges')
     if incremental_range is None and incremental_mode != 'delta':
@@ -188,12 +184,7 @@ class NativeTableScan:
         return None if plan is None else (plan, plan.stats())
 
     def _native_plan_supported(self) -> bool:
-        """Fall back to the Python scanner for scans native can't carry:
-        a primary-key table whose trimmed PK is empty (PK equals the partition
-        key), incremental-to-auto-tag,
-        custom authorization, a missing pypaimon-rust, or a catalog / identifier Rust
-        cannot reconstruct. Keep this capability gate in sync when adding scan
-        features."""
+        """Check whether Rust can represent this scan and its authorization context."""
         scan = self._scan
         from pypaimon.execution.native.table import _resolved_schema_file_io_options
         if not runtime.native_runtime_available():

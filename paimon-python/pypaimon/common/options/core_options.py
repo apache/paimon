@@ -1370,18 +1370,16 @@ class CoreOptions:
         )
     )
 
-    def __init__(self, options: Options, native_supported: bool = True, *, native_execution=None):
+    def __init__(self, options: Options, *, native_execution=None):
         self._native_execution = native_execution
         self.options = options
-        self._native_supported = native_supported
 
     def set(self, key: ConfigOption, value):
         self.options.set(key, value)
 
     @staticmethod
     def copy(options: 'CoreOptions') -> 'CoreOptions':
-        return CoreOptions(options.options.copy(), options._native_supported,
-                           native_execution=options._native_execution)
+        return CoreOptions(options.options.copy(), native_execution=options._native_execution)
 
     @staticmethod
     def from_dict(options: dict) -> 'CoreOptions':
@@ -1762,8 +1760,6 @@ class CoreOptions:
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
     def native_enabled(self, default=None):
-        if not self._native_supported:
-            return False
         if self._native_execution is not None:
             return self._native_execution
         return self.options.get(CatalogOptions.NATIVE_ENABLED, default)

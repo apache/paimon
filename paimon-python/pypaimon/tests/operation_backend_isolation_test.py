@@ -55,7 +55,7 @@ def _hybrid(table, routes):
 
 @pytest.mark.parametrize('routes', [1, 2])
 @pytest.mark.parametrize('distributed', [False, True])
-def test_python_hybrid_fallback_keeps_routes_and_fusion_in_python(search_table, routes, distributed):
+def test_python_hybrid_keeps_routes_and_fusion_in_python(search_table, routes, distributed):
     table = search_table._copy_with_snapshot(search_table.snapshot_manager().get_latest_snapshot())
     python_table = table.copy_without_time_travel({
         'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
@@ -74,8 +74,8 @@ def test_python_hybrid_fallback_keeps_routes_and_fusion_in_python(search_table, 
     assert actual.results().to_list() == expected.results().to_list() == [0, 1]
     assert {row: actual.score_getter()(row) for row in actual.results()} == pytest.approx({
         row: expected.score_getter()(row) for row in expected.results()})
-    assert table.options.native_read_enabled()
-    assert table.options.native_plan_enabled()
+    assert not table.options.native_read_enabled()
+    assert not table.options.native_plan_enabled()
     assert table._read_snapshot is python_table._read_snapshot
 
 
@@ -166,7 +166,7 @@ def test_partial_hybrid_hook_does_not_reenable_default_native_phases(search_tabl
         result = builder.execute_local()
     assert result.results().to_list() == [0, 1]
     assert calls == [builder]
-    assert search_table.options.native_read_enabled()
+    assert not search_table.options.native_read_enabled()
 
 
 @pytest.mark.parametrize('hook', ['rank', 'route_builders'])
@@ -218,7 +218,12 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
         'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': 'false'})
     scan = table.new_read_builder().new_scan()
     if initial_plan:
-        with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=False):
+        if native:
+            with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
+                       return_value=False):
+                with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                    scan.plan()
+        else:
             scan.plan()
     scanner = scan.file_scanner
     expected = Plan([], 91)
@@ -226,6 +231,12 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
     hook_value = (expected, None) if method == 'scan_with_stats' else ([] if method == 'plan_files' else expected)
     hook = Mock(return_value=hook_value)
     setattr(scanner, hook_name, hook)
+    if native:
+        from pypaimon.read.read_dispatch import plan_files
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            plan_files(scanner) if method == 'plan_files' else getattr(scan, method)()
+        hook.assert_not_called()
+        return
     with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
                side_effect=AssertionError('Native bypassed a scanner hook')):
         if method == 'plan_files':
@@ -240,10 +251,13 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
 
 
 def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table):
-    scan = search_table.new_read_builder().new_scan()
+    table = search_table.copy({'scan.native-plan.enabled': 'true'})
+    scan = table.new_read_builder().new_scan()
     scanner = scan.file_scanner
     scanner.scan = Mock(return_value=Plan([], 91))
-    assert scan.plan().snapshot_id == 91
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        scan.plan()
+    scanner.scan.assert_not_called()
     del scanner.scan
     expected = Plan([], 42)
     with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \

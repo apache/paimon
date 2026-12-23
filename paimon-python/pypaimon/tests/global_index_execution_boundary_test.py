@@ -72,6 +72,7 @@ options = CoreOptions(Options({
 }))
 table = SimpleNamespace(
     options=options, identifier='db.table', is_primary_key_table=False,
+    catalog_environment=SimpleNamespace(table_query_auth=lambda *_: None),
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},
 )
 def copy_table(values):

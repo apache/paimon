@@ -74,13 +74,14 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 
 
 @pytest.mark.parametrize('stream,partition', [(False, None), (True, None), (True, {})])
-def test_active_non_parquet_input_changelog_keeps_existing_fallback(
+def test_active_avro_input_changelog_uses_native_writer(
         native_rest_catalog, stream, partition):
     table = _table(native_rest_catalog, True, 'input')
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.native_write.create_native_write_table') as create:
-        assert create_native_write(table, 'job', static_partition=partition, stream=stream) is None
-    create.assert_not_called()
+        writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
+        assert writer is not None
+    create.assert_called_once_with(table)
 
 
 def _write(table, rows, stream=False, overwrite=None):

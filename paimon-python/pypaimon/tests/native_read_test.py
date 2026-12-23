@@ -741,8 +741,9 @@ def test_native_reader_qualifies_all_splits_before_starting_core():
     for split in splits:
         split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches(
-            splits, pa.schema([('id', pa.int32())]), parallelism=2) is None
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            NativeTableRead(read).read_batches(
+                splits, pa.schema([('id', pa.int32())]), parallelism=2)
     native.assert_not_called()
 
 
@@ -788,7 +789,7 @@ def test_native_read_failure_propagates():
             NativeTableRead(read).read_batches([split], schema)
 
 
-def test_native_read_falls_back_for_unsupported_file_format():
+def test_native_read_rejects_unsupported_file_format():
     read = _table_read()
     read.table.options.file_format.return_value = 'unsupported'
     schema = pa.schema([('id', pa.int32())])
@@ -796,7 +797,8 @@ def test_native_read_falls_back_for_unsupported_file_format():
     split._native_split = object()
 
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches([split], schema) is None
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            NativeTableRead(read).read_batches([split], schema)
 
     native.assert_not_called()
 
@@ -817,28 +819,28 @@ def test_native_format_read_uses_native_path(file_format):
     native.assert_called_once()
 
 
-def test_vortex_batches_without_python_vortex():
+def test_native_vortex_read_respects_batch_size():
     read = _table_read()
     read.table.options.read_batch_size.return_value = 2
     split = _Split('data.vortex')
     split.files[0].row_count = 3
     split._native_split = object()
-    with patch('pypaimon.execution.native.read.table_read.find_spec', return_value=None), \
-            patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1, 2, 3])]):
+    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1, 2, 3])]):
         batches = NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
         assert [batch.column(0).to_pylist() for batch in batches] == [[1, 2], [3]]
 
 
 @pytest.mark.parametrize('file_name', [
     'camera.unsupported', 'data.vector.unsupported'])
-def test_native_read_falls_back_for_unsupported_dedicated_file(file_name):
+def test_native_read_rejects_unsupported_dedicated_file(file_name):
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])
     split = _Split(file_name)
     split._native_split = object()
 
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches([split], schema) is None
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            NativeTableRead(read).read_batches([split], schema)
 
     native.assert_not_called()
 
@@ -975,7 +977,7 @@ def test_native_read_pruning_blob_limit_allows_predicate(layout):
 
 
 @pytest.mark.parametrize('limit', [None, 1])
-def test_native_read_blob_view_keeps_filesystem_fallback(limit):
+def test_native_read_blob_view_rejects_filesystem(limit):
     read = _blob_table_read(limit=limit)
     read.table.options.data_evolution_enabled.return_value = True
     read.table.options.blob_view_fields.return_value = {'payload'}
@@ -986,8 +988,9 @@ def test_native_read_blob_view_keeps_filesystem_fallback(limit):
 
     with patch('pypaimon.execution.native.table._catalog_metastore', return_value='filesystem'), \
             patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches(
-            [split], pa.schema([('payload', pa.large_binary())])) is None
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            NativeTableRead(read).read_batches(
+                [split], pa.schema([('payload', pa.large_binary())]))
 
     native.assert_not_called()
 
@@ -1004,7 +1007,7 @@ def test_native_blob_view_support_keeps_catalogless_tables_native():
     assert _native_blob_view_supported(table, ['payload'])
 
 
-def test_native_read_blob_view_falls_back_without_rest_loader():
+def test_native_read_blob_view_rejects_missing_rest_loader():
     from pypaimon.catalog.catalog_context import CatalogContext
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.common.identifier import Identifier
@@ -1024,8 +1027,9 @@ def test_native_read_blob_view_falls_back_without_rest_loader():
 
     with patch(
             'pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches(
-            [split], pa.schema([('payload', pa.large_binary())])) is None
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            NativeTableRead(read).read_batches(
+                [split], pa.schema([('payload', pa.large_binary())]))
 
     native.assert_not_called()
 

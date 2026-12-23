@@ -62,7 +62,9 @@ by_path = Table.from_path("/tmp/warehouse/default.db/orders", {"native.enabled":
 ```
 
 The setting belongs to the client. Table copies and branch changes preserve the
-selected backend. Python 3.6–3.9 and unsupported operations use Python execution.
+selected backend. Python 3.6–3.9 default to Python execution. With native execution
+enabled, a missing extension or an unsupported operation raises an error. To use a
+Python-only feature, reopen the catalog or table with `native.enabled=false`.
 
 ## Optional dependencies
 

@@ -22,7 +22,6 @@ import pytest
 pytest.importorskip("ray")
 
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
-from pypaimon.table.source.search_dispatch import python_search_reader
 from pypaimon.tests.search_execution_test_helpers import task_parts
 
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
@@ -69,7 +68,7 @@ def test_candidate_intersection_excludes_nan_and_streams_real_splits(table, ray_
     add_rows(table, [[0., 1.], [float("nan"), 1.]])
     add_rows(table, [[float("nan"), 1.], [1., 1.]], 2)
     query = table.search([1., 1.], options={"metric": "l2"}).limit(1)._for_execution()
-    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
+    reader = query._vector_search_builder(query).new_vector_search_read()
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     candidates = RoaringBitmap64()
     candidates.add(0)
@@ -88,7 +87,7 @@ def test_candidate_intersection_excludes_nan_and_streams_real_splits(table, ray_
 
 def test_empty_refinement_does_not_plan_or_dispatch(table):
     query = table.search([1., 1.]).limit(1)._for_execution()
-    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
+    reader = query._vector_search_builder(query).new_vector_search_read()
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     with patch.object(distributed, "_plan_raw_read", side_effect=AssertionError("empty read")), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):

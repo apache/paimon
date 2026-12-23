@@ -82,7 +82,7 @@ class CatalogFactory:
             return None
 
         from pypaimon.catalog.rust_catalog import RustCatalog
-        return RustCatalog.try_create(context, config_required)
+        return RustCatalog.create(context, config_required)
 
     @staticmethod
     def create(catalog_options: Dict) -> Catalog:

@@ -38,7 +38,7 @@ pytestmark = pytest.mark.mixed_execution
 
 
 def _table(tmp_path, bucket='4', partition='p', native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), (partition, pa.string()), ('value', pa.string())]),

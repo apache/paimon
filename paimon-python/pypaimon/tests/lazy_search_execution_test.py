@@ -409,16 +409,13 @@ def test_native_search_prepares_plain_plans_and_transports_readers_without_pytho
         assert [list(result.results()) for result in results] == [[7]] * (2 if family == 'batch' else 1)
         # The transported reader reconstructs only the selected Native backend.
         transported = pickle.loads(pickle.dumps(reader))
-        assert transported._native_reader._native is None
+        assert transported._native is None
         copied_plan = pickle.loads(pickle.dumps(plan))
         copied_results = (transported.read_batch_plan(copied_plan) if family == 'batch'
                           else [transported.read_plan(copied_plan)])
         assert [list(result.results()) for result in copied_results] == [[7]] * (2 if family == 'batch' else 1)
-        assert transported._python_executor is None
         copied_scan = pickle.loads(pickle.dumps(scan))
-        assert copied_scan._native_scan.available()
         assert copied_scan.scan().splits() == []
-        assert copied_scan._python_executor is None
         assert convert.call_count == 2
         assert convert.call_args[0][0].splits() == []
     assert core_scan.scan.call_args_list == [((),), ((),)]
@@ -440,7 +437,6 @@ def test_native_search_reader_introspection_does_not_select_python_execution(sea
         method = 'read_batch' if family == 'batch' else 'read'
         assert callable(getattr(reader, method))
         assert not hasattr(reader, 'read' if family == 'batch' else 'read_batch')
-        assert reader._python_executor is None
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
@@ -461,7 +457,6 @@ def test_native_search_split_read_delegates_to_native_without_python(search_tabl
         for _ in range(2):
             results = split_read(splits) if family == 'batch' else [split_read(splits)]
             assert [list(result.results()) for result in results] == [[7]] * (2 if family == 'batch' else 1)
-        assert reader._python_executor is None
         assert snapshot.call_count == 2
         assert convert.call_count == 2
         assert all(call[0][0].splits() is splits and call[0][0].snapshot() is None for call in convert.call_args_list)
@@ -501,7 +496,6 @@ def test_ordinary_python_plans_use_native_without_fallback(search_table, family)
         plan = _ordinary_plan(family)
         results = reader.read_batch_plan(plan) if family == 'batch' else [reader.read_plan(plan)]
         assert [list(result.results()) for result in results] == [[7]] * (2 if family == 'batch' else 1)
-        assert reader._python_executor is None
         assert convert.call_args[0][0] is plan
     method = core_read.read_batch_plan if family == 'batch' else core_read.read_plan
     method.assert_called_once_with(native_plan)
@@ -518,7 +512,6 @@ def test_native_reader_keeps_query_options_captured_before_transport(search_tabl
             'pypaimon.execution.native.read.native_search_plan._plan_to_native', return_value=object()):
         transported.read_plan(_ordinary_plan('vector'))
     assert prepare.call_args[0][0]._options == {'ivf-flat.metric': 'l2'}
-    assert transported._python_executor is None
 
 
 def test_batch_reader_freezes_query_sequence_before_transport(search_table):
@@ -535,7 +528,6 @@ def test_batch_reader_freezes_query_sequence_before_transport(search_table):
             'pypaimon.execution.native.read.native_search_plan._plan_to_native', return_value=object()):
         transported.read_batch_plan(_ordinary_plan('batch'))
     assert native.with_query_vectors.call_args[0][0] == [[1.0, 0.0]]
-    assert transported._python_executor is None
 
 
 def test_full_text_reader_keeps_query_and_limit_captured_before_transport(search_table):
@@ -550,7 +542,6 @@ def test_full_text_reader_keeps_query_and_limit_captured_before_transport(search
         transported.read_plan(_ordinary_plan('text'))
     captured = prepare.call_args[0][0]
     assert (captured._field_name, captured._query, captured._limit) == ('body', 'needle', 2)
-    assert transported._python_executor is None
 
 
 @pytest.mark.parametrize('name', [
@@ -582,7 +573,6 @@ def test_single_reader_freezes_query_values_before_transport(search_table):
             'pypaimon.execution.native.read.native_search_plan._plan_to_native', return_value=object()):
         transported.read_plan(_ordinary_plan('vector'))
     assert native.with_query_vector.call_args[0][0] == [1.0, 0.0]
-    assert transported._python_executor is None
 
 
 def _typed_native_sdk():
@@ -915,7 +905,6 @@ def test_native_reader_propagates_missing_plan_api(search_table, family):
         with pytest.raises(AttributeError, match='required typed search plan API'):
             (reader.read_batch_plan(_ordinary_plan(family)) if family == 'batch' else
              reader.read_plan(_ordinary_plan(family)))
-    assert reader._python_executor is None
     core_read.read_plan.assert_not_called()
     core_read.read_batch_plan.assert_not_called()
 

@@ -74,7 +74,8 @@ class _PaimonTableFrameReader:
             from pypaimon.globalindex.indexed_split import IndexedSplit
             if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
                    for split in plan.splits()):
-                plan = None
+                from pypaimon.execution import unsupported_native
+                unsupported_native('LeRobot lookup without an indexed split')
         if plan is not None:
             splits = plan.splits()
         else:

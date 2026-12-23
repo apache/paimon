@@ -114,6 +114,10 @@ def _scan(native_enabled, file_scanner):
 def test_injected_scanner_keeps_its_partition_filter():
     scanner = Mock(partition_key_predicate=Mock())
     scan = _scan(native_enabled=True, file_scanner=scanner)
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        scan.plan()
+    scanner.scan.assert_not_called()
+    scan = _scan(native_enabled=False, file_scanner=scanner)
     with patch('pypaimon.execution.native.read.plan.native_plan') as native:
         assert scan.plan() is scanner.scan.return_value
     native.assert_not_called()
@@ -343,8 +347,8 @@ class NativePlanTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):
         defaults = CoreOptions(Options({}))
-        self.assertTrue(defaults.native_plan_enabled())
-        self.assertTrue(defaults.native_read_enabled())
+        self.assertEqual(defaults.native_plan_enabled(), sys.version_info >= (3, 10))
+        self.assertEqual(defaults.native_read_enabled(), sys.version_info >= (3, 10))
         self.assertFalse(
             CoreOptions(Options({"native.enabled": "false"})).native_plan_enabled())
         self.assertFalse(
@@ -495,31 +499,30 @@ class NativePlanTest(unittest.TestCase):
             with self.subTest(
                     data_evolution=data_evolution, primary_key=primary_key):
                 fs = Mock(partition_key_predicate=None)
-                fs.scan.return_value = fallback = object()
                 scan = _scan(native_enabled=True, file_scanner=fs)
                 fs.data_evolution = data_evolution
                 fs._global_index_result = result
                 scan.table.is_primary_key_table = primary_key
 
                 with patch('pypaimon.execution.native.read.plan.native_plan') as np:
-                    self.assertIs(scan.plan(), fallback)
+                    with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
+                        scan.plan()
 
                 np.assert_not_called()
-                fs.scan.assert_called_once_with()
+                fs.scan.assert_not_called()
 
-    def test_plan_falls_back_for_unsupported_scan_context(self):
+    def test_plan_rejects_for_unsupported_scan_context(self):
         # These cases cannot be reconstructed by native planning even with the
         # current Rust bindings.
         def check(setup):
             fs = Mock(partition_key_predicate=None)
-            sentinel = object()
-            fs.scan.return_value = sentinel
             scan = _scan(native_enabled=True, file_scanner=fs)
             setup(scan, fs)
             with patch('pypaimon.execution.native.read.plan.native_plan') as np:
-                self.assertIs(scan.plan(), sentinel)
+                with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
+                    scan.plan()
             np.assert_not_called()
-            fs.scan.assert_called_once_with()
+            fs.scan.assert_not_called()
 
         check(lambda s, fs: setattr(fs, '_global_index_result', object()))
         check(lambda s, fs: (setattr(s.table, 'is_primary_key_table', True),
@@ -571,18 +574,17 @@ class NativePlanTest(unittest.TestCase):
                 self.assertEqual(result.snapshot_id, snapshot_id)
                 fs.scan.assert_not_called()
 
-    def test_plan_falls_back_when_rust_unavailable(self):
-        # scan.native-plan.enabled but pypaimon-rust missing -> fall back.
+    def test_plan_rejects_when_rust_unavailable(self):
+
         fs = Mock(partition_key_predicate=None)
-        sentinel = object()
-        fs.scan.return_value = sentinel
         scan = _scan(native_enabled=True, file_scanner=fs)
         with patch('pypaimon.execution.native.runtime.native_runtime_available',
                    return_value=False), \
                 patch('pypaimon.execution.native.read.plan.native_plan') as np:
-            self.assertIs(scan.plan(), sentinel)
+            with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
+                scan.plan()
         np.assert_not_called()
-        fs.scan.assert_called_once_with()
+        fs.scan.assert_not_called()
 
     def test_family_search_modes_use_native_plan(self):
         fs = Mock(partition_key_predicate=None)
@@ -673,14 +675,14 @@ class NativePlanTest(unittest.TestCase):
 
     def test_jdbc_catalog_does_not_use_native_planning(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(native_enabled=False, file_scanner=fs)
         scan.table.catalog_environment.catalog_loader = JdbcCatalogLoader(
             CatalogContext.create_from_options(Options({})))
         with patch('pypaimon.execution.native.read.plan.native_plan') as native:
             self.assertIs(scan.plan(), fs.scan.return_value)
         native.assert_not_called()
 
-    def test_plan_falls_back_for_builtin_catalog_loader_subclasses(self):
+    def test_plan_rejects_for_builtin_catalog_loader_subclasses(self):
         class RoutedFileSystemLoader(FileSystemCatalogLoader):
             def load(self):
                 return object()
@@ -692,17 +694,16 @@ class NativePlanTest(unittest.TestCase):
         for loader_class in (RoutedFileSystemLoader, RoutedRESTLoader):
             with self.subTest(loader_class=loader_class.__name__):
                 fs = Mock(partition_key_predicate=None)
-                sentinel = object()
-                fs.scan.return_value = sentinel
                 scan = _scan(native_enabled=True, file_scanner=fs)
                 scan.table.catalog_environment.catalog_loader = loader_class(
                     CatalogContext.create_from_options(Options({})))
 
                 with patch('pypaimon.execution.native.read.plan.native_plan') as np:
-                    self.assertIs(scan.plan(), sentinel)
+                    with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
+                        scan.plan()
 
                 np.assert_not_called()
-                fs.scan.assert_called_once_with()
+                fs.scan.assert_not_called()
 
     def test_scan_with_stats_preserves_native_empty_snapshot(self):
         from pypaimon.read.scan_stats import ScanStats

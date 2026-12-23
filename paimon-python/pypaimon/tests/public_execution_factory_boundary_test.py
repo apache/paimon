@@ -47,8 +47,6 @@ def _search_table(path, native):
 @pytest.mark.parametrize('phase', ['scan', 'read'])
 @pytest.mark.parametrize('native', [False, True])
 def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, native):
-    from pypaimon.table.source.search_dispatch import python_search_reader
-
     table = _search_table(tmp_path, native)
     query = [1.0, 2.0]
     if kind == 'vector':
@@ -86,12 +84,12 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, nat
         else:
             query[0] = 99.0
             builder.with_option('ivf.nprobe', '9')
-        if phase == 'scan':
-            native_execution.available.return_value = False
-            assert selected.scan() is python_execution.scan.return_value
-        else:
-            assert python_search_reader(selected) is python_execution
-        python_factory.assert_called_once()
+        assert selected is (native_execution if native else python_execution)
+        if not native:
+            python_factory.assert_called_once()
+    if native:
+        # The native factory captures its own configuration before returning.
+        return
     captured = python_factory.call_args[0][0]
     assert captured is not builder and captured._limit == 2
     if kind == 'full-text':
@@ -122,7 +120,7 @@ from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilder
 from pypaimon.execution.native.read import native_search_plan
 from pypaimon.table.rust_table import RustTable
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': False})
 catalog.create_database('default', True)
 catalog.create_table('default.search', Schema.from_pyarrow_schema(
     pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
@@ -136,8 +134,6 @@ batch = (BatchVectorSearchBuilderImpl(table).with_vector_column('embedding')
          .with_query_vectors([[1., 2.]]).with_limit(2))
 text = FullTextSearchBuilderImpl(table).with_query('body', 'term').with_limit(2)
 native = Mock()
-native.available.return_value = True
-native.requires_python.return_value = False
 expected = object()
 for name in ['scan', 'read_plan', 'read_batch_plan']:
     getattr(native, name).return_value = expected

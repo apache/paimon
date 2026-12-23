@@ -66,7 +66,7 @@ def try_native_full_text_search(builder):
     table = builder._table
     primary_key = builder._primary_key_full_text_definition() is not None
     if not primary_key and _unrefined_string_fields(builder):
-        return None
+        return builder.new_full_text_read().read_plan(builder.new_full_text_scan().scan())
     # Once execution starts, propagate errors instead of running a second search.
     result = native.execute()
     return _result(table, result, primary_key)

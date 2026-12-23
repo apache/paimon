@@ -18,6 +18,8 @@
 
 from unittest.mock import Mock, patch
 
+import sys
+
 import pyarrow as pa
 import pytest
 
@@ -59,7 +61,7 @@ def _rows(table):
 
 @pytest.mark.execution_defaults
 def test_native_write_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_write_enabled()
+    assert CoreOptions(Options({})).native_write_enabled() == (sys.version_info >= (3, 10))
     assert not CoreOptions(Options({'native.enabled': 'false'})).native_write_enabled()
 
 
@@ -549,14 +551,13 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
 
 
 @requires_native
-def test_unavailable_native_writer_falls_back_before_table_reconstruction(tmp_path):
+def test_unavailable_native_writer_fails_before_table_reconstruction(tmp_path):
     table = _table(tmp_path)
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=False), \
             patch('pypaimon.execution.native.write.native_write.create_native_write_table',
                   side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            table.new_batch_write_builder().new_write()
 
 
 @requires_native

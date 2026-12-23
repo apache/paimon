@@ -72,7 +72,10 @@ def try_native_vector_search(builder, queries, batch=False):
         return None
     table = builder._table
     if _unrefined_string_fields(builder) and not builder._is_primary_key_vector_search():
-        return None
+        scan = builder.new_vector_search_scan().scan()
+        if batch:
+            return builder.new_batch_vector_search_read().read_batch_plan(scan)
+        return builder.new_vector_search_read().read_plan(scan)
     # Once the Native route is chosen, errors must not trigger another search
     # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)

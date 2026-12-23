@@ -70,14 +70,6 @@ class Table(ABC):
         from pypaimon.table.table_factory import from_path
         return from_path(table_path, file_io_options)
 
-    def _python_execution_view(self):
-        """Keep an internal operation on Python without changing its snapshot or schema."""
-        from copy import copy
-
-        view = copy(self)
-        view.options = TableOptions(self.options.options.copy(), native_supported=False)
-        return view
-
     def name(self) -> str:
         return self.identifier.get_object_name()
 

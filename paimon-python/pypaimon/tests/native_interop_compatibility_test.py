@@ -67,7 +67,8 @@ def _write(table):
 @pytest.mark.parametrize('selected', [False, True])
 def test_native_defaults_read_python_physical_map_files(tmp_path, layout, selected):
     table = _table(tmp_path, layout)
-    messages = _write(table._python_execution_view())
+    messages = _write(CatalogFactory.create(
+        {'warehouse': str(tmp_path), 'native.enabled': False}).get_table('default.t'))
     physical = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
     assert is_shared_shredding(physical) == (layout == 'shared-shredding')
     builder = table.new_read_builder()
@@ -95,7 +96,8 @@ def test_native_default_writer_preserves_configured_map_layout(tmp_path, layout)
 def test_native_default_update_preserves_shared_shredding_map_layout(tmp_path):
     table = _table(tmp_path, 'shared-shredding', **{
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
-    _write(table._python_execution_view())
+    _write(CatalogFactory.create(
+        {'warehouse': str(tmp_path), 'native.enabled': False}).get_table('default.t'))
     builder = table.new_batch_write_builder()
     messages = builder.new_update().with_update_type(['metrics']).update_by_arrow_with_row_id(
         pa.table({'_ROW_ID': pa.array([0], type=pa.int64()),
@@ -151,7 +153,7 @@ def test_native_default_bucketed_append_restores_advancing_sequence_ranges(nativ
 
 
 @pytest.mark.parametrize('kind', ['ordinary', 'fork', 'cause', 'context'])
-def test_orc_native_read_selects_fallback_but_propagates_fork_errors(tmp_path, kind):
+def test_orc_native_read_propagates_errors(tmp_path, kind):
     from pypaimon_rust import ForkSafetyError
 
     table = _table(tmp_path, 'default', **{'file.format': 'orc'})
@@ -168,7 +170,8 @@ def test_orc_native_read_selects_fallback_but_propagates_fork_errors(tmp_path, k
     with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=error) as native:
         read = NativeTableRead(table.new_read_builder().new_read())
         if kind == 'ordinary':
-            assert read.read_batches([split], _SCHEMA) is None
+            with pytest.raises(OSError, match='native read failed'):
+                read.read_batches([split], _SCHEMA)
         else:
             with pytest.raises(ForkSafetyError):
                 read.read_batches([split], _SCHEMA)

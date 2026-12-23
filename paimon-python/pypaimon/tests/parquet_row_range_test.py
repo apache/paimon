@@ -55,7 +55,8 @@ class _LocalFileIO:
 
 def _commit_with_row_groups(table, data):
     # This fixture injects row groups through the Python FileIO writer below.
-    table = table._python_execution_view()
+    from pypaimon.table.file_store_table import FileStoreTable
+    table = FileStoreTable.from_path(table.location())
     original = table.file_io.write_parquet
 
     def patched(path, arrow_table, **kwargs):

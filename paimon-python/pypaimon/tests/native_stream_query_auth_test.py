@@ -263,6 +263,10 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
         custom.table_query_auth = lambda options, identifier: lambda select: policy
     selected = table.copy({'scan.native-plan.enabled': 'true'})
     selected.catalog_environment = custom
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        selected.new_stream_read_builder().with_projection(['id']).new_streaming_scan()
+    selected = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    selected.catalog_environment = custom
     builder = selected.new_stream_read_builder().with_projection(['id'])
     scan = builder.new_streaming_scan()
     assert isinstance(scan, StreamTableScan)
