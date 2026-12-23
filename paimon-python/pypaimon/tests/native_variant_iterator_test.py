@@ -139,14 +139,24 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
         _rows(read.to_iterator(splits))
 
 
+def variant_read_failure(builder, splits, failure):
+    if failure == 'disabled':
+        return patch.object(builder, 'table', builder.table.copy({'read.native.enabled': 'false'}))
+    if failure == 'missing_runtime':
+        return patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False)
+    if failure == 'setup':
+        return patch('pypaimon.execution.native.read.table_read.native_read',
+                     side_effect=RuntimeError('Native setup failed'))
+    if failure == 'unsupported_split':
+        return patch.object(splits[0].files[0], 'file_name', 'part.unsupported')
+    raise ValueError(failure)
+
+
 @pytest.mark.parametrize('failure', ['setup', 'unsupported_split'])
 def test_variant_iterator_never_falls_back_to_python(variant_builder, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
-    target, options = (
-        ('native_read', {'side_effect': RuntimeError('Native setup failed')}) if failure == 'setup' else
-        ('NativeTableRead._split_files_supported', {'return_value': False}))
-    with patch('pypaimon.execution.native.read.table_read.' + target, **options):
+    with variant_read_failure(builder, splits, failure):
         with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
             _rows(builder.new_read().to_iterator(splits))
 

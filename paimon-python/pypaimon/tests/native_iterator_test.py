@@ -276,8 +276,8 @@ def test_iterator_setup_failure_falls_back_before_native_rows(tmp_path):
 
 def test_iterator_qualifies_every_split_before_starting_native(tmp_path):
     read, splits = _planned_read(tmp_path)
-    with patch('pypaimon.execution.native.read.table_read.NativeTableRead._split_files_supported',
-               side_effect=[True, False]), \
+    # Keep the physical Parquet path readable for the Python fallback.
+    with patch.object(splits[1].files[0], 'file_name', 'part.unsupported'), \
             patch('pypaimon.execution.native.read.table_read.native_read') as prepare:
         assert len(_rows(read, splits)) == 3
     prepare.assert_not_called()
