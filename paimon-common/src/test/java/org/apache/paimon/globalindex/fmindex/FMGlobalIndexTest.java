@@ -1214,6 +1214,120 @@ public class FMGlobalIndexTest {
         }
     }
 
+    @Test
+    public void testNullRowsZeroIOAndBlockSkip() throws Exception {
+        int blockBits = FMIndexFile.BLOCK_BITS;
+        int totalRows = blockBits * 4;
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.PARTITION_ROW_COUNT, totalRows);
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1);
+        options.set(FMGlobalIndexOptions.COMPRESSION, "lz4");
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        indexer = new FMGlobalIndexer(dataField, options);
+
+        // 1. All-null partition: zero bit-block reads for IS NULL / IS NOT NULL / CONTAINS ''.
+        List<BinaryString> allNulls = Collections.nCopies(totalRows, null);
+        List<GlobalIndexIOMeta> allNullFiles = writeData(allNulls, 0);
+        // 2. Non-null partition: zero bit-block reads for IS NULL / IS NOT NULL / CONTAINS ''.
+        List<BinaryString> noNulls = Collections.nCopies(totalRows, str("v"));
+        List<GlobalIndexIOMeta> noNullFiles = writeData(noNulls, 0);
+        // 3. Mixed partition: block 0 all non-null, block 1 all null, block 2 mixed, block 3 null.
+        List<BinaryString> mixed = new ArrayList<>(totalRows);
+        List<Long> expectedNulls = new ArrayList<>();
+        List<Long> expectedNonNulls = new ArrayList<>();
+        for (int i = 0; i < totalRows; i++) {
+            boolean isNull;
+            if (i < blockBits) {
+                isNull = false;
+            } else if (i < blockBits * 2) {
+                isNull = true;
+            } else if (i < blockBits * 3) {
+                isNull = (i % 7 == 0);
+            } else {
+                isNull = true;
+            }
+            if (isNull) {
+                mixed.add(null);
+                expectedNulls.add((long) i);
+            } else {
+                mixed.add(str("v"));
+                expectedNonNulls.add((long) i);
+            }
+        }
+        List<GlobalIndexIOMeta> mixedFiles = writeData(mixed, 0);
+
+        // Uncached content reader so every bit-block fetch hits preadCalls directly.
+        GlobalIndexCache metadataOnlyCache = new GlobalIndexCache(1 << 20, 0);
+        AtomicInteger preads = new AtomicInteger();
+        GlobalIndexFileReader countingReader =
+                meta -> new CountingVectoredInput(fileIO.newInputStream(meta.filePath()), preads);
+
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        countingReader,
+                        allNullFiles,
+                        totalRows,
+                        null,
+                        newDirectExecutorService(),
+                        metadataOnlyCache)) {
+            // Warm metadata cache.
+            reader.visitIsNull(fieldRef).join();
+            preads.set(0);
+            assertThat(reader.visitIsNull(fieldRef).join().get().results().getLongCardinality())
+                    .isEqualTo(totalRows);
+            assertThat(reader.visitIsNotNull(fieldRef).join().get().results().isEmpty()).isTrue();
+            assertThat(reader.visitContains(fieldRef, str("")).join().get().results().isEmpty())
+                    .isTrue();
+            assertThat(preads.get()).isZero();
+        }
+
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        countingReader,
+                        noNullFiles,
+                        totalRows,
+                        null,
+                        newDirectExecutorService(),
+                        metadataOnlyCache)) {
+            reader.visitIsNull(fieldRef).join();
+            preads.set(0);
+            assertThat(reader.visitIsNull(fieldRef).join().get().results().isEmpty()).isTrue();
+            assertThat(reader.visitIsNotNull(fieldRef).join().get().results().getLongCardinality())
+                    .isEqualTo(totalRows);
+            assertThat(
+                            reader.visitContains(fieldRef, str(""))
+                                    .join()
+                                    .get()
+                                    .results()
+                                    .getLongCardinality())
+                    .isEqualTo(totalRows);
+            assertThat(preads.get()).isZero();
+        }
+
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        countingReader,
+                        mixedFiles,
+                        totalRows,
+                        null,
+                        newDirectExecutorService(),
+                        metadataOnlyCache)) {
+            reader.visitIsNull(fieldRef).join();
+            preads.set(0);
+            assertRows(
+                    reader.visitIsNull(fieldRef).join(),
+                    expectedNulls.stream().mapToLong(Long::longValue).toArray());
+            int nullPreads = preads.get();
+            preads.set(0);
+            assertRows(
+                    reader.visitIsNotNull(fieldRef).join(),
+                    expectedNonNulls.stream().mapToLong(Long::longValue).toArray());
+            int nonNullPreads = preads.get();
+            assertThat(nullPreads).isEqualTo(1);
+            assertThat(nonNullPreads).isEqualTo(1);
+        }
+    }
+
     private static void assertRows(
             Optional<org.apache.paimon.globalindex.GlobalIndexResult> result, long... rows) {
         assertThat(result).isPresent();
