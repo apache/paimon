@@ -42,4 +42,7 @@ def try_read_native_system_table(system_table):
     batch = _native_table(base).new_system_read(name).read()
     table = pyarrow.Table.from_batches([batch])
     schema = PyarrowFieldParser.from_paimon_schema(system_table.row_type().fields)
+    if (table.column_names != schema.names
+            and all(col in table.column_names for col in schema.names)):
+        table = table.select(schema.names)
     return table.cast(schema)

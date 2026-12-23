@@ -27,6 +27,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
@@ -93,7 +94,8 @@ public class TableIndexesTable implements ReadonlyTable {
                             new DataField(7, "row_range_start", new BigIntType(true)),
                             new DataField(8, "row_range_end", new BigIntType(true)),
                             new DataField(9, "index_field_id", new IntType(true)),
-                            new DataField(10, "index_field_name", newStringType(true))));
+                            new DataField(10, "index_field_name", newStringType(true)),
+                            new DataField(11, "scan_snapshot_id", new BigIntType(true))));
 
     private final FileStoreTable dataTable;
 
@@ -258,6 +260,7 @@ public class TableIndexesTable implements ReadonlyTable {
                     indexManifestEntry.indexFile().dvRanges();
             GlobalIndexMeta globalMeta = indexManifestEntry.indexFile().globalIndexMeta();
             String indexFieldName = null;
+            Long scanSnapshotId = null;
             if (globalMeta != null) {
                 try {
                     indexFieldName =
@@ -271,6 +274,8 @@ public class TableIndexesTable implements ReadonlyTable {
                             globalMeta.indexFieldId(),
                             e);
                 }
+                scanSnapshotId =
+                        decodeScanSnapshotId(globalMeta, indexManifestEntry.indexFile().fileName());
             }
             return GenericRow.of(
                     partitionCastExecutor.cast(indexManifestEntry.partition()),
@@ -285,7 +290,26 @@ public class TableIndexesTable implements ReadonlyTable {
                     globalMeta != null ? globalMeta.rowRangeStart() : null,
                     globalMeta != null ? globalMeta.rowRangeEnd() : null,
                     globalMeta != null ? globalMeta.indexFieldId() : null,
-                    indexFieldName != null ? BinaryString.fromString(indexFieldName) : null);
+                    indexFieldName != null ? BinaryString.fromString(indexFieldName) : null,
+                    scanSnapshotId);
+        }
+
+        @Nullable
+        private static Long decodeScanSnapshotId(GlobalIndexMeta globalMeta, String fileName) {
+            byte[] sourceMeta = globalMeta.sourceMeta();
+            if (!DataEvolutionIndexSourceMeta.isDataEvolutionMeta(sourceMeta)) {
+                return null;
+            }
+            try {
+                return DataEvolutionIndexSourceMeta.deserialize(sourceMeta).scanSnapshotId();
+            } catch (IllegalArgumentException e) {
+                // Unsupported or corrupted source metadata should not fail index listing.
+                LOG.debug(
+                        "Failed to decode data-evolution source metadata for index file {}.",
+                        fileName,
+                        e);
+                return null;
+            }
         }
     }
 
