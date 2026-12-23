@@ -17,15 +17,13 @@
 
 """Select execution implementations before data is read or published.
 
-Only preparation belongs in the fallback boundary. An execution failure must
-reach the caller: a writer or committer may already have produced side effects.
 A selected writer keeps its execution backend throughout its lifetime.
+A native preparation or execution failure must reach the caller.
 """
 
 import logging
 import sys
 
-from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 logger = logging.getLogger(__name__)
@@ -46,15 +44,12 @@ def propagate_fork_safety_error(error):
 
 
 def try_prepare_native(factory, *args, **kwargs):
-    """Return a prepared executor, or None when preparation permits fallback."""
+    """Factories may decline an unsupported operation. Never retry an error in Python."""
     try:
         return factory(*args, **kwargs)
     except Exception as error:
         propagate_fork_safety_error(error)
-        if isinstance(error, TableNoPermissionException):
-            raise
-        logger.debug('Native execution preparation failed; using Python: %s', error)
-        return None
+        raise
 
 
 def create_python_write(table, commit_user, static_partition=None, stream=False,
@@ -392,6 +387,9 @@ def create_row_id_delete_execution(table, precomputed=None):
 
 
 def _validate_captured_row_id_plan(table, captured):
+    from pypaimon.table.table_factory import is_rust_table
+    if is_rust_table(table) != is_rust_table(captured.table):
+        raise ValueError('Captured row-ID plan and table must use the same execution backend')
     if (table.location() != captured.table.location()
             or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
             or table.schema().id != captured.table.schema().id

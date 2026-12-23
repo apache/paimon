@@ -579,25 +579,29 @@ def test_custom_prefix_uses_native_writer(tmp_path, primary_key):
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
 
 
-def test_external_data_paths_fall_back_before_native_write(tmp_path):
+@requires_native
+def test_native_write_with_external_data_paths(tmp_path):
     table = _table(tmp_path).copy({
         'data-file.external-paths': 'file://' + str(tmp_path / 'external')})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()
 
 
-def test_unsupported_primary_key_write_falls_back_before_native_reconstruction(tmp_path):
+@requires_native
+def test_native_write_with_unused_changelog_format(tmp_path):
     table = _table(tmp_path, primary_key=True).copy({'changelog-file.format': 'orc'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()
 
 
 @requires_native
@@ -614,24 +618,28 @@ def test_native_write_validates_input_schema_before_writing(tmp_path):
 
 
 @pytest.mark.parametrize('engine', ['partial-update', 'aggregation'])
-def test_deletion_vectors_with_merge_engine_fall_back(tmp_path, engine):
+@requires_native
+def test_native_write_with_deletion_vectors_and_merge_engine(tmp_path, engine):
     table = _table(tmp_path).copy({
         'deletion-vectors.enabled': 'true', 'merge-engine': engine})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()
 
 
-def test_data_evolution_row_sidecar_falls_back_before_native_write(tmp_path):
+@requires_native
+def test_native_write_with_data_evolution_row_sidecar(tmp_path):
     table = _table(tmp_path).copy({
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'data-evolution.row-sidecar.enabled': 'true'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()

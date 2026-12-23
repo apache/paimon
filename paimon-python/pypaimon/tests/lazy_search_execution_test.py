@@ -28,26 +28,27 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.source.search_types import FullTextScanPlan, VectorSearchScanPlan
 
 
+pytestmark = pytest.mark.execution_defaults
+
+
+def _adapter_table(table):
+    # Exercise the adapter against a stub SDK even in the pure Python test job.
+    return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+
+
 @pytest.fixture
-def filesystem_search_table(tmp_path):
+def search_table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                  'read.native.enabled': 'true'}), False)
-    return catalog.get_table('default.search')
-
-
-@pytest.fixture
-def search_table(filesystem_search_table, monkeypatch):
-    # These adapter tests supply the existing native route with test doubles.
-    monkeypatch.setattr('pypaimon.execution.native.read.native_vector_search._filesystem_vector_table_supported',
-                        lambda table: False)
-    return filesystem_search_table
+    return _adapter_table(catalog.get_table('default.search'))
 
 
 def _builder(table, family):
@@ -78,7 +79,7 @@ def test_native_search_routes_use_shared_index_options(search_table, tmp_path, f
     })
     if legacy:
         from pypaimon.tests.native_index_options_test import _table
-        table = _table(tmp_path / 'pk', True, dict(options, **{'read.native.enabled': 'true'}))
+        table = _adapter_table(_table(tmp_path / 'pk', True, dict(options, **{'read.native.enabled': 'true'})))
     else:
         table = search_table.copy(options)
     core = Mock()
@@ -94,10 +95,8 @@ def test_native_search_routes_use_shared_index_options(search_table, tmp_path, f
         stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         bridge = stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family in ('vector', 'batch'):
-            stack.enter_context(patch.object(module, '_catalog_metastore', return_value='rest'))
             module._native_vector_builder(_builder(table, family), family == 'batch')
         else:
-            stack.enter_context(patch.object(module, '_rest_catalog_supported', return_value=True))
             if family == 'text':
                 module._native_full_text_builder(_builder(table, family))
             else:
@@ -144,13 +143,11 @@ def test_native_vector_query_options_preserve_explicit_metric_scope(search_table
         stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         bridge = stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
-            stack.enter_context(patch.object(module, '_rest_catalog_supported', return_value=True))
             builder = (table.new_hybrid_search_builder().with_limit(2)
                        .add_vector_route('embedding', [1., 0.], 2, options=query_options))
             assert module._native_builder(builder) is not None
             actual = core.add_vector_route.call_args[0][-1]
         else:
-            stack.enter_context(patch.object(module, '_catalog_metastore', return_value='rest'))
             builder = _builder(table, family).with_options(query_options)
             assert module._native_vector_builder(builder, family == 'batch') is core
             actual = core.with_options.call_args[0][0]
@@ -171,8 +168,8 @@ def test_native_configuration_needs_only_standard_builder_api(search_table, tmp_
                    if legacy else {'global-index.ivf-flat.index-columns': 'embedding'})
     if legacy:
         from pypaimon.tests.native_index_options_test import _table
-        table = _table(tmp_path / 'pk', True, dict(
-            declaration if configured else {}, **{'read.native.enabled': 'true'}))
+        table = _adapter_table(_table(tmp_path / 'pk', True, dict(
+            declaration if configured else {}, **{'read.native.enabled': 'true'})))
     else:
         table = search_table.copy(declaration if configured else {})
     core = Mock(spec=['with_limit', 'with_ranker', 'with_options', 'with_vector_column',
@@ -186,11 +183,9 @@ def test_native_configuration_needs_only_standard_builder_api(search_table, tmp_
         stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
-            stack.enter_context(patch.object(module, '_rest_catalog_supported', return_value=True))
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
             result = module._native_builder(builder)
         else:
-            stack.enter_context(patch.object(module, '_catalog_metastore', return_value='rest'))
             result = module._native_vector_builder(_builder(table, family), family == 'batch')
     assert result is not None
     core.execute.assert_not_called()
@@ -220,11 +215,9 @@ def test_native_option_errors_never_select_python(search_table, family, entry):
         stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
-            stack.enter_context(patch.object(module, '_rest_catalog_supported', return_value=True))
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
             invoke = builder.execute_local if entry == 'execute' else builder.route_builders
         else:
-            stack.enter_context(patch.object(module, '_catalog_metastore', return_value='rest'))
             builder = _builder(table, family)
             if entry == 'execute':
                 invoke = builder.execute_batch_local if family == 'batch' else builder.execute_local
@@ -252,13 +245,11 @@ def test_native_search_keeps_uninterpreted_options(search_table, family, key):
         stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
-            stack.enter_context(patch.object(module, '_rest_catalog_supported', return_value=True))
             builder = (table.new_hybrid_search_builder().with_limit(2)
                        .add_vector_route('embedding', [1., 0.], 2, options={key: 'ivf-pq'}))
             assert module._native_builder(builder) is not None
             assert core.add_vector_route.call_args[0][-1][key] == 'ivf-pq'
         else:
-            stack.enter_context(patch.object(module, '_catalog_metastore', return_value='rest'))
             builder = _builder(table, family).with_option(key, 'ivf-pq')
             assert module._native_vector_builder(builder, family == 'batch') is core
             assert core.with_options.call_args[0][0][key] == 'ivf-pq'
@@ -277,11 +268,9 @@ def test_native_table_configuration_errors_propagate(search_table, family):
             module, '_native_table', side_effect=ValueError('unsupported native index configuration')))
         stack.enter_context(pytest.raises(ValueError, match='unsupported native index configuration'))
         if family == 'hybrid':
-            stack.enter_context(patch.object(module, '_rest_catalog_supported', return_value=True))
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
             module._native_builder(builder)
         else:
-            stack.enter_context(patch.object(module, '_catalog_metastore', return_value='rest'))
             module._native_vector_builder(_builder(table, family), family == 'batch')
     core.execute.assert_not_called()
     core.route_builders.assert_not_called()
@@ -297,14 +286,13 @@ def test_native_hybrid_vector_columns_keep_independent_types(tmp_path):
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                  'read.native.enabled': 'true', 'global-index.ivf-pq.index-columns': 'embedding',
                  'global-index.diskann.index-column': 'other'}), False)
-    table = catalog.get_table('default.search')
+    table = _adapter_table(catalog.get_table('default.search'))
     builder = (table.new_hybrid_search_builder().with_limit(2)
                .add_vector_route('other', [0., 1.], 2).add_vector_route('embedding', [1., 0.], 2))
     core = Mock()
     core.with_limit.return_value = core
     proxy = SimpleNamespace(new_hybrid_search_builder=lambda: core)
     with patch.object(native_hybrid_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, '_rest_catalog_supported', return_value=True), \
             patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
         assert native_hybrid_search._native_builder(builder) is not None
     assert bridge.call_args[0][0] is table
@@ -327,7 +315,7 @@ def test_native_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, s
                  'fields.body.index-options': '{"tokenizer":"raw"}',
                  'fields.title.index-options': '{"tokenizer":"%s"}' % ('raw' if same_analyzer else 'jieba')}),
         False)
-    table = catalog.get_table('default.search')
+    table = _adapter_table(catalog.get_table('default.search'))
     builder = (table.new_hybrid_search_builder().with_limit(2)
                .add_full_text_route('body', '{}', 2).add_full_text_route('title', '{}', 2))
     core = Mock()
@@ -335,7 +323,6 @@ def test_native_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, s
     core.add_full_text_route.side_effect = HybridSearchRoute.full_text_route
     proxy = SimpleNamespace(new_hybrid_search_builder=lambda: core)
     with patch.object(native_hybrid_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, '_rest_catalog_supported', return_value=True), \
             patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
         configured = native_hybrid_search._native_builder(builder)
     assert configured is not None
@@ -355,7 +342,6 @@ def test_native_vector_passes_field_options_without_knowing_type(search_table):
     core.with_limit.return_value = core
     proxy = SimpleNamespace(new_vector_search_builder=lambda: core)
     with patch.object(native_vector_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_vector_search, '_catalog_metastore', return_value='rest'), \
             patch.object(native_vector_search, '_native_table', return_value=proxy) as bridge:
         assert native_vector_search._native_vector_builder(_builder(table, 'vector')) is core
     bridge.assert_called_once_with(table)
@@ -967,7 +953,6 @@ def test_native_search_adapters_use_only_sdk_execute(search_table, family, failu
             operation = lambda: native_full_text_search.try_native_full_text_search(_builder(search_table, 'text'))
         else:
             stack.enter_context(patch.object(native_hybrid_search, 'native_runtime_available', return_value=True))
-            stack.enter_context(patch.object(native_hybrid_search, '_rest_catalog_supported', return_value=True))
             stack.enter_context(patch.object(native_hybrid_search, '_native_table', return_value=SimpleNamespace(
                 new_hybrid_search_builder=Mock(return_value=core))))
             builder = search_table.new_hybrid_search_builder().with_limit(2)

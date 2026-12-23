@@ -43,6 +43,7 @@ def _table_read(limit=None):
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.native_read_enabled.return_value = True
+    read.table.catalog_environment.table_query_auth.return_value = None
     read.table.options.read_batch_size.return_value = 1024
     read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
@@ -313,13 +314,14 @@ def test_native_read_preserves_physical_row_kinds():
     assert native.call_args.kwargs['include_row_kind'] is True
 
 
-def test_native_read_falls_back_for_transformed_python_split():
+def test_native_read_rejects_unserializable_python_split():
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])
     split = _Split()
 
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches([split], schema) is None
+        with pytest.raises(TypeError, match='SplitSerializer'):
+            NativeTableRead(read).read_batches([split], schema)
 
     native.assert_not_called()
 
@@ -351,15 +353,15 @@ def test_native_read_bridges_python_planned_split():
     )
 
 
-def test_native_split_bridge_failure_falls_back_before_starting_reader():
+def test_native_split_bridge_failure_propagates_before_starting_reader():
     read = _table_read()
     split = _Split()
     with patch(
             'pypaimon.execution.native.read.split_adapter.native_split_from_python',
             side_effect=ValueError('not serializable')), patch(
                 'pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches(
-            [split], pa.schema([('id', pa.int32())])) is None
+        with pytest.raises(ValueError, match='not serializable'):
+            NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
     native.assert_not_called()
 
 
@@ -660,12 +662,11 @@ def test_native_read_transports_blob_parallelism_for_one_core_read(
 
 
 @pytest.mark.parametrize('method_name', ['to_arrow', 'to_arrow_batch_reader'])
-@pytest.mark.parametrize('native_enabled', [False, True])
 @pytest.mark.parametrize('parallelism', [None, 16])
-def test_default_blob_parallelism_stays_serial_on_python_fallback(method_name, native_enabled, parallelism):
+def test_default_blob_parallelism_stays_serial_on_python(method_name, parallelism):
     read = _table_read()
     read._read_parallelism = None
-    read.table.options.native_read_enabled.return_value = native_enabled
+    read.table.options.native_read_enabled.return_value = False
     split = _Split()
     split._native_split = object()
     schema = pa.schema([('id', pa.int32())])
@@ -681,7 +682,7 @@ def test_default_blob_parallelism_stays_serial_on_python_fallback(method_name, n
             result = result.read_all()
     assert result.to_pydict() == {'id': [1]}
     python_read.assert_called_once_with([split], schema, parallelism, 1)
-    assert native.call_count == int(native_enabled)
+    native.assert_not_called()
 
 
 @pytest.mark.parametrize('method_name', ['to_arrow', 'to_arrow_batch_reader'])
@@ -708,34 +709,29 @@ def test_native_read_empty_splits_do_not_open_core(method_name):
     native.assert_not_called()
 
 
-def test_native_batch_reader_setup_fallback_preserves_python_blob_worker_cap():
+def test_python_batch_reader_preserves_blob_worker_cap():
     read = _table_read()
+    read.table.options.native_read_enabled.return_value = False
     splits = [_Split() for _ in range(16)]
-    for index, split in enumerate(splits):
-        split._native_split = index
     schema = pa.schema([('id', pa.int32())])
-    with patch('pypaimon.execution.native.read.table_read.native_read',
-               side_effect=RuntimeError('setup failed')) as native, \
-            patch(
-                'pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator',
-                return_value=iter([_id_batch([1])])) as python_read:
+    with patch('pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator',
+               return_value=iter([_id_batch([1])])) as python_read:
         result = read.to_arrow_batch_reader(splits, parallelism=16, blob_parallelism=16).read_all()
     assert result.to_pydict() == {'id': [1]}
-    assert native.call_args.kwargs['parallelism'] == 16
-    assert native.call_args.kwargs['blob_parallelism'] == 16
     python_read.assert_called_once_with(splits, schema, 4)
 
 
 @pytest.mark.parametrize('ordered', [False, True])
-def test_native_reader_setup_failure_falls_back_before_batches(ordered):
+def test_native_reader_setup_failure_propagates_before_batches(ordered):
     read = _table_read()
     splits = [_Split(), _Split()]
     for split in splits:
         split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=RuntimeError('setup failed')) as native:
-        assert NativeTableRead(read).read_batches(
-            splits, pa.schema([('id', pa.int32())]), parallelism=2, ordered=ordered) is None
+        with pytest.raises(RuntimeError, match='setup failed'):
+            NativeTableRead(read).read_batches(
+                splits, pa.schema([('id', pa.int32())]), parallelism=2, ordered=ordered)
     native.assert_called_once()
 
 
@@ -780,7 +776,7 @@ def test_native_stream_error_closes_input_without_replaying_python(method_name):
     native.assert_called_once()
 
 
-def test_native_read_failure_falls_back():
+def test_native_read_failure_propagates():
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])
     split = _Split()
@@ -788,7 +784,8 @@ def test_native_read_failure_falls_back():
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=RuntimeError('unsupported')):
-        assert NativeTableRead(read).read_batches([split], schema) is None
+        with pytest.raises(RuntimeError, match='unsupported'):
+            NativeTableRead(read).read_batches([split], schema)
 
 
 def test_native_read_falls_back_for_unsupported_file_format():

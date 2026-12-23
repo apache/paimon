@@ -39,8 +39,6 @@ def _schema(value):
 class RustTable(FileStoreTable):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
-    _native_execution = True
-
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
         import os

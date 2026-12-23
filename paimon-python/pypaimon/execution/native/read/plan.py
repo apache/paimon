@@ -17,7 +17,6 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-import logging
 from typing import List, Optional, Tuple
 
 from pypaimon.common.identifier import UNKNOWN_DATABASE
@@ -29,8 +28,6 @@ from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read import split_serializer
-
-logger = logging.getLogger(__name__)
 
 
 def native_plan(
@@ -187,8 +184,7 @@ class NativeTableScan:
             return from_native_file_plan(self._scan.table, plan)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
-            logger.warning("Native file planning failed, falling back to Python: %s", error)
-            return None
+            raise
 
     def scan_with_stats(self, auth_result=None):
         # Core records counters in the same planning pass.
@@ -196,14 +192,6 @@ class NativeTableScan:
         return None if plan is None else (plan, plan.stats())
 
     def _native_plan_supported(self) -> bool:
-        # Any probe failure (e.g. a remote schema/metadata read) must fall back, not fail the scan.
-        try:
-            return self._native_plan_supported_impl()
-        except Exception as e:
-            logger.warning("Native-plan capability probe failed, falling back: %s", e)
-            return False
-
-    def _native_plan_supported_impl(self) -> bool:
         """Fall back to the Python scanner for scans native can't carry:
         a primary-key table whose trimmed PK is empty (PK equals the partition
         key), incremental-to-auto-tag,
@@ -324,8 +312,13 @@ class NativeTableScan:
                 row_ranges=row_ranges,
                 **extra_options,
             )
+        except ValueError as error:
+            # Keep the public validation message without the Rust DataInvalid wrapper.
+            message = str(error)
+            prefix, suffix = 'Paimon data invalid for ', ': None'
+            if message.startswith(prefix) and message.endswith(suffix):
+                raise ValueError(message[len(prefix):-len(suffix)]) from error
+            raise
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
-            logger.warning(
-                "Native plan failed, falling back to the Python scanner: %s", e)
-            return None
+            raise

@@ -112,14 +112,12 @@ class NativeTableRead:
                 "the table file format is not supported")
         if not splits:
             return []
+        if not native_table._native_query_auth_supported(read.table):
+            return self._fallback("authorization is managed by a custom Python catalog")
         if not self._blob_view_supported():
             return self._fallback(
                 "the table uses an unsupported BLOB view")
-        try:
-            from pypaimon.execution.native.read.split_adapter import native_split_from_python
-        except Exception as e:
-            runtime._raise_if_native_fork_safety_error(e)
-            return self._fallback(str(e), e, log=True)
+        from pypaimon.execution.native.read.split_adapter import native_split_from_python
         rust_splits = []
         vortex_batch_size = None
         prefer_python_vortex = False
@@ -140,14 +138,8 @@ class NativeTableRead:
                         return self._fallback("the native Vortex reader requires a whole-file read")
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
-                try:
-                    rust_split = native_split_from_python(split, ranges_use_row_ids=(
-                        read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
-                except Exception as e:
-                    return self._fallback(
-                        "native split conversion failed: %s" % e,
-                        e,
-                        log=True)
+                rust_split = native_split_from_python(split, ranges_use_row_ids=(
+                    read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
             rust_splits.append(rust_split)
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
@@ -160,12 +152,12 @@ class NativeTableRead:
                 **self._read_kwargs(blob_parallelism))
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
-            return self._fallback(str(error), error, log=True)
+            raise
         return self.convert_batches(batches, schema, vortex_batch_size)
 
-    def _fallback(self, reason, error=None, log=False):
+    def _fallback(self, reason):
         from pypaimon.read.read_dispatch import native_read_fallback
-        return native_read_fallback(self._read, reason, error, log)
+        return native_read_fallback(self._read, reason)
 
     def _read_kwargs(self, blob_parallelism=None):
         read = self._read

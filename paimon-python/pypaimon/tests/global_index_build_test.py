@@ -225,6 +225,11 @@ class _FakeSchemaManager:
         )
 
 
+# These tests inspect the Python index writers and their file layouts.
+@pytest.mark.python_write
+@pytest.mark.python_read
+@pytest.mark.python_plan
+@pytest.mark.python_commit
 class GlobalIndexBuildTest(
         BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
 
@@ -399,7 +404,6 @@ class GlobalIndexBuildTest(
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                         patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                        patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                         patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
                     self.assertEqual([], request.build())
@@ -461,7 +465,6 @@ class GlobalIndexBuildTest(
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                 patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
                 patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                 patch.object(native_index_build, 'from_native_commit_messages',
                              side_effect=lambda table, messages: messages):

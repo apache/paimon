@@ -194,7 +194,7 @@ def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python
     writer.close()
 
 
-def test_native_metadata_preparation_failure_selects_python_before_input(tmp_path):
+def test_native_metadata_preparation_failure_propagates_before_input(tmp_path):
     from pypaimon.write.backend_dispatch import create_postpone_bucket_planner
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
@@ -206,11 +206,10 @@ def test_native_metadata_preparation_failure_selects_python_before_input(tmp_pat
                          return_value={('existing',): 3}) as load, \
             patch('pypaimon.execution.python.write.postpone_bucket.PythonPostponeBucketPlanner',
                   wraps=PythonPostponeBucketPlanner) as pure:
-        planner = create_postpone_bucket_planner(table)
-        assert planner.plan({('existing',): (100, 0), ('new',): (3, 0)}).as_dict() == {
-            ('existing',): 3, ('new',): 2}
-        pure.assert_called_once_with(table, known_num_buckets=None)
-        load.assert_called_once_with(table)
+        with pytest.raises(RuntimeError, match='native metadata unavailable'):
+            create_postpone_bucket_planner(table)
+        pure.assert_not_called()
+        load.assert_not_called()
 
 
 def test_native_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_python_execution):

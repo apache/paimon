@@ -57,6 +57,12 @@ def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
         assert table.options.native_read_enabled() == enabled
         assert table.options.native_write_enabled() == enabled
         assert table.options.native_commit_enabled() == enabled
+        if not enabled:
+            from pypaimon.execution.native.table import _native_table
+            from pypaimon.execution.native.write.native_commit import create_native_write_table
+            with pytest.raises(TypeError, match="RustTable"):
+                _native_table(table)
+            assert create_native_write_table(table) is None
 
 
 @pytest.mark.execution_defaults
@@ -71,3 +77,29 @@ def test_python_write_preference_keeps_row_id_routing_in_python():
         execution = create_row_id_plan_execution(table, Plan([], 7))
     assert isinstance(execution, PythonRowIdPlan)
     assert not execution.groups
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('native_target', [True, False])
+def test_table_bound_operations_reject_mixed_backends(tmp_path, native_target):
+    import pyarrow as pa
+    from pypaimon import CatalogFactory, Schema
+    from pypaimon.table.data_evolution_merge_into import merge_into
+    from pypaimon.write.backend_dispatch import create_row_id_delete_execution
+    from pypaimon.write.row_id_plan import capture_row_id_plan
+
+    pytest.importorskip('pypaimon_rust.datafusion')
+    native = CatalogFactory.create({'warehouse': str(tmp_path)})
+    python = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    native.create_database('default', True)
+    native.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64())]),
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
+    target, source = (native.get_table('default.t'), python.get_table('default.t'))
+    if not native_target:
+        target, source = source, target
+    with pytest.raises(ValueError, match='same execution backend'):
+        merge_into(target, source, on='id', commit_user='test')
+    captured = capture_row_id_plan(source)
+    with pytest.raises(ValueError, match='same execution backend'):
+        create_row_id_delete_execution(target, captured)

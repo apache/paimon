@@ -45,7 +45,9 @@ def search_table(tmp_path):
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                  'read.native.enabled': 'true'}), False)
-    return catalog.get_table('default.search')
+    from pypaimon.table.rust_table import RustTable
+    table = catalog.get_table('default.search')
+    return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
 
 
 def _builder(table):
@@ -193,7 +195,6 @@ def test_abstract_builder_executes_public_hooks(search_table, keep_table, entry_
         # into HybridSearchBuilderImpl's private configuration protocol.
         builder._table = search_table
     with patch.object(native_hybrid_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, '_rest_catalog_supported', return_value=True), \
             patch.object(native_hybrid_search, 'try_native_hybrid_search',
                          wraps=native_hybrid_search.try_native_hybrid_search) as native:
         assert getattr(builder, entry_point)() is result

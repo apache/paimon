@@ -149,7 +149,11 @@ def validate_scan_options(table):
     if options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
         raise NotImplementedError("incremental-to-auto-tag is not supported in pypaimon.")
     if options.contains(CoreOptions.INCREMENTAL_BETWEEN):
-        table.options.incremental_between()
+        start, end = table.options.incremental_between()
+        if not start.strip() or not end.strip():
+            raise ValueError("Tag name shouldn't be blank.")
+    if options.contains(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE):
+        table.options.incremental_between_scan_mode()
     time_travel_keys = [key for key in SCAN_KEYS if options.contains_key(key)]
     if len(time_travel_keys) > 1:
         # Only overlapping selectors require resolving scan.version here.

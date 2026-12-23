@@ -130,10 +130,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         prefix = 'pypaimon.execution.native.read.' + module
         stack.enter_context(patch(prefix + '.native_runtime_available', return_value=True))
         stack.enter_context(patch(prefix + '._native_table', return_value=native_table))
-    stack.enter_context(patch('pypaimon.execution.native.read.native_vector_search._catalog_metastore',
-                              return_value='rest'))
-    stack.enter_context(patch('pypaimon.execution.native.read.native_full_text_search._rest_catalog_supported',
-                              return_value=True))
     wire_plan = object()
     convert = stack.enter_context(patch(
         'pypaimon.execution.native.read.native_search_plan._plan_to_native', return_value=wire_plan))

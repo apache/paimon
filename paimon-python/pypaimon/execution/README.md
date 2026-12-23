@@ -324,11 +324,11 @@ change planning concurrency, so it is not enabled by ordinary `plan()` calls.
 
 ## Failure and resource boundaries
 
-Only preparation can select a fallback backend. Reads fail without replaying
-through another backend after iteration begins. A writer cannot switch after
-accepting a mutation. Update, MERGE and commit publication calls execute outside
-preparation fallback handlers, because an exception may follow a successful
-write or publication. Preserve prepared files when an outcome is uncertain;
+The catalog or path factory selects the table implementation. The native
+adapter requires a `RustTable`. An unsupported capability can be identified
+before execution. A failed native plan, reader setup, write or commit must
+propagate its error. Never retry the operation through another implementation.
+Preserve prepared files when an outcome is uncertain. An
 explicit `TableCommit.abort` remains for known abandoned, uncommitted files.
 
 Close retained readers on completion, cancellation and failures. Cleanup errors

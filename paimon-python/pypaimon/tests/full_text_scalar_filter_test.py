@@ -30,7 +30,7 @@ def docs(tmp_path):
     pytest.importorskip("paimon_ftindex")
     schema = pa.schema([("id", pa.int64()), ("text", pa.string()), ("label", pa.string()),
                         ("pt", pa.string()), ("embedding", pa.list_(pa.float32(), 2))])
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "docs", schema=schema, partitioned=["pt"], options={
             "file.format": "parquet", "vector.file.format": "parquet", "read.batch-size": "1",
             "deletion-vectors.enabled": "true",
@@ -134,7 +134,7 @@ def test_partition_with_full_text_definition_reads_unindexed_tail(docs, mode, ex
 def test_non_partitioned_table_filters_before_top_k(tmp_path):
     pytest.importorskip("paimon_ftindex")
     schema = pa.schema([("id", pa.int64()), ("text", pa.string())])
-    docs = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    docs = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "docs", schema=schema, options={"file.format": "parquet"})
     docs.add(pa.table({"id": [0, 1], "text": ["paimon", "paimon long document"]}, schema=schema))
     docs.raw_table.copy({"deletion-vectors.enabled": "false"}).create_global_index("text", "full-text")

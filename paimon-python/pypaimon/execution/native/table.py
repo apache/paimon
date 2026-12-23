@@ -247,6 +247,10 @@ def _validate_native_fuse_binding(table):
 
 def _native_table(table, *, for_write=False):
     """Transport the resolved schema, shared FileIO and captured read view."""
+    from pypaimon.table.table_factory import is_rust_table
+
+    if not is_rust_table(table):
+        raise TypeError("Native execution requires a RustTable")
     identifier = _validate_native_fuse_binding(table) or table.identifier
     file_io_options = _resolved_schema_file_io_options(table)
     options = _catalog_options(table) if file_io_options is None else file_io_options
@@ -274,7 +278,7 @@ def _native_table(table, *, for_write=False):
         native = cache.get_or_create(key, load)
         return _with_native_read_snapshot(table, _with_native_resolved_schema(table, native))
     if catalog is not None:
-        # Each FileStoreTable owns its view. Copies share only the unpinned base
+        # Each RustTable owns its view. Copies share only the unpinned base
         # through the environment and retain their own resolved options/schema.
         return _table_handle(table, catalog, identifier, load)
     return load()

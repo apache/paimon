@@ -61,6 +61,14 @@ def _rust_loader(context):
     return RustCatalogLoader(context, config_required=False)
 
 
+def _rust_plan_table():
+    from pypaimon.table.rust_table import RustTable
+    environment = Mock(catalog_loader=_rust_loader(CatalogContext.create_from_options(Options({}))))
+    table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), environment)
+    table.current_branch = Mock(return_value='main')
+    return table
+
+
 def _scan(native_enabled, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
@@ -639,16 +647,14 @@ class NativePlanTest(unittest.TestCase):
         native.assert_called_once()
         fs.scan.assert_not_called()
 
-    def test_plan_falls_back_when_native_plan_raises(self):
-        # A native planning failure (e.g. unsupported scheme) must fall back, not crash.
+    def test_native_plan_error_does_not_restart_python_scan(self):
         fs = Mock(partition_key_predicate=None)
-        sentinel = object()
-        fs.scan.return_value = sentinel
         scan = _scan(native_enabled=True, file_scanner=fs)
         with patch('pypaimon.execution.native.read.plan.native_plan',
                    side_effect=RuntimeError('unsupported scheme viewfs://')):
-            self.assertIs(scan.plan(), sentinel)
-        fs.scan.assert_called_once_with()
+            with self.assertRaisesRegex(RuntimeError, 'unsupported scheme'):
+                scan.plan()
+        fs.scan.assert_not_called()
 
     def test_plan_propagates_native_fork_safety_error(self):
         class ForkSafetyError(RuntimeError):
@@ -1285,7 +1291,7 @@ class NativePlanTest(unittest.TestCase):
                 self.assertEqual(plan.splits(), [])
 
     def test_native_plan_branch_resolution(self):
-        table = _scan(True, Mock()).table
+        table = _rust_plan_table()
         table.table_path = '/native/branch-table'
         table.table_schema = TableSchema(0, [])
         table.options = CoreOptions(Options({}))
@@ -1309,7 +1315,7 @@ class NativePlanTest(unittest.TestCase):
     def test_native_read_builder_requires_resolved_schema(self):
         for metastore in ('filesystem', 'rest'):
             with self.subTest(metastore=metastore):
-                table = _scan(True, Mock()).table
+                table = _rust_plan_table()
                 table.table_path = '/native/resolved-table'
                 table.table_schema = TableSchema(0, [], options={'read.batch-size': 32})
                 table.options = CoreOptions(Options(table.table_schema.options))

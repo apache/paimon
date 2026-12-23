@@ -124,7 +124,7 @@ def test_prefilter_and_deletion_vector_reads_stay_off_driver(docs, ray_cluster, 
 def test_shared_scalar_indexes_are_evaluated_once(tmp_path, ray_cluster):
     import pyarrow as pa
 
-    docs = pm.connect(options={"warehouse": str(tmp_path / "warehouse")}).create_table(
+    docs = pm.connect(options={"warehouse": str(tmp_path / "warehouse"), "native.enabled": False}).create_table(
         "docs", schema=pa.schema([("id", pa.int64()), ("text", pa.string()), ("label", pa.string())]),
         options={"file.format": "parquet", "write.native.enabled": "false", "commit.native.enabled": "false",
                  "full-text-index.search-mode": "full"})

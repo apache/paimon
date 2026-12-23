@@ -366,7 +366,9 @@ catalog.create_table('default.direct', Schema.from_pyarrow_schema(
         'write.native.enabled': 'true', 'commit.native.enabled': 'false',
         'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
-table = catalog.get_table('default.direct')
+from pypaimon.table.rust_table import RustTable
+source = catalog.get_table('default.direct')
+table = RustTable(source.file_io, source.identifier, source.table_path, source.table_schema)
 native_table, builder, core = Mock(), Mock(), Mock()
 for name in ('new_batch_write_builder', 'new_stream_write_builder', 'new_postpone_fixed_bucket_write_builder'):
     getattr(native_table, name).return_value = builder

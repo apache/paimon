@@ -166,7 +166,7 @@ def test_filters_deletions_and_column_updates(table, ray_cluster):
 
 
 def test_partition_filter(tmp_path, ray_cluster):
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "partitioned", schema=fixtures.SCHEMA, partitioned=["category"],
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "vector-index.search-mode": "full"})

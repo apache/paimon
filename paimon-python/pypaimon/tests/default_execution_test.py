@@ -24,6 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
+from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.write.write_dispatch import NativeTableWrite
 
@@ -31,13 +32,14 @@ from pypaimon.write.write_dispatch import NativeTableWrite
 pytestmark = pytest.mark.execution_defaults
 
 
+@pytest.mark.parametrize('source', ['rest', 'filesystem', 'path'])
 @pytest.mark.parametrize('mode', ['append', 'primary-key', 'data-evolution'])
 @pytest.mark.parametrize('backend', [
     pytest.param('native', marks=pytest.mark.skipif(
         not native_runtime_available(), reason='pypaimon-rust not installed')),
     'python', 'missing-runtime',
 ])
-def test_default_execution_roundtrip(request, monkeypatch, mode, backend):
+def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mode, backend):
     options = {'bucket': '1' if mode == 'primary-key' else '-1'}
     if mode == 'data-evolution':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
@@ -46,9 +48,14 @@ def test_default_execution_roundtrip(request, monkeypatch, mode, backend):
         monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
 
     # Resolve the catalog after selecting the runtime available to this client.
-    catalog = request.getfixturevalue('native_rest_catalog')
-    if backend == 'python':
-        catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
+    client_options = {'native.enabled': False} if backend == 'python' else {}
+    if source == 'rest':
+        catalog = request.getfixturevalue('native_rest_catalog')
+        if client_options:
+            catalog = CatalogFactory.create({**catalog.context.options.to_map(), **client_options})
+    else:
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), **client_options})
+        catalog.create_database('default', True)
     # A table written by an older client can carry conflicting per-operation options.
     options.update({key: str(backend != 'native').lower() for key in (
         'scan.native-plan.enabled', 'read.native.enabled', 'write.native.enabled', 'commit.native.enabled')})
@@ -56,6 +63,8 @@ def test_default_execution_roundtrip(request, monkeypatch, mode, backend):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if mode == 'primary-key' else [], options=options), False)
     table = catalog.get_table('default.t')
+    if source == 'path':
+        table = Table.from_path(table.location(), client_options)
     data = pa.Table.from_pylist([{'id': 1, 'value': 'a'}, {'id': 2, 'value': 'b'}], schema=schema)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

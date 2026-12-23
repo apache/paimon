@@ -111,7 +111,6 @@ def native_protocol(monkeypatch):
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', sdk)
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     with patch(module + '.native_runtime_available', return_value=True), \
-            patch(module + '._rest_catalog_supported', return_value=True), \
             patch(module + '._native_table', return_value=native_table), \
             patch(module + '.from_native_commit_messages', side_effect=lambda table, messages: messages), \
             patch('pypaimon.execution.python.globalindex.create_global_index.PythonGlobalIndexBuilder',

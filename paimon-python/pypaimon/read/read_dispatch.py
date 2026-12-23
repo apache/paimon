@@ -17,7 +17,6 @@
 
 """Preparation selection for reading and planning; execution is never replayed."""
 
-import logging
 import os
 from contextlib import contextmanager
 from threading import local
@@ -406,7 +405,7 @@ def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
                 consumer_id=scan._consumer_id)
         except Exception as error:
             propagate_fork_safety_error(error)
-            logging.warning("Cannot create Native stream scan, using Python: %s", error)
+            raise
     from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
     execution = AsyncStreamingTableScan(
         table=scan.table,
@@ -431,15 +430,12 @@ def native_plan_requested(scan) -> bool:
     return scan.table.options.native_plan_enabled()
 
 
-def native_read_fallback(read, reason, error=None, log=False):
+def native_read_fallback(read, reason):
     """Validate features that cannot fall back before importing either executor."""
     from pypaimon.read.variant_read_type import has_variant_extractions
     if has_variant_extractions(read.read_type):
         raise RuntimeError(
-            "Variant extraction requires a compatible native reader: %s" % reason) from error
-    if log:
-        logging.getLogger('pypaimon.execution.native.read.table_read').warning(
-            'Native read failed, falling back to the Python reader: %s', reason)
+            "Variant extraction requires a compatible native reader: %s" % reason)
     return None
 
 

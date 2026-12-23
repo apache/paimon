@@ -53,9 +53,8 @@ def ray_cluster():
 def table(tmp_path):
     with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
         archive.extractall(tmp_path)
-    return CatalogFactory.create({"warehouse": str(tmp_path)}).get_table(
+    return CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": False}).get_table(
         "default.test_pk_vector_golden").copy({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
             "vector-index.search-mode": "full"})
 
 

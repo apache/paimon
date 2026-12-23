@@ -250,6 +250,11 @@ def merge_into(
         target_table, source, *, on, when_matched=(), when_not_matched=(),
         commit_user, commit_identifier=BATCH_COMMIT_IDENTIFIER):
     """Select MERGE execution before consuming source input or staging files."""
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.write.merge_inputs import _is_table_like
+
+    if _is_table_like(source) and is_rust_table(target_table) != is_rust_table(source):
+        raise ValueError('MERGE source and target tables must use the same execution backend')
     if target_table.options.native_write_enabled():
         from pypaimon.write.backend_dispatch import prepare_native_merge_into
 

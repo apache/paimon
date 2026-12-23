@@ -34,9 +34,10 @@ def test_preparation_preserves_empty_results(result):
     assert dispatch.try_prepare_native(lambda: result) is result
 
 
-def test_preparation_failure_allows_fallback():
+def test_preparation_failure_propagates():
     factory = Mock(side_effect=ImportError('optional runtime unavailable'))
-    assert dispatch.try_prepare_native(factory) is None
+    with pytest.raises(ImportError, match='optional runtime unavailable'):
+        dispatch.try_prepare_native(factory)
     factory.assert_called_once_with()
 
 

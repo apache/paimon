@@ -62,8 +62,11 @@ def test_bucket_router_selection_finishes_before_input(tmp_path, native):
     table = _table(tmp_path, native=native)
     with patch('pypaimon.execution.native.write.input_routing.create_native_input_router',
                side_effect=RuntimeError('unsupported table environment')) as prepare:
-        router = create_input_router(table)
-    assert isinstance(router, FixedBucketInputRouter)
+        if native:
+            with pytest.raises(RuntimeError, match='unsupported table environment'):
+                create_input_router(table)
+        else:
+            assert isinstance(create_input_router(table), FixedBucketInputRouter)
     assert prepare.call_count == int(native)
 
 

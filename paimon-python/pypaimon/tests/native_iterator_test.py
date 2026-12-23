@@ -266,12 +266,11 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     assert read.limit == 3
 
 
-def test_iterator_setup_failure_falls_back_before_native_rows(tmp_path):
+def test_iterator_setup_failure_propagates_before_native_rows(tmp_path):
     read, splits = _planned_read(tmp_path)
-    expected = _rows(read.table.copy({'read.native.enabled': 'false'}).new_read_builder()
-                     .with_projection(['id']).new_read(), splits)
     with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
-        assert _rows(read, splits) == expected
+        with pytest.raises(RuntimeError, match='setup failed'):
+            _rows(read, splits)
 
 
 def test_iterator_qualifies_every_split_before_starting_native(tmp_path):
@@ -507,8 +506,8 @@ def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_pa
     assert sorted(result) == [1, 2, 3, 4]
 
 
-@pytest.mark.parametrize('mode', ['native', 'setup-fallback', 'wire-fallback'])
-def test_iterator_keeps_plan_authorization_across_splits_and_fallback(rest_catalog, mode):
+@pytest.mark.parametrize('mode', ['native', 'setup-error', 'serialized'])
+def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
     from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
@@ -534,18 +533,15 @@ def test_iterator_keeps_plan_authorization_across_splits_and_fallback(rest_catal
     # its hidden masking dependency and the quota after authorization filtering.
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     read = builder.new_read()
-    if mode == 'native':
-        context = patch(
-            'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-            side_effect=AssertionError('Python fallback')
-        )
-    else:
-        failure = RuntimeError('setup failed')
-        if mode == 'wire-fallback':
-            splits = [deserialize_split_v1(serialize_split_v1(split), []) for split in splits]
-            failure = AssertionError('Serialized rules must not mint a native grant')
-        context = patch('pypaimon.execution.native.read.table_read.native_read', side_effect=failure)
-    with context:
+    if mode == 'setup-error':
+        with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
+            with pytest.raises(RuntimeError, match='setup failed'):
+                _rows(read, splits)
+        return
+    if mode == 'serialized':
+        splits = [deserialize_split_v1(serialize_split_v1(split), table.partition_keys_fields) for split in splits]
+    with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+               side_effect=AssertionError('Python fallback')):
         assert sorted(_rows(read, splits), key=lambda row: row[0]) == [
             ((2,), RowKind.INSERT), ((3,), RowKind.INSERT)]
 
