@@ -141,7 +141,7 @@ def test_native_condition_transport_does_not_load_python_datafusion(native_rest_
     core.merge_into.return_value = []
     with patch('pypaimon.execution.native.write.native_merge_into._native_row_id_table', return_value=native_table), \
             patch(
-                'pypaimon.execution.native.write.native_merge_into.create_native_write_table',
+                'pypaimon.execution.native.table._native_table',
                 return_value=native_source), \
             patch('pypaimon.write.merge_condition._load_datafusion',
                   side_effect=AssertionError('Loaded optional Python execution engine')) as python_engine:

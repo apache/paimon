@@ -284,6 +284,8 @@ def create_python_row_id_delete(table, precomputed=None):
 
 def create_python_shard_updator(table, projection, columns, commit_user, shard=0, shard_count=1, *, splits=None):
     """Initialize the Python shard resources only after backend selection."""
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     return ShardTableUpdator(table, projection, columns, commit_user, shard, shard_count, splits=splits)
 
@@ -306,15 +308,24 @@ def create_python_merge_into_operation(
         commit_user=commit_user, commit_identifier=commit_identifier)
 
 
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count):
-    """Select the direct shard constructor's backend before capturing files."""
+def check_update_access(table):
+    """Check access before external work such as ALTER TABLE or a Ray job."""
+    if table.options.native_write_enabled():
+        if table.options.query_auth_enabled:
+            table.new_read_builder().new_scan().plan_all()
+        return
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
+
+
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
+    """Select the direct shard constructor's backend before capturing files."""
     native = prepare_native_write_operation(
-        'shard_update', table, commit_user, projection, columns, shard, shard_count)
+        'shard_update', table, commit_user, projection, columns, shard, shard_count, plan=plan)
     if native is not None:
         return native
-    return create_python_shard_updator(table, projection, columns, commit_user, shard, shard_count)
+    return create_python_shard_updator(table, projection, columns, commit_user, shard, shard_count,
+                                       splits=None if plan is None else plan.splits())
 
 
 def create_row_id_plan_execution(table, plan):
@@ -329,8 +340,6 @@ def create_row_id_plan_execution(table, plan):
 
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
     """Select one incremental updater before capturing target files."""
-    from pypaimon.write.update_validation import _authorize_update
-    _authorize_update(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if isinstance(precomputed, CapturedRowIdPlan):
         _validate_captured_row_id_plan(table, precomputed)
@@ -338,13 +347,13 @@ def create_row_id_update_execution(table, commit_user, commit_identifier, precom
         unsupported_native('row ID update with Python file metadata')
     if table.options.native_write_enabled():
         return prepare_native_write_operation('update_by_row_id', table, commit_user, commit_identifier, precomputed)
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)
 
 
 def create_row_id_delete_execution(table, precomputed=None):
     """Select one deleter, reusing captured metadata when supplied."""
-    from pypaimon.write.update_validation import _authorize_update
-    _authorize_update(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if isinstance(precomputed, CapturedRowIdPlan):
         _validate_captured_row_id_plan(table, precomputed)
@@ -354,6 +363,8 @@ def create_row_id_delete_execution(table, precomputed=None):
         from pypaimon.execution.native.write.native_update import create_native_row_id_delete
         native = try_prepare_native(create_native_row_id_delete, table, precomputed)
         return require_native(native, 'row ID delete')
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     return create_python_row_id_delete(table, precomputed)
 
 
@@ -490,5 +501,7 @@ def execute_row_id_conflict_check(table, messages, latest_snapshot_id, check_fro
                 if failure is None:
                     raise
         return
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts as check
     check(table, messages, latest_snapshot_id, check_from_snapshot)

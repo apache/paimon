@@ -34,6 +34,10 @@ global index on a Paimon data-evolution table. It avoids scanning and shuffling
 the whole lookup table when the source selects few rows. This is an explicit
 API; ordinary `Dataset.join()` does not automatically select this path.
 
+Set `native.enabled=false` for this API. The Python index reader checks
+that the lookup key has a complete, up-to-date single-column index. The
+0.6.0 RC2 Rust binding cannot perform this check.
+
 This API requires Ray 2.50 or later so that composing the result remains lazy.
 Arrow-backed and pandas-backed Ray Datasets are accepted; pandas batches are
 converted to Arrow before checking key types. Schema inference may read source
@@ -53,7 +57,7 @@ from pypaimon.ray import indexed_lookup_join
 joined = indexed_lookup_join(
     source=incoming,  # a Ray Dataset with column col00
     lookup_table="database_name.A",
-    catalog_options={"warehouse": "/path/to/warehouse"},
+    catalog_options={"warehouse": "/path/to/warehouse", "native.enabled": False},
     source_on="col00",
     lookup_on="col0",
     lookup_projection=["col0", "description"],

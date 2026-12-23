@@ -33,6 +33,11 @@ _INDEX_CACHE_BYTES = 32 * 1024 * 1024
 
 
 def _prepare_lookup(table, key):
+    # RC2 cannot verify exact single-column coverage and freshness for a lookup.
+    if table.options.native_read_enabled():
+        from pypaimon.execution import unsupported_native
+        unsupported_native('indexed_lookup_join')
+
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
         DataEvolutionGlobalIndexScanner,
     )
@@ -210,7 +215,7 @@ def indexed_lookup_join(source, lookup_table, catalog_options, *, source_on, loo
                         concurrency=1, output_batch_size=4096):
     """Inner-join a Ray Dataset to a completely indexed data-evolution table.
 
-    Requires Ray 2.50 or later for lazy result composition.
+    Requires native.enabled=false and Ray 2.50 or later for lazy result composition.
 
     Source payload types must be concrete, including nested fields. Unknown
     null types raise up front; use Arrow blocks with an explicit shared schema.

@@ -166,21 +166,23 @@ def test_native_ray_empty_plan_does_not_submit_or_select_python(tmp_path, native
 
 
 @pytest.mark.parametrize('execution', ['local', 'ray'])
-def test_query_auth_rejects_unsupported_native_vector_index_execution(tmp_path, native_protocol, execution):
+def test_vector_index_authorization_belongs_to_rust(tmp_path, native_protocol, execution):
     core, _, scheduler = native_protocol
     request = _request(tmp_path)
     request._table = request._table.copy({'query-auth.enabled': 'true'})
-    with patch('pypaimon.execution.python.globalindex.create_global_index.PythonGlobalIndexBuilder') as python:
-        kwargs = {'execution': execution}
+    with patch.object(request._table.catalog_environment, 'table_query_auth',
+                      side_effect=AssertionError('unexpected Python authorization')):
         if execution == 'ray':
-            kwargs['concurrency'] = 2
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            request.build(**kwargs)
-        python.assert_not_called()
-    core.plan.assert_not_called()
-    core.build.assert_not_called()
-    core.build_shard.assert_not_called()
-    assert not scheduler.submitted
+            assert request.build(execution='ray', concurrency=2) == ['message-0', 'message-1', 'message-2']
+            core.plan.assert_called_once_with()
+            assert len(scheduler.submitted) == core.build_shard.call_count == 3
+            core.build.assert_not_called()
+        else:
+            core.build.return_value = ['local']
+            assert request.build() == ['local']
+            core.build.assert_called_once_with()
+            core.plan.assert_not_called()
+            assert not scheduler.submitted
 
 
 def test_native_ray_worker_failure_stops_admission_and_retains_outputs(tmp_path, native_protocol):

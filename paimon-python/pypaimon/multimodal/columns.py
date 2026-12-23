@@ -36,7 +36,7 @@ from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 from pypaimon.write.row_input import normalize_row_ids
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.write.backend_dispatch import check_update_access
 
 
 @dataclass(frozen=True)
@@ -87,7 +87,7 @@ def _validate_update(table):
             or options.get("scan.mode", "default")
             not in ("default", "latest", "latest-full")):
         raise ValueError("Column updates require a current full-table view.")
-    _authorize_update(table)
+    check_update_access(table)
 
 
 class _ColumnUpdate:
@@ -135,7 +135,7 @@ class _ColumnUpdate:
         # Ordinary calls keep the caller's existing handle, like add/update/merge.
         raw = self.owner.catalog.get_table(self.owner.identifier).copy_without_time_travel(
             getattr(self.raw, "_applied_dynamic_options", {}))
-        _authorize_update(raw)
+        check_update_access(raw)
         self.raw = self.owner.raw_table = self.owner.table = raw
         self.added_columns = tuple(field.name for field in fields)
 

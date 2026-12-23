@@ -183,6 +183,8 @@ class TemporalAlignment:
         return self._append(source)
 
     def _append(self, source):
+        if source.query._table.options.native_read_enabled() != self._anchor._table.options.native_read_enabled():
+            raise ValueError("Temporal alignment requires the same backend for all inputs")
         result = object.__new__(TemporalAlignment)
         result._anchor = self._anchor
         result._on = self._on
@@ -318,7 +320,10 @@ class TemporalAlignment:
         native_keys = None
         if isinstance(anchor_rows, pa.Table):
             time_type = self._anchor_table_schema.field(self._on).type
-            native_keys = _native_anchor_keys(anchor_rows, self._on, self._by, time_type)
+            if self._anchor._table.options.native_read_enabled():
+                from pypaimon.execution import require_native
+                native_keys = require_native(
+                    _native_anchor_keys(anchor_rows, self._on, self._by, time_type), 'temporal alignment keys')
             anchor_ids = anchor_rows[_ROW_ID].to_pylist()
             if native_keys is None:
                 anchor_rows = _metadata_rows(anchor_rows, self._on, time_type)
@@ -1506,29 +1511,31 @@ def _temporal_match_kernel():
 
 
 def _native_matches(source, native_keys, mode):
-    if native_keys is None or source._time_keys.dtype != np.dtype("int64"):
+    if native_keys is None:
         return None
+    from pypaimon.execution import unsupported_native
+    if source._time_keys.dtype != np.dtype("int64"):
+        unsupported_native('temporal alignment keys')
     tolerance = source._tolerance_key
     preceding = getattr(source, "_preceding_key", 0)
     following = getattr(source, "_following_key", 0)
-    if any(value is not None and (
-            not isinstance(value, Integral) or not 0 <= value <= _MAX_INT64)
-            for value in (tolerance, preceding, following)):
-        return None
+    # Distances are integral ticks. A fractional endpoint includes the last
+    # whole tick even for an open window.
+    closed = getattr(source, "closed", "both")
+    left_closed = closed in ("both", "left") or preceding != int(preceding)
+    right_closed = closed in ("both", "right") or following != int(following)
+    if any(value is not None and not 0 <= value <= _MAX_INT64 for value in (tolerance, preceding, following)):
+        unsupported_native('temporal alignment bounds')
     kernel = _temporal_match_kernel()
-    if kernel is None:
-        return None
     targets, keys, codes = native_keys
     bounds = np.asarray([source._index.get(key, (0, 0)) for key in keys],
                         dtype=np.int64).reshape((-1, 2))
-    closed = getattr(source, "closed", "both")
     result = kernel(
         pa.array(source._time_keys), pa.array(targets),
         pa.array(bounds[:, 0][codes]), pa.array(bounds[:, 1][codes]),
-        mode, exact=source.allow_exact_matches, tolerance=tolerance,
-        preceding=preceding, following=following,
-        left_closed=closed in ("both", "left"),
-        right_closed=closed in ("both", "right"))
+        mode, exact=source.allow_exact_matches, tolerance=None if tolerance is None else int(tolerance),
+        preceding=int(preceding), following=int(following),
+        left_closed=left_closed, right_closed=right_closed)
     return tuple(column.to_numpy(zero_copy_only=False)
                  for column in result.columns)
 
@@ -1734,7 +1741,7 @@ def _match_index(times, target, method, start=0, end=None, *,
 
 
 def _time_search_keys(values, data_type):
-    if pa.types.is_timestamp(data_type):
+    if pa.types.is_timestamp(data_type) or pa.types.is_signed_integer(data_type):
         values = pc.cast(values, pa.int64())
     return values.to_numpy(zero_copy_only=False)
 

@@ -85,9 +85,6 @@ class _VindexReaderExecution:
 
 
 def _native_index_messages(operation, prepare, request, partition_filter, **kwargs):
-    from pypaimon.execution.native.table import _native_query_auth_supported
-    if not _native_query_auth_supported(request._table):
-        unsupported_native('custom Python index authorization')
     try:
         messages = prepare(request, partition_filter, **kwargs)
     except NotImplementedError as error:

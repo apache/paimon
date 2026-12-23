@@ -522,9 +522,10 @@ def test_query_auth_cannot_be_disabled_dynamically(rest_catalog, copy_method, en
         read = copied.new_read_builder()
         result = read.new_read().to_arrow(read.new_scan().plan().splits())
         assert result.to_pydict() == {"dept": ["eng"], "secret": [None]}
-        with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
-            copied.new_vector_search_builder().new_vector_search_scan()
-    assert table.table_schema.options["query-auth.enabled"] == enabled
+        if not copied.options.native_read_enabled():
+            with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
+                copied.new_vector_search_builder().new_vector_search_scan()
+    assert table.options.query_auth_enabled
 
 
 @pytest.mark.parametrize("copy_method", ["copy", "copy_without_time_travel"])

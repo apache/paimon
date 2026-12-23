@@ -40,7 +40,7 @@ def read_primary_key_batch(query, results):
     """Return shared lookup tables, or None when position mapping is unavailable."""
     table = query._table
     if (not table.is_primary_key_table or query._predicate is not None
-            or table.options.query_auth_enabled or table.options.native_read_enabled()
+            or table.options.query_auth_enabled
             or not all(isinstance(result, PrimaryKeyScoredResult) for result in results)
             or len({result.snapshot_id for result in results}) != 1):
         return None

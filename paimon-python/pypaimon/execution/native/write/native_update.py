@@ -23,7 +23,6 @@ from datetime import date, datetime, time
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.execution.native.table import _native_query_auth_supported
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
@@ -41,8 +40,7 @@ def _native_update_table(table, *, allow_changelog=False):
     """Resolve common native update prerequisites before preparing changes."""
     if (not is_rust_table(table)
             or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
-            or not native_runtime_available()
-            or not _native_query_auth_supported(table)):
+            or not native_runtime_available()):
         return None
     native_table = create_native_write_table(table)
     if native_table is not None:
@@ -99,7 +97,8 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
         table, commit_user, commit_identifier, writer)
 
 
-def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count, stream=False):
+def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
+                                stream=False, plan=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
     if not _native_update_columns_supported(table, columns):
         return None
@@ -109,6 +108,9 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     builder = (native_table.new_stream_write_builder().with_commit_user(commit_user) if stream else
                native_table.new_batch_write_builder().with_commit_user(commit_user))
     update = builder.new_update()
+    if plan is not None:
+        from pypaimon.execution.native.write.row_id_plan import native_plan
+        update.with_plan(native_plan(table, plan))
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
@@ -441,8 +443,6 @@ def create_native_predicate_delete(table, commit_user, predicate):
 
 def create_native_delete(table, commit_user, plan=None):
     """Select Rust's deletion-vector writer for supported batch deletes."""
-    if not table.options.deletion_vectors_enabled(False):
-        return None
     native_table = _native_row_id_table(
         table._copy_with_snapshot(plan.table._read_snapshot) if plan is not None else table)
     if native_table is None:

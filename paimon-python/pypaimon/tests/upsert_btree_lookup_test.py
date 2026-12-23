@@ -22,7 +22,6 @@ import unittest
 from unittest import mock
 
 import pyarrow as pa
-import pytest
 
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
@@ -41,18 +40,14 @@ from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolu
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
-@pytest.mark.mixed_execution
 class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+    catalog_options = {"native.enabled": False}
     pa_schema = pa.schema([('id', pa.int32()), ('payload', pa.string())])
     table_options = {
         **DataEvolutionTestBase.table_options,
         'global-index.enabled': 'true',
         'bucket': '-1',
         'file.format': 'parquet',
-        'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false',
-        'write.native.enabled': 'false',
-        'commit.native.enabled': 'false',
     }
 
     def _lookup(self, table, keys, key_set, partition=None):
@@ -420,60 +415,38 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                     mock.patch.object(IndexFileHandler, 'scan', return_value=[original_index]):
                 self.assertEqual(key_indexes_are_fresh(table, snapshot, ['id'], None), expected)
 
-    def test_ignore_freshness_checks_native_composite_indexes(self):
+    def test_python_lookup_ignores_composite_indexes(self):
         from pypaimon.manifest.index_manifest_file import IndexManifestFile
 
-        table, snapshot, split, original_index = self._freshness_metadata()
-        original_meta = original_index.index_file.global_index_meta
-        baseline = DataEvolutionIndexSourceMeta.deserialize(original_meta.source_meta).scan_snapshot_id
-        key_id = table.field_dict['id'].id
-        payload_id = table.field_dict['payload'].id
-        for native in (False, True):
-            scan_table = table.copy_without_time_travel({'scan.native-plan.enabled': str(native).lower()})
-            for first_id, extra_ids in ((key_id, [payload_id]), (payload_id, [key_id])):
-                for sequence in (baseline, snapshot.id):
-                    for source in (original_meta.source_meta, None):
-                        with self.subTest(native=native, first_id=first_id,
-                                          sequence=sequence, source=source):
-                            file = replace(split.files[0], max_sequence_number=snapshot.id,
-                                           write_cols=['id', 'payload'],
-                                           write_cols_sequences=[sequence, baseline])
-                            plan = Plan([DataSplit([file], split.partition, split.bucket)], snapshot.id)
-                            index = replace(original_index, index_file=replace(
-                                original_index.index_file, global_index_meta=replace(
-                                    original_meta, index_field_id=first_id,
-                                    extra_field_ids=extra_ids, source_meta=source)))
-                            # Keep the real IndexFileHandler.scan callback so
-                            # unsupported-index filtering cannot be bypassed.
-                            with mock.patch.object(IndexManifestFile, 'read', return_value=[index]), \
-                                    mock.patch.object(TableScan, 'plan_all', return_value=plan):
-                                self.assertEqual(key_indexes_are_fresh(
-                                    scan_table, snapshot, ['id'], None),
-                                    not native or (source is not None and sequence <= baseline))
+        table, snapshot, _, index = self._freshness_metadata()
+        key, payload = table.field_dict['id'].id, table.field_dict['payload'].id
+        for first, extra in ((key, payload), (payload, key)):
+            meta = replace(index.index_file.global_index_meta, index_field_id=first,
+                           extra_field_ids=[extra], source_meta=None)
+            composite = replace(index, index_file=replace(index.index_file, global_index_meta=meta))
+            with mock.patch.object(IndexManifestFile, 'read', return_value=[composite]):
+                self.assertTrue(key_indexes_are_fresh(table, snapshot, ['id'], None))
 
-    def test_ignore_freshness_checks_native_scalar_index_types(self):
+    def test_python_lookup_checks_only_supported_scalar_indexes(self):
         from pypaimon.manifest.index_manifest_file import IndexManifestFile
 
         table, snapshot, split, original_index = self._freshness_metadata()
         baseline = DataEvolutionIndexSourceMeta.deserialize(
             original_index.index_file.global_index_meta.source_meta).scan_snapshot_id
-        # A nullable string key can use an FM index for IS NULL lookups.
         file = replace(split.files[0], max_sequence_number=snapshot.id,
                        write_cols=['id', 'payload'], write_cols_sequences=[baseline, snapshot.id])
         plan = Plan([DataSplit([file], split.partition, split.bucket)], snapshot.id)
-        for native in (False, True):
-            scan_table = table.copy_without_time_travel({'scan.native-plan.enabled': str(native).lower()})
-            for index_type in ('bitmap', 'BITMAP', 'fm', 'FM', 'multivalue', 'MULTIVALUE'):
-                with self.subTest(native=native, index_type=index_type):
-                    index = replace(original_index, index_file=replace(
-                        original_index.index_file, index_type=index_type, global_index_meta=replace(
-                            original_index.index_file.global_index_meta,
-                            index_field_id=table.field_dict['payload'].id)))
-                    with mock.patch.object(IndexManifestFile, 'read', return_value=[index]), \
-                            mock.patch.object(TableScan, 'plan_all', return_value=plan):
-                        self.assertEqual(key_indexes_are_fresh(
-                            scan_table, snapshot, ['payload'], None),
-                            not native and index_type != 'bitmap')
+        for index_type in ('bitmap', 'BITMAP', 'fm', 'FM', 'multivalue', 'MULTIVALUE'):
+            with self.subTest(index_type=index_type):
+                index = replace(original_index, index_file=replace(
+                    original_index.index_file, index_type=index_type, global_index_meta=replace(
+                        original_index.index_file.global_index_meta,
+                        index_field_id=table.field_dict['payload'].id)))
+                with mock.patch.object(IndexManifestFile, 'read', return_value=[index]), \
+                        mock.patch.object(TableScan, 'plan_all', return_value=plan):
+                    self.assertEqual(key_indexes_are_fresh(
+                        table, snapshot, ['payload'], None),
+                        index_type != 'bitmap')
 
     def test_ignore_freshness_checks_nested_ranges_and_group_boundaries(self):
         table, snapshot, split, original_index = self._freshness_metadata()

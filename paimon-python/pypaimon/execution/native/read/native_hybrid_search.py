@@ -17,7 +17,6 @@
 
 """Transport hybrid queries, captured routes and weighted results to Rust Core."""
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
@@ -31,7 +30,6 @@ def _native_builder(builder, executor=None):
     table = builder._table
     if not is_rust_table(table):
         return None
-    reject_search_under_query_auth(table)
     if (not table.options.row_tracking_enabled()
             or table.is_primary_key_table
             or table.options.file_format() != 'parquet'

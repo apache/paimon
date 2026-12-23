@@ -48,7 +48,7 @@ class TableScan(source.TableScan):
         self.limit = limit
         self.partition_predicate = partition_predicate
         self._read_type = None
-        self._query_auth_fn = table_query_auth(self.table)
+        self._query_auth_fn = None if table.options.native_plan_enabled() else table_query_auth(table)
         self._file_scanner = None
         self._execution = None
         validate_scan_options(self.table)

@@ -98,8 +98,6 @@ def test_native_timestamp_scan_delegates_snapshot_selection_and_authorization(ta
         stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True))
         stack.enter_context(patch(
-            'pypaimon.execution.native.table._native_query_auth_supported', return_value=True))
-        stack.enter_context(patch(
             'pypaimon.read.table_scan.authorize', side_effect=AssertionError('Python authorization ran')))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))

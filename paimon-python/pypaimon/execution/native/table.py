@@ -251,6 +251,11 @@ def _native_table(table, *, for_write=False):
 
     if not is_rust_table(table):
         raise TypeError("Native execution requires a RustTable")
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.execution import unsupported_native
+    environment = table.catalog_environment
+    if type(environment) is not CatalogEnvironment or 'table_query_auth' in vars(environment):
+        unsupported_native('custom Python catalog environment')
     identifier = _validate_native_fuse_binding(table) or table.identifier
     file_io_options = _resolved_schema_file_io_options(table)
     options = _catalog_options(table) if file_io_options is None else file_io_options
@@ -465,21 +470,3 @@ def _with_native_read_snapshot(table, native_table):
         snapshot = table_state['_read_snapshot']
         native_table = native_table.copy_with_pinned_snapshot(JSON.to_json(snapshot) if snapshot is not None else None)
     return native_table
-
-
-def _native_query_auth_supported(table):
-    """Only reproduce authorization owned by the standard REST environment."""
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment, _TableQueryAuthFn
-
-    environment = table.catalog_environment
-    auth = environment.table_query_auth(table.options, table.identifier)
-    if auth is None:
-        return True
-    if (type(environment) is not CatalogEnvironment
-            or type(auth) is not _TableQueryAuthFn
-            or auth._catalog_loader is not environment.catalog_loader
-            or auth._identifier != table.identifier
-            or not table.options.query_auth_enabled
-            or _catalog_metastore(environment.catalog_loader) != 'rest'):
-        return False
-    return True

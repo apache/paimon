@@ -1006,14 +1006,14 @@ def test_update_columns_by_row_id_checks_current_branch_schema_and_keeps_dynamic
     frames.catalog.create_tag(frames.identifier, "base", _snapshot(frames))
     frames.catalog.create_branch(frames.identifier, "dev", tag_name="base")
     frames.catalog.alter_table(frames.identifier, [SchemaChange.add_column("score", AtomicType("INT"))])
-    table = connection.get_table(frames.identifier + "$branch_dev").copy({"write.native.enabled": "false"})
+    table = connection.get_table(frames.identifier + "$branch_dev").copy({"read.batch-size": "12"})
     raw = table.raw_table
     assert raw.table_schema.id != connection.get_table(frames.identifier).raw_table.table_schema.id
     result = table.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["branch"]}), columns=["label"])
     assert result.updated_rows == 1
     assert result.schema_id == raw.table_schema.id
     assert table.raw_table is raw
-    assert not raw.options.native_write_enabled()
+    assert raw.options.read_batch_size() == 12
     assert _rows(connection.get_table(table.identifier), ["id", "label"]) == [
         {"id": i, "label": "branch" if i == 0 else "old"} for i in range(5)]
     assert connection.get_table(frames.identifier).scan().select(["label"]).to_list() == [{"label": "old"}] * 5

@@ -105,7 +105,7 @@ def _native_read_execution(read):
 
 
 def to_iterator(self, splits: List[Split]) -> Iterator:
-    """Lazily read InternalRows, using native reads when available.
+    """Lazily read InternalRows with the selected backend.
 
     Rows retain their kind separately from projected fields. Like the
     Python split reader, the iterator reuses its row view and visits splits
@@ -151,14 +151,10 @@ def _new_arrow_batch_reader(
     effective = self._resolve_parallelism(parallelism, len(splits))
     effective_bp = self._resolve_blob_parallelism(blob_parallelism)
     native = _native_read_execution(self)
-    native_batches = None if native is None else native.read_batches(
-        splits,
-        schema,
-        parallelism=_native_arrow_parallelism(self, parallelism, effective),
-        blob_parallelism=blob_parallelism,
-        ordered=False,
-    )
     if native is not None:
+        native_batches = native.read_batches(
+            splits, schema, parallelism=_native_arrow_parallelism(self, parallelism, effective),
+            blob_parallelism=blob_parallelism, ordered=False)
         batch_iterator = iter(require_native(native_batches, 'batch read'))
     else:
         from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -212,14 +208,10 @@ def to_arrow(
         schema = self._add_row_kind_to_schema(schema)
 
     native = _native_read_execution(self)
-    native_batches = None if native is None else native.read_batches(
-        splits,
-        schema,
-        parallelism=_native_arrow_parallelism(self, parallelism, effective),
-        blob_parallelism=blob_parallelism,
-        ordered=True,
-    )
     if native is not None:
+        native_batches = native.read_batches(
+            splits, schema, parallelism=_native_arrow_parallelism(self, parallelism, effective),
+            blob_parallelism=blob_parallelism, ordered=True)
         return self._batches_to_arrow(require_native(native_batches, 'Arrow read'), schema)
 
     from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -262,13 +254,9 @@ def _native_scan_execution(scan):
 
 def plan_scan(self, *, _file_scanner_base=False) -> Plan:
     native = _native_scan_execution(self)
-    if native is not None and self.table.options.query_auth_enabled:
+    if native is not None:
         return require_native(native.plan(), 'scan planning')
     auth_result = self._TableScan__auth_query()
-    if native is not None:
-        if auth_result is not None:
-            unsupported_native('custom Python query authorization')
-        return require_native(native.plan(), 'scan planning')
     execution = _python_scan_execution(self)
     if _file_scanner_base:
         return execution._run_file_scan('scan', auth_result, base=True)
@@ -280,9 +268,6 @@ def plan_indexed_read(scan):
     native = _native_scan_execution(scan)
     if native is None:
         return None
-    # Retain the complete public authorization path when a grant is required.
-    if scan._query_auth_fn is not None or scan.table.options.query_auth_enabled:
-        return scan.plan()
     return require_native(native.plan(), 'indexed read planning')
 
 
@@ -307,12 +292,9 @@ def plan_files(scanner, *, _file_scanner_base=False):
     """Plan raw file metadata only with unrestricted whole-table permission."""
     scan = scanner._scan
     if native_plan_requested(scan):
-        from pypaimon.execution.native.table import _native_query_auth_supported
         from pypaimon.execution.native.read.plan import NativeTableScan
-        if _python_scan_selected(scan) or not _native_query_auth_supported(scan.table):
-            unsupported_native('custom Python scanner or authorization for file planning')
-        if not scan.table.options.query_auth_enabled and scan._TableScan__auth_query(all_columns=True) is not None:
-            raise TableNoPermissionException(scan.table.identifier)
+        if _python_scan_selected(scan):
+            unsupported_native('custom Python scanner for file planning')
         entries, snapshot_id = require_native(
             NativeTableScan(scan).plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
         scanner._scanned_snapshot = None
@@ -332,25 +314,19 @@ def plan_files(scanner, *, _file_scanner_base=False):
 def plan_all(self) -> Plan:
     """Plan complete splits only with unrestricted whole-table permission."""
     native = _native_scan_execution(self)
-    if native is not None and self.table.options.query_auth_enabled:
+    if native is not None:
         return require_native(native.plan_all(), 'whole-table planning')
     if self._TableScan__auth_query(all_columns=True) is not None:
         raise TableNoPermissionException(self.table.identifier)
-    if native is not None:
-        return require_native(native.plan_all(), 'whole-table planning')
     return _python_scan_execution(self).plan_all()
 
 
 def scan_with_stats(self, *, _file_scanner_base=False) -> Tuple[Plan, Optional[ScanStats]]:
     """Record pruning counters through the selected planner."""
     native = _native_scan_execution(self)
-    if native is not None and self.table.options.query_auth_enabled:
+    if native is not None:
         return require_native(native.scan_with_stats(), 'scan statistics')
     auth_result = self._TableScan__auth_query()
-    if native is not None:
-        if auth_result is not None:
-            unsupported_native('custom Python query authorization')
-        return require_native(native.scan_with_stats(), 'scan statistics')
     execution = _python_scan_execution(self)
     if _file_scanner_base:
         return execution._run_file_scan('scan_with_stats', auth_result, base=True)
@@ -374,9 +350,6 @@ def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
     from pypaimon.write.backend_dispatch import propagate_fork_safety_error
 
     if native_plan_requested(scan):
-        from pypaimon.execution.native.table import _native_query_auth_supported
-        if not _native_query_auth_supported(scan.table):
-            unsupported_native('streaming with custom Python query authorization')
         try:
             from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
             return StreamTableScan(

@@ -63,7 +63,9 @@ def _rust_loader(context):
 
 def _rust_plan_table():
     from pypaimon.table.rust_table import RustTable
-    environment = Mock(catalog_loader=_rust_loader(CatalogContext.create_from_options(Options({}))))
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    loader = _rust_loader(CatalogContext.create_from_options(Options({})))
+    environment = CatalogEnvironment(catalog_loader=loader)
     table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), environment)
     table.current_branch = Mock(return_value='main')
     return table
@@ -527,7 +529,6 @@ class NativePlanTest(unittest.TestCase):
         check(lambda s, fs: setattr(fs, '_global_index_result', object()))
         check(lambda s, fs: (setattr(s.table, 'is_primary_key_table', True),
                              setattr(s.table, 'trimmed_primary_keys', [])))
-        check(lambda s, fs: setattr(s.table.options, 'query_auth_enabled', True))
 
         def unknown_rest_database(scan, fs):
             scan.table.catalog_environment.catalog_loader = _rust_loader(
@@ -1291,7 +1292,8 @@ class NativePlanTest(unittest.TestCase):
                 self.assertEqual(plan.snapshot_id, snapshot_id)
                 self.assertEqual(plan.splits(), [])
 
-    def test_native_plan_branch_resolution(self):
+    @patch('pypaimon.execution.native.table._table_catalog', return_value=None)
+    def test_native_plan_branch_resolution(self, _catalog):
         table = _rust_plan_table()
         table.table_path = '/native/branch-table'
         table.table_schema = TableSchema(0, [])
@@ -1313,7 +1315,8 @@ class NativePlanTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'requested branch'):
                 native_plan(table)
 
-    def test_native_read_builder_requires_resolved_schema(self):
+    @patch('pypaimon.execution.native.table._table_catalog', return_value=None)
+    def test_native_read_builder_requires_resolved_schema(self, _catalog):
         for metastore in ('filesystem', 'rest'):
             with self.subTest(metastore=metastore):
                 table = _rust_plan_table()

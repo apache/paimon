@@ -83,6 +83,12 @@ class MultimodalTemporalTest(unittest.TestCase):
             "warehouse": os.path.join(self.temp_dir, "warehouse"),
         })
 
+    def _use_python(self):
+        # Custom Python policies and floating-point time axes require the Python backend.
+        self.conn = pmm.connect(options={
+            "warehouse": os.path.join(self.temp_dir, "warehouse"), "native.enabled": False,
+        })
+
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
@@ -97,6 +103,11 @@ class MultimodalTemporalTest(unittest.TestCase):
             tables[0].scan(), tables[1].scan(),
             on="event_time", by="episode_id")
         return aligned.join_asof(tables[2].scan()).join_asof(tables[3].scan())
+
+    def test_python_alignment_does_not_invoke_native_kernel(self):
+        self._use_python()
+        with mock.patch.object(temporal, "_temporal_match_kernel", side_effect=AssertionError("native kernel")):
+            self.assertEqual(len(self._parallel_alignment().to_list()), 3)
 
     def test_parallel_sources_preserve_results_and_bound_reads(self):
         aligned = self._parallel_alignment()
@@ -1031,6 +1042,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(3, open_window["matches"])
 
     def test_window_join_normalizes_numpy_float_bounds(self):
+        self._use_python()
         anchors = self._table("window_numpy_float_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1212,6 +1224,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(7.0, row["nested_mean"])
 
     def test_window_join_preserves_masked_alias_types_when_pruned(self):
+        self._use_python()
         anchors = self._table("window_masked_alias_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1268,6 +1281,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                         ).to_arrow()
 
     def test_window_join_matches_masks_by_original_nested_path(self):
+        self._use_python()
         anchors = self._table("window_nested_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1299,6 +1313,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(7.0, row["nested_mean"])
 
     def test_window_mean_uses_masked_numeric_alias_type_when_pruned(self):
+        self._use_python()
         anchors = self._table("window_numeric_alias_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1569,6 +1584,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(-0.5, by_time[2]["extreme"])
 
     def test_linear_interpolation_scales_extreme_float_time_axis(self):
+        self._use_python()
         anchors = self._table("linear_extreme_time_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1594,6 +1610,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(5.0, row["value"])
 
     def test_linear_interpolation_preserves_float_time_differences(self):
+        self._use_python()
         anchors = self._table("linear_nearby_time_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1620,6 +1637,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(5.0, row["value"])
 
     def test_float_time_preserves_bigint_interpolation_precision(self):
+        self._use_python()
         anchors = self._table("linear_float_bigint_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1672,6 +1690,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(float("inf"), row["infinite"])
 
     def test_linear_interpolation_uses_effective_masked_payload_type(self):
+        self._use_python()
         anchors = self._table("linear_masked_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1707,6 +1726,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(5.0, row["value"])
 
     def test_linear_interpolation_rejects_masked_non_numeric_payload(self):
+        self._use_python()
         anchors = self._table("linear_invalid_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2166,6 +2186,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             )
 
     def test_alignment_keeps_internal_row_id_out_of_query_auth(self):
+        self._use_python()
         anchors = self._table("masked_row_id_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2198,6 +2219,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertTrue(selected)
 
     def test_alignment_rejects_masked_internal_row_ids(self):
+        self._use_python()
         anchors = self._table("masked_internal_id_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2225,6 +2247,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             aligned.to_list()
 
     def test_alignment_preserves_masked_output_schema(self):
+        self._use_python()
         anchors = self.conn.create_table(
             "masked_schema_anchors",
             schema=pa.schema([
@@ -2262,6 +2285,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertIsNone(result["secret"][0].as_py())
 
     def test_alignment_preserves_type_changing_masked_output(self):
+        self._use_python()
         anchors = self._table("cast_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2306,6 +2330,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual("8", result["source_value"][0].as_py())
 
     def test_alignment_preserves_masked_schema_for_empty_source(self):
+        self._use_python()
         anchors = self._table("empty_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2339,6 +2364,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertIsNone(result["value"][0].as_py())
 
     def test_alignment_rejects_type_changing_key_masks(self):
+        self._use_python()
         anchors = self._table("cast_key_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2379,6 +2405,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                     ).to_list()
 
     def test_alignment_supports_cross_column_key_masks(self):
+        self._use_python()
         anchors = self._table("cross_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2430,6 +2457,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         ))
 
     def test_alignment_rejects_a_mask_reading_a_masked_dependency(self):
+        self._use_python()
         anchors = self._table("dependency_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2481,6 +2509,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             ).to_arrow()
 
     def test_alignment_rejects_cross_column_and_json_null_masks(self):
+        self._use_python()
         anchors = self._table("mask_semantics_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2586,6 +2615,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual([{}], result.to_list())
 
     def test_alignment_supports_nested_projections(self):
+        self._use_python()
         anchors = self._table("nested_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2713,6 +2743,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertNotIn("payload_value__0", both)
 
     def test_alignment_rejects_unbound_nested_projection_masks(self):
+        self._use_python()
         anchors = self._table("nested_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),

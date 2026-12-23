@@ -33,7 +33,6 @@ from pypaimon.write.row_utils import row_to_named_values
 from pypaimon.write.row_input import RowIdInput, normalize_row_ids
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
-from pypaimon.write.update_validation import _authorize_update
 
 
 class TableUpdateOperations:
@@ -56,7 +55,6 @@ class TableUpdateOperations:
             raise ValueError('Shard index must be smaller than a positive shard count')
         if context.update_cols == []:
             raise ValueError('Shard update columns must not be empty')
-        _authorize_update(context.table)
         native = prepare_native_write_operation(
             'shard_update',
             context.table,

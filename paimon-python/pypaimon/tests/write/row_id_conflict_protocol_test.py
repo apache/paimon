@@ -130,7 +130,7 @@ def test_native_logical_check_never_constructs_python_commit_or_replays(refuse):
             assert raised.value is failure
         else:
             check_row_id_conflicts(table, [message], 2, 1)
-    authorize.assert_called_once_with(table)
+    authorize.assert_not_called()
     prepare.assert_called_once_with(table, [message])
     core.check_row_id_conflicts.assert_called_once_with(['wire-message'], 2, 1)
     core.close.assert_called_once_with()

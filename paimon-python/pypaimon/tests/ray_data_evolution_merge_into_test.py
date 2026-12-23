@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import unittest
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
@@ -4420,6 +4421,20 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(out['name'], ['a'])
 
 
+@contextmanager
+def _denied_merge(catalog, table, policy):
+    from pypaimon.catalog.rust_catalog import RustCatalog
+
+    if isinstance(catalog, RustCatalog):
+        expected = ValueError if policy == 'denied' else NotImplementedError
+        with pytest.raises(expected, match='denied|unrestricted'):
+            yield
+    else:
+        with pytest.raises(TableNoPermissionException) as error:
+            yield
+        assert error.value.identifier == table.identifier
+
+
 @pytest.mark.parametrize('seed', [False, True])
 @pytest.mark.parametrize('policy', ['denied', 'filter', 'mask'])
 def test_insert_only_merge_authorizes_target_before_source(rest_catalog, seed, policy):
@@ -4435,14 +4450,13 @@ def test_insert_only_merge_authorizes_target_before_source(rest_catalog, seed, p
     ) as read_source, patch.object(
             server, '_table_snapshot_handle', side_effect=AssertionError('Unauthorized snapshot read')
     ) as snapshot:
-        with pytest.raises(TableNoPermissionException) as error:
+        with _denied_merge(catalog, table, policy):
             merge_into(
                 target='default.t', source=source, catalog_options=catalog.context.options.to_map(),
                 on=['name' if policy == 'mask' else 'id'],
                 when_not_matched=[WhenNotMatched({'id': source_col('id'), 'value': assignment,
                                                   'name': source_col('name')})],
             )
-        assert error.value.identifier == table.identifier
         authorize.assert_called_once()
         assert json.loads(authorize.call_args[0][1]).get('select') is None
         read_source.assert_not_called()
@@ -4469,23 +4483,24 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
     with auth_test._restricted(server, source, policy) as authorize, patch.object(
             m, '_normalize_source', side_effect=AssertionError('Source read before source authorization')
     ) as read_source, patch.object(
-            server, '_table_snapshot_handle', side_effect=AssertionError('Unauthorized snapshot read')
+            server, '_table_snapshot_handle', wraps=server._table_snapshot_handle
     ) as snapshot:
-        with pytest.raises(TableNoPermissionException) as error:
+        with _denied_merge(catalog, source, policy):
             merge_into(
                 target='default.t', source='default.source', catalog_options=catalog.context.options.to_map(),
                 on=['id'], when_not_matched=[WhenNotMatched('*')],
             )
-        assert error.value.identifier == source.identifier
         assert [call[0][2] for call in authorize.call_args_list] == [table.identifier, source.identifier]
         assert all(json.loads(call[0][1]).get('select') is None for call in authorize.call_args_list)
         read_source.assert_not_called()
-        snapshot.assert_not_called()
+        # Rust may plan the authorized target. It must not inspect the rejected source.
+        assert all(call.args[1] == table.identifier for call in snapshot.call_args_list)
     assert auth_test._files(table) == before
 
 
+@pytest.mark.parametrize('native', auth_test._ENGINES)
 @pytest.mark.parametrize('seed', [False, True])
-def test_merge_with_full_source_and_target_grants(rest_catalog, seed):
+def test_merge_with_full_source_and_target_grants(rest_catalog, seed, native):
     catalog, server = rest_catalog
     table = auth_test._table(catalog, seed=seed)
     options = {key: value for key, value in table.table_schema.options.items()
@@ -4497,21 +4512,34 @@ def test_merge_with_full_source_and_target_grants(rest_catalog, seed):
     assert source.snapshot_manager().get_latest_snapshot() is None
     rows = [dict(id=2, value=22, name='B'), dict(id=4, value=40, name='d')]
     auth_test._append(source, rows)
+    catalog_options = {**catalog.context.options.to_map(), 'native.enabled': native}
+
+    def merge(matched):
+        return merge_into(
+            target='default.t', source='default.source', catalog_options=catalog_options,
+            on=['id'], when_matched=[WhenMatched.update('*')] if matched else [],
+            when_not_matched=[WhenNotMatched('*')], num_partitions=_TEST_NUM_PARTITIONS,
+        )
+
     ray.init(ignore_reinit_error=True, num_cpus=4)
     try:
+        matched = not (seed and native)
+        if not matched:
+            # RC2 ordinary distributed reads cannot project _ROW_ID even with a full grant.
+            before = auth_test._files(table)
+            with pytest.raises(NotImplementedError, match="system column '_ROW_ID'"):
+                merge(True)
+            assert auth_test._files(table) == before
         with patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle) as authorize:
-            result = merge_into(
-                target='default.t', source='default.source', catalog_options=catalog.context.options.to_map(),
-                on=['id'], when_matched=[WhenMatched.update('*')], when_not_matched=[WhenNotMatched('*')],
-                num_partitions=_TEST_NUM_PARTITIONS,
-            )
+            result = merge(matched)
             assert [call[0][2] for call in authorize.call_args_list[:2]] == [table.identifier, source.identifier]
             assert all(json.loads(call[0][1]).get('select') is None for call in authorize.call_args_list[:2])
     finally:
         ray.shutdown()
-    assert result['num_matched'] == (1 if seed else 0)
+    assert result['num_matched'] == (1 if seed and matched else 0)
     assert result['num_inserted'] == (1 if seed else 2)
-    expected = [auth_test._ROWS[0], rows[0], auth_test._ROWS[2], rows[1]] if seed else rows
+    middle = rows[0] if matched else auth_test._ROWS[1]
+    expected = [auth_test._ROWS[0], middle, auth_test._ROWS[2], rows[1]] if seed else rows
     assert auth_test._rows(table) == expected
 
 

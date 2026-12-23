@@ -17,7 +17,6 @@
 
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import _native_table, _options_to_native
@@ -33,7 +32,6 @@ def _native_vector_builder(builder, batch=False):
     belong to Rust core. Python only translates options and typed predicates.
     """
     table = builder._table
-    reject_search_under_query_auth(table)
     if not is_rust_table(table):
         return None
     if batch and builder._is_primary_key_vector_search():

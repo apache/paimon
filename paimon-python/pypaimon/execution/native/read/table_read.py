@@ -27,7 +27,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution import unsupported_native
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
@@ -52,8 +51,6 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
     if not runtime.native_runtime_available():
         raise RuntimeError(
             "native.enabled needs the pypaimon-rust extension")
-    if not native_table._native_query_auth_supported(table):
-        raise RuntimeError('Native reads cannot reconstruct custom query authorization')
     if read_type is None:
         from pypaimon.read.read_builder import ReadBuilder
         resolved = ReadBuilder(table)
@@ -110,8 +107,6 @@ class NativeTableRead:
                 "the table file format is not supported")
         if not splits:
             return []
-        if not native_table._native_query_auth_supported(read.table):
-            unsupported_native("authorization is managed by a custom Python catalog")
         if not self._blob_view_supported():
             unsupported_native(
                 "the table uses an unsupported BLOB view")

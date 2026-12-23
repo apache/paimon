@@ -277,26 +277,22 @@ def _new_update_executor(table, entrypoint):
 
 @pytest.mark.parametrize('entrypoint', ['batch', 'stream', 'direct-shard', 'direct-update', 'direct-delete'])
 @pytest.mark.parametrize('policy', ['denied', 'filter', 'mask'])
-def test_update_authorization_refusal_precedes_backend_selection(rest_catalog, entrypoint, policy):
+@pytest.mark.parametrize('use_native', _ENGINES)
+def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy, use_native):
     catalog, server = rest_catalog
-    table = _table(catalog, True, seed=False)
+    table = _table(catalog, use_native, seed=False)
     before = _files(table)
     with ExitStack() as stack:
         authorize = stack.enter_context(_restricted(server, table, policy))
-        prepare = [stack.enter_context(patch(path, side_effect=AssertionError(
-            'Backend prepared before authorization: ' + path))) for path in (
-                'pypaimon.write.update_dispatch.prepare_native_write_operation',
-                'pypaimon.write.backend_dispatch.prepare_native_write_operation',
-                'pypaimon.execution.native.write.native_update.create_native_row_id_delete',
-                'pypaimon.write.backend_dispatch.create_python_shard_updator',
-                'pypaimon.write.backend_dispatch.create_python_row_id_update',
-                'pypaimon.write.backend_dispatch.create_python_row_id_delete')]
+        if use_native:
+            stack.enter_context(patch('pypaimon.read.auth_support.authorize',
+                                      side_effect=AssertionError('Python authorization ran')))
         snapshot = stack.enter_context(patch.object(table, 'snapshot_manager',
                                                     side_effect=AssertionError('Unauthorized snapshot read')))
-        with pytest.raises(TableNoPermissionException):
-            _new_update_executor(table, entrypoint)
-        for factory in prepare:
-            factory.assert_not_called()
+        with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
+            executor = _new_update_executor(table, entrypoint)
+            if entrypoint == 'direct-delete':
+                executor.delete([0])
         snapshot.assert_not_called()
         authorize.assert_called_once()
         assert json.loads(authorize.call_args.args[1]).get('select') is None
@@ -331,8 +327,7 @@ def test_native_preparation_permission_refusal_is_not_retried_in_python(rest_cat
         for factory in python:
             factory.assert_not_called()
         snapshot.assert_not_called()
-        authorize.assert_called_once()
-        assert json.loads(authorize.call_args.args[1]).get('select') is None
+        authorize.assert_not_called()
     assert _files(table) == before
 
 
@@ -367,6 +362,7 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, use_nat
     assert _files(table) == before
 
 
+@native
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog, True)
@@ -426,15 +422,13 @@ def test_empty_target_merge_authorizes_before_insert_callable(rest_catalog, use_
     assert table.snapshot_manager().get_latest_snapshot() is None
 
 
-def test_custom_query_authorization_stays_on_python_path(rest_catalog):
+@native
+def test_native_update_rejects_custom_python_environment_without_running_it(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog, True)
-    custom_auth = Mock()
-    with patch.object(table.catalog_environment, 'table_query_auth', return_value=custom_auth), \
-            patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
-        assert _native_row_id_table(table) is None
-    create.assert_not_called()
+    with patch.object(table.catalog_environment, 'table_query_auth') as custom_auth:
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            _native_row_id_table(table)
     custom_auth.assert_not_called()
 
 

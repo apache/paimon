@@ -17,7 +17,6 @@
 
 """Local full-text search delegated to Rust core."""
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
@@ -29,7 +28,6 @@ from pypaimon.execution.native.read.native_search_plan import _result, _unrefine
 def _native_full_text_builder(builder, require_limit=True):
     """Qualify the route before execution; Rust owns scan, filtering and ranking."""
     table = builder._table
-    reject_search_under_query_auth(table)
     if (not is_rust_table(table)
             or table.options.file_format() != 'parquet'
             or not native_runtime_available()):

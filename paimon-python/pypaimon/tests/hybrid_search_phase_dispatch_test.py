@@ -88,14 +88,13 @@ def test_native_phase_failure_is_not_replayed_in_python(search_table, phase):
     rank.assert_not_called()
 
 
-def test_query_auth_rejects_route_capture_before_backend_discovery(search_table):
+def test_native_route_capture_delegates_authorization_to_rust(search_table):
     builder = _builder(search_table.copy({'query-auth.enabled': 'true'}))
-    with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_routes') as native, \
-            patch('pypaimon.execution.native.runtime.native_runtime_available') as available:
-        with pytest.raises(ValueError, match='query-auth'):
+    with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_routes',
+               side_effect=PermissionError('denied')) as native:
+        with pytest.raises(PermissionError, match='denied'):
             builder.route_builders()
-    native.assert_not_called()
-    available.assert_not_called()
+    native.assert_called_once()
 
 
 @pytest.mark.parametrize('captured', [False, True])

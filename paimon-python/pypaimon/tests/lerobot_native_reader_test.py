@@ -219,32 +219,20 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 @pytest.mark.parametrize("denied", [False, True])
 def test_native_lookup_preserves_query_authorization(frames, denied):
-    from pypaimon.read.table_scan import TableScan
+    from pypaimon.execution.native.read.plan import native_plan
     current = reader(frames, **{
         "scan.native-plan.enabled": "true", "read.native.enabled": "true"})
-    calls = []
-
-    def authorize(*args, **kwargs):
-        calls.append(True)
-        if denied:
-            raise PermissionError("denied")
-        return None
-
-    original_init = TableScan.__init__
-
-    def init_with_auth(scan, *args, **kwargs):
-        original_init(scan, *args, **kwargs)
-        scan._query_auth_fn = authorize
-
     try:
-        with patch.object(TableScan, "__init__", init_with_auth), \
+        with patch("pypaimon.execution.native.read.plan.native_plan",
+                   side_effect=PermissionError("denied") if denied else native_plan) as plan, \
+                patch("pypaimon.read.table_scan.authorize", side_effect=AssertionError("Python authorization")), \
                 patch.object(current._locator, "locate", side_effect=AssertionError("authorization bypass")):
             if denied:
                 with pytest.raises(PermissionError, match="denied"):
                     current.read_indices([20], ["value"])
             else:
                 assert current.read_indices([20], ["value"])["value"].to_pylist() == [2]
-            assert calls
+            plan.assert_called_once()
     finally:
         current.close()
 

@@ -40,7 +40,6 @@ native_drop = pytest.mark.skipif(
 def test_preparation_failure_does_not_retry_python_planning():
     table = SimpleNamespace(
         field_dict={'id': None}, identifier='default.indexes',
-        catalog_environment=SimpleNamespace(table_query_auth=lambda *_: None),
         options=SimpleNamespace(native_write_enabled=lambda: True, query_auth_enabled=False))
     native = Mock()
     native.with_index_columns.return_value = native

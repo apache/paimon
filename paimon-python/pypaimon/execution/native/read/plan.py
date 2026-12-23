@@ -213,15 +213,6 @@ class NativeTableScan:
             database_name = scan.table.identifier.get_database_name()
             if not database_name or database_name == UNKNOWN_DATABASE:
                 return False
-        if scan.table.options.query_auth_enabled:
-            # The filesystem path has no catalog-issued authorization session.
-            loader = getattr(getattr(scan.table, 'catalog_environment', None), 'catalog_loader', None)
-            from pypaimon.execution.native.table import _catalog_metastore
-            if loader is None or _catalog_metastore(loader) != 'rest':
-                return False
-            from pypaimon.execution.native.table import _native_query_auth_supported
-            if not _native_query_auth_supported(scan.table):
-                return False
         # Rust rejects schemas whose primary keys are all partition keys.
         if getattr(scan.table, 'is_primary_key_table', False) \
                 and not scan.table.trimmed_primary_keys:

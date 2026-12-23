@@ -602,7 +602,6 @@ def test_native_blob_parallelism_only_overrides_explicit_values(requested):
     builder = Mock()
     builder.with_blob_parallelism.return_value = builder
     with patch.object(native.runtime, 'native_runtime_available', return_value=True), \
-            patch.object(native.native_table, '_native_query_auth_supported', return_value=True), \
             patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
             patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder):
         native._prepare_native_read(read.table, read_type=read.read_type, blob_parallelism=requested)

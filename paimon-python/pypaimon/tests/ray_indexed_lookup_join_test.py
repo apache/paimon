@@ -55,20 +55,16 @@ def write_rows(table, rows):
 
 @pytest.fixture
 def lookup(tmp_path, request):
-    options = {"warehouse": str(tmp_path / "warehouse")}
+    native = getattr(request, "param", False)
+    if native:
+        pytest.importorskip("pypaimon_rust")
+    options = {"warehouse": str(tmp_path / "warehouse"), "native.enabled": native}
     catalog = CatalogFactory.create(options)
     catalog.create_database("default", True)
     table_options = {
         "data-evolution.enabled": "true", "row-tracking.enabled": "true",
         "file.format": "parquet", "read.batch-size": "2",
     }
-    if getattr(request, "param", False):
-        pytest.importorskip("pypaimon_rust")
-    else:
-        table_options.update({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
-            "write.native.enabled": "false", "commit.native.enabled": "false",
-        })
     catalog.create_table("default.A", Schema.from_pyarrow_schema(SCHEMA, options=table_options), False)
     table = catalog.get_table("default.A")
     write_rows(table, ROWS)
@@ -85,7 +81,6 @@ def records(batches):
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
-@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
 def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
     table, _ = lookup
     table.create_global_index("col0", kind)
@@ -211,28 +206,13 @@ def test_string_key_and_nested_payload(lookup, kind):
 
 @pytest.mark.parametrize("lookup", [True], indirect=True, ids=["native"])
 @pytest.mark.execution_defaults
-def test_default_backend_reaches_native_reader(lookup):
-    from pypaimon.execution.native.read.table_read import NativeTableRead
+def test_native_lookup_rejects_python_index_execution(lookup):
     table, _ = lookup
-    assert table.options.native_read_enabled()
-    assert table.options.native_plan_enabled()
     table.create_global_index("col0", "btree")
-    native_reads = []
-    original = NativeTableRead.read_batches
-
-    def record(reader, *args, **kwargs):
-        result = original(reader, *args, **kwargs)
-        assert result is not None
-        native_reads.append(True)
-        return result
-
-    lookup_batch = worker(table)
-    try:
-        with patch.object(NativeTableRead, "read_batches", record):
-            assert sum(records(lookup_batch(SOURCE)).values()) == 5
-        assert native_reads
-    finally:
-        lookup_batch.close()
+    with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
+               side_effect=AssertionError("Python index validation ran")), \
+            pytest.raises(NotImplementedError, match="native.enabled=false"):
+        worker(table)
 
 
 def test_snapshot_and_original_filter(lookup):
@@ -295,7 +275,8 @@ def test_lookup_bounds_index_file_descriptors(lookup, kind):
         import pyarrow as pa
         from pypaimon import CatalogFactory
         from pypaimon.ray.indexed_lookup_join import _LookupBatch, _prepare_lookup
-        table = CatalogFactory.create({"warehouse": sys.argv[1]}).get_table("default.partitioned")
+        catalog = CatalogFactory.create({"warehouse": sys.argv[1], "native.enabled": False})
+        table = catalog.get_table("default.partitioned")
         source = pa.table({"col00": range(80)})
         actor = _LookupBatch(_prepare_lookup(table, "col0"), source.schema,
                              "col00", "col0", ["col0", "value"], None, 100)
@@ -338,7 +319,6 @@ def ray_cluster():
         ray.shutdown()
 
 
-@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
 def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, monkeypatch):
     import importlib
     module = importlib.import_module("pypaimon.ray.indexed_lookup_join")

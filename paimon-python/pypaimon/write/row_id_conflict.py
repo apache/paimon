@@ -145,8 +145,6 @@ def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
     """Check logical writes before a rebase, without opening a publisher."""
-    from pypaimon.write.update_validation import _authorize_update
-
     if (any(not isinstance(value, int) or isinstance(value, bool)
             or value <= 0 or value > (1 << 63) - 1
             for value in (latest_snapshot_id, check_from_snapshot))
@@ -162,6 +160,5 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         for message in messages)
     if (not baselines or invalid_baseline or min(baselines) != check_from_snapshot or missing_baseline):
         raise ValueError('Row-ID conflict check baseline must match the commit messages')
-    _authorize_update(table)
     from pypaimon.write.backend_dispatch import execute_row_id_conflict_check
     execute_row_id_conflict_check(table, messages, latest_snapshot_id, check_from_snapshot)

@@ -54,7 +54,7 @@ class TestSearchRejectedUnderQueryAuth(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.catalog = CatalogFactory.create(
-            {'warehouse': os.path.join(cls.tempdir, 'warehouse')})
+            {'native.enabled': False, 'warehouse': os.path.join(cls.tempdir, 'warehouse')})
         cls.catalog.create_database('db', False)
         pa_schema = pa.schema([
             ('id', pa.int32()),

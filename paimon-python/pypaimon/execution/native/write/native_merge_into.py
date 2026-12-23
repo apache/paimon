@@ -20,7 +20,7 @@
 import pyarrow as pa
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.write.native_commit import create_native_write_table, from_native_commit_messages
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.write.native_update import (
     _dictionary_value_type, _native_row_id_table, _native_update_columns_supported,
     _supported_upsert_key_type,
@@ -66,20 +66,8 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
         source_fields = source.new_read_builder().with_projection(projection).read_type()
         source_schema = PyarrowFieldParser.from_paimon_schema(source_fields)
-        if source.options.query_auth_enabled:
-            from pypaimon.execution.native.table import (_native_query_auth_supported, _native_table)
-            from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-            if not _rest_catalog_supported(source) or not _native_query_auth_supported(source):
-                return None
-            # A source is a read, not a write. Core obtains a fresh REST grant
-            # and requires it to be unrestricted, as Python plan_all does.
-            native_source = _native_table(source)
-        else:
-            native_source = create_native_write_table(source)
-            if native_source is None:
-                return None
-            from pypaimon.execution.native.table import (_with_native_read_snapshot)
-            native_source = _with_native_read_snapshot(source, native_source)
+        from pypaimon.execution.native.table import _native_table
+        native_source = _native_table(source)
     source, matched, not_matched, context = _prepare(
         table, source, list(matched), list(not_matched), on, source_schema=source_schema)
     if not _native_update_columns_supported(table, _union_update_cols(matched)):
