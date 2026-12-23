@@ -359,7 +359,7 @@ class LeRobotRayImportTest(unittest.TestCase):
         waiting = [call.args[0] for call in wait.call_args_list]
         self.assertEqual(3, max(map(len, waiting)))
         self.assertEqual(6, len({task for batch in waiting for task in batch}))
-        self.conn.append_to_lerobot("auto", sources[0], parallelism="auto")
+        self.conn.load_from_lerobot("auto", sources[0], append=True, parallelism="auto")
         table = self.conn.get_table("auto_frames").raw_table
         builder = table.new_read_builder()
         frames = builder.new_read().to_arrow(builder.new_scan().plan().splits())
