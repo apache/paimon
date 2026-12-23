@@ -44,6 +44,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
@@ -150,6 +151,46 @@ public class SnapshotManagerTest {
             assertThat(snapshotManager.snapshotPath(i))
                     .isEqualTo(new Path(tempDir.toString() + "/snapshot/snapshot-" + i));
         }
+    }
+
+    @Test
+    public void testSnapshotRangeSkipsExpiredFilesAndRetriesLatest() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        SnapshotManager manager =
+                Mockito.spy(newSnapshotManager(fileIO, new Path(tempDir.toString())));
+        Mockito.doReturn(1L).when(manager).earliestSnapshotId();
+        Mockito.doReturn(4L).when(manager).latestSnapshotId();
+        Mockito.when(fileIO.readFileUtf8(manager.snapshotPath(1)))
+                .thenThrow(new FileNotFoundException());
+        Mockito.when(fileIO.readFileUtf8(manager.snapshotPath(2)))
+                .thenThrow(new FileNotFoundException());
+        Mockito.when(fileIO.readFileUtf8(manager.snapshotPath(3)))
+                .thenReturn(createSnapshotWithMillis(3, 3000).toJson());
+        Mockito.when(fileIO.readFileUtf8(manager.snapshotPath(4)))
+                .thenThrow(new FileNotFoundException())
+                .thenReturn(createSnapshotWithMillis(4, 4000).toJson());
+
+        assertThat(manager.snapshotsWithinRange(Optional.empty(), Optional.empty()))
+                .toIterable()
+                .extracting(Snapshot::id)
+                .containsExactly(3L, 4L);
+    }
+
+    @Test
+    public void testSnapshotRangePropagatesReadFailure() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        SnapshotManager manager =
+                Mockito.spy(newSnapshotManager(fileIO, new Path(tempDir.toString())));
+        Mockito.doReturn(1L).when(manager).earliestSnapshotId();
+        Mockito.doReturn(2L).when(manager).latestSnapshotId();
+        IOException failure = new IOException("Read failure");
+        Mockito.when(fileIO.readFileUtf8(manager.snapshotPath(1))).thenThrow(failure);
+
+        assertThatThrownBy(
+                        () ->
+                                manager.snapshotsWithinRange(Optional.empty(), Optional.empty())
+                                        .hasNext())
+                .hasCause(failure);
     }
 
     @Test

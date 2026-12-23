@@ -41,6 +41,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -628,6 +629,7 @@ public class SnapshotManager implements Serializable {
             return Collections.emptyIterator();
         }
 
+        long latestId = upperBoundSnapshotId;
         if (optionalMaxSnapshotId.isPresent()) {
             upperId = optionalMaxSnapshotId.get();
             if (upperId < lowerBoundSnapshotId) {
@@ -646,11 +648,23 @@ public class SnapshotManager implements Serializable {
             lowerBoundSnapshotId = lowerId > lowerBoundSnapshotId ? lowerId : lowerBoundSnapshotId;
         }
 
-        // +1 here to include the upperBoundSnapshotId
-        return LongStream.range(lowerBoundSnapshotId, upperBoundSnapshotId + 1)
-                .mapToObj(this::snapshot)
-                .sorted(Comparator.comparingLong(Snapshot::id))
+        return LongStream.rangeClosed(lowerBoundSnapshotId, upperBoundSnapshotId)
+                .mapToObj(id -> snapshotForRange(id, latestId))
+                .filter(Objects::nonNull)
                 .iterator();
+    }
+
+    private @Nullable Snapshot snapshotForRange(long id, long latestId) {
+        if (id == latestId) {
+            // Keep retries when the catalog exposes the latest ID before its file is visible.
+            return snapshot(id);
+        }
+        try {
+            return tryGetSnapshot(id);
+        } catch (FileNotFoundException ignored) {
+            // Expiration can remove a snapshot after the range was determined.
+            return null;
+        }
     }
 
     /**
