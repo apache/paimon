@@ -25,12 +25,30 @@ import javax.annotation.Nullable;
 /** Paged {@link CoordinationResponse} with next page token. */
 public class PagedCoordinationResponse implements CoordinationResponse {
 
+    private static final long serialVersionUID = -1206360561057118999L;
+
+    private final boolean notModified;
     private final byte[] content;
     private final @Nullable Integer nextPageToken;
 
     public PagedCoordinationResponse(byte[] content, @Nullable Integer nextPageToken) {
+        this.notModified = false;
         this.content = content;
         this.nextPageToken = nextPageToken;
+    }
+
+    private PagedCoordinationResponse() {
+        this.notModified = true;
+        this.content = new byte[0];
+        this.nextPageToken = null;
+    }
+
+    static PagedCoordinationResponse notModified() {
+        return new PagedCoordinationResponse();
+    }
+
+    boolean isNotModified() {
+        return notModified;
     }
 
     public byte[] content() {

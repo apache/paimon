@@ -616,6 +616,15 @@ public class FlinkConnectorOptions {
                     .withDescription(
                             "Controls the cache memory of writer coordinator to cache manifest files in Job Manager.");
 
+    public static final ConfigOption<MemorySize> SINK_WRITER_COORDINATOR_TASK_CACHE_MEMORY =
+            key("sink.writer-coordinator.task-cache-memory")
+                    .memoryType()
+                    .defaultValue(MemorySize.ZERO)
+                    .withDescription(
+                            "Maximum serialized size of restore requests and responses cached per writer or compaction "
+                                    + "subtask on the TaskManager. Requires the writer coordinator. Each reuse validates the "
+                                    + "snapshot UUID with the coordinator. Zero disables the cache.");
+
     public static final ConfigOption<Duration> SINK_WRITER_COORDINATOR_CACHE_EXPIRE_AFTER_ACCESS =
             key("sink.writer-coordinator.cache-expire-after-access")
                     .durationType()

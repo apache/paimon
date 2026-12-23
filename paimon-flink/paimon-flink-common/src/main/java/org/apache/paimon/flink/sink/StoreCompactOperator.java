@@ -311,7 +311,9 @@ public class StoreCompactOperator extends PrepareCommitOperator<RowData, Committ
                             storeSinkWriteProvider,
                             initialCommitUser,
                             fullCompaction);
-            operator.setWriteRestore(new CoordinatedWriteRestore(gateway, operatorID));
+            operator.setWriteRestore(
+                    new CoordinatedWriteRestore(
+                            gateway, operatorID, table.coreOptions().toConfiguration()));
             return (T) operator;
         }
 
