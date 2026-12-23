@@ -40,8 +40,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         messages = [self._message(1, 'staged')]
         with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts') as check:
             _validate_no_logical_conflict(table, messages, latest, base)
-        table.copy.assert_called_once_with({'commit.native.enabled': 'false'})
-        check.assert_called_once_with(table.copy.return_value, messages, 2, 1)
+        table._python_execution_view.assert_called_once_with()
+        check.assert_called_once_with(table._python_execution_view.return_value, messages, 2, 1)
 
     def test_same_schema_native_check_failure_is_not_replayed(self):
         table = Mock()

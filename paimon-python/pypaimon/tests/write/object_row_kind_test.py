@@ -30,6 +30,9 @@ from pypaimon.table.row.row_kind import RowKind
 from pypaimon.write.write_dispatch import NativeTableWrite
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture(
     params=[
         pytest.param(False, marks=pytest.mark.python_write, id='python'),
@@ -61,7 +64,7 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
     settings.update(options or {})
     # The explicit-null fixture exercises Python metadata. Rust options are string pairs.
     explicit_null = 'rowkind.field' in settings and settings['rowkind.field'] is None
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': not explicit_null})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': not explicit_null})
     catalog.create_database('default', True)
     catalog.create_table(
         'default.events',

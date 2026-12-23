@@ -51,7 +51,7 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
     """Create the configured Core reader entrypoint."""
     if not runtime.native_runtime_available():
         raise RuntimeError(
-            "read.native.enabled needs the pypaimon-rust extension")
+            "native.enabled needs the pypaimon-rust extension")
     if not native_table._native_query_auth_supported(table):
         raise RuntimeError('Native reads cannot reconstruct custom query authorization')
     if read_type is None:
@@ -106,7 +106,7 @@ class NativeTableRead:
         """Return Rust-read batches, or ``None`` when this read must fall back."""
         read = self._read
         if not read.table.options.native_read_enabled():
-            return self._fallback("read.native.enabled is false")
+            return self._fallback("native.enabled is false")
         if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
             return self._fallback(
                 "the table file format is not supported")

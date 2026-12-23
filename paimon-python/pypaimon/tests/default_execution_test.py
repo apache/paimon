@@ -22,7 +22,8 @@ import sys
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.write.write_dispatch import NativeTableWrite
 
@@ -40,16 +41,17 @@ def test_default_execution_roundtrip(request, monkeypatch, mode, backend):
     options = {'bucket': '1' if mode == 'primary-key' else '-1'}
     if mode == 'data-evolution':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
-    if backend == 'python':
-        options.update({key: 'false' for key in (
-            'scan.native-plan.enabled', 'read.native.enabled',
-            'write.native.enabled', 'commit.native.enabled')})
-    elif backend == 'missing-runtime':
+    if backend == 'missing-runtime':
         monkeypatch.setitem(sys.modules, 'pypaimon_rust', None)
         monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
 
     # Resolve the catalog after selecting the runtime available to this client.
     catalog = request.getfixturevalue('native_rest_catalog')
+    if backend == 'python':
+        catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
+    # A table written by an older client can carry conflicting per-operation options.
+    options.update({key: str(backend != 'native').lower() for key in (
+        'scan.native-plan.enabled', 'read.native.enabled', 'write.native.enabled', 'commit.native.enabled')})
     schema = pa.schema([('id', pa.int64()), ('value', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if mode == 'primary-key' else [], options=options), False)
@@ -58,6 +60,8 @@ def test_default_execution_roundtrip(request, monkeypatch, mode, backend):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     native = backend == 'native'
+    assert isinstance(table, RustTable) == native
+    assert table.options.native_read_enabled() == native
     try:
         assert isinstance(writer, NativeTableWrite) == native
         writer.write_arrow(data)

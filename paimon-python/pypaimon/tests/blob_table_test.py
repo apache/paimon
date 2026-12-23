@@ -33,6 +33,9 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.write.commit_message import CommitMessage
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 class _StreamingOnlyBlob(Blob):
     def __init__(self, data: bytes):
         self.data = data

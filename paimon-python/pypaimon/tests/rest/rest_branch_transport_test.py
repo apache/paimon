@@ -109,7 +109,7 @@ def transport_catalog(server, **extra):
         'token.provider': 'bear', 'token': 'test-token',
         'read.native.enabled': 'true', 'write.native.enabled': 'true',
         # These transport tests deliberately exercise the Python HTTP client.
-        'catalog.native.enabled': 'false',
+        'native.enabled': 'false',
     }
     options.update(extra)
     return CatalogFactory.create(options)

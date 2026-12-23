@@ -56,6 +56,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.read.table_read import NativeTableRead
@@ -1371,6 +1372,7 @@ class TestShreddingWrite(unittest.TestCase):
 #    the same code path used by real applications.
 # ===========================================================================
 
+@pytest.mark.mixed_execution
 class TestVariantPaimonTable(unittest.TestCase):
     """End-to-end tests that use the real Paimon Python API.
 

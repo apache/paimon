@@ -96,7 +96,7 @@ def try_read_torch_blob_batch(dataset, splits, row_ids):
 def _native_read_execution(read):
     """Select Native before importing its reader; disabled reads stay Python."""
     if not read.table.options.native_read_enabled():
-        return native_read_fallback(read, 'read.native.enabled is false')
+        return native_read_fallback(read, 'native.enabled is false')
     from pypaimon.execution.native.read.table_read import NativeTableRead
     return NativeTableRead(read)
 
@@ -275,20 +275,6 @@ def plan_scan(self, *, _file_scanner_base=False) -> Plan:
     return execution.plan(auth_result)
 
 
-def configure_indexed_read(table):
-    """Keep explicit preferences; otherwise prefer the available Native reader."""
-    if not table.options.native_read_enabled():
-        return table
-    from pypaimon.common.options.core_options import CoreOptions
-    options = table.options.options
-    if not any(options.contains(option) for option in (
-            CoreOptions.READ_NATIVE_ENABLED, CoreOptions.SCAN_NATIVE_PLAN_ENABLED)):
-        from pypaimon.execution.native.runtime import native_runtime_available
-        if native_runtime_available():
-            return table.copy_without_time_travel({CoreOptions.READ_NATIVE_ENABLED.key(): 'true'})
-    return table
-
-
 def plan_indexed_read(scan):
     """Try Core lookup planning before selecting the Python index locator."""
     native = _native_scan_execution(scan)
@@ -437,19 +423,12 @@ def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
 
 def native_plan_requested(scan) -> bool:
     """Resolve Native planning preference without loading a disabled backend."""
-    from pypaimon.common.options.core_options import CoreOptions, StartupMode
+    from pypaimon.common.options.core_options import StartupMode
     # The native snapshot override cannot carry a pinned delta range or file cutoff.
     if ('_read_snapshot' in vars(scan.table) and scan.table.options.startup_mode() in (
             StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL)):
         return False
-    if scan.table.options.options.contains(CoreOptions.SCAN_NATIVE_PLAN_ENABLED):
-        return scan.table.options.native_plan_enabled()
-    if scan.table.options.native_plan_enabled():
-        return True
-    if not scan.table.options.native_read_enabled():
-        return False
-    from pypaimon.execution.native.runtime import native_runtime_available
-    return native_runtime_available()
+    return scan.table.options.native_plan_enabled()
 
 
 def native_read_fallback(read, reason, error=None, log=False):

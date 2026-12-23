@@ -452,8 +452,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             table_schema = schema
             fields = schema.fields
 
-            def copy_without_time_travel(self, options):
-                copied_options.append(options)
+            def _python_execution_view(self):
                 return self
 
             def new_read_builder(self):

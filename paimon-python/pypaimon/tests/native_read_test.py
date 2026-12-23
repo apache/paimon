@@ -187,7 +187,7 @@ def test_variant_fields_never_silently_falls_back_to_python():
     read.output_projection = OutputProjection([('ratio', ['payload', '0'])], True)
     read.table.options.native_read_enabled.return_value = False
 
-    with pytest.raises(RuntimeError, match='read.native.enabled is false'):
+    with pytest.raises(RuntimeError, match='native.enabled is false'):
         read.to_arrow([_Split()])
 
 

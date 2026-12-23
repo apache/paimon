@@ -198,7 +198,7 @@ def test_renewal_and_release():
 def test_no_lease_without_opt_in(table):
     catalog = Mock()
     catalog.commit_snapshot.side_effect = [False, True]
-    publish(table.copy({'rest.commit.retry-acquire-lock': 'false', 'commit.native.enabled': 'false'}), catalog)
+    publish(table.copy({'rest.commit.retry-acquire-lock': 'false'})._python_execution_view(), catalog)
     assert catalog.commit_snapshot.call_count == 2
     catalog.rest_api.acquire_commit_lock.assert_not_called()
 

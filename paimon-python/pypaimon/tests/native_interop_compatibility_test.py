@@ -66,8 +66,8 @@ def _write(table):
 @pytest.mark.parametrize('layout', ['default', 'shared-shredding'])
 @pytest.mark.parametrize('selected', [False, True])
 def test_native_defaults_read_python_physical_map_files(tmp_path, layout, selected):
-    table = _table(tmp_path, layout, **{'write.native.enabled': 'false'})
-    messages = _write(table)
+    table = _table(tmp_path, layout)
+    messages = _write(table._python_execution_view())
     physical = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
     assert is_shared_shredding(physical) == (layout == 'shared-shredding')
     builder = table.new_read_builder()
@@ -95,7 +95,7 @@ def test_native_default_writer_preserves_configured_map_layout(tmp_path, layout)
 def test_native_default_update_preserves_shared_shredding_map_layout(tmp_path):
     table = _table(tmp_path, 'shared-shredding', **{
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
-    _write(table.copy({'write.native.enabled': 'false'}))
+    _write(table._python_execution_view())
     builder = table.new_batch_write_builder()
     messages = builder.new_update().with_update_type(['metrics']).update_by_arrow_with_row_id(
         pa.table({'_ROW_ID': pa.array([0], type=pa.int64()),

@@ -36,6 +36,9 @@ from pypaimon.execution.python.write.input_routing import (
 from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.mark.parametrize('row_count', [0, 3])
 def test_arrow_transport_preserves_rows_when_all_columns_are_projected_out(row_count):
     data = pa.table({'id': list(range(row_count))}).select([])

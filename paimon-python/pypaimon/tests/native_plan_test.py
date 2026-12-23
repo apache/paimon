@@ -333,9 +333,9 @@ class NativePlanTest(unittest.TestCase):
         self.assertTrue(defaults.native_plan_enabled())
         self.assertTrue(defaults.native_read_enabled())
         self.assertFalse(
-            CoreOptions(Options({"scan.native-plan.enabled": "false"})).native_plan_enabled())
+            CoreOptions(Options({"native.enabled": "false"})).native_plan_enabled())
         self.assertFalse(
-            CoreOptions(Options({"read.native.enabled": "false"})).native_read_enabled())
+            CoreOptions(Options({"native.enabled": "false"})).native_read_enabled())
 
     def test_catalogless_standard_file_io_options_are_preserved(self):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
@@ -359,19 +359,6 @@ class NativePlanTest(unittest.TestCase):
         scan = _scan(native_enabled=False, file_scanner=fs)
         self.assertIs(scan.plan(), sentinel)
         fs.scan.assert_called_once_with()
-
-    def test_native_read_switch_also_requests_native_plan(self):
-        fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=False, file_scanner=fs)
-        scan.table.options.native_read_enabled.return_value = True
-        expected = Plan([], 1)
-        with patch('pypaimon.execution.native.runtime.native_runtime_available',
-                   return_value=True), \
-                patch('pypaimon.execution.native.read.plan.native_plan',
-                      return_value=expected) as np:
-            self.assertEqual(scan.plan(), expected)
-        np.assert_called_once()
-        fs.scan.assert_not_called()
 
     def test_plan_forwards_partition_filter_without_rechecking_splits(self):
         keep = Mock(partition=Mock(values=[2026, 7]))

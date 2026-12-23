@@ -104,10 +104,12 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
-@pytest.mark.parametrize('native_write', [pytest.param(None, marks=native_drop, id='default'), 'false'])
-def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind, native_write):
+@pytest.mark.parametrize('native', [pytest.param(True, marks=native_drop, id='default'), False])
+def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind, native):
     catalog, _ = rest_catalog
-    table = indexes._create(catalog, partitioned=True).copy({'write.native.enabled': native_write})
+    table = indexes._create(catalog, partitioned=True)
+    if not native:
+        table = table._python_execution_view()
     indexes._append(table, indexes.ROWS)
     pb = table.new_read_builder().new_predicate_builder()
     before = table.snapshot_manager().get_latest_snapshot().id

@@ -100,8 +100,8 @@ class PVFSOptions:
 
 
 class CatalogOptions:
-    NATIVE_ENABLED = ConfigOptions.key("catalog.native.enabled").boolean_type().default_value(True).with_description(
-        "Delegate supported filesystem and REST catalog operations to the native runtime.")
+    NATIVE_ENABLED = ConfigOptions.key("native.enabled").boolean_type().default_value(True).with_description(
+        "Use Rust for the catalog, table metadata, planning, reads, writes and commits when supported.")
     CACHE_BLOB_INDEX_MAX_SIZE = (
         ConfigOptions.key("cache.blob-index.max-size")
         .memory_type()

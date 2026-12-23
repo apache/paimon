@@ -104,7 +104,7 @@ def _seed(table):
 @pytest.mark.execution_defaults
 def test_native_commit_is_default_and_can_be_disabled():
     assert CoreOptions(Options({})).native_commit_enabled()
-    assert not CoreOptions(Options({'commit.native.enabled': 'false'})).native_commit_enabled()
+    assert not CoreOptions(Options({'native.enabled': 'false'})).native_commit_enabled()
 
 
 @pytest.mark.parametrize('backend', ['filesystem', 'path', 'jdbc'])

@@ -34,6 +34,9 @@ from pypaimon.write.bucket_planning import PostponeBucketPlanning
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 def _table(tmp_path, bucket='4', partition='p', native=True):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

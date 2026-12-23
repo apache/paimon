@@ -31,6 +31,9 @@ from pypaimon.read.plan import Plan
 from pypaimon.utils.range import Range
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture
 def table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -148,12 +151,7 @@ def test_native_read_never_initializes_or_replays_python_read(table, end):
     assert events == ['closed']
 
 
-@pytest.mark.parametrize('native_plan,native_read', [(True, False), (None, True), (True, True)])
-def test_native_stream_scan_does_not_construct_python_executors(table, native_plan, native_read):
-    table = table.copy({
-        'scan.native-plan.enabled': None if native_plan is None else str(native_plan).lower(),
-        'read.native.enabled': str(native_read).lower(),
-    })
+def test_native_stream_scan_does_not_construct_python_executors(table):
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.streaming_table_scan.FileScanner',
@@ -172,22 +170,21 @@ def test_native_stream_scan_does_not_construct_python_executors(table, native_pl
         core.plan.assert_called_once()
 
 
-@pytest.mark.python_plan
-@pytest.mark.parametrize('runtime_available', [False, True])
-def test_native_read_stream_falls_back_before_planning(table, runtime_available):
+@pytest.mark.parametrize('enabled', [False, True])
+def test_native_read_stream_falls_back_before_planning(table, enabled):
     from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 
-    table = table.copy({'scan.native-plan.enabled': None, 'read.native.enabled': 'true'})
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=runtime_available), \
-            patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
-                  side_effect=RuntimeError('prepare')) as native:
+    if not enabled:
+        table = table._python_execution_view()
+    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
+               side_effect=RuntimeError('prepare')) as native:
         scan = table.new_stream_read_builder().new_streaming_scan()
         try:
             assert isinstance(scan._execution, AsyncStreamingTableScan)
             assert scan.plan() is None
         finally:
             scan.close()
-        assert native.call_count == int(runtime_available)
+        assert native.call_count == int(enabled)
 
 
 def test_python_read_resources_are_created_after_native_setup_failure(table):

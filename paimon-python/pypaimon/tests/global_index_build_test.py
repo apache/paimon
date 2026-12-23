@@ -73,6 +73,9 @@ from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 class _FakeFile:
 
     def __init__(self, file_name, first_row_id, row_count, schema_id=0):

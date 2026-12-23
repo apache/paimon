@@ -31,8 +31,6 @@ class _PaimonTableFrameReader:
         self._require_index = require_index
         self._table, self.snapshot_id, splits = _indexed_read_table(
             frames_table, columns)
-        from pypaimon.read.read_dispatch import configure_indexed_read
-        self._table = configure_indexed_read(self._table)
         snapshot = self._table.resolve_snapshot()
         if snapshot is None or snapshot.id != self.snapshot_id:
             raise ValueError("LeRobot frame snapshot changed after planning.")
@@ -202,8 +200,7 @@ class _FrameLocator:
         state["_process_id"] = None
         state["_split_ranges"] = None
         state["_split_range_index"] = None
-        if (self._table.options.native_read_enabled()
-                or self._table.options.native_plan_enabled()):
+        if self._table.options.native_read_enabled():
             # Native reads do not need fallback splits in the worker payload.
             state["_splits"] = None
         return state

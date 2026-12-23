@@ -42,7 +42,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
         key_ids = {table.field_dict[key].id for key in match_keys}
         partition_filter = trim_and_transform_predicate(
             partition_predicate, table.field_names, table.partition_keys)
-        native_planning = table.options.native_read_enabled() or table.options.native_plan_enabled()
+        native_planning = table.options.native_plan_enabled()
 
         def relevant_index(entry):
             meta = entry.index_file.global_index_meta

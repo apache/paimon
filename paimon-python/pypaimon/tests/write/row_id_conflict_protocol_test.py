@@ -304,9 +304,10 @@ with TemporaryDirectory() as path:
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={
-            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-            'commit.native.enabled': 'true'}), False)
-    table = catalog.get_table('default.t')
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}), False)
+    from pypaimon.table.rust_table import RustTable
+    base = catalog.get_table('default.t')
+    table = RustTable(base.file_io, base.identifier, base.table_path, base.table_schema)
     core = Core()
     with patch.object(native_commit, 'create_native_commit', return_value=core), patch.object(
             table, 'new_snapshot_commit', side_effect=AssertionError('publisher requested')):

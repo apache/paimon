@@ -24,6 +24,7 @@ from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 from pypaimon.common.memory_size import MemorySize
+from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.config_options import ConfigOptions
@@ -766,41 +767,6 @@ class CoreOptions:
         .with_description("Whether to store bucket index files in the data file directory.")
     )
 
-    SCAN_NATIVE_PLAN_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("scan.native-plan.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Plan splits via the native (pypaimon_rust) planner "
-                          "instead of the Python manifest scanner; the pypaimon "
-                          "reader still reads the files.")
-    )
-
-    READ_NATIVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("read.native.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Read data via pypaimon_rust and return PyArrow batches. "
-                          "This also requests native split planning unless explicitly disabled; unsupported "
-                          "routes fall back to pypaimon.")
-    )
-
-    COMMIT_NATIVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("commit.native.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Commit append and batch overwrite messages via pypaimon_rust. Unsupported "
-                          "operations use Python before any native commit is attempted.")
-    )
-
-    WRITE_NATIVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("write.native.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Write Arrow data via pypaimon_rust when the table and "
-                          "writer API are supported. Unsupported routes use Python "
-                          "before any native data is written.")
-    )
-
     CHANGELOG_PRODUCER: ConfigOption[ChangelogProducer] = (
         ConfigOptions.key("changelog-producer")
         .enum_type(ChangelogProducer)
@@ -1404,16 +1370,18 @@ class CoreOptions:
         )
     )
 
-    def __init__(self, options: Options, native_schema_supported: bool = True):
+    def __init__(self, options: Options, native_supported: bool = True, *, native_execution=None):
+        self._native_execution = native_execution
         self.options = options
-        self._native_schema_supported = native_schema_supported
+        self._native_supported = native_supported
 
     def set(self, key: ConfigOption, value):
         self.options.set(key, value)
 
     @staticmethod
     def copy(options: 'CoreOptions') -> 'CoreOptions':
-        return CoreOptions(options.options.copy(), options._native_schema_supported)
+        return CoreOptions(options.options.copy(), options._native_supported,
+                           native_execution=options._native_execution)
 
     @staticmethod
     def from_dict(options: dict) -> 'CoreOptions':
@@ -1793,17 +1761,17 @@ class CoreOptions:
     def index_file_in_data_file_dir(self, default=None):
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
-    def native_plan_enabled(self, default=None):
-        return self._native_schema_supported and self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
+    def native_enabled(self, default=None):
+        if not self._native_supported:
+            return False
+        if self._native_execution is not None:
+            return self._native_execution
+        return self.options.get(CatalogOptions.NATIVE_ENABLED, default)
 
-    def native_read_enabled(self, default=None):
-        return self._native_schema_supported and self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
-
-    def native_commit_enabled(self, default=None):
-        return self._native_schema_supported and self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
-
-    def native_write_enabled(self, default=None):
-        return self._native_schema_supported and self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
+    native_plan_enabled = native_enabled
+    native_read_enabled = native_enabled
+    native_write_enabled = native_enabled
+    native_commit_enabled = native_enabled
 
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)

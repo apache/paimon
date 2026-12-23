@@ -28,6 +28,9 @@ from pypaimon.execution.native.write.native_write import NativeTableWrite as Nat
 from pypaimon.write.table_write import BatchTableWrite
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 def _table(tmp_path, options=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

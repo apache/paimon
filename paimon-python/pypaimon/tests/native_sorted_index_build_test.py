@@ -73,7 +73,7 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
 
 
 def _append(table, rows, schema=SCHEMA):
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    builder = table._python_execution_view().new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))

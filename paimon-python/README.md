@@ -14,11 +14,11 @@ Python 3.10+ requires `pypaimon-rust>=0.6.0rc2`. To test the release candidate,
 install its wheel before installing PyPaimon. CI builds the wheel from the
 [0.6.0 RC2 tag](https://github.com/apache/paimon-rust/tree/v0.6.0-rc2).
 
-Native split planning, reads, writes, updates and commits are enabled by default
-for supported operations. Older Python versions and unsupported operations use
-Python execution. To select Python execution explicitly, set
-`scan.native-plan.enabled`, `read.native.enabled`, `write.native.enabled` and
-`commit.native.enabled` to `false` in the table options.
+On Python 3.10+, PyPaimon uses Rust by default for supported filesystem and
+REST catalog operations, split planning, reads, writes, updates and commits.
+To use Python, pass `"native.enabled": "false"` to `CatalogFactory.create()`
+or `Table.from_path()`. Copies and branches keep the table's execution backend.
+Older Python versions and unsupported operations use Python.
 
 # Build
 
@@ -185,7 +185,7 @@ Function calls have at most
 `batch_size` rows; outputs are buffered per original file group before writing.
 `merge_columns` materializes the source as an Arrow table and delegates target
 matching and updates to the standard MERGE backend. Supported routes use native
-MERGE when `write.native.enabled=true` and a compatible `pypaimon_rust` is available.
+MERGE when the catalog uses Rust and the table supports the operation.
 Local `add_columns` and `compute_columns` can use the native shard reader and
 writer; their `fn` runs in Python.
 
@@ -240,22 +240,19 @@ table = table.copy({"parquet.filter.columnindex.enabled": "false"})
 Unsupported reads use the normal path. Reading fewer bytes may require more
 object-store requests.
 
-# REST catalog management
+# Catalog and table execution
 
-PyPaimon executes REST catalog operations through its Python REST client,
-including branch and tag management, snapshot loading and rollback. The client
-retains its authentication provider, request headers and transport settings.
-Native planning, reading, writing and committing remain available for table data.
+`CatalogFactory.create()` selects the backend once. For ordinary Paimon tables
+the native catalog returns a `RustTable`. Tables and their copies share the
+catalog's Rust client and FileIO. To open the same table with Python, create
+a separate catalog with `native.enabled=false`.
 
 # Native write and commit
 
 PyPaimon writes Arrow batches through `pypaimon-rust` by default on Python 3.10+.
-Native writes and commits can be configured independently:
 
 ```python
-native_table = table.copy({"write.native.enabled": "true",
-                           "commit.native.enabled": "true"})
-builder = native_table.new_batch_write_builder()
+builder = table.new_batch_write_builder()
 writer, commit = builder.new_write(), builder.new_commit()
 try:
     writer.write_arrow(data)
@@ -265,8 +262,7 @@ finally:
     commit.close()
 ```
 
-The native writer returns ordinary PyPaimon commit messages, so the Python
-committer also works when `commit.native.enabled` is false. Batch overwrite and
+The native writer returns ordinary PyPaimon commit messages. Batch overwrite and
 reusable stream writers retain the builder's commit user and identifier. Native
 write supports Parquet append, primary-key and data-evolution tables, including
 top-level scalar BLOB Arrow columns, on the same filesystem/JDBC publication
@@ -285,7 +281,7 @@ across restarts. SQL `MERGE ON` retains ordinary equality: a NULL in any join-ke
 column does not match another NULL.
 
 Batch and stream `merge_into` also use Rust core for eligible data-evolution
-Parquet tables when `write.native.enabled=true`. Existing `WhenMatched` and
+Parquet tables when `native.enabled=true`. Existing `WhenMatched` and
 `WhenNotMatched` clauses accept Arrow/pandas input, Paimon table sources, or
 self-merge on `_ROW_ID`.
 Core pins the target snapshot, matches keys, selects the first satisfied clause
@@ -396,7 +392,7 @@ references use decoded response streams, including gzip and deflate. Blob
 files roll by payload size, independently of the normal Parquet files. Python
 `Blob` row objects can provide custom streams or URI readers; `write_row` on a
 BLOB table selects the Python writer before any native data is written. Switching
-to row writes after native Arrow writes is rejected. Use `write.native.enabled=false` when
+to row writes after native Arrow writes is rejected. Set `native.enabled=false` on the catalog when
 mixing Arrow batches and Python `Blob` objects in one writer.
 
 A successful `prepare_commit()` transfers file ownership to the caller.
@@ -407,8 +403,6 @@ Paimon Table committer. Call it only when those messages are known to be
 uncommitted and will never be submitted. Never call it after a commit with an
 unknown outcome: publication may have succeeded before its response failed.
 Internal failure paths preserve prepared files instead of calling commit abort.
-
-Both native options are enabled by default.
 
 # REST commit leases
 
@@ -424,18 +418,15 @@ The first publication is optimistic. On retry, the writer acquires the lease
 before refreshing the snapshot and preparing the next publication. It renews
 the lease during preparation and releases it after the attempt. Busy responses
 share the commit retry and timeout budgets. Use a distinct commit user per
-concurrent writer. This option selects Python publication even when
-`commit.native.enabled=true` and leaves `write.native.enabled` unchanged.
+concurrent writer. This option selects Python publication while keeping the
+writer on its selected backend.
 
 # Native commit
 
-PyPaimon can submit append and batch overwrite commits through
-`pypaimon-rust`, installed by default on Python 3.10+. Native commit is enabled
-by default and configured independently of native planning and reading:
+PyPaimon can submit append and batch overwrite commits through Rust.
 
 ```python
-native_table = table.copy({"commit.native.enabled": "true"})
-builder = native_table.new_batch_write_builder()
+builder = table.new_batch_write_builder()
 writer, commit = builder.new_write(), builder.new_commit()
 try:
     writer.write_arrow(data)
@@ -454,7 +445,7 @@ lifecycle. Explicit abort also supports native cleanup of uncommitted files.
 For batch overwrite, configure the Python builder as usual:
 
 ```python
-builder = native_table.new_batch_write_builder().overwrite({"pt": "2026-09-22"})
+builder = table.new_batch_write_builder().overwrite({"pt": "2026-09-22"})
 ```
 
 Overwrite preserves the Python commit user and follows the table's
@@ -488,12 +479,9 @@ snapshot may already have been published. The option is enabled by default.
 # Native scan planning
 
 PyPaimon plans splits with `pypaimon-rust` by default on Python 3.10+.
-Planning and reading are independently selectable, so native plans can still
-use the Python reader:
 
 ```python
-native_table = table.copy({"read.native.enabled": "false"})
-builder = native_table.new_read_builder()
+builder = table.new_read_builder()
 plan = builder.new_scan().plan()
 rows = builder.new_read().to_arrow(plan.splits())
 explanation = builder.explain()
@@ -523,12 +511,10 @@ It follows Java's 1000-candidate combination limit and keeps scans conservative
 when a predicate cannot determine buckets. Masked fields do not drive raw-value
 bucket pruning.
 
-To run both split planning and data-file reading in Rust, enable the independent
-native-read option:
+Use the same table for planning and reading.
 
 ```python
-native_table = table.copy({"read.native.enabled": "true"})
-builder = native_table.new_read_builder().with_projection(["id", "name"])
+builder = table.new_read_builder().with_projection(["id", "name"])
 plan = builder.new_scan().plan()
 rows = builder.new_read().to_arrow(plan.splits())
 ```
@@ -689,9 +675,6 @@ Continuous streaming delegates planning and resume state to Rust core.
 retaining scan filters and limits and requiring unrestricted query authorization.
 Writer restore, overwrite and index construction use this entrypoint and delegate
 planning to Rust core when Native planning is enabled.
-Native planning is enabled by default; set `scan.native-plan.enabled=false`
-and `read.native.enabled=false` to select Python planning and reading.
-
 Binary partition keys use UTF-8 text and normal partition escaping in both
 `partition.legacy-name` modes, matching Java. This makes repeated writes to the
 same binary value use a stable directory.
@@ -985,13 +968,12 @@ hard failures instead.
 
 # Native local vector search
 
-For REST tables, `read.native.enabled=true` also delegates local vector search
+For REST tables, `native.enabled=true` also delegates local vector search
 execution to Rust. Single-vector searches support Data Evolution and configured
 PK vector indexes; batch searches use the existing Data Evolution result API.
 
 ```python
-native_table = table.copy({'read.native.enabled': 'true'})
-result = (native_table.new_vector_search_builder()
+result = (table.new_vector_search_builder()
           .with_vector_column('embedding')
           .with_query_vector([1.0, 0.0])
           .with_limit(10)
@@ -1009,15 +991,14 @@ existing scan/read path.
 # Native local full-text search
 
 For REST Data Evolution tables with row tracking and Parquet files,
-`read.native.enabled=true` delegates local full-text search to Rust core.
+`native.enabled=true` delegates local full-text search to Rust core.
 The Python builder and scored result API stay the same:
 
 ```python
 import json
 
-native_table = table.copy({'read.native.enabled': 'true'})
-predicate = native_table.new_read_builder().new_predicate_builder().equal('category', 'news')
-result = (native_table.new_full_text_search_builder()
+predicate = table.new_read_builder().new_predicate_builder().equal('category', 'news')
+result = (table.new_full_text_search_builder()
           .with_query('content', json.dumps({'match': {'query': 'paimon'}}))
           .with_filter(predicate)
           .with_limit(10)
@@ -1059,7 +1040,7 @@ threads.
 
 # Native local index builds
 
-With `write.native.enabled=true`, eligible REST data-evolution tables delegate
+With `native.enabled=true`, eligible REST data-evolution tables delegate
 local full-text and vector index construction to Rust. Set
 `global-index.build.parallelism` in table options or per-build options to bound
 the number of shards built concurrently; the default is 1. Each shard owns its

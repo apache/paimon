@@ -34,6 +34,9 @@ from pypaimon.table.source.hybrid_search_builder import (
 )
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture
 def search_table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})

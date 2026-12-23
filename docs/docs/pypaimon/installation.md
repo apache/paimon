@@ -45,27 +45,24 @@ The package includes the core catalog, table, Arrow, and pandas APIs, as well as
 the `paimon` command. Core table reads and writes do not require a JVM or a
 running Flink or Spark cluster.
 
-On Python 3.10 and newer, installation also includes `pypaimon-rust>=0.5.0`.
-Split planning, reads, writes, updates, and commits use Native execution by
-default when supported. Python 3.6–3.9 and unsupported operations use Python
-execution. To select Python execution explicitly for a table, disable all four
-options:
+On Python 3.10 and newer, installation includes `pypaimon-rust>=0.6.0rc2`.
+The `native.enabled` catalog option defaults to `true`. It selects Rust for supported
+filesystem and REST catalog operations, split planning, reads, writes, updates
+and commits. The native catalog returns a `RustTable` for ordinary Paimon tables.
+
+To use Python for all these operations, choose the backend when opening the catalog
+or table by path.
 
 ```python
-table = table.copy({
-    "scan.native-plan.enabled": "false",
-    "read.native.enabled": "false",
-    "write.native.enabled": "false",
-    "commit.native.enabled": "false",
-})
+from pypaimon import CatalogFactory, Table
+
+catalog = CatalogFactory.create({"warehouse": "/tmp/warehouse", "native.enabled": False})
+table = catalog.get_table("default.orders")
+by_path = Table.from_path("/tmp/warehouse/default.db/orders", {"native.enabled": False})
 ```
 
-The options are independent; disabling only native reads does not disable native
-split planning or writes. Explicit `scan.native-plan.enabled=false` selects the
-Python planner even when native reads are enabled. Explicit
-`write.native.enabled=false` also selects Python row-ID update routing.
-REST catalog management continues to use the Python
-REST client.
+The setting belongs to the client. Table copies and branch changes preserve the
+selected backend. Python 3.6–3.9 and unsupported operations use Python execution.
 
 ## Optional dependencies
 
@@ -137,8 +134,7 @@ bridge discovery, plus `pypaimon_oss_cpp` on each worker. The library path is
 detected automatically; set `fs.oss.cpp.library.path` only for a manually
 installed bridge.
 
-Set `fs.oss.impl=cpp` in the catalog and enable `scan.native-plan.enabled` and
-`read.native.enabled` on the table. Python I/O uses Jindo by default, or set
+Set `fs.oss.impl=cpp` and `native.enabled=true` in the catalog. Python I/O uses Jindo by default, or set
 `fs.oss.python.impl=legacy`. The C++ backend is read-only; use `spawn`, not
 `fork`, for workers.
 

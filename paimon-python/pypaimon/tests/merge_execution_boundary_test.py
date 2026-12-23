@@ -50,7 +50,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.data_evolution_merge_into import merge_into, WhenMatched, WhenNotMatched
 from pypaimon.write.merge_types import source_col
 
-catalog = CatalogFactory.create({'warehouse': warehouse, 'catalog.native.enabled': engine == 'native'})
+catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': engine == 'native'})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int64()), ('value', pa.int32())])
 catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={

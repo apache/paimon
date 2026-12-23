@@ -33,6 +33,8 @@ from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
 class FileStoreTable(Table):
+    _native_execution = False
+
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
         self.file_io = file_io
@@ -54,8 +56,8 @@ class FileStoreTable(Table):
         # Native planning, reads and writes currently represent all decimals as Decimal128.
         # Keep the choice local to this schema, including when copying a historical table.
         self.options = TableOptions(
-            Options(table_schema.options),
-            native_schema_supported=not any(contains_decimal256(f.type) for f in self.fields))
+            Options(table_schema.options), native_execution=self._native_execution,
+            native_supported=not any(contains_decimal256(f.type) for f in self.fields))
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
         self.total_buckets = self.options.bucket()

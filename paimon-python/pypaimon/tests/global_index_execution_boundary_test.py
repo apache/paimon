@@ -68,7 +68,7 @@ native_table = Mock()
 native_table.new_global_index_build_builder.return_value = native
 native_table.new_global_index_drop_builder.return_value = native
 options = CoreOptions(Options({
-    'bucket': '-1', 'row-tracking.enabled': 'true', 'write.native.enabled': 'true',
+    'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'true',
 }))
 table = SimpleNamespace(
     options=options, identifier='db.table', is_primary_key_table=False,
@@ -203,7 +203,7 @@ read_builder = Mock()
 read_builder.new_scan.return_value.plan_all.return_value.splits.return_value = []
 table = SimpleNamespace(
     options=CoreOptions(Options({
-        'bucket': '-1', 'row-tracking.enabled': 'true', 'write.native.enabled': 'false',
+        'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'false',
     })),
     identifier='db.table', is_primary_key_table=False,
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},

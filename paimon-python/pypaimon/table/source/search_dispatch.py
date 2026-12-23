@@ -44,8 +44,7 @@ def _python_search_execution():
 def _python_search_request(request):
     if getattr(_search_execution, 'python', False):
         request = copy(request)
-        request._table = request._table.copy_without_time_travel({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        request._table = request._table._python_execution_view()
     return request
 
 

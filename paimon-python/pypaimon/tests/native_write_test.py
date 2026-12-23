@@ -60,7 +60,7 @@ def _rows(table):
 @pytest.mark.execution_defaults
 def test_native_write_is_default_and_can_be_disabled():
     assert CoreOptions(Options({})).native_write_enabled()
-    assert not CoreOptions(Options({'write.native.enabled': 'false'})).native_write_enabled()
+    assert not CoreOptions(Options({'native.enabled': 'false'})).native_write_enabled()
 
 
 @pytest.mark.parametrize('streaming', [False, True])

@@ -127,6 +127,7 @@ class _StubTable:
         from copy import copy
         return copy(self)
 
+    _python_execution_view = FileStoreTable._python_execution_view
     _copy_with_snapshot = FileStoreTable._copy_with_snapshot
 
     def new_vector_search_builder(self):
@@ -424,6 +425,9 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
             table_schema = _StubSchema()
             file_io = object()
 
+            def _python_execution_view(self_inner):
+                return self_inner
+
             def copy_without_time_travel(self_inner, options):
                 calls.setdefault("copy_options", {}).update(options)
                 return self_inner
@@ -502,6 +506,9 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
             _copy_with_snapshot = FileStoreTable._copy_with_snapshot
             options = _Options()
             file_io = object()
+
+            def _python_execution_view(self_inner):
+                return self_inner
 
             def copy_without_time_travel(self_inner, options):
                 return self_inner
@@ -3187,8 +3194,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         result = reader.read([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(result.results())))
 
     def test_read_batch_does_not_reuse_snapshot_from_previous_plan(self):
@@ -3217,8 +3223,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         results = reader.read_batch([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(results[0].results())))
 
     def test_read_plan_clears_conflicting_time_travel_options(self):

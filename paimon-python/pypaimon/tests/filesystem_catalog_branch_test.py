@@ -462,7 +462,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
     def _python_file_io_catalog(self):
         # These fault injections intercept Python FileIO.copy_file and its retry.
         return CatalogFactory.create({"warehouse": os.path.join(self.temp_dir, "warehouse"),
-                                      "catalog.native.enabled": "false"})
+                                      "native.enabled": "false"})
 
     def test_fast_forward_retries_partial_snapshot_copy(self):
         self.catalog = self._python_file_io_catalog()
@@ -642,7 +642,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
     def _prepare_cached_fast_forward(self, disk):
         # These tests exercise the Python FileIO cache and its failure handling.
         options = {"warehouse": os.path.join(self.temp_dir, "warehouse"),
-                   "catalog.native.enabled": False,
+                   "native.enabled": False,
                    "local-cache.enabled": "true", "local-cache.max-size": "1 mb",
                    "local-cache.block-size": "64 b"}
         if disk:

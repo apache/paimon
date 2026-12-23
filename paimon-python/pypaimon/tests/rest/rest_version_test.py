@@ -89,7 +89,7 @@ def make_catalog(server, native=True, native_catalog=False):
         'token.provider': 'dlf', 'dlf.region': 'cn-hangzhou', 'dlf.signing-algorithm': 'openapi-v4',
         'dlf.access-key-id': 'test-key', 'dlf.access-key-secret': 'test-secret', 'dlf.security-token': 'test-sts',
         'read.native.enabled': str(native).lower(), 'write.native.enabled': str(native).lower(),
-        'catalog.native.enabled': str(native_catalog).lower(),
+        'native.enabled': str(native_catalog).lower(),
     })
 
 

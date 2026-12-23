@@ -78,7 +78,7 @@ def _append(table, sample_id):
 @pytest.fixture
 def source(tmp_path, request):
     catalog = CatalogFactory.create({
-        'warehouse': str(tmp_path), 'catalog.native.enabled': getattr(request, 'param', True)})
+        'warehouse': str(tmp_path), 'native.enabled': getattr(request, 'param', True)})
     catalog.create_database('d', True)
     catalog.create_table('d.t', Schema(fields=[
         DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))

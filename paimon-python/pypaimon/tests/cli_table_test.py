@@ -200,7 +200,7 @@ class CliTableTest(unittest.TestCase):
         # Fault injection into Python storage managers needs a Python catalog.
         self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
         with open(self.config_file, 'w') as f:
-            f.write(f"warehouse: {self.warehouse}\ncatalog.native.enabled: false\n")
+            f.write(f"warehouse: {self.warehouse}\nnative.enabled: false\n")
 
     def _run_table_command(self, *argv, config=None):
         """Run a table command and capture stdout, stderr and the exit code."""

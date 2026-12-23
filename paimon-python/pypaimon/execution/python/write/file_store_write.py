@@ -272,7 +272,7 @@ class FileStoreWrite:
         elif self._has_managed_blob_columns() and self.table.is_primary_key_table:
             raise NotImplementedError(
                 'Primary-key Blob writes require the native writer; '
-                'enable write.native.enabled and write Arrow batches')
+                'enable native.enabled and write Arrow batches')
         elif self._has_vector_columns() and options.with_vector_format():
             return DataVectorWriter(
                 table=self.table,

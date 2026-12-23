@@ -272,10 +272,7 @@ def _metadata_write_tables(tables):
     # OSS may resolve to Jindo, which cannot create data directories or write
     # commit manifests through the native backend.
     return {
-        name: table.copy({
-            "write.native.enabled": "false",
-            "commit.native.enabled": "false",
-        })
+        name: table._python_execution_view()
         if str(table.location()).startswith("oss://") else table
         for name, table in tables.items()
     }

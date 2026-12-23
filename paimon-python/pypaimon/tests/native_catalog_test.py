@@ -52,8 +52,7 @@ def catalog(request, tmp_path):
 def _create(cat):
     cat.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options={
-            'bucket': '-1', 'file.format': 'parquet',
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'}), False)
+            'bucket': '-1', 'file.format': 'parquet'}), False)
 
 
 def _read(table):
@@ -183,7 +182,7 @@ def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
         assert _read(table.copy({'read.batch-size': '2'})) == [1]
         binding.from_resolved_schema.assert_not_called()
         binding.from_path.assert_not_called()
-    assert not isinstance(Table.from_path(source.location(), {'catalog.native.enabled': False}), RustTable)
+    assert not isinstance(Table.from_path(source.location(), {'native.enabled': False}), RustTable)
 
 
 @pytest.mark.parametrize('warehouse', ['./local warehouse', 'missing/../local warehouse', 'file:local%20warehouse'])
@@ -226,7 +225,7 @@ def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noq
     server = transport_server
     server.require_v4 = True
     cat = transport_catalog(server, **{
-        'catalog.native.enabled': 'true', 'token.provider': 'dlf', 'dlf.region': 'cn-hangzhou',
+        'native.enabled': 'true', 'token.provider': 'dlf', 'dlf.region': 'cn-hangzhou',
         'dlf.signing-algorithm': 'openapi-v4', 'dlf.access-key-id': 'test-key',
         'dlf.access-key-secret': 'test-secret', 'dlf.security-token': 'test-sts',
     })

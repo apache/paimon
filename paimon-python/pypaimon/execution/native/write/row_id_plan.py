@@ -51,8 +51,7 @@ def native_plan(table, plan):
 
 
 def create_native_row_id_plan(table, plan):
-    if not (table.options.native_write_enabled() or table.options.native_read_enabled()
-            or table.options.native_plan_enabled()) or not native_runtime_available():
+    if not table.options.native_write_enabled() or not native_runtime_available():
         return None
     from pypaimon_rust.datafusion import RowIdPlan
     return RowIdPlan(native_plan(table, plan))

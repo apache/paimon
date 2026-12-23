@@ -33,6 +33,9 @@ from pypaimon.write.merge_types import (
 )
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture
 def native_protocol(monkeypatch):
     calls = []

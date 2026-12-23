@@ -53,7 +53,7 @@ from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourc
 from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
 
 # These are transport contracts, so retaining their original class identity
@@ -78,7 +78,7 @@ schema = TableSchema(fields=[
     DataField(1, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT'))),
     DataField(2, 'body', AtomicType('STRING')),
 ], primary_keys=['id'], options={
-    'bucket': '1', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
+    'bucket': '1',
     'pk-btree.index.columns': 'id', 'pk-vector.index.columns': 'embedding',
     'fields.embedding.pk-vector.index.type': 'ivf-flat',
     'pk-full-text.index.columns': 'body',
@@ -91,7 +91,7 @@ assert [(value.column, value.field_id, value.family) for value in definitions] =
 ]
 
 with TemporaryDirectory() as directory, ExitStack() as stack:
-    table = FileStoreTable(FileIO.get(directory), Identifier('default', 'indexed'), directory,
+    table = RustTable(FileIO.get(directory), Identifier('default', 'indexed'), directory,
                            schema, CatalogEnvironment(catalog_loader=object()))
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)

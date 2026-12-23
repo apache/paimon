@@ -61,13 +61,10 @@ def test_metadata_writers_use_each_companion_location(episodes_path, datasets_pa
 
     for name, table in tables.items():
         if locations[name].startswith("oss://"):
-            table.copy.assert_called_once_with({
-                "write.native.enabled": "false",
-                "commit.native.enabled": "false",
-            })
-            assert writable[name] is table.copy.return_value
+            table._python_execution_view.assert_called_once_with()
+            assert writable[name] is table._python_execution_view.return_value
         else:
-            table.copy.assert_not_called()
+            table._python_execution_view.assert_not_called()
             assert writable[name] is table
 
 

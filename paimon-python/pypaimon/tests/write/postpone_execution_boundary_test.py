@@ -31,6 +31,9 @@ from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 def test_public_postpone_input_planning_does_not_load_either_backend(tmp_path):
     source = r'''
 import importlib.abc
@@ -46,7 +49,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'catalog.native.enabled': False})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': False})
 catalog.create_database('default', True)
 catalog.create_table('default.data', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int32()), ('p', pa.string()), ('value', pa.int64())]),

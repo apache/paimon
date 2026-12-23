@@ -60,7 +60,7 @@ def native_plan(
         raise ValueError('incremental_mode requires incremental_range')
     if not runtime.native_runtime_available():
         raise RuntimeError(
-            "scan.native-plan.enabled needs the pypaimon-rust extension")
+            "native.enabled needs the pypaimon-rust extension")
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(table), predicate, limit, projection)
     if partition_predicate is not None:

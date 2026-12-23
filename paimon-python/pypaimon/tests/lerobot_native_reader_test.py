@@ -344,9 +344,9 @@ def test_pickled_native_locator_rebuilds_original_projection(tmp_path):
         restored.close()
 
 
+@pytest.mark.python_read
 def test_pickled_python_locator_keeps_fallback_splits(frames):
-    current = reader(frames, **{
-        "scan.native-plan.enabled": "false", "read.native.enabled": "false"})
+    current = reader(frames)
     restored = pickle.loads(pickle.dumps(current))
     try:
         assert restored._locator._splits is not None

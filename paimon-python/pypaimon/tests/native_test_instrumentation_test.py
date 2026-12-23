@@ -48,7 +48,8 @@ def test_execution_lane_preserves_explicit_table_options(monkeypatch, execution,
         monkeypatch.delenv('PYPAIMON_TEST_NATIVE_' + key, raising=False)
     request = SimpleNamespace(
         node=SimpleNamespace(
-            get_closest_marker=lambda name: True if python_markers and name.startswith('python_') else None,
+            get_closest_marker=lambda name: True if name == 'mixed_execution' or (
+                python_markers and name.startswith('python_')) else None,
             location=('table_read_test.py', 0, 'test_roundtrip')))
     fixture = instrumentation.enable_native_backends.__wrapped__(request, monkeypatch)
     next(fixture)

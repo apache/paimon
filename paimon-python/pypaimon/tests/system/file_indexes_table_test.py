@@ -56,14 +56,13 @@ def _create_table(catalog):
     catalog.create_database('db', False)
     schema = Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('列🙂', pa.int32()), ('pt', pa.string())]),
-        partition_keys=['pt'], options={'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                                        'read.native.enabled': 'true'})
+        partition_keys=['pt'])
     catalog.create_table('db.t', schema, False)
 
 
 @contextmanager
 def _commit_file(catalog, overwrite=False, pt='a/b'):
-    builder = catalog.get_table('db.t').new_batch_write_builder()
+    builder = catalog.get_table('db.t')._python_execution_view().new_batch_write_builder()
     if overwrite:
         builder.overwrite()
     writer = builder.new_write()
@@ -144,7 +143,7 @@ def test_literal_file_names_use_fuse_mount(tmp_path, separator, cached):
     logical = tmp_path / 'logical'
     mount = tmp_path / 'mount'
     warehouse = logical.as_uri().replace('file:///', 'file:/', 1)
-    catalog = CatalogFactory.create({'warehouse': warehouse})
+    catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': 'false'})
     file_io = FuseLocalFileIO(warehouse, str(mount))
     catalog.file_io = CachingFileIO(file_io, LocalMemoryCacheManager(1024 * 1024)) if cached else file_io
     _create_table(catalog)

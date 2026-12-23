@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
@@ -40,6 +41,7 @@ from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolu
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
+@pytest.mark.mixed_execution
 class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
     pa_schema = pa.schema([('id', pa.int32()), ('payload', pa.string())])
     table_options = {
@@ -426,12 +428,12 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         baseline = DataEvolutionIndexSourceMeta.deserialize(original_meta.source_meta).scan_snapshot_id
         key_id = table.field_dict['id'].id
         payload_id = table.field_dict['payload'].id
-        for flag in (None, 'read.native.enabled', 'scan.native-plan.enabled'):
-            scan_table = table.copy_without_time_travel({flag: 'true'} if flag else {})
+        for native in (False, True):
+            scan_table = table.copy_without_time_travel({'scan.native-plan.enabled': str(native).lower()})
             for first_id, extra_ids in ((key_id, [payload_id]), (payload_id, [key_id])):
                 for sequence in (baseline, snapshot.id):
                     for source in (original_meta.source_meta, None):
-                        with self.subTest(flag=flag, first_id=first_id,
+                        with self.subTest(native=native, first_id=first_id,
                                           sequence=sequence, source=source):
                             file = replace(split.files[0], max_sequence_number=snapshot.id,
                                            write_cols=['id', 'payload'],
@@ -447,7 +449,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                                     mock.patch.object(TableScan, 'plan_all', return_value=plan):
                                 self.assertEqual(key_indexes_are_fresh(
                                     scan_table, snapshot, ['id'], None),
-                                    flag is None or (source is not None and sequence <= baseline))
+                                    not native or (source is not None and sequence <= baseline))
 
     def test_ignore_freshness_checks_native_scalar_index_types(self):
         from pypaimon.manifest.index_manifest_file import IndexManifestFile
@@ -459,10 +461,10 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         file = replace(split.files[0], max_sequence_number=snapshot.id,
                        write_cols=['id', 'payload'], write_cols_sequences=[baseline, snapshot.id])
         plan = Plan([DataSplit([file], split.partition, split.bucket)], snapshot.id)
-        for flag in (None, 'read.native.enabled', 'scan.native-plan.enabled'):
-            scan_table = table.copy_without_time_travel({flag: 'true'} if flag else {})
+        for native in (False, True):
+            scan_table = table.copy_without_time_travel({'scan.native-plan.enabled': str(native).lower()})
             for index_type in ('bitmap', 'BITMAP', 'fm', 'FM', 'multivalue', 'MULTIVALUE'):
-                with self.subTest(flag=flag, index_type=index_type):
+                with self.subTest(native=native, index_type=index_type):
                     index = replace(original_index, index_file=replace(
                         original_index.index_file, index_type=index_type, global_index_meta=replace(
                             original_index.index_file.global_index_meta,
@@ -471,7 +473,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                             mock.patch.object(TableScan, 'plan_all', return_value=plan):
                         self.assertEqual(key_indexes_are_fresh(
                             scan_table, snapshot, ['payload'], None),
-                            flag is None and index_type != 'bitmap')
+                            not native and index_type != 'bitmap')
 
     def test_ignore_freshness_checks_nested_ranges_and_group_boundaries(self):
         table, snapshot, split, original_index = self._freshness_metadata()

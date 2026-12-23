@@ -28,6 +28,9 @@ from pypaimon.table.row.row_kind import RowKind
 from pypaimon.write.write_dispatch import NativeTableWrite
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)],
                 ids=['python', 'native'])
 def native_write(request):

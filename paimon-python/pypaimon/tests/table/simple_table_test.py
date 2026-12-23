@@ -691,7 +691,7 @@ class SimpleTableTest(unittest.TestCase):
 
         # The injected failure belongs to Python FileIO. Exercise the Rust rollback below.
         python_table = CatalogFactory.create({
-            'warehouse': self.warehouse, 'catalog.native.enabled': False
+            'warehouse': self.warehouse, 'native.enabled': False
         }).get_table('default.test_rollback_expired_tag')
         with patch.object(python_table.file_io, "overwrite_file_utf8", side_effect=fail_earliest_hint):
             with self.assertRaisesRegex(OSError, "EARLIEST write failed"):
