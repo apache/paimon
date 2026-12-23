@@ -154,7 +154,6 @@ class _RustFileSystemBranchManager(FileSystemBranchManager):
         return self._table._native_table().branch_exists(branch_name)
 
     def fast_forward(self, branch_name):
-        self.invalidate_fast_forward_cache(self.file_io, self.table_path, self._table.identifier)
         return _table_call(self._table._native_table().fast_forward, branch_name)
 
 

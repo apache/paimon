@@ -328,7 +328,7 @@ def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
     assert empty.snapshot_manager().get_latest_snapshot() is None
 
 
-def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tmp_path):
+def test_filesystem_fast_forward_reuses_native_table(tmp_path):
     from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true',

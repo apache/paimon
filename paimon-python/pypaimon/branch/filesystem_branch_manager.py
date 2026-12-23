@@ -262,19 +262,6 @@ class FileSystemBranchManager(BranchManager):
             raise RuntimeError(f"Failed to rename branch from '{from_branch}' to '{to_branch}'")
         logger.info(f"Successfully renamed branch from '{from_branch}' to '{to_branch}'")
 
-    @staticmethod
-    def invalidate_fast_forward_cache(file_io, table_path, identifier):
-        # Rust invalidates its own FileIO. Python readers can also have cached
-        # snapshot and schema files that the fast-forward will replace.
-        if isinstance(file_io, CachingFileIO):
-            root = BranchManager.branch_path(table_path, identifier.get_branch_name_or_default())
-            try:
-                for directory in (f'{root}/snapshot', f'{root}/schema'):
-                    if file_io.exists(directory):
-                        file_io.invalidate_cache(entry.path for entry in file_io.list_status(directory))
-            except OSError as exc:
-                raise RuntimeError(f"Failed to invalidate cached metadata for {identifier}") from exc
-
     def fast_forward(self, branch_name: str) -> None:
         """
         Fast forward the current branch to the specified branch.

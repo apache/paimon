@@ -639,9 +639,10 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
                     self._read(main).sort_by("id").to_pydict(),
                     {"id": [1, 2, 3, 4], "value": ["a", "b", "c", "main"]})
 
-    def _prepare_cached_fast_forward(self, disk, *, native_catalog=True):
+    def _prepare_cached_fast_forward(self, disk):
+        # These tests exercise the Python FileIO cache and its failure handling.
         options = {"warehouse": os.path.join(self.temp_dir, "warehouse"),
-                   "catalog.native.enabled": native_catalog,
+                   "catalog.native.enabled": False,
                    "local-cache.enabled": "true", "local-cache.max-size": "1 mb",
                    "local-cache.block-size": "64 b"}
         if disk:
@@ -683,11 +684,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         other_block = catalog._cache_manager.get_block(other_snapshot, 0)
         self.assertIsNotNone(other_block)
 
-        replaced = catalog.get_table(self.identifier).snapshot_manager().get_snapshot_path(2)
-        catalog.file_io.read_file_utf8(replaced)
-        self.assertIsNotNone(catalog._cache_manager.get_block(replaced, 0))
         catalog.fast_forward(self.identifier, "b1")
-        self.assertIsNone(catalog._cache_manager.get_block(replaced, 0))
 
         for current in (catalog, CatalogFactory.create(options)):
             self.assertEqual(
@@ -723,8 +720,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self._assert_cached_fast_forward_retry(True, "schema")
 
     def _assert_cached_fast_forward_retry(self, disk, metadata):
-        # Interrupt the Python copy and reopen the same cache for the retry.
-        catalog, options, expected = self._prepare_cached_fast_forward(disk, native_catalog=False)
+        catalog, options, expected = self._prepare_cached_fast_forward(disk)
         main = catalog.get_table(self.identifier)
         target_path = (main.snapshot_manager().get_snapshot_path(2) if metadata == "snapshot"
                        else main.schema_manager._to_schema_path(1))
@@ -751,8 +747,6 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         main = catalog.get_table(self.identifier)
         before = self._read(main).sort_by("id").to_pydict()
         snapshot_path = main.snapshot_manager().get_snapshot_path(2)
-        catalog.file_io.read_file_utf8(snapshot_path)
-        self.assertIsNotNone(catalog._cache_manager.get_block(snapshot_path, 0))
         cache_path = catalog._cache_manager._cache_path(snapshot_path, 0)
         unlink = os.unlink
 

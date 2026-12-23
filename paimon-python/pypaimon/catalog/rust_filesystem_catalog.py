@@ -238,15 +238,11 @@ class RustFileSystemCatalog(RustCatalog, FileSystemCatalog):
             identifier: Union[str, Identifier],
             branch_name: str,
     ) -> None:
-        from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         check_not_system_table(identifier, "fast_forward")
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
-        FileSystemBranchManager.invalidate_fast_forward_cache(
-            self.file_io, self.get_table_path(identifier), identifier)
         return filesystem_call(self._native.fast_forward, branch_name, identifier=identifier)
 
     def list_branches(
