@@ -25,6 +25,8 @@ import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.s3a.AWSCredentialProviderList;
 import org.apache.hadoop.fs.s3a.S3AFileSystem;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 
@@ -61,6 +63,25 @@ class S3FileIOConfigTest {
         S3AFileSystem fs = fileSystem(options, "paimon-dot-token-bucket");
 
         assertThat(fs.getConf().get("fs.s3a.session.token")).isEqualTo("dot-token");
+    }
+
+    @Test
+    void testCreatePerformanceEnabledByDefault() throws Exception {
+        S3AFileSystem fs = fileSystem(baseOptions(), "paimon-create-perf-default-bucket");
+
+        assertThat(fs.getConf().get(S3FileIO.CREATE_PERFORMANCE_KEY)).isEqualTo("true");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.", "s3a.", "fs.s3a."})
+    void testCreatePerformanceKeepsUserValue(String prefix) throws Exception {
+        Options options = baseOptions();
+        options.set(prefix + "create.performance", "false");
+
+        S3AFileSystem fs =
+                fileSystem(options, "paimon-create-perf-" + prefix.replace(".", "-") + "bucket");
+
+        assertThat(fs.getConf().get(S3FileIO.CREATE_PERFORMANCE_KEY)).isEqualTo("false");
     }
 
     private static S3AFileSystem fileSystem(Options options, String bucket) throws Exception {
