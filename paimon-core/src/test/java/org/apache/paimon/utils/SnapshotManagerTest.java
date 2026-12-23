@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -174,6 +175,28 @@ public class SnapshotManagerTest {
                 .toIterable()
                 .extracting(Snapshot::id)
                 .containsExactly(3L, 4L);
+    }
+
+    @Test
+    public void testSnapshotRangeSkipsExpiredLatest() throws IOException {
+        FileIO fileIO = LocalFileIO.create();
+        SnapshotManager manager = newSnapshotManager(fileIO, new Path(tempDir.toString()));
+        fileIO.tryToWriteAtomic(
+                manager.snapshotPath(1), createSnapshotWithMillis(1, 1000).toJson());
+        fileIO.tryToWriteAtomic(
+                manager.snapshotPath(2), createSnapshotWithMillis(2, 2000).toJson());
+
+        Iterator<Snapshot> snapshots =
+                manager.snapshotsWithinRange(Optional.empty(), Optional.empty());
+        assertThat(snapshots.next().id()).isEqualTo(1L);
+
+        fileIO.tryToWriteAtomic(
+                manager.snapshotPath(3), createSnapshotWithMillis(3, 3000).toJson());
+        manager.commitLatestHint(3);
+        manager.deleteSnapshot(1);
+        manager.deleteSnapshot(2);
+
+        assertThat(snapshots.hasNext()).isFalse();
     }
 
     @Test

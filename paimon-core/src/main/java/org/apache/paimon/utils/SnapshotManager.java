@@ -655,13 +655,16 @@ public class SnapshotManager implements Serializable {
     }
 
     private @Nullable Snapshot snapshotForRange(long id, long latestId) {
-        if (id == latestId) {
-            // Keep retries when the catalog exposes the latest ID before its file is visible.
-            return snapshot(id);
-        }
         try {
             return tryGetSnapshot(id);
         } catch (FileNotFoundException ignored) {
+            if (id == latestId) {
+                Long currentLatestId = latestSnapshotId();
+                if (currentLatestId == null || currentLatestId <= id) {
+                    // The catalog may expose the latest ID before its file is visible.
+                    return snapshot(id);
+                }
+            }
             LOG.debug("Skipping missing snapshot {} during range scan.", id);
             return null;
         }
