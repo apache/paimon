@@ -51,7 +51,7 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     backend_dispatch.py         Preparation, backend selection and commit coordination
-    write_dispatch.py           Writer coordination and safe pre-write switching
+    write_dispatch.py           Writer coordination and lifecycle
     update_dispatch.py          Update/upsert/delete/MERGE coordination
     input_adapter.py            Pandas transport and distributed input conversion
     merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
@@ -97,8 +97,11 @@ contracts include schemas, predicates, plans, splits and commit messages.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
-just because it is installed. Planning, reading, writing and committing retain
-independent options; shared plans and commit messages connect those stages.
+just because it is installed. The factory selects the table implementation once
+using `native.enabled`. The table and its copies retain that choice across
+planning, reading, writing and committing. A captured row-ID plan and its
+table must use the same backend, as must the source and target of a table
+MERGE. Shared plans and commit messages keep their public representations.
 The public `TableScan.file_scanner`, `AsyncStreamingTableScan` and
 `StreamTableScan` are backend-neutral facades, including direct construction.
 Accessing file configuration does not construct a Python scanner. File plans
@@ -271,7 +274,7 @@ helpers directly; TableRead does not mirror private Native methods.
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;
 the public stream facade requires `prepare_commit(identifier)`. These signatures
-also apply to Native facades, including after an explicit switch to Python.
+also apply to Native facades.
 Invalid call arguments fail before either executor prepares files.
 Public stream write, update and commit entry points normalize integer-like
 commit identifiers to Java `long` / Rust `i64` before execution starts.

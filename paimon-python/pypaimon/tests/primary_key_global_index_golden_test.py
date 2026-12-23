@@ -36,13 +36,19 @@ def catalog(tmp_path_factory):
     return _golden_catalog(tmp_path_factory.mktemp("pk_global_index_golden"))
 
 
-def _golden_catalog(warehouse):
+@pytest.fixture(scope="module")
+def python_catalog(tmp_path_factory):
+    # Python scoring tests exercise the scalar and vectorized implementations directly.
+    return _golden_catalog(tmp_path_factory.mktemp("pk_global_index_python"), native=False)
+
+
+def _golden_catalog(warehouse, native=True):
     with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
         if sys.version_info >= (3, 12):
             archive.extractall(warehouse, filter="data")
         else:
             archive.extractall(warehouse)
-    return CatalogFactory.create({"warehouse": str(warehouse)})
+    return CatalogFactory.create({"warehouse": str(warehouse), "native.enabled": native})
 
 
 def _read_search_result(table, result):
@@ -183,9 +189,9 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     assert split.data_deletion_files == [deletion]
 
 
-def test_java_primary_key_vector_refinement_uses_persisted_metric(catalog):
+def test_java_primary_key_vector_refinement_uses_persisted_metric(python_catalog):
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden")
+    table = python_catalog.get_table("default.test_pk_vector_golden")
 
     def search(read_table):
         return (read_table.new_vector_search_builder()
@@ -236,16 +242,17 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
-    assert result.positions[0].score == _compute_score(
-        _PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
+    expected_score = _compute_score(_PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
+    # The Rust reader returns a single-precision score.
+    assert result.positions[0].score == pytest.approx(expected_score)
 
 
-def test_java_primary_key_vector_refinement_matches_scalar(catalog):
+def test_java_primary_key_vector_refinement_matches_scalar(python_catalog):
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
 
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden")
+    table = python_catalog.get_table("default.test_pk_vector_golden")
 
     def search():
         return (table.new_vector_search_builder()
@@ -263,13 +270,13 @@ def test_java_primary_key_vector_refinement_matches_scalar(catalog):
     assert fast.call_count > 0
 
 
-def test_java_primary_key_raw_vectors_match_scalar(catalog):
+def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     from dataclasses import replace
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
     from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
-    table = catalog.get_table("default.test_pk_vector_golden")
+    table = python_catalog.get_table("default.test_pk_vector_golden")
     builder = (table.new_vector_search_builder()
                .with_vector_column("embedding")
                .with_query_vector([1.0, 0.0, 0.0, 0.0]).with_limit(2))

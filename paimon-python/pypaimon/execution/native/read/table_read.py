@@ -105,8 +105,6 @@ class NativeTableRead:
             ordered: bool = False):
         """Return Rust-read batches, or ``None`` when this read must fall back."""
         read = self._read
-        if not read.table.options.native_read_enabled():
-            return self._fallback("native.enabled is false")
         if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
             return self._fallback(
                 "the table file format is not supported")

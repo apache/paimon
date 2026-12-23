@@ -46,7 +46,6 @@ def _native_update_formats_supported(table):
 def _native_update_table(table, *, allow_changelog=False):
     """Resolve common native update prerequisites before preparing changes."""
     if (not is_rust_table(table)
-            or not table.options.native_write_enabled()
             or not _native_update_formats_supported(table)
             or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
             or not native_runtime_available()

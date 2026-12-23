@@ -32,8 +32,7 @@ def _native_builder(builder, executor=None):
     if not is_rust_table(table):
         return None
     reject_search_under_query_auth(table)
-    if (not table.options.native_read_enabled()
-            or not table.options.row_tracking_enabled()
+    if (not table.options.row_tracking_enabled()
             or table.is_primary_key_table
             or table.options.file_format() != 'parquet'
             or not native_runtime_available()):

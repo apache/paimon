@@ -25,9 +25,7 @@ def build_native_global_index_drop(builder, partition_filter):
     from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
     table = builder._table
-    if (not table.options.native_write_enabled()
-            or table.options.query_auth_enabled
-            or not native_runtime_available()):
+    if table.options.query_auth_enabled or not native_runtime_available():
         return None
     from pypaimon_rust.datafusion import GlobalIndexDropBuilder
     if not GlobalIndexDropBuilder.supports_index_type(builder._index_type):

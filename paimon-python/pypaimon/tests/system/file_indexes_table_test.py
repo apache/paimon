@@ -47,7 +47,7 @@ V2 = bytes.fromhex(
 
 @pytest.fixture
 def catalog(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri()})
+    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri(), 'native.enabled': False})
     _create_table(catalog)
     return catalog
 
@@ -62,7 +62,7 @@ def _create_table(catalog):
 
 @contextmanager
 def _commit_file(catalog, overwrite=False, pt='a/b'):
-    builder = catalog.get_table('db.t')._python_execution_view().new_batch_write_builder()
+    builder = catalog.get_table('db.t').new_batch_write_builder()
     if overwrite:
         builder.overwrite()
     writer = builder.new_write()

@@ -545,6 +545,7 @@ def test_partition_set_predicates_follow_java_null_semantics(rest_catalog, kind,
 
 
 @pytest.mark.parametrize('restricted', [False, True])
+@pytest.mark.execution_defaults
 def test_query_authorization_remains_on_python_build_path(rest_catalog, restricted):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.catalog.catalog_exception import TableNoPermissionException

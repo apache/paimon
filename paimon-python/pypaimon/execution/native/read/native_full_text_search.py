@@ -31,7 +31,6 @@ def _native_full_text_builder(builder, require_limit=True):
     table = builder._table
     reject_search_under_query_auth(table)
     if (not is_rust_table(table)
-            or not table.options.native_read_enabled()
             or table.options.file_format() != 'parquet'
             or not native_runtime_available()):
         return None

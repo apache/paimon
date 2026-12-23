@@ -34,7 +34,7 @@ def _native_vector_builder(builder, batch=False):
     """
     table = builder._table
     reject_search_under_query_auth(table)
-    if not is_rust_table(table) or not table.options.native_read_enabled():
+    if not is_rust_table(table):
         return None
     if batch and builder._is_primary_key_vector_search():
         return None

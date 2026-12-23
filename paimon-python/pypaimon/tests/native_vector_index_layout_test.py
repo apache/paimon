@@ -183,16 +183,22 @@ def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalo
     p = table.new_read_builder().new_predicate_builder()
     builder = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 1))
+    # Java post-filters the ANN candidates when no scalar index covers the predicate.
+    # One probe only visits the nearest cluster, whose rows all fail id >= 100.
     reader = builder.new_vector_search_read()
     plan = builder.new_vector_search_scan().scan()
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
-    assert _ids(table, reader.read(iter(plan.splits()))) == [100, 101, 102]
-    assert _ids(table, reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot()))) == [100, 101, 102]
+    assert builder.execute_local().is_empty()
+    assert reader.read(iter(plan.splits())).is_empty()
+    assert reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot())).is_empty()
 
     # A centroid build in another partition cannot change the selected range's reader.
     table.create_global_index('embedding', 'ivf-flat', partitions={'pt': 1}, options=CENTROID)
-    assert _ids(table, reader.read_plan(plan)) == [100, 101, 102]
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
+    assert reader.read_plan(plan).is_empty()
+    assert builder.execute_local().is_empty()
+
+    matching = (_single(table, [100, 0], 3).with_filter(p.greater_or_equal('id', 100))
+                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 1))
+    assert _ids(table, matching.execute_local()) == [100, 101, 102]
 
     # A query over both layouts uses Java's candidate post-filter semantics.
     mixed = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))

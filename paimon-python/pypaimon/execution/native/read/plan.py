@@ -137,14 +137,10 @@ def _from_native_plan(table, rust_plan) -> Plan:
         split_serializer.deserialize_split_v1(split.serialize(), pfields, kfields)
         for split in rust_splits
     ]
-    if table.options.native_read_enabled():
-        # Retain the opaque Rust split next to the Python metadata view so an
-        # unchanged native plan can be read without reserializing each split.
-        # A caller that needs different metadata (such as an endpoint DV)
-        # passes a new Python split, which the native reader converts at read
-        # time from its current fields.
-        for split, rust_split in zip(splits, rust_splits):
-            split._native_split = rust_split
+    # Preserve the Rust handle for unchanged splits. New or modified splits
+    # are converted from their current public metadata by the reader.
+    for split, rust_split in zip(splits, rust_splits):
+        split._native_split = rust_split
     snapshot_id = rust_plan.snapshot_id()
     return Plan(splits, snapshot_id=snapshot_id, _native_stats=rust_plan.stats())
 

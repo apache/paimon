@@ -804,7 +804,7 @@ def test_native_read_falls_back_for_unsupported_file_format():
 @pytest.mark.parametrize('file_format', ['avro', 'vortex', 'Parquet'])
 def test_native_format_read_uses_native_path(file_format):
     read = _table_read()
-    read.table.options = CoreOptions.from_dict({'file.format': file_format, 'read.native.enabled': 'true'})
+    read.table.options = CoreOptions.from_dict({'file.format': file_format})
     split = _Split('data.' + file_format.lower())
     split._native_split = object()
 

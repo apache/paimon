@@ -66,7 +66,10 @@ class PythonGlobalIndexBuilder:
     """Algorithms invoked only by the Python index build path."""
 
     def __init__(self, request):
+        # Keep plan_all(), authorization and data reads on the selected index builder.
         self._table = request._table
+        if self._table.options.native_enabled():
+            self._table = self._table._python_execution_view()
         self._index_columns = list(request._index_columns)
         self._index_type = request._index_type
         self._options = request._options

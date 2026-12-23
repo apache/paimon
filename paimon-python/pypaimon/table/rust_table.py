@@ -58,6 +58,16 @@ class RustTable(FileStoreTable):
         _retain_path_table(table, options, native)
         return table
 
+    def _python_execution_view(self):
+        # Python-only hooks must also use Python metadata readers. Never copy a
+        # Rust handle into the Python view, or let a subsequent copy re-enable it.
+        view = FileStoreTable(self.file_io, self.identifier, self.table_path, self.table_schema,
+                              self.catalog_environment)
+        for key in ('_read_snapshot', '_read_incremental_range', '_applied_dynamic_options'):
+            if key in vars(self):
+                setattr(view, key, vars(self)[key])
+        return view
+
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self)
