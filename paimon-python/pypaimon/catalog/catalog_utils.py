@@ -124,6 +124,10 @@ def list_partitions_from_file_system(
         for _, stats in sorted_partitions
     ]
 
+    return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
+
+
+def _page_partitions(partitions, max_results, page_token, partition_name_pattern):
     # Apply pattern filter with proper regex escaping.
     if partition_name_pattern:
         # Escape special regex chars except '*', then replace '*' with '.*'.
@@ -152,4 +156,4 @@ def list_partitions_from_file_system(
     if max_results is not None and end_index < len(partitions):
         next_page_token = str(end_index)
 
-    return PagedList(elements=result_partitions, next_page_token=next_page_token)
+    return _responses.PagedList(elements=result_partitions, next_page_token=next_page_token)

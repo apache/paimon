@@ -24,14 +24,14 @@ from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.read.native_search_plan import _unrefined_string_fields
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.table_factory import is_builtin_file_store_table
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
 
 
 def _native_builder(builder, executor=None):
     """Qualify the complete request before executing or capturing any route."""
     table = builder._table
-    if type(table) is not FileStoreTable:
+    if not is_builtin_file_store_table(table):
         return None
     reject_search_under_query_auth(table)
     if (not table.options.native_read_enabled()

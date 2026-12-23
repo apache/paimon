@@ -35,8 +35,7 @@ from pypaimon.api.auth.dlf_signer import DLFOpenApiV4Signer
 from pypaimon.api.rest_exception import ServiceFailureException
 from pypaimon.api.token_loader import DLFToken
 from pypaimon.api.typedef import RESTAuthParameter
-from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon import CatalogFactory
 from pypaimon.common.identifier import Identifier
 from pypaimon.tests.native_branch_write_test import _assert_rows, _branch, _table, _write
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
@@ -109,9 +108,11 @@ def transport_catalog(server, **extra):
         'metastore': 'rest', 'uri': 'http://localhost:%d' % server.server_port, 'warehouse': 'w',
         'token.provider': 'bear', 'token': 'test-token',
         'read.native.enabled': 'true', 'write.native.enabled': 'true',
+        # These transport tests deliberately exercise the Python HTTP client.
+        'catalog.native.enabled': 'false',
     }
     options.update(extra)
-    return RESTCatalog(CatalogContext.create_from_options(options))
+    return CatalogFactory.create(options)
 
 
 @contextmanager

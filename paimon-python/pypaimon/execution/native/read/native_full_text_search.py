@@ -22,7 +22,7 @@ from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.table_factory import is_builtin_file_store_table
 from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
@@ -32,7 +32,7 @@ def _native_full_text_builder(builder, require_limit=True):
     """Qualify the route before execution; Rust owns scan, filtering and ranking."""
     table = builder._table
     reject_search_under_query_auth(table)
-    if (type(table) is not FileStoreTable
+    if (not is_builtin_file_store_table(table)
             or not table.options.native_read_enabled()
             or table.options.file_format() != 'parquet'
             or not native_runtime_available()):

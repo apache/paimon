@@ -324,11 +324,9 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     table = _table(None, catalog=catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    module.PaimonCatalog = Mock()
+    native_catalog = Mock()
     resolved = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    module.PaimonCatalog.return_value.get_table.return_value = resolved
+    native_catalog.get_table.return_value = resolved
     resolved.location.return_value = table.table_path
     resolved.uuid.return_value = (
         'replacement-uuid' if invalid == 'fresh-uuid' else table.catalog_environment.uuid)
@@ -340,9 +338,10 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
         'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
     captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
     captured.copy_with_resolved_schema.return_value = captured
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
+    with patch('pypaimon.execution.native.table._table_catalog', return_value=native_catalog), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
         result = create_native_write_table(table)
+    native_catalog.get_table.assert_called_once_with(('default', 't'))
     resolved.copy_with_resolved_schema.assert_not_called()
     if invalid is not None:
         assert result is None

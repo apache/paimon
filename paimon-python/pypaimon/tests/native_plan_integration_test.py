@@ -1106,7 +1106,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
-    def test_filesystem_blob_view_without_limit_stays_on_python_reader(self):
+    def test_filesystem_blob_view_uses_native_catalog_after_copy_and_restore(self):
         schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
         options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
         self.cat.create_table('default.fs_blob_source',
@@ -1136,14 +1136,12 @@ class NativePlanIntegrationTest(unittest.TestCase):
         view = view.copy({
             'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
         })
-        builder = view.new_read_builder()
-        plan = builder.new_scan().plan()
-        self.assertTrue(builder.explain().native_planned)
-        with patch('pypaimon.execution.native.read.table_read.native_read',
-                   side_effect=AssertionError('native view read should not run')) as native:
-            self.assertEqual(builder.new_read().to_arrow(plan.splits()).to_pylist(),
-                             [{'id': 10, 'payload': b'from-source'}])
-        native.assert_not_called()
+        for current in (view, pickle.loads(pickle.dumps(view)),
+                        view.copy({'data-evolution.enabled': 'false'})):
+            builder = current.new_read_builder()
+            plan = builder.new_scan().plan()
+            self.assertTrue(builder.explain().native_planned)
+            self.assertEqual(self._native_rows(builder, plan), [{'id': 10, 'payload': b'from-source'}])
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')

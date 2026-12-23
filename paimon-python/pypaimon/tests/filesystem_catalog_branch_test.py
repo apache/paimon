@@ -244,6 +244,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self.assertIn("b2", listed)
 
     def test_rename_branch_reports_file_io_failure_and_allows_retry(self):
+        self.catalog = self._python_file_io_catalog()
         source, target = "release_old", "release_new"
         self.catalog.create_tag(self.identifier, "base", snapshot_id=1)
         self.catalog.create_branch(self.identifier, source, tag_name="base")
@@ -430,7 +431,9 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
             self.catalog.fast_forward(self.identifier, "b1")
             main = self._fresh_table()
             self.assertEqual(main.snapshot_manager().get_latest_snapshot(), branch_snapshot)
-            self.assertEqual(main.snapshot_manager().try_get_earliest_snapshot().id, 1)
+            # Java advances EARLIEST on replacement. Older snapshots and tags
+            # are still addressable explicitly below.
+            self.assertEqual(main.snapshot_manager().try_get_earliest_snapshot().id, 2)
             self.assertEqual(sorted(main.list_tags()), ["base", "branch_tip", "older"])
             self.assertEqual(main.tag_manager().get_or_throw("branch_tip"), branch_tag)
             expected_old = {"id": [1, 2, 3], "value": ["a", "b", "c"]}
@@ -456,7 +459,13 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self.assertEqual(self._read(main).to_pydict(), {"id": [4], "value": ["branch"]})
         self.assertEqual(main.list_tags(), [])
 
+    def _python_file_io_catalog(self):
+        # These fault injections intercept Python FileIO.copy_file and its retry.
+        return CatalogFactory.create({"warehouse": os.path.join(self.temp_dir, "warehouse"),
+                                      "catalog.native.enabled": "false"})
+
     def test_fast_forward_retries_partial_snapshot_copy(self):
+        self.catalog = self._python_file_io_catalog()
         table = self.catalog.get_table(self.identifier)
         table.create_tag("base")
         self.catalog.create_branch(self.identifier, "b1", tag_name="base")
@@ -494,6 +503,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self._assert_fast_forward_retries_partial_schema_copy(1, divergent_main=True)
 
     def _assert_fast_forward_retries_partial_schema_copy(self, schema_id, divergent_main=False):
+        self.catalog = self._python_file_io_catalog()
         table = self.catalog.get_table(self.identifier)
         table.create_tag("base")
         self.catalog.create_branch(self.identifier, "b1", tag_name="base")
@@ -531,7 +541,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self._fresh_table()
 
-        catalog = CatalogFactory.create({"warehouse": os.path.join(self.temp_dir, "warehouse")})
+        catalog = self._python_file_io_catalog()
         catalog.fast_forward(self.identifier, "b1")
 
         main = self._fresh_table()
@@ -545,6 +555,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self.assertEqual(self._read(self._fresh_table("b1")).sort_by("id").to_pydict(), expected)
 
     def test_fast_forward_retries_partial_tag_copy(self):
+        self.catalog = self._python_file_io_catalog()
         table = self.catalog.get_table(self.identifier)
         table.create_tag("base")
         self.catalog.create_branch(self.identifier, "b1", tag_name="base")
@@ -564,7 +575,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 self.catalog.fast_forward(self.identifier, "b1")
         self.assertIsInstance(cm.exception.__cause__, OSError)
-        catalog = CatalogFactory.create({"warehouse": os.path.join(self.temp_dir, "warehouse")})
+        catalog = self._python_file_io_catalog()
         catalog.fast_forward(self.identifier, "b1")
 
         main = self._fresh_table()
@@ -577,6 +588,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
             self._read(self._fresh_table("b1")).sort_by("id").to_pydict())
 
     def test_fast_forward_reports_failed_metadata_deletion(self):
+        self.catalog = self._python_file_io_catalog()
         table = self.catalog.get_table(self.identifier)
         table.create_tag("base")
         self.catalog.create_branch(self.identifier, "b1", tag_name="base")
@@ -603,6 +615,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self.assertEqual(self._read(main).to_pydict(), {"id": [1, 2, 3], "value": ["a", "b", "c"]})
 
     def test_fast_forward_rejects_incomplete_branch_listing(self):
+        self.catalog = self._python_file_io_catalog()
         table = self.catalog.get_table(self.identifier)
         table.create_tag("base")
         self.catalog.create_branch(self.identifier, "b1", tag_name="base")
@@ -626,8 +639,9 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
                     self._read(main).sort_by("id").to_pydict(),
                     {"id": [1, 2, 3, 4], "value": ["a", "b", "c", "main"]})
 
-    def _prepare_cached_fast_forward(self, disk):
+    def _prepare_cached_fast_forward(self, disk, *, native_catalog=True):
         options = {"warehouse": os.path.join(self.temp_dir, "warehouse"),
+                   "catalog.native.enabled": native_catalog,
                    "local-cache.enabled": "true", "local-cache.max-size": "1 mb",
                    "local-cache.block-size": "64 b"}
         if disk:
@@ -669,7 +683,11 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         other_block = catalog._cache_manager.get_block(other_snapshot, 0)
         self.assertIsNotNone(other_block)
 
+        replaced = catalog.get_table(self.identifier).snapshot_manager().get_snapshot_path(2)
+        catalog.file_io.read_file_utf8(replaced)
+        self.assertIsNotNone(catalog._cache_manager.get_block(replaced, 0))
         catalog.fast_forward(self.identifier, "b1")
+        self.assertIsNone(catalog._cache_manager.get_block(replaced, 0))
 
         for current in (catalog, CatalogFactory.create(options)):
             self.assertEqual(
@@ -705,7 +723,8 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self._assert_cached_fast_forward_retry(True, "schema")
 
     def _assert_cached_fast_forward_retry(self, disk, metadata):
-        catalog, options, expected = self._prepare_cached_fast_forward(disk)
+        # Interrupt the Python copy and reopen the same cache for the retry.
+        catalog, options, expected = self._prepare_cached_fast_forward(disk, native_catalog=False)
         main = catalog.get_table(self.identifier)
         target_path = (main.snapshot_manager().get_snapshot_path(2) if metadata == "snapshot"
                        else main.schema_manager._to_schema_path(1))
@@ -732,6 +751,8 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         main = catalog.get_table(self.identifier)
         before = self._read(main).sort_by("id").to_pydict()
         snapshot_path = main.snapshot_manager().get_snapshot_path(2)
+        catalog.file_io.read_file_utf8(snapshot_path)
+        self.assertIsNotNone(catalog._cache_manager.get_block(snapshot_path, 0))
         cache_path = catalog._cache_manager._cache_path(snapshot_path, 0)
         unlink = os.unlink
 

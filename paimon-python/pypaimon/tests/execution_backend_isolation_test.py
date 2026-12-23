@@ -37,7 +37,7 @@ class BlockNative(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockNative())
 from pypaimon import CatalogFactory, Schema
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'catalog.native.enabled': 'false'})
 catalog.create_database('default', True)
 catalog.create_table('default.records', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int64()), ('value', pa.string())]), options={

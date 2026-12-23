@@ -117,7 +117,10 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         new = {"dt": "20260807", "hh": "02"}
         self.rest_catalog.create_partitions(table_name, [old])
 
-        response = self.rest_catalog.rest_api.create_partitions(
+        # Only the REST wire API returns the created and existing specs.
+        from pypaimon.api.rest_api import RESTApi
+        api = RESTApi(self.rest_catalog.context.options, config_required=False)
+        response = api.create_partitions(
             Identifier.from_string(table_name), [old, new], True)
 
         self.assertIsNotNone(response)

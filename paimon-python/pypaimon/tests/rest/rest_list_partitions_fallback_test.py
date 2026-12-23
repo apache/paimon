@@ -41,9 +41,9 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         return Identifier.from_string(name)
 
     def _make_endpoint_not_implemented(self):
-        def _raise(*args, **kwargs):
-            raise NotImplementedException("partition listing not implemented")
-        self.rest_catalog.rest_api.list_partitions_paged = _raise
+        from pypaimon.api.api_response import ErrorResponse
+        response = self.server._mock_response(ErrorResponse(None, None, "partition listing not implemented", 501), 501)
+        self.server._table_partitions_handle = lambda *_: response
 
     def _create_format_table(self, name):
         schema = Schema.from_pyarrow_schema(
@@ -83,20 +83,37 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         with self.assertRaisesRegex(ValueError, "drop_partitions is not supported"):
             self.rest_catalog.drop_partitions(identifier, [{"dt": "p1"}])
 
-    def test_format_table_still_raises(self):
-        # The manifest-based fallback only supports data tables. Unlike Java
-        # (which scans an unmanaged format table's directory), PyPaimon does
-        # not list format-table partitions here, so the server's
-        # NotImplemented error must surface rather than be silently swallowed.
+    def test_python_format_table_still_raises(self):
+        # The Python manifest fallback cannot list a Format Table's directories.
+        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
         identifier = self._create_format_table('default.parts_fallback_format')
         self._make_endpoint_not_implemented()
+        catalog = RESTCatalog(self.rest_catalog.context, config_required=False)
+        with self.assertRaises(NotImplementedException):
+            catalog.list_partitions_paged(identifier)
 
+    def test_managed_format_partitions_require_server_listing(self):
+        identifier = Identifier.from_string('default.managed_format')
+        schema = Schema.from_pyarrow_schema(
+            self.pa_schema, partition_keys=['dt'],
+            options={'type': 'format-table', 'file.format': 'parquet', 'metastore.partitioned-table': 'true'})
+        self.rest_catalog.create_table(identifier, schema, False)
+        self._make_endpoint_not_implemented()
         with self.assertRaises(NotImplementedException):
             self.rest_catalog.list_partitions_paged(identifier)
 
-    def test_fallback_honors_pattern_and_pagination(self):
+    def test_fallback_pattern_and_pagination(self):
         identifier = self._create_partitioned_table('default.parts_fallback_paged')
         self._make_endpoint_not_implemented()
+
+        from pypaimon.catalog.rust_catalog import RustCatalog
+        if isinstance(self.rest_catalog, RustCatalog):
+            # Java's REST fallback returns the full filesystem listing in one page.
+            result = self.rest_catalog.list_partitions_paged(
+                identifier, max_results=1, partition_name_pattern="dt=p1")
+            self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
+            self.assertIsNone(result.next_page_token)
+            return
 
         only_p1 = self.rest_catalog.list_partitions_paged(
             identifier, partition_name_pattern="dt=p1")

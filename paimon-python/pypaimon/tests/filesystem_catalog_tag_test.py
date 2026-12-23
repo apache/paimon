@@ -207,6 +207,7 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
         self.assertEqual(cm.exception.tag, "absent")
 
     def test_rename_tag_reports_file_io_failure_and_allows_retry(self):
+        self.catalog = CatalogFactory.create({"warehouse": self.catalog.warehouse, "catalog.native.enabled": False})
         source, target = "release_old", "release_new"
         self.catalog.create_tag(self.identifier, source, snapshot_id=1)
         expected = self.catalog.get_tag(self.identifier, source).snapshot

@@ -30,7 +30,17 @@ if TYPE_CHECKING:
 
 
 def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
+    from pypaimon.catalog.native_catalog import native_filesystem_supported
+    from pypaimon.common.options import Options
+    from pypaimon.common.options.config import CatalogOptions
     from pypaimon.table.file_store_table import FileStoreTable
+
+    options = Options(file_io_options or {})
+    if options.get(CatalogOptions.NATIVE_ENABLED) and native_filesystem_supported(str(table_path)):
+        from pypaimon.execution.native.runtime import native_runtime_available
+        if native_runtime_available():
+            from pypaimon.table.rust_table import RustTable
+            return RustTable.from_path(table_path, file_io_options)
     return FileStoreTable.from_path(table_path, file_io_options)
 
 
@@ -38,3 +48,10 @@ def create_table(file_io: "FileIO", identifier: "Identifier", table_path: str,
                  schema: "TableSchema", catalog_environment: "CatalogEnvironment") -> Table:
     from pypaimon.table.file_store_table import FileStoreTable
     return FileStoreTable(file_io, identifier, table_path, schema, catalog_environment)
+
+
+def is_builtin_file_store_table(table: Table) -> bool:
+    """User-defined tables may override metadata or I/O and must not be bypassed."""
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.rust_table import RustTable
+    return type(table) in (FileStoreTable, RustTable)

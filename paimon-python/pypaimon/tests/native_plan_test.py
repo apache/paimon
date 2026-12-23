@@ -967,17 +967,18 @@ class NativePlanTest(unittest.TestCase):
 
         response = json.dumps({'name': 't$branch_dev', 'path': 'oss://bucket/t',
                                'id': 'uuid', 'isExternal': False})
-        loader = RESTCatalogLoader(CatalogContext.create_from_options(Options({
-            'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
+        from pypaimon.catalog.rust_catalog import RustCatalogLoader
+        loader = RustCatalogLoader(CatalogContext.create_from_options(Options({
+            'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
-            'fs.oss.cpp.library.path': '/test/libbridge.so'})))
-        table = Mock()
-        table.identifier = Identifier('db', 't', branch='dev')
-        table.table_path = 'oss://bucket/t'
-        table.current_branch.return_value = 'dev'
-        table.catalog_environment = CatalogEnvironment(
-            identifier=table.identifier, uuid='uuid', catalog_loader=loader,
+            'fs.oss.cpp.library.path': '/test/libbridge.so'})), config_required=False)
+        from pypaimon.table.rust_table import RustTable
+
+        identifier = Identifier('db', 't', branch='dev')
+        environment = CatalogEnvironment(
+            identifier=identifier, uuid='uuid', catalog_loader=loader,
             supports_version_management=True, rest_table_response=response)
+        table = RustTable(Mock(), identifier, 'oss://bucket/t', TableSchema(), environment)
         self.assertEqual(table.catalog_environment.copy(table.identifier).rest_table_response, response)
         resolved = '{"id": 2, "options": {"blob-as-descriptor": "true"}}'
         native_table = Mock()
@@ -985,8 +986,9 @@ class NativePlanTest(unittest.TestCase):
         native_table.branch.return_value = 'dev'
         fake_df = ModuleType('pypaimon_rust.datafusion')
         fake_df.Table = Mock()
-        fake_df.Table.from_rest_response.return_value = native_table
         fake_df.PaimonCatalog = Mock()
+        catalog = fake_df.PaimonCatalog.return_value
+        catalog.table_from_rest_response.return_value = native_table
         fake_module = ModuleType('pypaimon_rust')
         fake_module.datafusion = fake_df
         with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
@@ -1005,13 +1007,14 @@ class NativePlanTest(unittest.TestCase):
             native_table.copy_with_pinned_snapshot.assert_called_once_with(None)
             del table._read_snapshot
             self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
-        fake_df.PaimonCatalog.assert_not_called()
-        fake_df.Table.from_rest_response.assert_called_once_with(
-            response, database='db', table='t$branch_dev',
-            rest_options=_catalog_options(table))
-        self.assertEqual(fake_df.Table.from_rest_response.call_args[1]['rest_options']['fs.oss.impl'], 'cpp')
+        fake_df.PaimonCatalog.assert_called_once_with(
+            dict(_catalog_options(table), metastore='rest'), config_required=False)
+        self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
+        catalog.table_from_rest_response.assert_called_once_with(
+            ('db', 't$branch_dev'), response, initial_data_token=None)
+        fake_df.Table.from_rest_response.assert_not_called()
         self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
-                         [call(resolved, branch='dev')] * 5)
+                         [call(resolved, branch='dev')] * 2)
         self.assertEqual(native_table.new_read_builder.call_count, 4)
         pinned_table.new_read_builder.assert_called_once_with()
 
@@ -1037,7 +1040,7 @@ class NativePlanTest(unittest.TestCase):
             restored = pickle.loads(pickle.dumps(cache))
             self.assertEqual(restored._states, {})
             self.assertIsNot(restored.get(response, db, table, options), original)
-            with patch('pypaimon.execution.native.table.os.getpid', return_value=-1):
+            with patch('pypaimon.catalog.native_catalog.os.getpid', return_value=-1):
                 self.assertIsNot(cache.get(response, db, table, options), original)
 
     def test_native_rest_cache_lifetime_and_concurrent_access(self):
@@ -1100,7 +1103,7 @@ class NativePlanTest(unittest.TestCase):
             def access():
                 results.append(cache.get('response', 'db', 't', {}))
 
-            with patch('pypaimon.execution.native.table.Lock', side_effect=new_lock):
+            with patch('pypaimon.catalog.native_catalog.Lock', side_effect=new_lock):
                 first = Thread(target=access, name='first', daemon=True)
                 second = Thread(target=access, name='second', daemon=True)
                 first.start()

@@ -68,7 +68,7 @@ def _write(table, data):
 
 
 def test_python_blob_view_lookup_keeps_native_upstream_in_python(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': False})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('picture', pa.large_binary())])
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -98,7 +98,7 @@ def test_python_blob_view_lookup_keeps_native_upstream_in_python(tmp_path):
 @pytest.fixture
 def search_table(tmp_path, request):
     primary_key = getattr(request, 'param', False)
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': False})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('text', pa.string()),
                         ('embedding', pa.list_(pa.float32()))])

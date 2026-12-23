@@ -63,7 +63,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(database.name, "test_db")
 
     def test_cascade_drop_preserves_table_created_during_drop(self):
-        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog = CatalogFactory.create({"warehouse": self.warehouse, "catalog.native.enabled": False})
         catalog.create_database("db", False)
         schema = Schema(fields=[DataField(0, "value", AtomicType("INT"))])
         catalog.create_table("db.old", schema, False)
@@ -118,7 +118,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(table.fields[2].type.type, "STRING")
 
     def test_rename_table_reports_failed_move(self):
-        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog = CatalogFactory.create({"warehouse": self.warehouse, "catalog.native.enabled": False})
         other = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("db", False)
         schema = Schema(fields=[DataField(0, "value", AtomicType("INT"))])
@@ -642,7 +642,7 @@ class FileSystemCatalogTest(unittest.TestCase):
 
     def test_get_database_propagates_exists_error(self):
         catalog = CatalogFactory.create({
-            "warehouse": self.warehouse
+            "warehouse": self.warehouse, "catalog.native.enabled": False
         })
 
         with self.assertRaises(DatabaseNotExistException):

@@ -45,8 +45,8 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     if _is_table_like(source) and not self_merge:
         # The source can be an append or PK table; only the target requires DE.
         from pypaimon.execution.native.table import (_native_blob_view_supported)
-        from pypaimon.table.file_store_table import FileStoreTable
-        if (type(source) is not FileStoreTable
+        from pypaimon.table.table_factory import is_builtin_file_store_table
+        if (not is_builtin_file_store_table(source)
                 or not _native_update_formats_supported(source)
                 or source.options.video_frame_fields()
                 or (source.is_primary_key_table and not source.trimmed_primary_keys)):

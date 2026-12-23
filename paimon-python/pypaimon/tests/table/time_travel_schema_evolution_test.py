@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
@@ -174,7 +175,7 @@ class TestTimeTravelSchemaEvolution:
         pytest.param(True, True, id='retained-tag'),
         pytest.param(False, False, id='main-only-schema'),
     ])
-    def test_fast_forward_rejects_conflicting_historical_schema(self, tag_only, evolve_branch):
+    def test_fast_forward_with_conflicting_historical_schema(self, tag_only, evolve_branch):
         main, dev = self._write_divergent_branches(evolve_branch)
         if tag_only:
             main.create_tag('historical', 2)
@@ -186,6 +187,20 @@ class TestTimeTravelSchemaEvolution:
         self._expire_through(dev, 2)
         if tag_only:
             self._expire_through(main, 2)
+
+        if isinstance(self.catalog, RustCatalog):
+            # Java replaces schemas independently of snapshots and tags below EARLIEST.
+            retained = Path(main.table_path) / ('tag/tag-historical' if tag_only else 'snapshot/snapshot-2')
+            original = retained.read_bytes()
+            self.catalog.fast_forward('test.t', 'dev')
+
+            current = self.catalog.get_table('test.t')
+            assert current.snapshot_manager().try_get_earliest_snapshot().id == 3
+            assert retained.read_bytes() == original
+            assert current.table_schema == dev.table_schema
+            assert sorted(self._read(current), key=lambda row: row['id']) == sorted(
+                self._read(dev), key=lambda row: row['id'])
+            return
 
         def main_metadata():
             root = Path(main.table_path)
@@ -203,7 +218,7 @@ class TestTimeTravelSchemaEvolution:
         assert sorted(self._read(history), key=lambda row: row['id']) == [
             {'id': 1, 'main_col': None}, {'id': 2, 'main_col': 'historical value'}]
 
-    def test_fast_forward_preserves_file_schema_of_retained_snapshot(self):
+    def test_fast_forward_with_retained_snapshot_file_schema(self):
         main, dev = self._write_divergent_branches()
         # Give both branches identical schema 2, including its creation time.
         with patch('time.time', return_value=main.table_schema.time_millis / 1000):
@@ -220,6 +235,19 @@ class TestTimeTravelSchemaEvolution:
         self._expire_through(dev, 3)
         retained = main.snapshot_manager().try_get_earliest_snapshot()
         assert (retained.id, retained.schema_id) == (3, 2)
+
+        if isinstance(self.catalog, RustCatalog):
+            self.catalog.fast_forward('test.t', 'dev')
+            current = self.catalog.get_table('test.t')
+            assert current.snapshot_manager().try_get_earliest_snapshot().id == 4
+            assert current.schema_manager.get_schema(1) == dev.schema_manager.get_schema(1)
+
+            history = self.catalog.get_table('test.t').copy({'scan.snapshot-id': '3'})
+            # The old snapshot is retained but its file-level schema 1 was replaced.
+            assert sorted(row['id'] for row in self._read(history)) == [1, 2, 3]
+            assert sorted(self._read(current), key=lambda row: row['id']) == sorted(
+                self._read(dev), key=lambda row: row['id'])
+            return
 
         with pytest.raises(RuntimeError, match=r'schema 1 .*retained'):
             self.catalog.fast_forward('test.t', 'dev')

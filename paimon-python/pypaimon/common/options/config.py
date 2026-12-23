@@ -100,6 +100,8 @@ class PVFSOptions:
 
 
 class CatalogOptions:
+    NATIVE_ENABLED = ConfigOptions.key("catalog.native.enabled").boolean_type().default_value(True).with_description(
+        "Delegate supported filesystem and REST catalog operations to the native runtime.")
     CACHE_BLOB_INDEX_MAX_SIZE = (
         ConfigOptions.key("cache.blob-index.max-size")
         .memory_type()

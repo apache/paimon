@@ -262,6 +262,19 @@ class FileSystemBranchManager(BranchManager):
             raise RuntimeError(f"Failed to rename branch from '{from_branch}' to '{to_branch}'")
         logger.info(f"Successfully renamed branch from '{from_branch}' to '{to_branch}'")
 
+    @staticmethod
+    def invalidate_fast_forward_cache(file_io, table_path, identifier):
+        # Rust invalidates its own FileIO. Python readers can also have cached
+        # snapshot and schema files that the fast-forward will replace.
+        if isinstance(file_io, CachingFileIO):
+            root = BranchManager.branch_path(table_path, identifier.get_branch_name_or_default())
+            try:
+                for directory in (f'{root}/snapshot', f'{root}/schema'):
+                    if file_io.exists(directory):
+                        file_io.invalidate_cache(entry.path for entry in file_io.list_status(directory))
+            except OSError as exc:
+                raise RuntimeError(f"Failed to invalidate cached metadata for {identifier}") from exc
+
     def fast_forward(self, branch_name: str) -> None:
         """
         Fast forward the current branch to the specified branch.
@@ -358,10 +371,10 @@ class FileSystemBranchManager(BranchManager):
                 if not self.file_io.delete(path) and self.file_io.exists(path):
                     raise IOError(f"Failed to delete metadata file {path}")
 
-            # Branch hints do not describe the older history retained on main.
+            # Java's replaceFromBranch keeps older snapshots addressable but
+            # moves EARLIEST to the start of the replacement history.
             self.file_io.overwrite_file_utf8(
-                f"{self.snapshot_manager.snapshot_dir}/EARLIEST",
-                str(min(retained_snapshots.keys() | branch_snapshots.keys())))
+                f"{self.snapshot_manager.snapshot_dir}/EARLIEST", str(earliest_snapshot.id))
             self.file_io.overwrite_file_utf8(
                 self.snapshot_manager.latest_file, str(max(branch_snapshots)))
             

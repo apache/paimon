@@ -78,13 +78,15 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
+        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
+
+    @staticmethod
+    def _path_identifier(table_path: str) -> Identifier:
         parent, _, name = table_path.rpartition("/")
         directory = parent.rsplit("/", 1)[-1]
         database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
         # A directory component is a literal table name, even if it contains '$branch_'.
-        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
-
-        return cls(file_io, identifier, table_path, table_schema)
+        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
 
     def location(self) -> str:
         return self.table_path
@@ -532,12 +534,12 @@ class FileStoreTable(Table):
                         and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
                     raise ValueError("REST resolved a different table location. Reopen the table.")
         else:
-            schema = table.schema_manager.latest()
+            schema = table.metadata_reader().latest_schema()
             if schema is None:
                 return table
 
         # Refresh the schema while retaining the copy's FileIO and catalog binding.
-        target = FileStoreTable(table.file_io, table.identifier, table.table_path, schema, env)
+        target = type(self)(table.file_io, table.identifier, table.table_path, schema, env)
         return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
 
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
@@ -546,7 +548,7 @@ class FileStoreTable(Table):
 
     def copy_with_latest_schema(self) -> 'FileStoreTable':
         """Refresh the write schema without changing the branch or effective options."""
-        schema = self.schema_manager.latest()
+        schema = self.metadata_reader().latest_schema()
         if schema is None:
             raise RuntimeError('Cannot load the current schema for table %s' % self.full_name())
         if schema.id == self.table_schema.id:
@@ -561,7 +563,7 @@ class FileStoreTable(Table):
         return view
 
     def _with_schema(self, schema: TableSchema) -> 'FileStoreTable':
-        view = FileStoreTable(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
+        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
         view._applied_dynamic_options = dict(getattr(self, '_applied_dynamic_options', {}))
         return view
 
@@ -574,7 +576,7 @@ class FileStoreTable(Table):
         if snapshot.schema_id is None:
             raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
 
-        schema = self.schema_manager.get_schema(snapshot.schema_id)
+        schema = self.metadata_reader().schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
         options = self._exclude_current_schema_field_options(schema, self.options.options, set(dynamic_options))
@@ -701,14 +703,14 @@ class FileStoreTable(Table):
             )
             catalog_env = self.catalog_environment.copy(new_identifier)
 
-        new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                   new_table_schema, catalog_env)
+        new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                               new_table_schema, catalog_env)
         if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
-                new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                           time_travel_schema, catalog_env)
+                new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                                       time_travel_schema, catalog_env)
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
@@ -719,6 +721,10 @@ class FileStoreTable(Table):
             # resources. Copying a Python table must not initialize a backend.
             new_table._pinned_read_resources = vars(self).setdefault('_pinned_read_resources', {})
         return new_table
+
+    def _travel_to_snapshot(self, options: Options):
+        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
 
     def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
         """
@@ -733,13 +739,10 @@ class FileStoreTable(Table):
         """
 
         try:
-            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-            snapshot = TimeTravelUtil.try_travel_to_snapshot(
-                options, self.tag_manager(), self.snapshot_manager()
-            )
+            snapshot = self._travel_to_snapshot(options)
             if snapshot is None:
                 return None
-            historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
+            historical_schema = self.metadata_reader().schema(snapshot.schema_id)
             return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
                 historical_schema, options, dynamic_option_keys))
         except Exception:

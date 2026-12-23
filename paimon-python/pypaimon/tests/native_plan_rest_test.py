@@ -189,7 +189,10 @@ def test_native_rest_reuses_python_data_token(
     with patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}):
         with patch.object(server, '_table_token_handle',
                           wraps=server._table_token_handle) as load:
-            token_file_io(table).valid_token()
+            with patch('pypaimon.catalog.rest.rest_token_file_io.RESTApi.load_table_token',
+                       side_effect=AssertionError('unexpected Python token request')):
+                token_file_io(table).valid_token()
+            assert token_file_io(table).api_instance is None
             baseline = NativeTable.from_rest_response(
                 _resolved_rest_table_response(table), database='default', table='t',
                 rest_options=_catalog_options(table))

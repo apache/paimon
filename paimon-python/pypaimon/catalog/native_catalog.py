@@ -1,0 +1,182 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Process-local Rust catalogs and the metadata boundary shared by both catalogs."""
+
+import json
+import os
+from threading import Lock
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+from pypaimon.common.json_util import JSON
+from pypaimon.common.options.options_utils import OptionsUtils
+
+
+def _option_value_to_string(value) -> str:
+    """Stringify an option value for the Rust catalog.
+
+    Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
+    case-sensitively, so emit lowercase ``'true'``/``'false'`` instead.
+    """
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value)
+    return OptionsUtils.convert_to_string(value)
+
+
+def _options_to_native(options) -> dict:
+    """Encode all effective options for Rust; None represents an unset option."""
+    return {str(key): _option_value_to_string(value)
+            for key, value in options.items() if value is not None}
+
+
+class _ProcessLocalHandles:
+    """Keep clients for one binding and its storage variants within a process."""
+
+    def __init__(self):
+        self._states = {}
+
+    def __getstate__(self):
+        return {}
+
+    def __setstate__(self, state):
+        self.__init__()
+
+    def get_or_create(self, key, create, *, variant=None):
+        # Do not acquire an inherited lock or serialize native clients to workers.
+        pid = os.getpid()
+        states = self._states
+        state = states.get(pid)
+        if state is None:
+            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, handles={}))
+            self._states = {pid: state}
+        with state.lock:
+            if state.key != key:
+                state.handles.clear()
+                state.key = key
+            if variant not in state.handles:
+                state.handles[variant] = create()
+            return state.handles[variant]
+
+
+def native_filesystem_supported(path):
+    return os.path.isabs(path) or urlsplit(path).scheme in (
+        '', 'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss')
+
+
+def native_filesystem_path(path):
+    # Python accepts encoded file URIs as warehouse/table roots. Rust FileIO
+    # treats '%' literally to preserve partition values such as pt=a%2Fb.
+    if path.startswith('file:') and ('%' in path or not path.startswith('file:/')):
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+        return str(LocalFileIO._to_file(path))
+    return path
+
+
+def relative_local_path(path):
+    return not os.path.isabs(path) and not urlsplit(path).scheme
+
+
+def native_file_io_supported(file_io):
+    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.filesystem.local_file_io import LocalFileIO
+    from pypaimon.filesystem.oss_file_io import OssFileIO
+    from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+    from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+
+    # Respect Python FileIO extensions and per-instance hooks, including
+    # overrides on the cache itself as well as its delegate.
+    hooks = ('exists', 'list_status', 'rename', 'delete', 'delete_quietly', 'read_file_utf8',
+             'overwrite_file_utf8', 'new_input_stream', 'new_output_stream', 'try_to_write_atomic', 'mkdirs')
+    if type(file_io) is CachingFileIO:
+        if any(name in vars(file_io) for name in hooks):
+            return False
+        file_io = file_io._delegate
+    return (type(file_io) in (LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
+            and not any(name in vars(file_io) for name in hooks))
+
+
+def identifier_pair(identifier):
+    return identifier.get_database_name(), identifier.get_object_name()
+
+
+def schema_json(schema):
+    data = json.loads(JSON.to_json(schema))
+    data['options'] = _options_to_native(schema.options)
+    return json.dumps(data)
+
+
+def json_array(records):
+    return '[' + ','.join(JSON.to_json(record) for record in records) + ']'
+
+
+def partition_rows(rows):
+    from pypaimon.api.api_response import Partition
+    return [JSON.from_json(json.dumps(row), Partition) for row in json.loads(rows)]
+
+
+def validate_tag_retention(retention):
+    if retention is not None:
+        from pypaimon.common.time_utils import parse_duration_nanos
+        if parse_duration_nanos(retention) % 1000:
+            raise ValueError("PyPaimon cannot represent sub-microsecond tag retention")
+
+
+def filesystem_call(method, *args, identifier=None, target=None):
+    from pypaimon_rust.datafusion import CatalogError
+    from pypaimon.catalog.catalog_exception import (
+        BranchAlreadyExistException, BranchNotExistException,
+        DatabaseAlreadyExistException, DatabaseNotExistException, TableAlreadyExistException,
+        TableNotExistException, TagAlreadyExistException, TagNotExistException,
+    )
+    try:
+        if identifier is not None:
+            return method(identifier_pair(identifier), *args)
+        return method(*args)
+    except CatalogError as err:
+        if err.code == 400:
+            if method.__name__ in ('get_table', 'load_table'):
+                raise RuntimeError(err.message) from err
+            raise ValueError(err.message) from err
+        if err.resource_type == 'TABLE':
+            if err.code == 404:
+                raise TableNotExistException(identifier) from err
+            if err.code == 409:
+                raise TableAlreadyExistException(target or identifier) from err
+        if err.resource_type == 'DATABASE':
+            if err.code == 404:
+                raise DatabaseNotExistException(err.resource_name) from err
+            if err.code == 409:
+                raise DatabaseAlreadyExistException(err.resource_name) from err
+        if err.resource_type == 'SNAPSHOT' and err.code == 404:
+            raise ValueError(f"Snapshot id '{err.resource_name}' doesn't exist.") from err
+        if err.resource_type == 'BRANCH':
+            if err.code == 404:
+                raise BranchNotExistException(err.resource_name) from err
+            if err.code == 409:
+                raise BranchAlreadyExistException(err.resource_name) from err
+        if err.resource_type == 'TAG':
+            if err.code == 404:
+                raise TagNotExistException(err.resource_name) from err
+            if err.code == 409:
+                raise TagAlreadyExistException(err.resource_name) from err
+        if err.resource_type == 'DATABASE_NOT_EMPTY':
+            raise ValueError("Database {} is not empty. Use cascade=True to drop all tables first."
+                             .format(err.resource_name)) from err
+        raise

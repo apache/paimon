@@ -76,8 +76,9 @@ def _append(table, sample_id):
 
 
 @pytest.fixture
-def source(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def source(tmp_path, request):
+    catalog = CatalogFactory.create({
+        'warehouse': str(tmp_path), 'catalog.native.enabled': getattr(request, 'param', True)})
     catalog.create_database('d', True)
     catalog.create_table('d.t', Schema(fields=[
         DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))
@@ -105,13 +106,15 @@ def _read(table, descriptors=False, predicate=None):
 
 @native_required
 @pytest.mark.parametrize('predicate', [None, 'id = 1'])
+@pytest.mark.parametrize('source', [True, False], indirect=True)
 def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate):
+    from pypaimon.table.rust_table import RustTable
     from pypaimon_rust.datafusion import Table
     create = Mock(wraps=Table.from_resolved_schema)
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         for _ in range(2):
             assert _read(source, predicate=predicate) == (1, [{'id': 1, 'payload': b'image-1'}])
-    assert create.call_count == 1
+    assert create.call_count == (0 if isinstance(source, RustTable) else 1)
 
 
 @pytest.mark.parametrize('path', ['file:///tmp/native-cache-table', 'oss://bucket/native-cache-table'])

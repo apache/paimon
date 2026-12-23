@@ -85,7 +85,7 @@ def _rest_catalog_supported(table):
     from pypaimon.filesystem.oss_file_io import OssFileIO
     from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table_factory import is_builtin_file_store_table
 
     environment = table.catalog_environment
     loader = getattr(environment, 'catalog_loader', None)
@@ -93,7 +93,7 @@ def _rest_catalog_supported(table):
     file_io = table.file_io
     if type(file_io) is CachingFileIO:
         file_io = file_io._delegate
-    return (type(table) is FileStoreTable
+    return (is_builtin_file_store_table(table)
             and type(environment) is CatalogEnvironment
             and type(file_io) in (LocalFileIO, FuseLocalFileIO, PyArrowFileIO, OssFileIO,
                                   ResolvingFileIO, RESTTokenFileIO)
@@ -121,11 +121,14 @@ def _rest_source_uuid(table):
 
 def _native_rest_table(table, schema_json):
     from pypaimon_rust.datafusion import PaimonCatalog as NativeCatalog
-    from pypaimon.execution.native.table import _native_table, _validate_native_fuse_binding
+    from pypaimon.execution.native.table import _native_table, _table_catalog, _validate_native_fuse_binding
 
     identifier = _validate_native_fuse_binding(table) or table.identifier
     catalog_options = _native_write_options(table, _catalog_options(table))
-    native_table = NativeCatalog(catalog_options, config_required=False).get_table((
+    catalog = _table_catalog(table, catalog_options)
+    if catalog is None:
+        catalog = NativeCatalog(catalog_options, config_required=False)
+    native_table = catalog.get_table((
         identifier.get_database_name(), identifier.get_object_name()))
     if (native_table.location() != table.table_path
             or native_table.uuid() != _rest_source_uuid(table)):
@@ -154,10 +157,10 @@ def create_native_write_table(table):
     from pypaimon.filesystem.local_file_io import LocalFileIO
     from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table_factory import is_builtin_file_store_table
 
     environment = table.catalog_environment
-    if (type(table) is not FileStoreTable
+    if (not is_builtin_file_store_table(table)
             or type(environment) is not CatalogEnvironment):
         return None
 
@@ -183,16 +186,26 @@ def create_native_write_table(table):
         if not _rest_catalog_supported(table):
             return None
         return _native_rest_table(table, schema_json)
-    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
-        return None
     file_io_options = _resolved_schema_file_io_options(table)
     if file_io_options is None:
+        return None
+    from pypaimon.execution.native.table import _retain_filesystem_table, _table_catalog
+    write_options = _native_write_options(table, file_io_options)
+    catalog = _table_catalog(table, write_options)
+    if catalog is not None:
+        return _retain_filesystem_table(table, catalog).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
+    if '_native_path_table' in vars(environment):
+        from pypaimon.execution.native.table import _retain_path_table
+        return _retain_path_table(table, write_options).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
+    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
         return None
     return NativeTable.from_resolved_schema(
         table.table_path, schema_json,
         database=table.identifier.get_database_name(),
         table=table.identifier.get_table_name(), branch=table.current_branch(),
-        options=_native_write_options(table, file_io_options))
+        options=write_options)
 
 
 def to_native_commit_messages(table, messages):
