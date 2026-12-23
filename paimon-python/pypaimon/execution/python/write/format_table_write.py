@@ -23,10 +23,13 @@ from typing import Dict, List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.format_table_read import _partition_key_types
+from pypaimon.execution.python.read.format_table_scan import _partition_matches
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.sink import WrittenFile
 from pypaimon.table.format.format_commit_message import (
     FormatTableCommitMessage,
+    NULL_TEXT_FILE_PREFIX,
 )
 from pypaimon.table.format.format_table import (
     Format,
@@ -92,7 +95,9 @@ class PythonFormatTableWrite:
     ):
         self.table = table
         self._overwrite = overwrite
+        self._task_schema = None
         self._static_partitions = dict(static_partitions or {})
+        self._partition_types = _partition_key_types(table) if self._static_partitions else None
         self._written_paths: List[str] = []
         self._file_stats: List[WrittenFile] = []
         self._file_format = table.format()
@@ -124,10 +129,30 @@ class PythonFormatTableWrite:
             "text": ".txt",
         }.get(self._file_format.value, ".parquet")
 
+    def prepare_for_task(self) -> None:
+        # Task retries must not publish files until the coordinator has chosen
+        # the successful attempt. Normalize every block to the same file schema.
+        self._task_schema = self.table.new_read_builder().arrow_schema()
+
+    def _align_task_batch(self, data: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
+        target = self._task_schema
+        names = data.schema.names
+        if (len(set(names)) != len(names) or len(names) != len(target)
+                or set(names) != set(target.names)):
+            raise ValueError(f"Format table write schema mismatch: expected {target.names}, got {names}")
+        if names != target.names:
+            data = data.select(target.names)
+        for field, column in zip(target, data.columns):
+            if not field.nullable and column.null_count:
+                raise ValueError(f"Null value in required field {field.name}")
+        return data if data.schema == target else data.cast(target, safe=True)
+
     def write_arrow(self, data: pyarrow.Table) -> None:
         return _write_arrow(self, data)
 
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
+        if self._task_schema is not None:
+            data = self._align_task_batch(data)
         partition_keys = self.table.partition_keys
         if not partition_keys:
             part_spec = {}
@@ -155,7 +180,8 @@ class PythonFormatTableWrite:
         if data.num_rows == 0:
             return
         if self._overwrite and any(
-                (partition_spec[k] is None) != (v is None) or str(partition_spec[k]) != str(v)
+                not _partition_matches(partition_spec[k], v, self._partition_types[k], False,
+                                       self.table.partition_default_name())
                 for k, v in self._static_partitions.items()):
             raise ValueError("Row does not match the static overwrite partition")
         dir_path = self.table.partition_directory(partition_spec)
@@ -177,9 +203,12 @@ class PythonFormatTableWrite:
         data: pyarrow.RecordBatch,
         dir_path: str,
     ) -> None:
-        file_name = f"{self._data_file_prefix}{uuid.uuid4().hex}{self._suffix}"
-        # Keep replacement files invisible until the coordinator has all workers' messages.
-        path = f"{dir_path}/.{file_name}" if self._overwrite else f"{dir_path}/{file_name}"
+        prefix = self._data_file_prefix
+        if self._file_format == Format.TEXT and any(data.column(key).null_count for key in self.table.partition_keys):
+            prefix = NULL_TEXT_FILE_PREFIX
+        file_name = f"{prefix}{uuid.uuid4().hex}{self._suffix}"
+        staged = self._overwrite or self._task_schema is not None
+        path = f"{dir_path}/.{file_name}" if staged else f"{dir_path}/{file_name}"
 
         fmt = self._file_format
         tbl = pyarrow.Table.from_batches([data])
@@ -246,6 +275,7 @@ class PythonFormatTableWrite:
             FormatTableCommitMessage(
                 written_paths=list(self._written_paths), file_stats=list(self._file_stats),
                 overwrite_partition=dict(self._static_partitions) if self._overwrite else None,
+                staged=self._overwrite or self._task_schema is not None,
             )
         ]
 

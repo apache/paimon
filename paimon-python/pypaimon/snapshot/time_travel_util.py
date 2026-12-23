@@ -90,6 +90,13 @@ def _parse_timestamp_to_millis(timestamp_str: str) -> int:
     )
 
 
+def validate_time_travel_options(options):
+    keys = [key for key in SCAN_KEYS if options.contains_key(key)]
+    if len(keys) > 1:
+        raise ValueError(f"Only one of the following parameters may be set: {SCAN_KEYS}")
+    return keys[0] if keys else None
+
+
 class TimeTravelUtil:
     """The util class of resolve snapshot from scan params for time travel."""
 
@@ -141,7 +148,10 @@ class TimeTravelUtil:
 
         # Java adaptScanVersion resolves tags before watermark prefixes and ids.
         # Work on a copy so table.copy() retains its original effective options.
-        if options.contains_key(CoreOptions.SCAN_VERSION.key()):
+        key = validate_time_travel_options(options)
+        if key is None:
+            return None
+        if key == CoreOptions.SCAN_VERSION.key():
             values = dict(options.to_map())
             version = options.get(CoreOptions.SCAN_VERSION)
             values.pop(CoreOptions.SCAN_VERSION.key())
@@ -155,16 +165,7 @@ class TimeTravelUtil:
             else:
                 raise ValueError("Cannot find a time travel version for %s" % version)
             options = Options(values)
-
-        scan_handle_keys = [key for key in SCAN_KEYS if options.contains_key(key)]
-
-        if not scan_handle_keys:
-            return None
-
-        if len(scan_handle_keys) > 1:
-            raise ValueError(f"Only one of the following parameters may be set: {SCAN_KEYS}")
-
-        key = scan_handle_keys[0]
+            key = validate_time_travel_options(options)
         core_options = CoreOptions(options)
 
         if key == CoreOptions.SCAN_TAG_NAME.key():

@@ -19,7 +19,7 @@ from typing import List, Optional, Set
 
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier, UNKNOWN_DATABASE
+from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
@@ -81,7 +81,8 @@ class FileStoreTable(Table):
         parent, _, name = table_path.rpartition("/")
         directory = parent.rsplit("/", 1)[-1]
         database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
-        identifier = Identifier(database, name)
+        # A directory component is a literal table name, even if it contains '$branch_'.
+        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
 
         return cls(file_io, identifier, table_path, table_schema)
 
@@ -550,7 +551,12 @@ class FileStoreTable(Table):
             raise RuntimeError('Cannot load the current schema for table %s' % self.full_name())
         if schema.id == self.table_schema.id:
             return self
-        return self._with_schema(schema.copy(new_options=self.options()))
+        view = self._with_schema(schema.copy(new_options=self.options()))
+        if self.is_snapshot_pinned():
+            view._read_snapshot = self._read_snapshot
+            if hasattr(self, "_read_incremental_range"):
+                view._read_incremental_range = self._read_incremental_range
+        return view
 
     def _with_schema(self, schema: TableSchema) -> 'FileStoreTable':
         view = FileStoreTable(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
@@ -600,6 +606,9 @@ class FileStoreTable(Table):
 
     def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
         """Pin the snapshot without widening delta or file-filtered scans to full reads."""
+        from pypaimon.read.scan_config import validate_scan_options
+        # Validate the user's selectors before a snapshot id replaces them.
+        validate_scan_options(self)
         if snapshot is None:
             return self._copy_with_snapshot(None)
         mode = self.options.startup_mode()

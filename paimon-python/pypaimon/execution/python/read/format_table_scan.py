@@ -15,8 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, List, Optional
+from typing import List, Optional
 
+import pyarrow as pa
 import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO
@@ -82,14 +83,9 @@ def _list_data_files_recursive(
                 splits.extend(sub_splits)
         elif info.type == pafs.FileType.File and _is_data_file_name(name):
             size = getattr(info, "size", None) or 0
-            part_spec: Optional[Dict[str, str]] = None
-            if partition_keys and len(rel_path_parts) >= len(partition_keys):
-                part_spec = dict(
-                    zip(
-                        partition_keys,
-                        rel_path_parts[: len(partition_keys)],
-                    )
-                )
+            # Older writers stopped at the first null key. Keep the prefix
+            # for files such as TEXT that do not store partition columns.
+            part_spec = dict(zip(partition_keys, rel_path_parts)) or None
             splits.append(
                 FormatDataSplit(
                     file_path=full_path,
@@ -100,16 +96,37 @@ def _list_data_files_recursive(
     return splits
 
 
+def _partition_matches(actual, expected, data_type, recheck, default_partition):
+    if actual is None:
+        # A legacy file can contain the literal string used by a later null
+        # marker. Let the row predicate distinguish the two in that directory.
+        return expected is None or (recheck and str(expected) == default_partition)
+    if expected is None:
+        return False
+    if str(actual) == str(expected):
+        return True
+    if pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
+        return False
+    try:
+        return pa.scalar(str(actual)).cast(data_type).equals(pa.scalar(str(expected)).cast(data_type))
+    except (ValueError, TypeError, OverflowError, NotImplementedError):
+        # A failed conversion is insufficient evidence to prune a file.
+        return recheck
+
+
 def plan(self) -> Plan:
     self.table._validate_read_options()
+    default_partition = self.table.partition_default_name()
     splits = _list_data_files_recursive(
         self.table.file_io,
         self.table.location(),
         self.table.partition_keys,
         self.table.partition_path_only_value(),
-        self.table.partition_default_name(),
+        default_partition,
     )
     if self.partition_filter:
+        from pypaimon.execution.python.read.format_table_read import _partition_key_types
+        types = _partition_key_types(self.table)
         filtered = []
         for s in splits:
             if s.partition is None:
@@ -117,7 +134,8 @@ def plan(self) -> Plan:
                     filtered.append(s)
                 continue
             match = all(
-                k in s.partition and (s.partition[k] is None) == (v is None) and str(s.partition[k]) == str(v)
+                self.include_unknown_partitions if k not in s.partition else _partition_matches(
+                    s.partition[k], v, types[k], self.include_unknown_partitions, default_partition)
                 for k, v in self.partition_filter.items()
             )
             if match:

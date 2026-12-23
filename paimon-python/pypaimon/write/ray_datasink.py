@@ -161,6 +161,7 @@ class PaimonDatasink(_DatasinkBase):
             if self._postpone_bucket_plan is not None:
                 writer_builder.with_bucket_plan(self._postpone_bucket_plan)
             table_write = writer_builder.new_write()
+            table_write.prepare_for_task()
 
             from pypaimon.schema.data_types import PyarrowFieldParser
             target_pa_schema = PyarrowFieldParser.from_paimon_schema(self.table.fields)

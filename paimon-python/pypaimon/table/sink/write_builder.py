@@ -43,6 +43,12 @@ class BatchCommitMessage(ABC):
 
 
 class BatchTableWrite(ABC):
+    def prepare_for_task(self) -> None:
+        """Keep a distributed task's output invisible until its messages are committed.
+
+        Snapshot-based writers already have this property.
+        """
+
     @abstractmethod
     def write_arrow(self, data) -> None:
         """Write an Arrow table."""

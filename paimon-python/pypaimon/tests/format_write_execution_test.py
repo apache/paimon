@@ -199,6 +199,67 @@ def test_legacy_null_overwrite_checks_files_in_parent(tmp_path):
     assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [2, 3, 4, 5]
 
 
+@pytest.mark.parametrize('only_value', [False, True])
+def test_null_overwrite_rejects_old_literal_default_name(tmp_path, only_value):
+    table = _table(tmp_path, {'partition.default-name': 'unknown',
+                              'format-table.partition-path-only-value': str(only_value).lower()})
+    # Older writers stored the literal in the file as well as the directory.
+    directory = Path(table.location()) / ('unknown' if only_value else 'pt=unknown')
+    directory.mkdir(parents=True)
+    pq.write_table(pa.table({'id': [1], 'pt': ['unknown']}), directory / 'data-old.parquet')
+    reader = table.new_read_builder()
+    reader.with_filter(reader.new_predicate_builder().equal('pt', 'unknown'))
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == [1]
+    builder = table.new_batch_write_builder().overwrite()
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [2], 'pt': pa.array([None], pa.string())}))
+    with pytest.raises(ValueError, match='partition.default-name'):
+        builder.new_commit().commit(writer.prepare_commit())
+    writer.close()
+    with pytest.raises(ValueError, match='partition.default-name'):
+        table.new_batch_write_builder().overwrite({'pt': None}).new_commit().commit([])
+    assert _rows(list(directory.iterdir())) == [1]
+
+
+def test_text_legacy_null_partition_projection_and_overwrite(tmp_path):
+    table = _table(tmp_path, pa_schema=pa.schema([('data', pa.string()), ('pt', pa.string())]))
+    table._format = Format.TEXT
+    root = Path(table.location())
+    root.mkdir()
+    (root / 'data-old.txt').write_text('hello\n')
+    projected = table.new_read_builder().with_projection(['pt'])
+    assert projected.new_read().to_arrow(projected.new_scan().plan().splits()).to_pydict() == {'pt': [None]}
+    for value in ['new', 'again']:
+        builder = table.new_batch_write_builder().overwrite()
+        writer = builder.new_write()
+        writer.write_arrow(pa.table({'data': [value], 'pt': pa.array([None], pa.string())}))
+        builder.new_commit().commit(writer.prepare_commit())
+        writer.close()
+        reader = table.new_read_builder()
+        assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {
+            'data': [value], 'pt': [None]}
+
+
+def test_text_legacy_partial_partition_retains_known_keys(tmp_path):
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([('data', pa.string()), ('pt', pa.string()), ('dt', pa.string())]),
+        partition_keys=['pt', 'dt'])
+    table = _table(tmp_path, schema=schema)
+    table._format = Format.TEXT
+    for pt in ['A', 'B']:
+        directory = Path(table.location()) / f'pt={pt}'
+        directory.mkdir(parents=True)
+        (directory / 'data-old.txt').write_text('hello\n')
+    reader = table.new_read_builder()
+    reader.with_filter(reader.new_predicate_builder().equal('pt', 'A'))
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {
+        'data': ['hello'], 'pt': ['A'], 'dt': [None]}
+    table.new_batch_write_builder().overwrite({'pt': 'A', 'dt': None}).new_commit().commit([])
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {
+        'data': ['hello'], 'pt': ['B'], 'dt': [None]}
+
+
 def test_static_overwrite_rejects_reserved_or_mismatched_partition(tmp_path):
     table = _table(tmp_path, {'format-table.partition-path-only-value': 'true'})
     for name in ('schema', '_schema', 'SCHEMA', '..'):

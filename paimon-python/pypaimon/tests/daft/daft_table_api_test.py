@@ -86,6 +86,47 @@ def test_overwrite_null_partition_and_filter(rest):
     assert df.where(daft.col("pt") == "B").select("id").to_pydict() == {"id": [4]}
 
 
+def test_format_task_preserves_layout_and_discards_retried_append(rest):
+    from daft.recordbatch.micropartition import MicroPartition
+    from pypaimon.daft.daft_datasink import PaimonDataSink
+
+    catalog, options = rest
+    name = "default.layout"
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([("id", pa.int64()), ("pt", pa.string())]), partition_keys=["pt"],
+        options={"type": "format-table", "file.format": "parquet"})
+    catalog.create_table(name, schema, False)
+    table = catalog.get_table(name).copy({"format-table.partition-path-only-value": "true",
+                                          "partition.default-name": "__NULL__"})
+    for mode, value in (("append", 1), ("overwrite", 2)):
+        sink = PaimonDataSink(table, mode)
+        worker = pickle.loads(pickle.dumps(sink))
+        block = MicroPartition.from_arrow(pa.table({"id": [value, value], "pt": ["A", None]}))
+        if mode == "append":
+            list(worker.write(iter([block])))  # The scheduler lost this attempt's result.
+            assert not table.new_read_builder().new_scan().plan().splits()
+        sink.finalize(list(worker.write(iter([block]))))
+        splits = table.new_read_builder().new_scan().plan().splits()
+        assert {s.file_path.split("/")[-2] for s in splits} == {"A", "__NULL__"}
+        assert _read_table(table, options).to_pydict()["id"] == [value, value]
+
+
+@pytest.mark.parametrize("precision,unit,ticks", [(6, "us", 3723123456), (9, "ns", 3723123456789)])
+def test_format_time_precision_roundtrip(rest, precision, unit, ticks):
+    from pypaimon.schema.data_types import AtomicType, DataField
+
+    catalog, options = rest
+    name = "default.clocks"
+    schema = Schema([DataField(0, "clock", AtomicType(f"TIME({precision})"))],
+                    options={"type": "format-table", "file.format": "parquet"})
+    catalog.create_table(name, schema, False)
+    table = catalog.get_table(name)
+    data = pa.table({"clock": pa.array([ticks], pa.time64(unit))})
+    _write_table(daft.from_arrow(data), table).to_pydict()
+    result = _read_table(table, options).to_arrow()
+    assert result["clock"].cast(pa.time64(unit)).cast(pa.int64()).to_pylist() == [ticks]
+
+
 def test_system_table_restores_full_identifier_and_reader(tmp_path):
     from pypaimon import CatalogFactory
 

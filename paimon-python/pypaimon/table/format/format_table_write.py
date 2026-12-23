@@ -47,6 +47,9 @@ class FormatTableWrite(BatchTableWrite):
     def table(self, table):
         self._execution.table = table
 
+    def prepare_for_task(self) -> None:
+        self._execution.prepare_for_task()
+
     def write_arrow(self, data: pyarrow.Table) -> None:
         from pypaimon.execution.python.write.format_table_write import _write_arrow
 

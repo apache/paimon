@@ -140,6 +140,8 @@ class PaimonDataSink(DataSink[list[Any]]):
             "_catalog_options": self._catalog_options,
             "_table_identifier": self._table_identifier,
             "_table_path": self._table_path,
+            "_table_type": type(self._table),
+            "_table_options": dict(self._table.options()),
             "_commit_user": self._commit_user,
         }
 
@@ -154,14 +156,21 @@ class PaimonDataSink(DataSink[list[Any]]):
             self._table_identifier,
             self._table_path,
         )
+        if type(table) is not state["_table_type"] or table.location() != self._table_path:
+            raise ValueError("Daft worker resolved a different Paimon write target")
+        # Reapply effective options, including removals, before constructing the
+        # writer. The driver's committer uses the same partition layout.
+        options = state["_table_options"]
+        current = table.options()
+        if current != options:
+            table = table.copy({key: options.get(key) for key in current.keys() | options.keys()
+                                if current.get(key) != options.get(key)})
         self._init_table(table)
 
     def _init_table(self, table: Table) -> None:
         self._table = table
 
-        from pypaimon.schema.data_types import PyarrowFieldParser
-
-        self._target_schema: pa.Schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+        self._target_schema: pa.Schema = table.new_read_builder().arrow_schema()
         self._write_builder = table.new_batch_write_builder()
         if (
             self._commit_user is not None
@@ -227,6 +236,7 @@ class PaimonDataSink(DataSink[list[Any]]):
         total_bytes = 0
         last_input_schema: pa.Schema | None = None
         try:
+            table_write.prepare_for_task()
             for mp in micropartitions:
                 for rb in mp.get_record_batches():
                     batch = rb.to_arrow_record_batch()

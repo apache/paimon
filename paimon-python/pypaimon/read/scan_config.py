@@ -157,7 +157,7 @@ def _parse_incremental_timestamp_window(value):
 
 def validate_scan_options(table):
     """Validate public scan inputs without opening snapshot metadata."""
-    from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+    from pypaimon.snapshot.time_travel_util import SCAN_KEYS, validate_time_travel_options
 
     _validate_scan_mode(table)
     options = table.options.options
@@ -165,7 +165,7 @@ def validate_scan_options(table):
         raise NotImplementedError("incremental-to-auto-tag is not supported in pypaimon.")
     if options.contains(CoreOptions.INCREMENTAL_BETWEEN):
         table.options.incremental_between()
-    has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
+    has_time_travel = validate_time_travel_options(options) is not None
     if not options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP):
         return None
     if has_time_travel:

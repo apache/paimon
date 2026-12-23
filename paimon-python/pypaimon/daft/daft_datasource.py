@@ -632,11 +632,7 @@ class PaimonDataSource(DataSource):
     def _init_table(self, table: Table) -> None:
         self._table = table
 
-        from pypaimon.schema.data_types import PyarrowFieldParser
-
-        pa_schema = _promote_time32_schema_for_daft(
-            PyarrowFieldParser.from_paimon_schema(table.fields)
-        )
+        pa_schema = _promote_time32_schema_for_daft(table.new_read_builder().arrow_schema())
 
         self._scalar_blob_column_names = {
             field.name for field in table.fields if is_blob_type(field.type)
@@ -810,7 +806,7 @@ class PaimonDataSource(DataSource):
                     # Legacy format files may lack the partition directory. Evaluate
                     # the partition predicate on their rows before projecting columns.
                     if (read_table.partition_keys and pushdowns.partition_filters is not None
-                            and split.partition is None):
+                            and self._needs_row_partition_filter(split)):
                         partition_filter = pushdowns.partition_filters
                         if read_columns is not None:
                             read_columns = self._append_existing_columns(
@@ -1152,13 +1148,20 @@ class PaimonDataSource(DataSource):
         """Build a single-row RecordBatch encoding the partition values for a split."""
         return self._partition_values(split, {})
 
+    def _needs_row_partition_filter(self, split: Split) -> bool:
+        # Legacy format files may have no partition directory, or store the
+        # literal default partition name in a column. Check their actual rows.
+        partition = split.partition
+        return partition is None or (isinstance(partition, dict) and (
+            len(partition) < len(self._partition_field_arrow_types) or None in partition.values()))
+
     def _partition_values(
         self,
         split: Split,
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None],
     ) -> RecordBatch | None:
         partition = split.partition
-        if partition is None:
+        if self._needs_row_partition_filter(split):
             return None
         if isinstance(partition, dict):
             # Format splits carry directory values as strings.

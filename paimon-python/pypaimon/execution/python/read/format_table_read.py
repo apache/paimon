@@ -152,11 +152,8 @@ def _filter_table(table: FormatTable, tbl: pyarrow.Table, predicate: Predicate) 
     return tbl.filter(pyarrow.chunked_array(masks))
 
 
-def _read_field(field: DataField, fmt: Format) -> pyarrow.Field:
-    pa_field = PyarrowFieldParser.from_paimon_field(field)
-    if fmt in (Format.CSV, Format.JSON):
-        return format_arrow_field(pa_field, field.type)
-    return pa_field
+def _read_field(field: DataField) -> pyarrow.Field:
+    return format_arrow_field(PyarrowFieldParser.from_paimon_field(field), field.type)
 
 
 def _csv_timestamp(column: pyarrow.ChunkedArray, data_type: pyarrow.TimestampType) -> pyarrow.ChunkedArray:
@@ -233,7 +230,7 @@ def _json_table(records: List[dict], fields: List[DataField], partition_keys: Li
     columns = {}
     for field in fields:
         name = field.name
-        data_type = _read_field(field, Format.JSON).type
+        data_type = _read_field(field).type
         if name in partition_keys and not any(name in record for record in records):
             continue
         values = (record.get(name) for record in records)
@@ -247,20 +244,17 @@ def _json_table(records: List[dict], fields: List[DataField], partition_keys: Li
     return pyarrow.table({'_': pyarrow.nulls(len(records))}).select([])
 
 
-def _fill_missing_columns(tbl: pyarrow.Table, fields: List[DataField], fmt: Format) -> pyarrow.Table:
-    # Older files may predate a nullable column in the table schema.
+def _align_file_columns(tbl: pyarrow.Table, fields: List[DataField]) -> pyarrow.Table:
+    # Older files can predate a nullable column or use an inferred Arrow
+    # width. Read each split with the declared types, including in workers.
     for field in fields:
-        if not field.type.nullable:
-            continue
         index = tbl.schema.get_field_index(field.name)
-        if index >= 0 and not pyarrow.types.is_null(tbl.schema.field(index).type):
-            continue
-        pa_field = _read_field(field, fmt)
-        nulls = pyarrow.nulls(tbl.num_rows, pa_field.type)
-        if index < 0:
-            tbl = tbl.append_column(pa_field, nulls)
-        else:
-            tbl = tbl.set_column(index, pa_field, nulls)
+        pa_field = _read_field(field)
+        if index < 0 and field.type.nullable:
+            tbl = tbl.append_column(pa_field, pyarrow.nulls(tbl.num_rows, pa_field.type))
+        elif index >= 0 and tbl.schema.field(index) != pa_field:
+            column = tbl.column(index).cast(pa_field.type, safe=True)
+            tbl = tbl.set_column(index, pa_field, column)
     return tbl
 
 
@@ -299,7 +293,7 @@ def _read_file_to_arrow(
         return pyarrow.table({})
 
     fields = table.fields
-    if fmt in (Format.CSV, Format.JSON) and read_fields:
+    if read_fields:
         required = set(read_fields)
         if predicate is not None:
             required.update(predicate_field_names(predicate))
@@ -320,7 +314,7 @@ def _read_file_to_arrow(
     elif fmt == Format.CSV:
         import pyarrow.csv as csv
         # Inference would irreversibly drop leading zeros from string identifiers.
-        schema = [_read_field(f, fmt) for f in fields]
+        schema = [_read_field(f) for f in fields]
         column_types = {}
         for f in schema:
             if pyarrow.types.is_timestamp(f.type) and f.type.tz:
@@ -398,14 +392,9 @@ def _read_file_to_arrow(
         )
         if not lines:
             return pyarrow.table({})
-        part_keys = set(partition_spec.keys()) if partition_spec else set()
-        col_name = text_column_name if text_column_name else "value"
-        if read_fields:
-            for f in read_fields:
-                if f not in part_keys:
-                    col_name = f
-                    break
-        tbl = pyarrow.table({col_name: lines})
+        # TEXT stores only the payload. A projection cannot turn it into a
+        # partition column, even for legacy files with an incomplete path.
+        tbl = pyarrow.table({text_column_name or "value": lines})
     else:
         raise ValueError(f"Format {fmt} read not implemented in Python")
 
@@ -429,7 +418,7 @@ def _read_file_to_arrow(
                 arr = arr.cast(pa_type)
             tbl = tbl.append_column(k, arr)
 
-    tbl = _fill_missing_columns(tbl, fields, fmt)
+    tbl = _align_file_columns(tbl, fields)
 
     # Filters can reference partition columns and columns omitted from the projection.
     if predicate is not None and tbl.num_rows:
@@ -455,7 +444,7 @@ def _partition_key_types(
     result = {}
     for f in table.fields:
         if f.name in table.partition_keys:
-            pa_field = PyarrowFieldParser.from_paimon_field(f)
+            pa_field = _read_field(f)
             result[f.name] = pa_field.type
     return result if result else None
 
@@ -505,7 +494,7 @@ def to_arrow(
         if read_fields:
             by_name = {f.name: f for f in fields}
             fields = [by_name[name] for name in read_fields if name in by_name]
-        schema = pyarrow.schema([_read_field(f, fmt) for f in fields])
+        schema = pyarrow.schema([_read_field(f) for f in fields])
         return pyarrow.Table.from_pydict(
             {n: [] for n in schema.names},
             schema=schema,

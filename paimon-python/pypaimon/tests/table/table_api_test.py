@@ -155,6 +155,51 @@ def test_from_path_uses_catalog_identity(catalog, tmp_path):
     assert other.uuid() != restored.uuid()
     standalone = copytree(events.location(), tmp_path / "standalone")
     assert Table.from_path(str(standalone)).full_name() == "standalone"
+    _write(events)
+    literal = copytree(events.location(), tmp_path / "events$branch_archive")
+    restored = Table.from_path(str(literal))
+    assert restored.identifier.get_table_name() == literal.name
+    assert restored.current_branch() == "main"
+    assert _read(restored, ["id"]) == {"id": [7]}
+
+
+@pytest.mark.parametrize("options", [
+    {"scan.mode": "from-timestamp"},
+    {"scan.mode": "compacted-full"},
+    {"scan.snapshot-id": "1", "incremental-between": "0,1"},
+    {"scan.snapshot-id": "1", "scan.watermark": "123"},
+    {"scan.snapshot-id": "1", "scan.tag-name": "foo"},
+    {"scan.snapshot-id": "1", "scan.version": "1"},
+])
+def test_pin_validates_before_replacing_selectors(catalog, options):
+    table = catalog.get_table("db.events")
+    _write(table)
+    view = table.copy(options)
+    with pytest.raises(ValueError):
+        view.new_read_builder().new_scan().plan()
+    with pytest.raises(ValueError):
+        view.pin_read_view()
+    with pytest.raises(ValueError):
+        view.copy_with_snapshot(table.latest_snapshot())
+
+
+def test_schema_refresh_preserves_empty_and_incremental_views(catalog):
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_change import SchemaChange
+
+    table = catalog.get_table("db.events")
+    empty = table.pin_read_view()
+    _write(table)
+    delta = table.copy({"scan.mode": "latest-delta"}).pin_read_view()
+    incremental = table.copy({"incremental-between": "0,1"}).pin_read_view()
+    _write(table)
+    catalog.alter_table("db.events", [SchemaChange.add_column("extra", AtomicType("STRING"))])
+    for pinned in (empty, delta, incremental):
+        view = pinned.copy_with_latest_schema()
+        assert view.field_names == ["id", "label", "extra"]
+        assert view.is_snapshot_pinned()
+        assert view.resolve_snapshot() == pinned.resolve_snapshot()
+        assert _read(view, ["id"]) == {"id": [] if pinned is empty else [7]}
 
 
 def test_format_table_as_merge_source(catalog, tmp_path):

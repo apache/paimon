@@ -18,6 +18,7 @@
 from contextlib import closing
 from dataclasses import replace
 from datetime import time
+from decimal import Decimal
 from typing import Dict, List, Optional
 from unittest.mock import Mock, patch
 
@@ -117,6 +118,24 @@ def test_format_time_mapping_keeps_precision_on_worker(tmp_path):
     block, = restored()
     assert block.schema == expected_schema
     assert block.to_pydict() == {"id": data["clock"].to_pylist()}
+
+
+def test_format_decimal_partition_uses_typed_equality(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.decimal128(9, 2))])
+    table = _table(tmp_path, pa_schema=schema)
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(pa.table({'id': [1, 2], 'pt': [Decimal('1.00'), Decimal('2.00')]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    predicate = table.new_read_builder().new_predicate_builder().equal('pt', Decimal('1'))
+    with patch.object(CatalogFactory, 'create') as create:
+        create.return_value.get_table.return_value = table
+        provider = CatalogSplitProvider('default.data', {}, predicate=predicate, projection=['id'])
+        assert len(provider.splits()) == 1
+        task, = RayDatasource(provider).get_read_tasks(1)
+    assert [block.to_pydict() for block in task()] == [{'id': [1]}]
 
 
 def test_filter_keeps_unknown_row_count_with_limit(catalog_options):

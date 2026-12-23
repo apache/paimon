@@ -76,7 +76,9 @@ Write Arrow or pandas batches, publish a snapshot, overwrite data, and register 
 
 For format tables, create the writers and committer from the same overwrite builder. Each writer stages hidden files. Pass all writers' messages to one commit, including an empty list when there is no output. An empty overwrite clears an unpartitioned table or a fully specified partition. Dynamic partition overwrite replaces only partitions present in the output.
 
-Format tables publish files individually. Readers may see both old and new files during a commit. Avoid concurrent overwrite jobs on the same partition.
+Ray and Daft also stage format table appends. Only the task attempts selected by the coordinator publish files. A local append writer makes files visible as it writes them.
+
+Format tables publish files individually. Readers may see both old and new files during a commit. Avoid concurrent overwrite jobs on the same partition. If an older file uses the null partition marker as a literal value and the writer cannot safely replace the partition, the overwrite fails before publishing any files.
 
 [Read the guide](./writing).
 
