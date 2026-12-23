@@ -169,7 +169,7 @@ def test_from_path_uses_catalog_identity(catalog, tmp_path):
     {"scan.snapshot-id": "1", "incremental-between": "0,1"},
     {"scan.snapshot-id": "1", "scan.watermark": "123"},
     {"scan.snapshot-id": "1", "scan.tag-name": "foo"},
-    {"scan.snapshot-id": "1", "scan.version": "1"},
+    {"scan.tag-name": "foo", "scan.version": "1"},
 ])
 def test_pin_validates_before_replacing_selectors(catalog, options):
     table = catalog.get_table("db.events")
@@ -181,6 +181,20 @@ def test_pin_validates_before_replacing_selectors(catalog, options):
         view.pin_read_view()
     with pytest.raises(ValueError):
         view.copy_with_snapshot(table.latest_snapshot())
+
+
+@pytest.mark.parametrize("version,key", [("1", "scan.snapshot-id"), ("2", "scan.tag-name")])
+def test_pin_resolves_scan_version_before_checking_selectors(catalog, version, key):
+    table = catalog.get_table("db.events")
+    _write(table)
+    _write(table)
+    # A numeric tag takes precedence over the snapshot with the same name.
+    table.create_tag("2", 1)
+    view = table.copy({"scan.version": version, key: "overridden"})
+    assert view.pin_read_view().resolve_snapshot().id == 1
+    assert view.copy_with_snapshot(table.latest_snapshot()).resolve_snapshot().id == 2
+    assert view.options()[key] == "overridden"
+    assert view.options()["scan.version"] == version
 
 
 def test_schema_refresh_preserves_empty_and_incremental_views(catalog):

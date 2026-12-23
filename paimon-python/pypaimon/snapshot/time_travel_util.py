@@ -18,7 +18,7 @@
 """The util class of resolve snapshot from scan params for time travel."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Tuple
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -90,11 +90,28 @@ def _parse_timestamp_to_millis(timestamp_str: str) -> int:
     )
 
 
-def validate_time_travel_options(options):
+def resolve_time_travel_options(options: Options, tag_manager: TagManager) -> Tuple[Optional[str], Options]:
+    """Expand scan.version before checking exclusivity, as in Java's adaptScanVersion."""
+    if options.contains(CoreOptions.SCAN_VERSION):
+        # The version replaces an existing selector of the same kind. Keep
+        # the caller's options intact, including the overridden value.
+        values = dict(options.to_map())
+        version = options.get(CoreOptions.SCAN_VERSION)
+        values.pop(CoreOptions.SCAN_VERSION.key())
+        if tag_manager.get(version) is not None:
+            values[CoreOptions.SCAN_TAG_NAME.key()] = version
+        elif version.startswith('watermark-'):
+            values[CoreOptions.SCAN_WATERMARK.key()] = int(version[len('watermark-'):])
+        elif version and all('0' <= char <= '9' for char in version):
+            values[CoreOptions.SCAN_SNAPSHOT_ID.key()] = version
+        else:
+            raise ValueError("Cannot find a time travel version for %s" % version)
+        options = Options(values)
+
     keys = [key for key in SCAN_KEYS if options.contains_key(key)]
     if len(keys) > 1:
         raise ValueError(f"Only one of the following parameters may be set: {SCAN_KEYS}")
-    return keys[0] if keys else None
+    return (keys[0] if keys else None), options
 
 
 class TimeTravelUtil:
@@ -146,26 +163,9 @@ class TimeTravelUtil:
                 required manager is not provided
         """
 
-        # Java adaptScanVersion resolves tags before watermark prefixes and ids.
-        # Work on a copy so table.copy() retains its original effective options.
-        key = validate_time_travel_options(options)
+        key, options = resolve_time_travel_options(options, tag_manager)
         if key is None:
             return None
-        if key == CoreOptions.SCAN_VERSION.key():
-            values = dict(options.to_map())
-            version = options.get(CoreOptions.SCAN_VERSION)
-            values.pop(CoreOptions.SCAN_VERSION.key())
-            tag = tag_manager.get(version)
-            if tag is not None:
-                values[CoreOptions.SCAN_TAG_NAME.key()] = version
-            elif version.startswith('watermark-'):
-                values[CoreOptions.SCAN_WATERMARK.key()] = int(version[len('watermark-'):])
-            elif version and all('0' <= char <= '9' for char in version):
-                values[CoreOptions.SCAN_SNAPSHOT_ID.key()] = version
-            else:
-                raise ValueError("Cannot find a time travel version for %s" % version)
-            options = Options(values)
-            key = validate_time_travel_options(options)
         core_options = CoreOptions(options)
 
         if key == CoreOptions.SCAN_TAG_NAME.key():
