@@ -1130,11 +1130,12 @@ public class BlobTableTest extends TableTestBase {
     void testBlobAccessLog() throws Exception {
         createTableDefault();
         FileStoreTable source = getTableDefault();
-        write(source, GenericRow.of(0, null, new BlobData(new byte[] {1})));
+        write(source, GenericRow.of(0, null, new BlobData(new byte[] {0})));
         write(
                 source,
-                GenericRow.of(1, null, new BlobData(new byte[] {0})),
-                GenericRow.of(2, null, new BlobData(blobBytes)));
+                GenericRow.of(1, null, new BlobData(new byte[] {1})),
+                GenericRow.of(2, null, new BlobData(blobBytes)),
+                GenericRow.of(3, null, new BlobData(new byte[] {3})));
         int fieldId = source.rowType().getFields().get(2).id();
         Identifier viewId = identifier("access_view");
         catalog.createTable(
@@ -1170,23 +1171,44 @@ public class BlobTableTest extends TableTestBase {
             assertThat(output.size()).isZero();
 
             logger.setLevel(Level.TRACE);
-            String identity =
+            String target =
                     String.format(
-                            " source_table=%s field_id=%s row_id=2%n",
-                            identifier().getFullName(), fieldId);
-            String contentEvent = "event=CONTENT_ACCESS" + identity;
-            String descriptorEvent = "event=DESCRIPTOR_ACCESS" + identity;
+                            "source_table=%s field_id=%s", identifier().getFullName(), fieldId);
+            Function<Long, String> contentLog =
+                    id -> String.format("event=CONTENT_ACCESS %s row_id=%d%n", target, id);
+            String contentEvent = contentLog.apply(2L);
+            String descriptorEvent = String.format("event=DESCRIPTOR_ACCESS %s row_id=2%n", target);
 
             assertThat(readBlobs(source, 2, 2, 2).get(0).toData()).isEqualTo(blobBytes);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
             output.reset();
 
+            // Select positions 0 and 2 in the second Blob file (firstRowId = 1).
+            ReadBuilder sparse =
+                    new RowTrackingTable(source)
+                            .newReadBuilder()
+                            .withProjection(new int[] {3, 2})
+                            .withRowRanges(Arrays.asList(new Range(1, 1), new Range(3, 3)));
+            List<Long> rowIds = new ArrayList<>();
+            sparse.newRead()
+                    .createReader(sparse.newScan().plan())
+                    .forEachRemaining(
+                            row -> {
+                                long rowId = row.getLong(0);
+                                assertThat(row.getBlob(1).toData()).containsExactly((byte) rowId);
+                                rowIds.add(rowId);
+                            });
+            assertThat(rowIds).isEqualTo(Arrays.asList(1L, 3L));
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .isEqualTo(rowIds.stream().map(contentLog).collect(Collectors.joining()));
+            output.reset();
+
             List<Blob> refs = readBlobs(descriptors, 2, 1, 2);
             assertThat(output.size()).isZero();
             // Access the previous row after the reader has advanced.
-            assertThat(refs.get(0).toData()).containsExactly((byte) 0);
+            assertThat(refs.get(0).toData()).containsExactly((byte) 1);
             assertThat(output.toString(StandardCharsets.UTF_8.name()))
-                    .isEqualTo(contentEvent.replace("row_id=2", "row_id=1"));
+                    .isEqualTo(contentLog.apply(1L));
             output.reset();
 
             Blob ref = refs.get(1);
