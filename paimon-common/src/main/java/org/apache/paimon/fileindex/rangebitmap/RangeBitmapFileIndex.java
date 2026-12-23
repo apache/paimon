@@ -169,6 +169,9 @@ public class RangeBitmapFileIndex implements FileIndexer {
 
         @Override
         public FileIndexResult visitBetween(FieldRef fieldRef, Object from, Object to) {
+            if (from == null || to == null) {
+                return new BitmapIndexResult(RoaringBitmap32::new);
+            }
             return new BitmapIndexResult(
                     () -> {
                         RoaringBitmap32 gte = bitmap.gte(converter.apply(from));
