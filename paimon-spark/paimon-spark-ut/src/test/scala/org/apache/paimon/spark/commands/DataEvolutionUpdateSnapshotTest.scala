@@ -106,6 +106,31 @@ class DataEvolutionUpdateSnapshotTest extends PaimonSparkTestBase {
     }
   }
 
+  test("Self-MERGE on _ROW_ID rejects partition value changes") {
+    withTable("t") {
+      sql(
+        "CREATE TABLE t (id INT, region STRING) USING paimon PARTITIONED BY (region) " +
+          "TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true', " +
+          "'data-evolution.enabled' = 'true')")
+      sql("INSERT INTO t VALUES (1, 'west')")
+      val snapshots = "SELECT snapshot_id FROM `t$snapshots`"
+      val before = sql(snapshots).collect().toSeq
+
+      val failure = intercept[Exception] {
+        sql("""
+              |MERGE INTO t AS target
+              |USING t AS source
+              |ON target._ROW_ID = source._ROW_ID
+              |WHEN MATCHED THEN UPDATE SET region = 'east'
+              |""".stripMargin).collect()
+      }
+      assert(
+        hasMessage(failure, "Cannot change partition column 'region' in Data Evolution MERGE."),
+        failure.toString)
+      checkAnswer(sql(snapshots), before)
+    }
+  }
+
   test("V1 update detects a concurrent update after its snapshot is pinned") {
     withSparkSQLConf(
       "spark.paimon.write.use-v2-write" -> "false",
