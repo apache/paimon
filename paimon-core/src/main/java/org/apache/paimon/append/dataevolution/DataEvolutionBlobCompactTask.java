@@ -46,6 +46,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.LongCounter;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RangeHelper;
 
 import javax.annotation.Nullable;
 
@@ -222,9 +223,10 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
     /**
      * When planning uses anchor-level DV metadata without reading physical DV bitmaps on the
      * coordinator, a skewed delete inside one normal file may over-pack healthy blob files with
-     * qualifying deleted blob files into one task. Re-evaluate each disjoint file here on the
-     * worker against its exact DV count using the same target-size grouping rules so healthy files
-     * are left untouched without write amplification or oversized outputs.
+     * qualifying deleted blob files into one task. Re-evaluate each file here on the worker against
+     * its exact DV count while keeping overlapping version ranges atomic via {@link RangeHelper},
+     * then re-group with the same target-size rules so healthy standalone files are left untouched
+     * without write amplification or oversized outputs.
      */
     private static List<List<DataFileMeta>> refineCompactionGroups(
             CoreOptions options,
@@ -233,14 +235,12 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
             throws IOException {
         if (deletionVectorCursor == null
                 || !options.deletionVectorsEnabled()
-                || !options.blobCompactionRemoveDeletedPayloads()
-                || hasOverlappingRanges(sortedCompactBefore)) {
+                || !options.blobCompactionRemoveDeletedPayloads()) {
             return Collections.singletonList(sortedCompactBefore);
         }
 
         long blobTargetFileSize = options.blobTargetFileSize();
         double threshold = options.blobCompactionDeleteRatioThreshold();
-        List<List<DataFileMeta>> singleFileGroups = new ArrayList<>(sortedCompactBefore.size());
         Map<DataFileMeta, DataEvolutionCompactCoordinator.BlobReclaimInfo> exactReclaimInfo =
                 new HashMap<>(sortedCompactBefore.size());
         for (DataFileMeta file : sortedCompactBefore) {
@@ -249,24 +249,16 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                     file,
                     DataEvolutionCompactCoordinator.blobReclaimInfoForCount(
                             file, currentDeleted, blobTargetFileSize, threshold));
-            singleFileGroups.add(Collections.singletonList(file));
         }
+
+        RangeHelper<DataFileMeta> rangeHelper = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
+        List<List<DataFileMeta>> rowRangeGroups =
+                rangeHelper.mergeOverlappingRanges(sortedCompactBefore);
 
         List<List<DataFileMeta>> refined = new ArrayList<>();
         DataEvolutionCompactCoordinator.addFileGroupsToCompact(
-                refined, singleFileGroups, exactReclaimInfo, blobTargetFileSize);
+                refined, rowRangeGroups, exactReclaimInfo, blobTargetFileSize);
         return refined;
-    }
-
-    private static boolean hasOverlappingRanges(List<DataFileMeta> sortedFiles) {
-        for (int i = 1; i < sortedFiles.size(); i++) {
-            Range previous = sortedFiles.get(i - 1).nonNullRowIdRange();
-            Range current = sortedFiles.get(i).nonNullRowIdRange();
-            if (current.from <= previous.to) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private FileWriter<InternalRow, DataFileMeta> createBlobFileWriter(

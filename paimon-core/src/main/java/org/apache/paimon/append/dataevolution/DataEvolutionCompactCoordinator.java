@@ -441,7 +441,7 @@ public class DataEvolutionCompactCoordinator {
                     groupEstimatedSize += info.estimatedSize;
                     groupHasDvReclaim |= info.needsReclaim;
                 }
-                if (taskHasDvReclaim
+                if ((taskHasDvReclaim || groupHasDvReclaim)
                         && !taskFiles.isEmpty()
                         && taskFileSize + groupEstimatedSize > blobTargetFileSize) {
                     if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {

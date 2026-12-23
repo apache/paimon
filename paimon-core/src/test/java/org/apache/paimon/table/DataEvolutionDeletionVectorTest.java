@@ -3635,6 +3635,74 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
     }
 
     @Test
+    public void testSkewedOverlappingPartialUpdateBlobGroupDoesNotRewriteHealthyNeighbors()
+            throws Exception {
+        String tableName = "skewed_overlapping_partial_update_no_healthy_rewrite";
+        int blobPayloadSize = 64 * 1024;
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "300 KB");
+        writeLargeBlobRows(table, 100, blobPayloadSize);
+
+        assertThat(normalFiles(table)).hasSize(1);
+        List<DataFileMeta> initialBlobs = blobFiles(table);
+        assertThat(initialBlobs).hasSize(20);
+        DataFileMeta healthyB1 = initialBlobs.get(1);
+        DataFileMeta healthyB2 = initialBlobs.get(2);
+
+        // Add a small overlapping partial-update blob file on B0 (rows 0..4).
+        writePartialBlobFile(table, 0L, 5, Collections.singletonMap(0, new byte[] {42}));
+        assertThat(blobFiles(table)).hasSize(21);
+
+        // Delete 100% of B0 (rows 0..4) and B3..B19 (rows 15..99) -> 90% group deletion ratio,
+        // leaving B1 (rows 5..9) and B2 (rows 10..14) completely healthy (0% deleted).
+        long[] deleted = new long[90];
+        for (int i = 0; i < 5; i++) {
+            deleted[i] = i;
+        }
+        for (int i = 0; i < 85; i++) {
+            deleted[5 + i] = 15L + i;
+        }
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 99), deleted)));
+
+        Map<String, String> compactOptions = new HashMap<>();
+        compactOptions.put(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key(), "0.3");
+        compactOptions.put(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "300 KB");
+        FileStoreTable compactTable = getTable(identifier(tableName)).copy(compactOptions);
+
+        // Confirm the coordinator packs [B0, B0_update, B1, B2] into the first task so worker-side
+        // overlapping refinement is actually exercised.
+        List<DataEvolutionCompactTask> plannedTasks = planAllCompactionTasks(compactTable, true);
+        assertThat(plannedTasks).isNotEmpty();
+        assertThat(plannedTasks.get(0).compactBefore()).hasSize(4);
+        assertThat(plannedTasks.get(0).compactBefore())
+                .extracting(DataFileMeta::fileName)
+                .contains(healthyB1.fileName(), healthyB2.fileName());
+
+        compactDataEvolutionTable(compactTable, true);
+
+        table = getTable(identifier(tableName)).copy(compactOptions);
+        List<DataFileMeta> afterBlobs = blobFiles(table);
+        // B0 + B0_update compacted into one tiny all-NULL [0..4] file.
+        assertThat(afterBlobs.get(0).nonNullRowIdRange()).isEqualTo(new Range(0, 4));
+        assertThat(afterBlobs.get(0).deleteRowCount()).contains(5L);
+        assertThat(afterBlobs.get(0).fileSize()).isLessThan(4096L);
+        // Healthy B1 and B2 keep their exact original file names (zero healthy rewrites, and no
+        // ~640 KB oversized merged blob file).
+        assertThat(afterBlobs.get(1).fileName()).isEqualTo(healthyB1.fileName());
+        assertThat(afterBlobs.get(2).fileName()).isEqualTo(healthyB2.fileName());
+        for (DataFileMeta blob : afterBlobs) {
+            assertThat(blob.fileSize()).isLessThanOrEqualTo(350L * 1024L);
+        }
+        long totalPurged = afterBlobs.stream().mapToLong(f -> f.deleteRowCount().orElse(0L)).sum();
+        assertThat(totalPurged).isEqualTo(90L);
+        for (int i = 3; i < afterBlobs.size(); i++) {
+            assertThat(afterBlobs.get(i).fileSize()).isLessThan(4096L);
+        }
+
+        assertLargeBlobRowsWithRowIds(table, 100, blobPayloadSize, deleted);
+    }
+
+    @Test
     public void testCoordinatorWithMaxPlannedSizeEndsEarlyAndResumesAcrossSnapshots()
             throws Exception {
         String tableName = "coordinator_budget_early_stop";
