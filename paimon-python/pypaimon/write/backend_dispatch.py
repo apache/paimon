@@ -245,9 +245,10 @@ def prepare_native_commit(owner, messages, *, batch=False):
     if owner._python_commit is not None or not owner.table.options.native_commit_enabled():
         return None
 
-    # Native publication does not implement REST leases. Select the backend
+    # Native publication lacks REST leases and duplicate file filtering. Select the backend
     # before any mutation, independently of the data writer.
-    if owner.table.options.rest_commit_retry_acquire_lock() is True:
+    if (owner.table.options.rest_commit_retry_acquire_lock() is True
+            or owner.table.options.commit_discard_duplicate_files() is True):
         return None
 
     def prepare():

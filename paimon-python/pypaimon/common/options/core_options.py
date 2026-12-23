@@ -865,6 +865,14 @@ class CoreOptions:
                           "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
     )
 
+    COMMIT_DISCARD_DUPLICATE_FILES: ConfigOption[bool] = (
+        ConfigOptions.key("commit.discard-duplicate-files")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Discard files already present in the current snapshot on append. "
+                          "Requires scanning the affected partitions at commit time.")
+    )
+
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
         ConfigOptions.key("commit.max-retries")
         .int_type()
@@ -1867,6 +1875,9 @@ class CoreOptions:
 
     def rest_commit_lock_enabled(self) -> bool:
         return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
+
+    def commit_discard_duplicate_files(self) -> bool:
+        return self.options.get(CoreOptions.COMMIT_DISCARD_DUPLICATE_FILES)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)
