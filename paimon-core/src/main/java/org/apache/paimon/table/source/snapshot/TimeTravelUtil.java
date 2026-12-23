@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
@@ -36,8 +37,7 @@ import javax.annotation.Nullable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -51,9 +51,10 @@ import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP_MILLIS;
 import static org.apache.paimon.CoreOptions.SCAN_VERSION;
 import static org.apache.paimon.CoreOptions.SCAN_WATERMARK;
+import static org.apache.paimon.CoreOptions.TIME_TRAVEL_KEYS;
+import static org.apache.paimon.CoreOptions.TIME_TRAVEL_OPTIONS;
 import static org.apache.paimon.utils.DateTimeUtils.parseTimestampData;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
-import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.SnapshotManager.retryEarliestSnapshot;
 
 /** The util class of resolve snapshot from scan params for time travel. */
@@ -61,48 +62,41 @@ public class TimeTravelUtil {
 
     private static final String WATERMARK_PREFIX = "watermark-";
 
-    private static final String[] SCAN_KEYS = {
-        SCAN_SNAPSHOT_ID.key(),
-        SCAN_TAG_NAME.key(),
-        SCAN_WATERMARK.key(),
-        SCAN_TIMESTAMP.key(),
-        SCAN_TIMESTAMP_MILLIS.key(),
-        SCAN_VERSION.key()
-    };
-
     @Nullable
     public static Snapshot tryTravelOrLatest(FileStoreTable table) {
         return tryTravelToSnapshot(table).orElseGet(() -> table.latestSnapshot().orElse(null));
     }
 
     public static Optional<Snapshot> tryTravelToSnapshot(FileStoreTable table) {
-        return tryTravelToSnapshot(
-                table.coreOptions().toConfiguration(), table.snapshotManager(), table.tagManager());
+        Options options = table.coreOptions().toConfiguration();
+        if (options.contains(SCAN_VERSION)) {
+            options = new Options(options.toMap());
+        }
+        return tryTravelToSnapshot(options, table.snapshotManager(), table.tagManager());
     }
 
     public static Optional<Snapshot> tryTravelToSnapshot(
             Options options, SnapshotManager snapshotManager, TagManager tagManager) {
-        // Resolve the version first so a dynamic version can override a persisted snapshot ID.
         adaptScanVersion(options, tagManager);
 
-        List<String> scanHandleKey = new ArrayList<>(1);
-        for (String key : SCAN_KEYS) {
-            if (options.containsKey(key)) {
-                scanHandleKey.add(key);
+        String key = null;
+        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+            if (options.contains(option)) {
+                if (key != null) {
+                    throw new IllegalArgumentException(
+                            "Only one of the following parameters may be set : "
+                                    + TIME_TRAVEL_OPTIONS.stream()
+                                            .map(ConfigOption::key)
+                                            .collect(Collectors.toList()));
+                }
+                key = option.key();
             }
         }
 
-        if (scanHandleKey.isEmpty()) {
+        if (key == null) {
             return Optional.empty();
         }
 
-        checkArgument(
-                scanHandleKey.size() == 1,
-                String.format(
-                        "Only one of the following parameters may be set : %s",
-                        Arrays.toString(SCAN_KEYS)));
-
-        String key = scanHandleKey.get(0);
         CoreOptions coreOptions = new CoreOptions(options);
         Snapshot snapshot;
         if (key.equals(SCAN_SNAPSHOT_ID.key())) {
@@ -141,12 +135,21 @@ public class TimeTravelUtil {
     }
 
     public static boolean hasTimeTravelOptions(Options options) {
-        for (String key : SCAN_KEYS) {
+        for (String key : TIME_TRAVEL_KEYS) {
             if (options.containsKey(key)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** Dynamic overrides to pin an existing read to one snapshot. */
+    public static Map<String, String> snapshotOptions(long snapshotId) {
+        Map<String, String> options = new HashMap<>();
+        TIME_TRAVEL_KEYS.forEach(key -> options.put(key, null));
+        options.put(CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
+        options.put(SCAN_SNAPSHOT_ID.key(), String.valueOf(snapshotId));
+        return options;
     }
 
     /** Replaces scan.version with the corresponding tag, watermark, or snapshot ID in place. */

@@ -171,6 +171,7 @@ public class CatalogUtils {
     }
 
     public static void validateCreateTable(Schema schema, boolean dataTokenEnabled) {
+        schema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         Options options = Options.fromMap(schema.options());
         checkArgument(
                 !options.get(AUTO_CREATE),

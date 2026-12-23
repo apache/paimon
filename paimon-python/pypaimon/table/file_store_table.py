@@ -703,7 +703,7 @@ class FileStoreTable(Table):
 
         new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                    new_table_schema, catalog_env)
-        if resolve_time_travel and not preserve_snapshot:
+        if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:

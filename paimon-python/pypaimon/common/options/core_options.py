@@ -695,6 +695,22 @@ class CoreOptions:
         )
     )
 
+    # Point-in-time selectors are dynamic only, matching Java CoreOptions.
+    TIME_TRAVEL_KEYS = [
+        SCAN_VERSION.key(),
+        SCAN_SNAPSHOT_ID.key(),
+        SCAN_TAG_NAME.key(),
+        SCAN_WATERMARK.key(),
+        SCAN_TIMESTAMP.key(),
+        SCAN_TIMESTAMP_MILLIS.key(),
+    ]
+
+    @staticmethod
+    def validate_schema_option(key: str) -> None:
+        if key in CoreOptions.TIME_TRAVEL_KEYS or key == 'log.scan.timestamp-millis':
+            raise ValueError(
+                f"Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema.")
+
     SCAN_FILE_CREATION_TIME_MILLIS: ConfigOption[int] = (
         ConfigOptions.key("scan.file-creation-time-millis")
         .long_type()

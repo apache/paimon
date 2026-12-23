@@ -170,6 +170,38 @@ public class SchemaManagerTest {
                 .hasMessageContaining("Sequence field: 'f4' can not be found in table schema.");
     }
 
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "scan.snapshot-id",
+                "scan.tag-name",
+                "scan.watermark",
+                "scan.timestamp",
+                "scan.timestamp-millis",
+                "log.scan.timestamp-millis",
+                "scan.version"
+            })
+    public void testTimeTravelOptionsAreDynamicOnly(String key) throws Exception {
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        Schema invalid = Schema.newBuilder().column("id", DataTypes.INT()).option(key, "1").build();
+        assertThatThrownBy(() -> manager.createTable(invalid))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key)
+                .hasMessageContaining("dynamic option");
+        assertThat(manager.latest()).isEmpty();
+
+        TableSchema original = manager.createTable(schema);
+        assertThatThrownBy(() -> manager.commit(TableSchema.create(1, invalid)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(() -> manager.commitChanges(SchemaChange.setOption(key, "1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key)
+                .hasMessageContaining("dynamic option");
+        assertThat(manager.latest()).contains(original);
+    }
+
     @Test
     public void testUpdateOptions() throws Exception {
         retryArtificialException(() -> manager.createTable(this.schema));

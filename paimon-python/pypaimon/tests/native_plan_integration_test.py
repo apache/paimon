@@ -166,14 +166,12 @@ class NativePlanIntegrationTest(unittest.TestCase):
             rb = native_table.new_read_builder()
             rb.new_read().to_arrow(rb.new_scan().plan().splits())
 
-    def test_copy_removed_persisted_scan_option_uses_native(self):
-        # The resolved schema must replace, rather than merge, persisted options.
-        self.cat.create_table('default.snapopt_t', Schema.from_pyarrow_schema(
-            self.schema, options={'scan.snapshot-id': '1'}), False)
+    def test_copy_removed_dynamic_scan_option_uses_native(self):
+        self.cat.create_table('default.snapopt_t', Schema.from_pyarrow_schema(self.schema), False)
         self._write('snapopt_t', [{'k': 1, 'v': 'a'}])   # snapshot 1
         self._write('snapopt_t', [{'k': 2, 'v': 'b'}])   # snapshot 2
-        native = self.cat.get_table('default.snapopt_t').copy(
-            {'scan.snapshot-id': None, 'scan.native-plan.enabled': 'true'})
+        historical = self.cat.get_table('default.snapopt_t').copy({'scan.snapshot-id': '1'})
+        native = historical.copy({'scan.snapshot-id': None, 'scan.native-plan.enabled': 'true'})
         builder = native.new_read_builder()
         scan = builder.new_scan()
         with patch(

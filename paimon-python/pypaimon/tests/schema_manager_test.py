@@ -552,6 +552,20 @@ class TestOptionValidation(unittest.TestCase):
             options=options or {},
         )
 
+    def test_time_travel_options_are_dynamic_only(self):
+        for key in ('scan.snapshot-id', 'scan.tag-name', 'scan.watermark', 'scan.timestamp',
+                    'scan.timestamp-millis', 'log.scan.timestamp-millis', 'scan.version'):
+            with self.subTest(key=key):
+                manager = SchemaManager(self.file_io, f'{self.table_path}_{key}')
+                with self.assertRaisesRegex(ValueError, f'{key}.*dynamic option'):
+                    manager.create_table(self._schema({key: '1'}))
+                self.assertIsNone(manager.latest())
+                manager.create_table(self._schema({'scan.mode': 'latest-full'}))
+                with self.assertRaisesRegex(RuntimeError, f'{key}.*dynamic option'):
+                    manager.commit_changes([SetOption(key, '1')])
+                self.assertEqual(manager.latest().id, 0)
+                self.assertNotIn(key, manager.latest().options)
+
     def test_create_rejects_invalid_target_file_row_num(self):
         key = CoreOptions.TARGET_FILE_ROW_NUM.key()
         max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()

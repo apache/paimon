@@ -511,8 +511,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
 
-        if (tryTimeTravel) {
-            // see if merged options contain time travel option
+        if (tryTimeTravel && TimeTravelUtil.hasTimeTravelOptions(newOptions)) {
             newTableSchema =
                     tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
         }

@@ -73,28 +73,15 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  */
 public class ChainGroupReadTable extends FallbackReadFileStoreTable {
 
-    /**
-     * Options that cannot be safely passed to branch tables during copy because they would
-     * interfere with branch-specific configurations. If dynamic options contain any of these, an
-     * error is thrown since we cannot fulfill the copy contract (which expects all options to be
-     * passed through).
-     */
-    private static final Set<String> UNSAFE_COPY_OPTIONS =
-            Collections.unmodifiableSet(
-                    new HashSet<>(
-                            Arrays.asList(
-                                    CoreOptions.MERGE_ENGINE.key(),
-                                    CoreOptions.BUCKET.key(),
-                                    CoreOptions.BUCKET_KEY.key(),
-                                    CoreOptions.SEQUENCE_FIELD.key(),
-                                    CoreOptions.SCAN_MODE.key(),
-                                    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-                                    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-                                    CoreOptions.SCAN_TIMESTAMP.key(),
-                                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-                                    CoreOptions.SCAN_TAG_NAME.key(),
-                                    CoreOptions.SCAN_VERSION.key(),
-                                    CoreOptions.SCAN_WATERMARK.key())));
+    /** Table options owned by each branch. Time travel options belong to the current read. */
+    private static final List<String> BRANCH_OPTIONS =
+            Arrays.asList(
+                    CoreOptions.MERGE_ENGINE.key(),
+                    CoreOptions.BUCKET.key(),
+                    CoreOptions.BUCKET_KEY.key(),
+                    CoreOptions.SEQUENCE_FIELD.key(),
+                    CoreOptions.SCAN_MODE.key(),
+                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key());
 
     public ChainGroupReadTable(FileStoreTable snapshotStoreTable, FileStoreTable deltaStoreTable) {
         super(snapshotStoreTable, deltaStoreTable, true);
@@ -205,7 +192,7 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
 
         // Override branch-owned options with sourceTable's values to preserve
         // branch-specific configurations
-        for (String key : UNSAFE_COPY_OPTIONS) {
+        for (String key : BRANCH_OPTIONS) {
             String sourceValue = sourceTable.schema().options().get(key);
             if (sourceValue != null) {
                 result.put(key, sourceValue);

@@ -87,6 +87,12 @@ public class TimeTravelUtilsTest extends ScannerTestBase {
                         .orElse(null);
         assertTrue(snapshot.id() == 1);
 
+        Options legacy = new Options();
+        legacy.set("log.scan.timestamp-millis", String.valueOf(ts));
+        assertThat(TimeTravelUtil.hasTimeTravelOptions(legacy)).isTrue();
+        assertThat(TimeTravelUtil.tryTravelToSnapshot(legacy, snapshotManager, null))
+                .contains(snapshot);
+
         table.createTag("tag3", 3);
         optMap.clear();
         optMap.put("scan.tag-name", "tag3");

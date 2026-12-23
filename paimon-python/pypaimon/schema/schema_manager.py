@@ -851,6 +851,9 @@ def _validate_sequence_field_option(value: Optional[str]) -> None:
 def _validate_options(options: dict, previous_options: Optional[dict] = None):
     from pypaimon.common.options.core_options import MergeEngine
 
+    for key in options:
+        CoreOptions.validate_schema_option(key)
+
     key = CoreOptions.MERGE_ENGINE.key()
     # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
     previous_engine = (previous_options or {}).get(key, CoreOptions.MERGE_ENGINE.default_value())
