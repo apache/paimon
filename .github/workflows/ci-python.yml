@@ -56,8 +56,11 @@ jobs:
           # Keep the CI wheel on RC2 with the bindings from paimon-rust #1819, #1820 and #1821.
           patches=(
             1b1e460bf77d8d566d30d3962c15d3b163186b3f
+            71ef567513b73f70adb6b55a617725a8106b7207
             4a0f610a4913dc73822265b912739bb604ef2ec3
+            d87917f8660ae0485b9ef70cb2bfd974335bf657
             4c122892668fbc5920b6f35259eb503214562a59
+            63116cad5350650f0ee81f62d5fcb26eb4182494
           )
           git fetch --no-tags --depth=2 origin "${patches[@]}"
           git cherry-pick --no-commit "${patches[@]}"

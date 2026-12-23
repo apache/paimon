@@ -1519,13 +1519,6 @@ def _native_matches(source, native_keys, mode):
     closed = getattr(source, "closed", "both")
     left_closed = closed in ("both", "left")
     right_closed = closed in ("both", "right")
-    if source._time_keys.dtype.kind == "i":
-        # An open fractional endpoint still includes the last whole tick.
-        left_closed |= preceding != int(preceding)
-        right_closed |= following != int(following)
-        preceding, following = int(preceding), int(following)
-        if tolerance is not None:
-            tolerance = int(tolerance)
     kernel = _temporal_match_kernel()
     targets, keys, codes = native_keys
     bounds = np.asarray([source._index.get(key, (0, 0)) for key in keys],
