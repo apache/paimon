@@ -86,6 +86,10 @@ def read_primary_key_batch(query, results):
         if deletion is not None:
             dv = DeletionVector.read(table.file_io, deletion)
             ordered = [position for position in ordered if not dv.is_deleted(position)]
+            # The ranges already exclude deleted rows. Keep the original split
+            # intact in case we fall back to individual lookups.
+            data = copy(data)
+            data.data_deletion_files = None
         rows = reader.to_arrow([IndexedSplit(data, _ranges(ordered))])
         # Compacted source files are key-sorted. DVs preserve that physical
         # order; a tombstone or merge that removes additional rows prevents a
