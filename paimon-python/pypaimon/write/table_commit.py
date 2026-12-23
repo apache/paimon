@@ -17,6 +17,7 @@
 
 from typing import Dict, List, Optional
 
+from pypaimon.table import Table, sink
 from pypaimon.write.backend_dispatch import (
     abort_table_commit, close_table_commit, commit_table_messages, prepare_native_commit,
     truncate_partitions_commit, truncate_table_commit,
@@ -40,11 +41,9 @@ class TableCommit:
       on every call and may be reused for many commits.
     """
 
-    def __init__(self, table, commit_user: str, static_partition: Optional[dict]):
-        from pypaimon.table.file_store_table import FileStoreTable
-
+    def __init__(self, table: Table, commit_user: str, static_partition: Optional[dict]):
         validate_commit_options(table.options)
-        self.table: FileStoreTable = table
+        self.table = table
         self.commit_user = commit_user
         self.overwrite_partition = static_partition
 
@@ -81,10 +80,10 @@ class TableCommit:
         return close_table_commit(self)
 
 
-class BatchTableCommit(TableCommit):
+class BatchTableCommit(TableCommit, sink.BatchTableCommit):
     """Batch-mode commit; supports at most one commit per instance."""
 
-    def __init__(self, table, commit_user: str, static_partition: Optional[dict]):
+    def __init__(self, table: Table, commit_user: str, static_partition: Optional[dict]):
         super().__init__(table, commit_user, static_partition)
         self._batch_committed = False
 
@@ -121,7 +120,7 @@ class StreamTableCommit(TableCommit):
     :meth:`StreamTableWrite.prepare_commit`.
     """
 
-    def __init__(self, table, commit_user: str):
+    def __init__(self, table: Table, commit_user: str):
         super().__init__(table, commit_user, None)
 
     def commit(

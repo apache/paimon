@@ -96,6 +96,7 @@ class _StubTable:
 
     def __init__(self, fields, entries, partition_fields=None):
         self.fields = fields
+        self.primary_keys: List[str] = []
         self.partition_keys_fields = partition_fields or []
         self.partition_keys: List[str] = [
             f.name for f in self.partition_keys_fields]

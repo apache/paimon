@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import pyarrow as pa
 
 from pypaimon.table.row.blob import BlobConsumer
+from pypaimon.table import sink
 from pypaimon.write.backend_dispatch import (
     initialize_write, prepare_batch_write, prepare_write_commit,
 )
@@ -113,7 +114,7 @@ class TableWrite:
         return prepare_write_commit(self, commit_identifier)
 
 
-class BatchTableWrite(TableWrite):
+class BatchTableWrite(TableWrite, sink.BatchTableWrite):
     def __init__(self, table, commit_user, static_partition: Optional[dict] = None,
                  *, restore_snapshot_id=None):
         super().__init__(table, commit_user, static_partition,

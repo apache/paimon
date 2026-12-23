@@ -27,9 +27,9 @@ from pypaimon.write.row_utils import require_columns
 def _authorize_update(table):
     """Require the same whole-table grant as plan_all for fast paths."""
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
-    from pypaimon.read.auth_support import authorize
+    from pypaimon.read.auth_support import authorize, table_query_auth
 
-    query_auth = table.catalog_environment.table_query_auth(table.options, table.identifier)
+    query_auth = table_query_auth(table)
     if authorize(table, query_auth, None) is not None:
         raise TableNoPermissionException(table.identifier)
 

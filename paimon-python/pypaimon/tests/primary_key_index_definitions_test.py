@@ -54,6 +54,12 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
 
 
+def _search_table(schema):
+    return SimpleNamespace(
+        fields=schema.fields, primary_keys=schema.primary_keys, partition_keys=schema.partition_keys,
+        options=CoreOptions.from_dict(schema.options), table_schema=schema)
+
+
 class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
 
     def test_duplicate_columns_report_the_configured_declaration_key(self):
@@ -173,8 +179,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 "fields.embedding.pk-vector.index.type": "vindex",
                 "pk-full-text.index.columns": "content",
             })
-        table = SimpleNamespace(
-            fields=schema.fields, table_schema=schema, partition_keys=[])
+        table = _search_table(schema)
 
         vector = (VectorSearchBuilderImpl(table)
                   .with_vector_column("embedding")
@@ -200,8 +205,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 primary_keys=['id'],
                 options={"pk-full-text.index.columns": "content",
                          "global-index.search-mode": mode})
-            table = SimpleNamespace(
-                fields=fields, table_schema=schema, partition_keys=[])
+            table = _search_table(schema)
             return (FullTextSearchBuilderImpl(table)
                     .with_query("content", "paimon").with_limit(2))
 
@@ -215,8 +219,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 "global-index.search-mode": "full",
                 "full-text-index.search-mode": "fast",
             })
-        table = SimpleNamespace(
-            fields=fields, table_schema=schema, partition_keys=[])
+        table = _search_table(schema)
         self.assertIsInstance(
             FullTextSearchBuilderImpl(table)
             .with_query("content", "paimon")
@@ -235,7 +238,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                     'pk-full-text.index.columns'):
             with self.subTest(key=key):
                 schema = TableSchema(fields=[field], options={key: 'content'})
-                table = SimpleNamespace(fields=[field], table_schema=schema, partition_keys=[])
+                table = _search_table(schema)
                 builder = FullTextSearchBuilderImpl(table).with_query('content', 'paimon').with_limit(2)
                 self.assertIsNone(builder._primary_key_full_text_definition())
 

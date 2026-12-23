@@ -44,16 +44,15 @@ class BranchesTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["branch_name"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        branch_manager = self.base_table.branch_manager()
-        names = list(branch_manager.branches())
+        names = self.base_table.list_branches()
         create_times: List[int] = []
         for name in names:
             branch_path = BranchManager.branch_path(
-                self.base_table.table_path, name)
+                self.base_table.location(), name)
             ms = _read_mtime_ms(self.base_table.file_io, branch_path)
             # ``create_time`` is declared NOT NULL. When the backing
             # store cannot return an mtime (some remote object stores

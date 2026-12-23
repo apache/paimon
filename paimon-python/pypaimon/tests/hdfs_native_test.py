@@ -371,6 +371,7 @@ class HdfsNativeFileIOOpsTest(unittest.TestCase):
         self.assertEqual(info.size, 42)
         self.assertEqual(info.type, pafs.FileType.File)
         self.assertIsNotNone(info.mtime)
+        self.assertEqual(info.mtime_ns, 1700000000000000000)
 
     def test_list_status(self):
         self._mock_client.list_status.return_value = iter([

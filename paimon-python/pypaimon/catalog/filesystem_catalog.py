@@ -46,7 +46,7 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
@@ -150,7 +150,7 @@ class FileSystemCatalog(Catalog):
             return self._load_system_table(identifier)
         return self._load_data_table(identifier)
 
-    def _load_data_table(self, identifier: Identifier) -> FileStoreTable:
+    def _load_data_table(self, identifier: Identifier) -> Table:
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
@@ -166,7 +166,7 @@ class FileSystemCatalog(Catalog):
             supports_version_management=False
         )
 
-        return FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        return table_factory.create_table(self.file_io, identifier, table_path, table_schema, catalog_environment)
 
     def _load_system_table(self, identifier: Identifier) -> Table:
         from pypaimon.table.system import system_table_loader
@@ -350,7 +350,7 @@ class FileSystemCatalog(Catalog):
             commit.close()
 
     # ===================== Tag CRUD =====================
-    # Thin wrappers that delegate to FileStoreTable's existing tag helpers
+    # Thin wrappers that delegate to the table's tag helpers
     # (which in turn use the Python-side TagManager). The catalog layer is
     # responsible for translating ValueError messages from TagManager into
     # the typed Catalog exceptions used by the rest of the API.
@@ -367,7 +367,7 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
         try:
-            # Keyword args: FileStoreTable.create_tag orders time_retained after
+            # Keyword args: Table.create_tag orders time_retained after
             # ignore_if_exists (Catalog orders it before), so pass by name.
             table.create_tag(
                 tag_name,
@@ -405,7 +405,7 @@ class FileSystemCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
-        tag = table.tag_manager().get(tag_name)
+        tag = table.get_tag(tag_name)
         if tag is None:
             raise TagNotExistException(tag_name)
         # Surface tag_create_time as epoch millis and tag_time_retained as an
@@ -496,12 +496,7 @@ class FileSystemCatalog(Catalog):
             _reraise_tag_value_error(e, missing_tag=tag_name)
 
     # ===================== Branch CRUD =====================
-    # Thin wrappers that delegate to FileSystemBranchManager (returned by
-    # FileStoreTable.branch_manager() in the local-catalog case). Mirrors
-    # the RESTCatalog branch overrides added in #7747; the only difference
-    # is that the manager raises ValueError / RuntimeError instead of REST
-    # exceptions, so the catalog layer translates the messages back into
-    # the typed Catalog exception hierarchy.
+    # Translate table operation failures into the catalog exception hierarchy.
 
     def create_branch(
             self,
@@ -513,7 +508,7 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
         try:
-            table.branch_manager().create_branch(branch_name, tag_name)
+            table.create_branch(branch_name, tag_name)
         except ValueError as e:
             msg = str(e)
             # ``tag_manager.get_or_throw`` raises ValueError("Tag '...' doesn't exist.")
@@ -533,7 +528,7 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
         try:
-            table.branch_manager().drop_branch(branch_name)
+            table.delete_branch(branch_name)
         except ValueError as e:
             # FileSystemBranchManager.drop_branch raises
             # ValueError("Branch name '...' doesn't exist.") when missing.
@@ -551,7 +546,7 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
         try:
-            table.branch_manager().rename_branch(from_branch, to_branch)
+            table.rename_branch(from_branch, to_branch)
         except ValueError as e:
             msg = str(e)
             if "Source branch" in msg and "doesn't exist" in msg:
@@ -605,7 +600,7 @@ class FileSystemCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
-        return table.branch_manager().branches()
+        return table.list_branches()
 
 
 def _reraise_tag_value_error(exc, missing_tag, conflict_tag=None):

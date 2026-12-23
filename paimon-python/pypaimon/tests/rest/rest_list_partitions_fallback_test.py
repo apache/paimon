@@ -17,6 +17,7 @@
 
 from pypaimon import Schema
 from pypaimon.api.rest_exception import NotImplementedException
+from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import Identifier
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -74,6 +75,13 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         self.assertEqual(by_dt['p2'].record_count, 4)
         for p in result.elements:
             self.assertGreater(p.file_count, 0)
+
+    def test_format_table_has_no_paimon_system_tables_or_partition_truncation(self):
+        identifier = self._create_format_table('default.parts_format')
+        with self.assertRaises(TableNotExistException):
+            self.rest_catalog.get_table('default.parts_format$files')
+        with self.assertRaisesRegex(ValueError, "drop_partitions is not supported"):
+            self.rest_catalog.drop_partitions(identifier, [{"dt": "p1"}])
 
     def test_format_table_still_raises(self):
         # The manifest-based fallback only supports data tables. Unlike Java

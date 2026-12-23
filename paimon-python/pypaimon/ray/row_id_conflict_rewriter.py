@@ -78,7 +78,7 @@ def commit_updates_with_compaction_retry(
             "0 B",
     })
     base_snapshot_ids = _base_snapshot_ids(current_updates)
-    latest_snapshot = table.snapshot_manager().get_latest_snapshot()
+    latest_snapshot = table.latest_snapshot()
     if (
             rewrite_enabled
             and len(base_snapshot_ids) == 1
@@ -114,7 +114,7 @@ def commit_updates_with_compaction_retry(
             # DDL need not publish a data snapshot. Validate every staged
             # update, including unchanged ranges and explicitly disabled
             # recovery, against the schema used by this commit attempt.
-            current_table = _with_latest_schema(commit_table)
+            current_table = commit_table.copy_with_latest_schema()
             _validate_update_fields(current_table, current_updates)
             if rewritten:
                 remaining_millis = _check_commit_deadline(deadline)
@@ -159,7 +159,7 @@ def commit_updates_with_compaction_retry(
         ):
             raise conflict
 
-        latest_snapshot = table.snapshot_manager().get_latest_snapshot()
+        latest_snapshot = table.latest_snapshot()
         if latest_snapshot is None:
             raise conflict
 
@@ -218,13 +218,11 @@ def _rewrite_updates(
     base_snapshot_ids = _base_snapshot_ids(update_messages)
     if len(base_snapshot_ids) != 1:
         return None
-    base_snapshot = table.snapshot_manager().get_snapshot_by_id(
-        next(iter(base_snapshot_ids))
-    )
+    base_snapshot = table.metadata_reader().snapshot(next(iter(base_snapshot_ids)))
     if base_snapshot is None:
         return None
 
-    table = _with_latest_schema(table)
+    table = table.copy_with_latest_schema()
     _validate_update_fields(table, update_messages)
     scan_table = table.copy_without_time_travel({
         CoreOptions.SCAN_SNAPSHOT_ID.key(): str(latest_snapshot.id),
@@ -375,7 +373,7 @@ def _update_partition_filter(table, update_messages):
 
 def _validate_update_fields(table, update_messages):
     validate_row_id_update_fields(
-        table.table_schema, table.schema_manager,
+        table.schema(), table.metadata_reader().schema,
         (file for message in update_messages for file in message.new_files))
 
 
@@ -496,23 +494,23 @@ def _is_rewrite_candidate(
 
 def _partial_file_write_cols(table, file: DataFileMeta):
     schema = (
-        table.table_schema
-        if file.schema_id == table.table_schema.id
-        else table.schema_manager.get_schema(file.schema_id)
+        table.schema()
+        if file.schema_id == table.schema().id
+        else table.metadata_reader().schema(file.schema_id)
     )
     if schema is None:
         raise RuntimeError(f"Schema {file.schema_id} not found")
     columns = schema.partial_file_write_cols(file.write_cols)
     if columns is not None and any(SpecialFields.is_system_field(name) for name in columns):
         return columns
-    current_fields = {field.id: field for field in table.table_schema.fields}
+    current_fields = {field.id: field for field in table.fields}
     file_fields = {field.name: field for field in schema.fields}
     fields = []
     for name in columns if columns is not None else file_fields:
         if name not in file_fields:
             raise RuntimeError("Column '{}' not found in schema {}".format(name, file.schema_id))
         fields.append(file_fields[name])
-    validate_row_id_update_fields(table.table_schema, table.schema_manager, [file])
+    validate_row_id_update_fields(table.schema(), table.metadata_reader().schema, [file])
     if columns is not None:
         for field in fields:
             if isinstance(field.type, RowType):
@@ -529,19 +527,6 @@ def _partial_file_write_cols(table, file: DataFileMeta):
     # Resolve renamed fields by identity, including when an old name has been
     # reused. TableRead applies the normal schema-evolution casts to the data.
     return None if columns is None else [current_fields[field.id].name for field in fields]
-
-
-def _with_latest_schema(table):
-    from pypaimon.table.file_store_table import FileStoreTable
-
-    schema = table.schema_manager.latest()
-    if schema is None:
-        raise RuntimeError('Cannot load the current schema for row-id conflict rewrite')
-    if schema.id == table.table_schema.id:
-        return table
-    return FileStoreTable(
-        table.file_io, table.identifier, table.table_path,
-        schema.copy(new_options=table.options.options.to_map()), table.catalog_environment)
 
 
 def _ranges_are_still_covered(current_files, candidates) -> bool:

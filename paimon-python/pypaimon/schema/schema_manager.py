@@ -1124,7 +1124,7 @@ class SchemaManager:
         except Exception as e:
             raise RuntimeError(f"Failed to load schema from path: {self.schema_path}") from e
 
-    def list_all(self) -> List['TableSchema']:
+    def list_all(self, limit: Optional[int] = None) -> List['TableSchema']:
         """Return every committed schema in ascending ID order.
 
         Missing IDs (deleted on disk after expiry, for instance) are
@@ -1133,6 +1133,8 @@ class SchemaManager:
         ids = sorted(self._list_versioned_files())
         schemas: List['TableSchema'] = []
         for schema_id in ids:
+            if limit is not None and len(schemas) >= limit:
+                break
             schema = self.get_schema(schema_id)
             if schema is not None:
                 schemas.append(schema)
@@ -1214,6 +1216,16 @@ class SchemaManager:
             schema = TableSchema.from_path(self.file_io, schema_path)
             self.schema_cache[schema_id] = schema
         return self.schema_cache[schema_id]
+
+    def earliest_creation_time(self) -> int:
+        """Modification time of the earliest retained schema, in milliseconds."""
+        path = self._to_schema_path(0)
+        if not self.file_io.exists(path):
+            versions = self._list_versioned_files()
+            if not versions:
+                raise FileNotFoundError(f"No schema found at {self.schema_path}")
+            path = self._to_schema_path(min(versions))
+        return self.file_io.get_file_status(path).mtime_ns // 1_000_000
 
     def _list_versioned_files(self) -> List[int]:
         # OSS FileSelector allows missing directories except in legacy mode.

@@ -327,7 +327,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         ctx = Mock(is_self_merge=False)
         snapshot = Mock(total_record_count=1)
         table = Mock()
-        table.snapshot_manager().get_latest_snapshot.return_value = snapshot
+        table.latest_snapshot.return_value = snapshot
 
         with patch.object(
                 m, '_prepare',

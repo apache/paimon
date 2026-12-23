@@ -346,7 +346,7 @@ class PaimonLeRobotWriter:
         )
         self._metadata_tables = _metadata_write_tables(
             _prepare_metadata_tables(
-                connection, _plan_metadata_tables(metadata, self._table.raw_table.table_schema))
+                connection, _plan_metadata_tables(metadata, self._table.raw_table.schema()))
             if created else self._open_metadata_tables(
                 connection, self._table.raw_table, metadata)
         )
@@ -415,10 +415,9 @@ class PaimonLeRobotWriter:
         return tables
 
     def _load_existing_state(self):
-        snapshot = self._table.raw_table.snapshot_manager() \
-            .get_latest_snapshot()
+        snapshot = self._table.raw_table.latest_snapshot()
         if snapshot is None:
-            if any(table.snapshot_manager().get_latest_snapshot() is not None
+            if any(table.latest_snapshot() is not None
                    for table in self._metadata_tables.values()):
                 raise ValueError(
                     "Existing LeRobot table group state is inconsistent.")
@@ -437,7 +436,7 @@ class PaimonLeRobotWriter:
 
     def _state_from_companion_tables(self):
         datasets = self._metadata_tables["datasets"]
-        snapshot = datasets.snapshot_manager().get_latest_snapshot()
+        snapshot = datasets.latest_snapshot()
         if snapshot is None:
             raise ValueError("Existing LeRobot Dataset metadata is invalid.")
         # Read the aggregate and its convention from the same committed snapshot.

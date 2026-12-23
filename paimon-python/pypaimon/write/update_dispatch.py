@@ -227,7 +227,7 @@ class UpsertOperations:
         row_list = context._normalize_rows(rows)
         if not row_list:
             raise ValueError('rows must not be empty.')
-        row_items = [(row, row_to_named_values(row, context.table.table_schema.fields)) for row in row_list]
+        row_items = [(row, row_to_named_values(row, context.table.fields)) for row in row_list]
         for _, values_by_name in row_items:
             context._validate_row_inputs(values_by_name, upsert_keys, update_cols)
         if update_cols is None or len(update_cols) == len(context.table.field_names):

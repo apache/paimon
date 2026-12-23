@@ -125,11 +125,10 @@ def _mutation_routing_split(split):
 
 def capture_row_id_plan(table, plan=None):
     """Resolve one read view before planning, then retain it across Ray tasks."""
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
+    snapshot = table.resolve_snapshot()
     if plan is not None and (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
         raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    table = table._copy_with_snapshot(snapshot)
+    table = table.copy_with_snapshot(snapshot)
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
     plan = replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])

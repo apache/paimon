@@ -30,7 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon import Schema as PaimonSchema
+from pypaimon import Schema as PaimonSchema, Table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
 import pypaimon.multimodal as pm
@@ -53,14 +53,14 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot impo
     ("file:///tmp/episodes", "oss://bucket/datasets"),
 ])
 def test_metadata_writers_use_each_companion_location(episodes_path, datasets_path):
-    tables = {
-        "episodes": Mock(table_path=episodes_path),
-        "datasets": Mock(table_path=datasets_path),
-    }
+    locations = {"episodes": episodes_path, "datasets": datasets_path}
+    tables = {name: Mock(spec=Table) for name in locations}
+    for name, table in tables.items():
+        table.location.return_value = locations[name]
     writable = _metadata_write_tables(tables)
 
     for name, table in tables.items():
-        if table.table_path.startswith("oss://"):
+        if locations[name].startswith("oss://"):
             table.copy.assert_called_once_with({
                 "write.native.enabled": "false",
                 "commit.native.enabled": "false",

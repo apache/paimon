@@ -472,7 +472,7 @@ class CliTableTest(unittest.TestCase):
             for target, snapshot_id, message in (
                     (empty, '1', 'not found'), (identifier, '2', 'not found'), (identifier, '3', 'Schema 99'),
                     (identifier, '4', 'does not contain a schema ID'),
-                    (identifier + '$snapshots', '3', 'FileStoreTable')):
+                    (identifier + '$snapshots', '3', 'does not support')):
                 with self.subTest(command=command, target=target, snapshot_id=snapshot_id):
                     out, err, code = self._run_table_command(command, target, '--snapshot-id', snapshot_id)
                     self.assertEqual(('', 1), (out, code))
@@ -1164,8 +1164,8 @@ class CliTableTest(unittest.TestCase):
                 (('list-manifests', identifier), 'Failed to list manifests'),
                 (('manifest', identifier, '--file', 'manifest-missing'), 'Failed to read manifest'),
                 (('manifest', identifier, '--file', 'manifest-corrupt'), 'Failed to read manifest'),
-                (('list-manifests', identifier + '$snapshots'), 'expected a FileStoreTable'),
-                (('manifest', identifier + '$snapshots', '--file', 'manifest-base'), 'expected a FileStoreTable')):
+                (('list-manifests', identifier + '$snapshots'), 'does not support'),
+                (('manifest', identifier + '$snapshots', '--file', 'manifest-base'), 'does not support')):
             with self.subTest(args=args):
                 out, err, code = self._run_table_command(*args)
                 self.assertEqual(('', 1), (out, code))
@@ -1273,7 +1273,7 @@ class CliTableTest(unittest.TestCase):
         os.remove(os.path.join(table.table_path, 'manifest', 'manifest-base'))
         for args, message in (((identifier, '--snapshot-id', '99'), 'Snapshot 99 not found'),
                               ((identifier, '--snapshot-id', '1'), 'Failed to list files'),
-                              ((identifier + '$snapshots',), 'expected a FileStoreTable')):
+                              ((identifier + '$snapshots',), 'does not support')):
             with self.subTest(args=args):
                 out, err, code = self._run_table_command('list-files', *args)
                 self.assertEqual(('', 1), (out, code))
@@ -1494,7 +1494,7 @@ class CliTableTest(unittest.TestCase):
                          self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1'))
         for command, missing in (('list-indexes', 'missing-index-manifest'), ('list-file-indexes', 'base-2'),
                                  ('list-file-key-ranges', 'base-2')):
-            for target, message in ((identifier, missing), (identifier + '$snapshots', 'expected a FileStoreTable')):
+            for target, message in ((identifier, missing), (identifier + '$snapshots', 'does not support')):
                 with self.subTest(command=command, table=target):
                     out, err, code = self._run_table_command(command, target)
                     self.assertEqual(('', 1), (out, code))

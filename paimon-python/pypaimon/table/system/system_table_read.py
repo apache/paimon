@@ -34,6 +34,7 @@ import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
+from pypaimon.table.source import TableRead
 from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import (
@@ -53,7 +54,7 @@ _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
 _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
 
 
-class SystemTableRead:
+class SystemTableRead(TableRead):
     """In-memory read pipeline backed by a single SystemSplit."""
 
     def __init__(
@@ -70,9 +71,6 @@ class SystemTableRead:
 
     def to_arrow(self, splits: List[Split]) -> pyarrow.Table:
         return self._materialise(splits)
-
-    def to_pandas(self, splits: List[Split]) -> pandas.DataFrame:
-        return self.to_arrow(splits).to_pandas()
 
     def to_iterator(self, splits: List[Split]) -> Iterator[dict]:
         arrow_table = self.to_arrow(splits)

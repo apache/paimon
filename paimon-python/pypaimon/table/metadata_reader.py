@@ -1,0 +1,112 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+"""Access to versioned and physical metadata without exposing storage managers."""
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pypaimon.schema.table_schema import TableSchema
+    from pypaimon.snapshot.snapshot import Snapshot
+    from pypaimon.table.file_store_table import FileStoreTable
+
+
+@dataclass(frozen=True)
+class _PinnedReadView:
+    """Resolved metadata for a worker, independent of its local catalog and FileIO."""
+
+    schema: "TableSchema"
+    snapshot: Optional["Snapshot"]
+    incremental_range: Optional[Tuple[int, int]]
+    branch: str
+
+    def restore(self, table: "FileStoreTable") -> "FileStoreTable":
+        if table.current_branch() != self.branch:
+            table = table.copy_without_time_travel({"branch": self.branch})
+        view = table._with_schema(self.schema)
+        view._read_snapshot = self.snapshot
+        view._read_incremental_range = self.incremental_range
+        return view
+
+
+class TableMetadataReader:
+    def __init__(self, table: "FileStoreTable"):
+        self._table = table
+        self._paths = None
+
+    def schema(self, schema_id: int) -> Optional["TableSchema"]:
+        return self._table.schema_manager.get_schema(schema_id)
+
+    def latest_schema(self) -> Optional["TableSchema"]:
+        return self._table.schema_manager.latest()
+
+    def list_schemas(self, limit: Optional[int] = None) -> List["TableSchema"]:
+        return self._table.schema_manager.list_all(limit)
+
+    def snapshot(self, snapshot_id: int) -> Optional["Snapshot"]:
+        """Look up a retained snapshot, returning None if it has expired."""
+        return self._table.snapshot_manager().get_snapshot_by_id(snapshot_id)
+
+    def list_snapshots(self, limit: Optional[int] = None) -> List["Snapshot"]:
+        return self._table.snapshot_manager().list_snapshots(limit)
+
+    def pinned_view(self) -> _PinnedReadView:
+        """Capture a fixed snapshot, including an explicitly empty read."""
+        table = self._table
+        if not table.is_snapshot_pinned():
+            raise ValueError("The table has no pinned read view")
+        return _PinnedReadView(
+            table.schema(), table.resolve_snapshot(), getattr(table, "_read_incremental_range", None),
+            table.current_branch())
+
+    def consumers(self):
+        return self._table.consumer_manager().consumers()
+
+    def snapshot_view(self, snapshot_id: Optional[int], *, for_query: bool = True):
+        """Resolve a historical query or metadata view exactly once."""
+        table = self._table
+        snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
+        # File listings without an explicit version display the current column statistics.
+        if snapshot is not None and (snapshot_id is not None or for_query):
+            table = table._with_snapshot_schema(snapshot, use_snapshot_layout=for_query)
+        # An explicit metadata version selects the complete snapshot, overriding
+        # incremental and creation-time defaults configured on the catalog table.
+        return snapshot, table._copy_with_snapshot(snapshot)
+
+    def _path_factory(self):
+        if self._paths is None:
+            self._paths = self._table.path_factory()
+        return self._paths
+
+    def check_manifest_exists(self, name: str) -> None:
+        self._table.file_io.get_file_status(f"{self._path_factory().manifest_path()}/{name}")
+
+    def partition_spec(self, partition) -> dict:
+        values = self._path_factory()._canonical_partition(tuple(partition.values))
+        return dict(zip(self._table.partition_keys, values))
+
+    def data_file_path(self, entry) -> str:
+        if entry.file.external_path is not None:
+            return entry.file.external_path
+        # Display the logical bucket path before filesystem URI conversions.
+        from pypaimon.utils.path import resolve_path
+        relative = self._path_factory().relative_bucket_path(
+            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
+        bucket = resolve_path(self._table.location(), relative)
+        return bucket.rstrip('/') + '/' + entry.file.file_name

@@ -201,7 +201,7 @@ class BlobStore:
             columns=info.columns,
             file_io=self._raw_table.file_io,
             range_header=range,
-            table_root=self._raw_table.table_path,
+            table_root=self._raw_table.location(),
         )
 
     def head_object(

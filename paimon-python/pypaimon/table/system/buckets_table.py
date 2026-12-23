@@ -21,8 +21,6 @@ from typing import List, Optional
 
 import pyarrow
 
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.files_table import _render_partition
 from pypaimon.table.system.system_table import SystemTable, metadata_snapshot
@@ -54,7 +52,7 @@ class BucketsTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["partition", "bucket"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
@@ -62,11 +60,7 @@ class BucketsTable(SystemTable):
         if snapshot is None:
             return self._empty_table()
 
-        manifest_list_manager = ManifestListManager(self.base_table)
-        manifest_files = manifest_list_manager.read_all(snapshot)
-        manifest_file_manager = ManifestFileManager(self.base_table)
-        entries = manifest_file_manager.read_entries_parallel(
-            manifest_files, drop_stats=True)
+        entries = self.base_table.manifest_file_reader().read_snapshot(snapshot, drop_stats=True)
 
         _NULL = object()
 

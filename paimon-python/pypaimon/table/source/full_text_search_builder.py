@@ -25,8 +25,7 @@ from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.search_types import FullTextRead, FullTextScan
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
+from pypaimon.table.table import Table
 from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
 from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
 
@@ -72,7 +71,7 @@ class FullTextSearchBuilder(ABC):
 class FullTextSearchBuilderImpl(FullTextSearchBuilder):
     """Implementation for FullTextSearchBuilder."""
 
-    def __init__(self, table: 'FileStoreTable'):
+    def __init__(self, table: Table):
         self._table = table
         self._limit: int = 0
         self._field_name: Optional[str] = None
@@ -158,9 +157,7 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         definition = self._primary_key_full_text_definition()
         if definition is not None:
             from pypaimon.common.options.core_options import GlobalIndexSearchMode
-            mode = CoreOptions(
-                Options(dict(self._table.table_schema.options))
-            ).full_text_index_search_mode()
+            mode = self._table.options.full_text_index_search_mode()
             if mode != GlobalIndexSearchMode.FAST:
                 raise NotImplementedError(
                     "Primary-key full-text search only supports the FAST "
@@ -181,13 +178,12 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
 
     def _primary_key_full_text_definition(self):
         text_column = self._text_columns()[0]
-        core = CoreOptions(Options(dict(self._table.table_schema.options)))
-        if (not getattr(self._table.table_schema, 'primary_keys', None)
+        core = self._table.options
+        if (not self._table.primary_keys
                 or core.data_evolution_enabled()
                 or not core.full_text_index_columns()):
             return None
-        for definition in PrimaryKeyIndexDefinitions.create(
-                self._table.table_schema).definitions:
+        for definition in PrimaryKeyIndexDefinitions.from_fields(self._table.fields, core).definitions:
             if (definition.family == PrimaryKeyIndexFamily.FULL_TEXT
                     and definition.field_id == text_column.id):
                 return definition

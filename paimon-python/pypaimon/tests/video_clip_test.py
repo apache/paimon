@@ -50,6 +50,10 @@ from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.utils.file_type import FileType
 
 
+def _clip_table(location, file_io):
+    return SimpleNamespace(location=lambda: location, file_io=file_io)
+
+
 def sample_mp4(*, vfr=False, audio=False, codec="libx264", b_frames=0, lookahead=False):
     av = pytest.importorskip("av")
     if codec not in av.codecs_available:
@@ -620,7 +624,7 @@ def test_cached_clip_reads_each_cold_block_once():
     delegate.get_file_size = lambda uri: len(data)
     cache = LocalMemoryCacheManager(2 * len(data), block_size)
     file_io = CachingFileIO(delegate, cache, {FileType.DATA})
-    with VideoClip(SimpleNamespace(table_path="oss://test/", file_io=file_io), d, 24) as clip:
+    with VideoClip(_clip_table("oss://test/", file_io), d, 24) as clip:
         assert clip.plan() == build_plan(io.BytesIO(mp4), d, 24)
     assert len(blocks) == len(set(blocks)) > 2
 
@@ -645,7 +649,7 @@ def test_parallel_mp4v_prefix_reads():
     file_io = OssFileIO.__new__(OssFileIO)
     file_io.properties = Options({})
     file_io.new_input_stream = lambda uri: Positioned(data)
-    table = SimpleNamespace(table_path="oss://test/", file_io=file_io)
+    table = _clip_table("oss://test/", file_io)
 
     def prefix_reads():
         return sorted(r for r in reads if packets[0][0] <= r[0] < packets[-1][0])
@@ -682,7 +686,7 @@ def test_copy_only_needs_metadata():
 
     d = descriptor(data)
     p = build_plan(io.BytesIO(data), d, 48)
-    table = SimpleNamespace(file_io=IO(), table_path="oss://test/")
+    table = _clip_table("oss://test/", IO())
     with VideoClip.from_blob(table, d.payload_descriptor, start_frame=48, frame_count=48) as clip:
         assert clip.plan() == p
     with pytest.raises(ValueError, match="closed"):
@@ -707,7 +711,7 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
     bucket.upload_part_copy.return_value.etag = "part-etag"
     bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid=version_id)
     file_io._create_oss_bucket.return_value = bucket
-    table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
+    table = _clip_table("oss://bucket/table", file_io)
     d = VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0)
     clip = VideoClip(table, d, 48)
     plan = VideoCopyPlan(b"", 57, 500, 48, 320, 180)
@@ -757,7 +761,7 @@ def oss_clip(monkeypatch):
     file_io = OssFileIO.__new__(OssFileIO)
     file_io.properties = Options({})
     file_io._create_oss_bucket = MagicMock(return_value=bucket)
-    table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
+    table = _clip_table("oss://bucket/table", file_io)
     clip = VideoClip(table, VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0), 48)
     monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", 57, 500, 48, 320, 180))
     signer = MagicMock(endpoint="https://oss-cn-hangzhou.aliyuncs.com", bucket_name="bucket")
@@ -862,7 +866,7 @@ def test_generic_signed_urls_and_cleanup():
         live.append(url)
         return url, lambda: live.remove(url), None
 
-    raw = SimpleNamespace(table_path="oss://test/table", file_io=SimpleNamespace(_presign_video_clip=presign))
+    raw = _clip_table("oss://test/table", SimpleNamespace(_presign_video_clip=presign))
     blob = BlobDescriptor("oss://test/table/f.video", 57, 500)
     with VideoClip.from_blob(raw, blob, start_frame=48, frame_count=2) as clip:
         assert clip.to_presigned_url() == "https://mock/0.mp4"
@@ -885,7 +889,7 @@ def test_ordered_frame_descriptors_and_cleanup_on_error():
         live.append("https://mock/video.mp4")
         return live[0], live.clear, None
 
-    raw = SimpleNamespace(table_path="oss://test/table", file_io=SimpleNamespace(_presign_video_clip=presign))
+    raw = _clip_table("oss://test/table", SimpleNamespace(_presign_video_clip=presign))
     rows = [VideoFrameDescriptor("oss://test/table/video", 57, 500, i).serialize() for i in (48, 49)]
     with pytest.raises(RuntimeError, match="consumer failed"):
         with VideoClip.from_frames(raw, rows) as clip:

@@ -224,7 +224,7 @@ def _managed_table_options(frames_identifier):
 
 
 def _companion_table_identifiers(frames_table):
-    options = frames_table.table_schema.options
+    options = frames_table.options()
     identifiers = {}
     for name, key in _COMPANION_OPTION_KEYS.items():
         value = options.get(key)
@@ -276,7 +276,7 @@ def _metadata_write_tables(tables):
             "write.native.enabled": "false",
             "commit.native.enabled": "false",
         })
-        if str(table.table_path).startswith("oss://") else table
+        if str(table.location()).startswith("oss://") else table
         for name, table in tables.items()
     }
 
@@ -311,13 +311,13 @@ def _commit_metadata(
 
 
 def _build_initial_btree(table, column, data_snapshot_id):
-    latest = table.snapshot_manager().get_latest_snapshot()
+    latest = table.latest_snapshot()
     if latest is None or latest.id != data_snapshot_id:
         raise RuntimeError(
             "LeRobot initial import detected concurrent writes to %s before "
             "building its %s BTree." % (table.identifier, column))
     added = table.create_global_index(column, index_type="btree")
-    latest = table.snapshot_manager().get_latest_snapshot()
+    latest = table.latest_snapshot()
     if added <= 0 or latest is None or latest.id != data_snapshot_id + 1:
         raise RuntimeError(
             "LeRobot initial import could not publish an isolated "
@@ -346,7 +346,7 @@ def create_lerobot_tag(connection, table_name, tag_name):
     snapshots = {}
     for name, identifier in identifiers.items():
         table = connection.catalog.get_table(identifier)
-        snapshot = table.snapshot_manager().get_latest_snapshot()
+        snapshot = table.latest_snapshot()
         if snapshot is None:
             raise ValueError("LeRobot component %s has no snapshot." % name)
         snapshots[name] = snapshot.id
@@ -484,7 +484,7 @@ def _tag_snapshot_id(catalog, identifier, tag_name):
     except TagNotExistException:
         return None
     except NotImplementedError:
-        snapshot = catalog.get_table(identifier).tag_manager().get(tag_name)
+        snapshot = catalog.get_table(identifier).get_tag(tag_name)
     return None if snapshot is None else snapshot.id
 
 

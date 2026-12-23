@@ -129,6 +129,38 @@ def staged(catalog):
     }
 
 
+def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
+    table = catalog.get_table('default.t')
+    first = staged['first_snapshot_time']
+    second = staged['second_snapshot_time']
+    windows = [
+        {'scan.file-creation-time-millis': str(staged['second_epoch'])},
+        {'scan.creation-time-millis': str(staged['second_epoch'])},
+        {'scan.mode': 'latest-delta'},
+        {'incremental-between': f"{staged['first_id']},{staged['second_id']}"},
+        {'incremental-between-timestamp': f'{first},{second + 10_000_000}'},
+    ]
+
+    def read_ids(view):
+        builder = view.new_read_builder()
+        return builder.new_read().to_arrow(builder.new_scan().plan().splits())['id'].to_pylist()
+
+    pinned = []
+    for options in windows:
+        view = table.copy(options)
+        assert read_ids(view) == [2]
+        pinned.extend([view.pin_read_view(), view.copy_with_snapshot(view.resolve_snapshot())])
+    future = table.copy({'scan.creation-time-millis': str(second + 100)})
+    before_append = future.resolve_snapshot()
+    assert read_ids(future) == []
+    snapshot_id, _ = _write(catalog, [{'id': 3, 'v': 'third'}], second + 1000)
+    _set_snapshot_time(catalog, snapshot_id, second + 2000)
+    assert read_ids(future.copy_with_snapshot(before_append)) == []
+    for view in pinned:
+        assert read_ids(view) == [2]
+        assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
+
+
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):
     threshold = (staged['first_epoch'] + staged['second_epoch']) // 2
 

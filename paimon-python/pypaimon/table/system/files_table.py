@@ -21,8 +21,6 @@ from typing import Any, List, Optional
 
 import pyarrow
 
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         RowType)
 from pypaimon.table.system.system_table import SystemTable, metadata_snapshot
@@ -139,15 +137,7 @@ def _render_partition(partition_row) -> Optional[str]:
 
 
 def _metadata_file_path(table, entry):
-    if entry.file.external_path is not None:
-        return entry.file.external_path
-    # Display Java's logical bucket path; the IO path may have decoded URI
-    # escapes or dropped file: to reach a literal escaped local directory.
-    from pypaimon.utils.path import resolve_path
-    relative_bucket = table.path_factory().relative_bucket_path(
-        tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
-    bucket = resolve_path(str(table.table_path), relative_bucket)
-    return bucket.rstrip('/') + '/' + entry.file.file_name
+    return table.metadata_reader().data_file_path(entry)
 
 
 def _data_file_format(file_name):
@@ -183,10 +173,9 @@ def _render_null_counts(null_counts: Optional[List[int]], columns: List[str]) ->
     return _render_stats_map(null_counts, columns)
 
 
-def _file_stats(table, meta):
+def _file_stats(table, meta, file_schema):
     from pypaimon.execution.python.casting.schema_evolution import cast_array_for_schema_evolution
     from pypaimon.schema.data_types import PyarrowFieldParser
-    file_schema = table.schema_manager.get_schema(meta.schema_id)
     physical = {field.id: field for field in file_schema.data_file_fields(meta.write_cols)}
     stats = meta.value_stats
     names = _stats_fields(stats.min_values)
@@ -220,7 +209,7 @@ class FilesTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["file_path"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
@@ -228,11 +217,7 @@ class FilesTable(SystemTable):
         if snapshot is None:
             return self._empty_table()
 
-        manifest_list_manager = ManifestListManager(self.base_table)
-        manifest_files = manifest_list_manager.read_all(snapshot)
-        manifest_file_manager = ManifestFileManager(self.base_table)
-        entries = manifest_file_manager.read_entries_parallel(
-            manifest_files, drop_stats=False)
+        entries = self.base_table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
 
         rows = {
             "partition": [],
@@ -257,11 +242,13 @@ class FilesTable(SystemTable):
             "write_cols": [],
         }
 
+        metadata = self.base_table.metadata_reader()
+        columns = [field.name for field in self.base_table.fields]
         for entry in entries:
             meta = entry.file
             rows["partition"].append(_render_partition(entry.partition))
             rows["bucket"].append(int(entry.bucket))
-            rows["file_path"].append(_metadata_file_path(self.base_table, entry))
+            rows["file_path"].append(metadata.data_file_path(entry))
             rows["file_format"].append(_data_file_format(meta.file_name))
             rows["schema_id"].append(int(meta.schema_id))
             rows["level"].append(int(meta.level))
@@ -270,8 +257,7 @@ class FilesTable(SystemTable):
             rows["min_key"].append(_render_key(meta.min_key))
             rows["max_key"].append(_render_key(meta.max_key))
 
-            nulls, lower, upper = _file_stats(self.base_table, meta)
-            columns = [field.name for field in self.base_table.fields]
+            nulls, lower, upper = _file_stats(self.base_table, meta, metadata.schema(meta.schema_id))
             rows["null_value_counts"].append(_render_null_counts(nulls, columns))
             rows["min_value_stats"].append(_render_stats_map(lower, columns, self.base_table.fields))
             rows["max_value_stats"].append(_render_stats_map(upper, columns, self.base_table.fields))

@@ -17,19 +17,22 @@
 
 from typing import Dict, Optional
 
+from pypaimon.table.source import TableScan
 from pypaimon.read.plan import Plan
 from pypaimon.table.format.format_table import FormatTable
 
 
-class FormatTableScan:
+class FormatTableScan(TableScan):
 
     def __init__(
         self,
         table: FormatTable,
         partition_filter: Optional[Dict[str, str]] = None,
+        include_unknown_partitions: bool = False,
     ):
         self.table = table
         self.partition_filter = partition_filter  # optional equality filter
+        self.include_unknown_partitions = include_unknown_partitions
 
     def plan(self) -> Plan:
         from pypaimon.execution.python.read.format_table_scan import plan

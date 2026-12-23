@@ -337,7 +337,7 @@ def _table_exists(catalog, identifier: str) -> bool:
 
 
 def _validate_multimodal_table(table, identifier: str):
-    _validate_multimodal_schema(table.table_schema, identifier)
+    _validate_multimodal_schema(table.schema(), identifier)
 
 
 def _validate_multimodal_schema(table_schema, identifier: str):
