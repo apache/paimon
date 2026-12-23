@@ -49,9 +49,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Used to test schema evolution related logic. */
@@ -248,6 +250,65 @@ public class SchemaEvolutionTest extends TableTestBase {
                         new DataField(0, "id", DataTypes.INT()),
                         new DataField(1, "quantity", DataTypes.STRING()));
         assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, incompatibleFields));
+    }
+
+    @Test
+    public void testSchemaCompatibleWithAllowNonStringToString() throws Exception {
+        FileIO fileIO = LocalFileIO.create();
+        Path tablePath =
+                new Path(
+                        String.format(
+                                "%s/%s.db/%s", warehouse, database, "AllowNonStringToStringTable"));
+        Schema baseSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("int_col", DataTypes.INT())
+                        .column("str_col", DataTypes.STRING())
+                        .primaryKey("id")
+                        .build();
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(new FileSystemSchemaManager(fileIO, tablePath), baseSchema);
+        TypeMapping allowNonStringToString =
+                new TypeMapping(
+                        Collections.singleton(
+                                TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING));
+
+        // Paimon STRING, source INT: compatible only when ALLOW_NON_STRING_TO_STRING is enabled.
+        List<DataField> sourceIntFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "str_col", DataTypes.INT()));
+        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceIntFields));
+        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceIntFields, null));
+        assertTrue(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema, sourceIntFields, allowNonStringToString));
+
+        // Paimon INT, source STRING: compatible only when ALLOW_NON_STRING_TO_STRING is enabled.
+        List<DataField> sourceStringFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "int_col", DataTypes.STRING()));
+        assertFalse(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema, sourceStringFields, TypeMapping.defaultMapping()));
+        assertTrue(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema, sourceStringFields, allowNonStringToString));
+
+        // Incompatible non-string types (Paimon INT, source DATE) are still rejected.
+        List<DataField> incompatibleDateFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "int_col", DataTypes.DATE()));
+        assertFalse(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema, incompatibleDateFields, allowNonStringToString));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        CdcActionCommonUtils.assertSchemaCompatible(
+                                tableSchema, incompatibleDateFields, allowNonStringToString));
     }
 
     @Test

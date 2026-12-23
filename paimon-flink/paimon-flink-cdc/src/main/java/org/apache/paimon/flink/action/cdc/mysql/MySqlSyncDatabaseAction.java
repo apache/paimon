@@ -249,7 +249,7 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
 
     private boolean shouldMonitorTable(
             TableSchema tableSchema, Schema mySqlSchema, Supplier<String> errMsg) {
-        if (schemaCompatible(tableSchema, mySqlSchema.fields())) {
+        if (schemaCompatible(tableSchema, mySqlSchema.fields(), typeMapping)) {
             return true;
         } else if (ignoreIncompatible) {
             LOG.warn(errMsg.get() + "This table will be ignored.");
