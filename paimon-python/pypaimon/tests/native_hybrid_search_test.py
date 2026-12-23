@@ -29,7 +29,6 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute, HybridSearchRouteBuilder
@@ -492,7 +491,7 @@ def test_multimodal_empty_view_does_not_observe_later_commit(rest_catalog):
     catalog, server = rest_catalog
     table = _table(catalog)
     # Model a commit landing after _for_execution resolved an empty view.
-    with patch.object(TimeTravelUtil, 'resolve_snapshot', return_value=None), _core_only(), \
+    with patch.object(type(table), 'resolve_snapshot', return_value=None), _core_only(), \
             patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
         rows = _multimodal_query(table, catalog).to_arrow()
     assert rows.num_rows == 0

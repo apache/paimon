@@ -150,7 +150,7 @@ def test_python_read_entrypoints_do_not_import_native_execution():
         from pypaimon import CatalogFactory, Schema
 
         with tempfile.TemporaryDirectory() as path:
-            catalog = CatalogFactory.create({'warehouse': path})
+            catalog = CatalogFactory.create({'warehouse': path, 'catalog.native.enabled': False})
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())]), options={

@@ -298,6 +298,40 @@ def test_rest_drop_format_partitions(rest_catalog, managed):  # noqa: F811
     assert cat.rest_api._lock_api is None
 
 
+def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
+    from pypaimon.catalog.catalog_exception import TableAlreadyExistException, TableNotExistException
+    from pypaimon.schema.schema_manager import SchemaManager
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]))
+    changes = [SchemaChange.rename_column('id', 'renamed')]
+    with patch.object(SchemaManager, 'create_table', side_effect=AssertionError('Python CREATE')), \
+            patch.object(SchemaManager, 'commit_changes', side_effect=AssertionError('Python ALTER')), \
+            patch.object(SchemaManager, 'latest', side_effect=AssertionError('Python schema lookup')):
+        cat.alter_table('default.t', changes, ignore_if_not_exists=True)
+        with pytest.raises(TableNotExistException):
+            cat.alter_table('default.t', changes)
+        cat.create_table('default.t', schema, False)
+        with pytest.raises(TableAlreadyExistException):
+            cat.create_table('default.t', schema, False)
+        cat.alter_table('default.t', changes)
+        cat.create_table('default.t', schema, ignore_if_exists=True)
+        table = cat.get_table('default.t')
+        assert table.table_schema.id == 1
+        assert table.field_names == ['renamed']
+
+
+def test_filesystem_create_validates_sequence_field(tmp_path):
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]), primary_keys=['id'],
+                                        options={'sequence.field': 'missing'})
+    with pytest.raises(ValueError, match="Sequence field 'missing'"):
+        cat.create_table('default.t', schema, False)
+    assert cat.list_tables('default') == []
+
+
 def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
     from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
     from pypaimon.catalog.catalog_exception import BranchAlreadyExistException, TagNotExistException

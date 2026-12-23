@@ -46,7 +46,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'catalog.native.enabled': False})
 catalog.create_database('default', True)
 catalog.create_table('default.data', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int32()), ('p', pa.string()), ('value', pa.int64())]),

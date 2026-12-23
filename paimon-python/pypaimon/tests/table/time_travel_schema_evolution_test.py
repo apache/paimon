@@ -16,7 +16,7 @@
 # under the License.
 
 from pathlib import Path
-from unittest.mock import patch
+from dataclasses import replace
 
 import pyarrow as pa
 import pytest
@@ -220,14 +220,13 @@ class TestTimeTravelSchemaEvolution:
 
     def test_fast_forward_with_retained_snapshot_file_schema(self):
         main, dev = self._write_divergent_branches()
-        # Give both branches identical schema 2, including its creation time.
-        with patch('time.time', return_value=main.table_schema.time_millis / 1000):
-            for table, column in ((main, 'main_col'), (dev, 'branch_col')):
-                self.catalog.alter_table(table.identifier, [
-                    SchemaChange.rename_column(column, 'shared_col')])
+        # Schema 2 has the same fields on both branches, with independent creation times.
+        for table, column in ((main, 'main_col'), (dev, 'branch_col')):
+            self.catalog.alter_table(table.identifier, [
+                SchemaChange.rename_column(column, 'shared_col')])
         main = self.catalog.get_table('test.t')
         dev = self.catalog.get_table('test.t$branch_dev')
-        assert main.table_schema == dev.table_schema
+        assert main.table_schema == replace(dev.table_schema, time_millis=main.table_schema.time_millis)
         self._write(main, {'id': 3, 'shared_col': 'main tip'})
         for row_id in (3, 4):
             self._write(dev, {'id': row_id, 'shared_col': 'branch tip'})

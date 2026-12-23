@@ -153,18 +153,11 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('pk_t', [{'k': 2, 'v': 'b2'}, {'k': 3, 'v': 'c1'}])  # k=2 updated
         self._assert_matches('pk_t')
 
-    def test_pk_equal_to_partition_key_falls_back(self):
-        # Rust rejects empty trimmed PK schemas; Python must retain its supported behavior.
-        self.cat.create_table('default.pkpart_t', Schema.from_pyarrow_schema(
-            self.schema, partition_keys=['k'], primary_keys=['k'], options={'bucket': '1'}), False)
-        self._write('pkpart_t', [{'k': 1, 'v': 'a1'}, {'k': 2, 'v': 'b1'}])
-        self._write('pkpart_t', [{'k': 2, 'v': 'b2'}])
-        native_table = self.cat.get_table('default.pkpart_t').copy(
-            {'scan.native-plan.enabled': 'true'})
-        self.assertFalse(native_table.new_read_builder().explain().native_planned)
-        with self.assertRaises(ValueError):
-            rb = native_table.new_read_builder()
-            rb.new_read().to_arrow(rb.new_scan().plan().splits())
+    def test_pk_equal_to_partition_key_is_rejected_at_creation(self):
+        with self.assertRaisesRegex(ValueError, 'should not be same with partition fields'):
+            self.cat.create_table('default.pkpart_t', Schema.from_pyarrow_schema(
+                self.schema, partition_keys=['k'], primary_keys=['k'], options={'bucket': '1'}), False)
+        self.assertNotIn('pkpart_t', self.cat.list_tables('default'))
 
     def test_copy_removed_dynamic_scan_option_uses_native(self):
         self.cat.create_table('default.snapopt_t', Schema.from_pyarrow_schema(self.schema), False)

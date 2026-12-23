@@ -429,9 +429,9 @@ class GlobalIndexBuildTest(
             for value, expected in ((2.0, '2'), (True, '1'), (None, None)):
                 with self.subTest(source=source, value=value):
                     values = dict(self.table_options, **{'write.native.enabled': 'true', key: '3'})
-                    if source == 'table':
-                        values[key] = value
                     table = self._create_table(pa_schema=schema, options=values)
+                    if source == 'table':
+                        table = table.copy({key: value})
                     actual = self._native_build_options(GlobalIndexBuilder(
                         table, 'embedding', 'ivf-flat', options={key: value} if source == 'build' else {}))
                     self.assertEqual(expected, actual.get(key))

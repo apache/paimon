@@ -22,7 +22,7 @@ import os
 from typing import Optional
 from urllib.parse import urlsplit
 
-from pypaimon.catalog.native_catalog import (
+from pypaimon.catalog.rust_catalog import (
     _ProcessLocalHandles, _option_value_to_string, _options_to_native, native_filesystem_path,
 )
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
@@ -39,7 +39,7 @@ def _native_blob_view_supported(table, read_names) -> bool:
     if loader is not None:
         metastore = _catalog_metastore(loader)
         if metastore == 'filesystem':
-            from pypaimon.catalog.native_catalog import native_file_io_supported
+            from pypaimon.catalog.rust_catalog import native_file_io_supported
             return native_file_io_supported(table.file_io) and _table_catalog(table, None) is not None
         return metastore == 'rest'
     # A catalogless resolved table has no context to resolve views, so native and

@@ -36,7 +36,7 @@ pytestmark = pytest.mark.execution_defaults
         not native_runtime_available(), reason='pypaimon-rust not installed')),
     'python', 'missing-runtime',
 ])
-def test_default_execution_roundtrip(native_rest_catalog, monkeypatch, mode, backend):
+def test_default_execution_roundtrip(request, monkeypatch, mode, backend):
     options = {'bucket': '1' if mode == 'primary-key' else '-1'}
     if mode == 'data-evolution':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
@@ -48,7 +48,8 @@ def test_default_execution_roundtrip(native_rest_catalog, monkeypatch, mode, bac
         monkeypatch.setitem(sys.modules, 'pypaimon_rust', None)
         monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
 
-    catalog = native_rest_catalog
+    # Resolve the catalog after selecting the runtime available to this client.
+    catalog = request.getfixturevalue('native_rest_catalog')
     schema = pa.schema([('id', pa.int64()), ('value', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if mode == 'primary-key' else [], options=options), False)

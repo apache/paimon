@@ -36,7 +36,6 @@ from pypaimon.api.semantic_view import UpsertSemanticViewRequest
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, TableNotExistException, TableNoPermissionException
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.filesystem.caching_file_io import CachingFileIO
@@ -44,7 +43,7 @@ from pypaimon.table.format.format_table import FormatTable
 from pypaimon.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.common.json_util import JSON
-from pypaimon.catalog.native_catalog import identifier_pair, json_array, partition_rows, schema_json
+from pypaimon.catalog.rust_catalog import RustCatalog, identifier_pair, json_array, partition_rows, schema_json
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 

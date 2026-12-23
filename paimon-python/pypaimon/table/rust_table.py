@@ -19,7 +19,7 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-from pypaimon.catalog.native_catalog import validate_tag_retention
+from pypaimon.catalog.rust_catalog import validate_tag_retention
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
@@ -43,7 +43,7 @@ class RustTable(FileStoreTable):
     def from_path(cls, table_path, file_io_options=None):
         import os
         from pypaimon_rust.datafusion import Table
-        from pypaimon.catalog.native_catalog import _options_to_native, native_filesystem_path, relative_local_path
+        from pypaimon.catalog.rust_catalog import _options_to_native, native_filesystem_path, relative_local_path
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.options import Options
         from pypaimon.execution.native.table import _retain_path_table

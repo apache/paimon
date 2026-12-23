@@ -59,7 +59,9 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
         'scan.native-plan.enabled': 'false',
     }
     settings.update(options or {})
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    # The explicit-null fixture exercises Python metadata. Rust options are string pairs.
+    explicit_null = 'rowkind.field' in settings and settings['rowkind.field'] is None
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'catalog.native.enabled': not explicit_null})
     catalog.create_database('default', True)
     catalog.create_table(
         'default.events',

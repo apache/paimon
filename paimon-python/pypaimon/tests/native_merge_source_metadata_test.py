@@ -131,10 +131,10 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
 
 @pytest.mark.parametrize('table_source', [False, True], ids=['arrow-source', 'table-source'])
 def test_native_condition_transport_does_not_load_python_datafusion(native_rest_catalog, monkeypatch, table_source):
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', merge_sdk_module())
     target = _new_table(native_rest_catalog, 'default.no_python_engine').copy({'write.native.enabled': 'true'})
     source = (_new_table(native_rest_catalog, 'default.metadata_source') if table_source else
               pa.table({'key': [0], 'value': [91]}, schema=_SCHEMA))
+    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', merge_sdk_module())
     source_key = '_ROW_ID' if table_source else 'key'
     native_table, native_source = Mock(), Mock()
     core = native_table.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value

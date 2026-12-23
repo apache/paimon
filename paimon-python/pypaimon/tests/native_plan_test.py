@@ -1040,7 +1040,7 @@ class NativePlanTest(unittest.TestCase):
             restored = pickle.loads(pickle.dumps(cache))
             self.assertEqual(restored._states, {})
             self.assertIsNot(restored.get(response, db, table, options), original)
-            with patch('pypaimon.catalog.native_catalog.os.getpid', return_value=-1):
+            with patch('pypaimon.catalog.rust_catalog.os.getpid', return_value=-1):
                 self.assertIsNot(cache.get(response, db, table, options), original)
 
     def test_native_rest_cache_lifetime_and_concurrent_access(self):
@@ -1103,7 +1103,7 @@ class NativePlanTest(unittest.TestCase):
             def access():
                 results.append(cache.get('response', 'db', 't', {}))
 
-            with patch('pypaimon.catalog.native_catalog.Lock', side_effect=new_lock):
+            with patch('pypaimon.catalog.rust_catalog.Lock', side_effect=new_lock):
                 first = Thread(target=access, name='first', daemon=True)
                 second = Thread(target=access, name='second', daemon=True)
                 first.start()

@@ -3147,7 +3147,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as overlap_context:
             self.catalog.create_table(
                 'test_db.blob_overlap_reject', overlap_schema, False)
-        self.assertIn("must not overlap", str(overlap_context.exception))
+        for term in ("picture", "blob-descriptor-field", "blob-view-field"):
+            self.assertIn(term, str(overlap_context.exception))
 
         unknown_options = dict(base_options)
         unknown_options.update({'blob-view-field': 'missing_picture'})
@@ -3155,7 +3156,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as unknown_context:
             self.catalog.create_table(
                 'test_db.blob_unknown_reject', unknown_schema, False)
-        self.assertIn("must be blob fields", str(unknown_context.exception))
+        self.assertIn("missing_picture", str(unknown_context.exception))
+        self.assertIn("blob-view-field", str(unknown_context.exception))
 
     def test_blob_view_prescan_with_limit(self):
         """Test that limit is correctly pushed down to prescan reader.
@@ -5249,10 +5251,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 [SchemaChange.rename_column('blob_col', 'blob_col_renamed')],
                 False
             )
-        self.assertIn(
-            'Cannot rename BLOB, ARRAY<BLOB> or MAP<X, BLOB> column',
-            str(ctx.exception),
-        )
+        self.assertIn('Cannot rename BLOB', str(ctx.exception))
+        self.assertIn('blob_col', str(ctx.exception))
 
     def test_nested_field_named_blob_not_treated_as_blob(self):
         """Regression: a ROW field with a nested column whose name contains

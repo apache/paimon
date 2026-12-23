@@ -407,7 +407,8 @@ def cmd_table_list_schemas(args):
             rows = []
             for s in schemas:
                 row = [str(s.id)]
-                for value in ([f.to_dict() for f in s.fields], s.partition_keys, s.primary_keys, s.options):
+                options = dict(sorted(s.options.items()))
+                for value in ([f.to_dict() for f in s.fields], s.partition_keys, s.primary_keys, options):
                     row.append(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
                 update_time = _snapshot_commit_time(s.time_millis) if s.time_millis is not None else '-'
                 row.extend([s.comment, update_time])

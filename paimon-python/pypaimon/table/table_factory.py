@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 
 def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
-    from pypaimon.catalog.native_catalog import native_filesystem_supported
+    from pypaimon.catalog.rust_catalog import native_filesystem_supported
     from pypaimon.common.options import Options
     from pypaimon.common.options.config import CatalogOptions
     from pypaimon.table.file_store_table import FileStoreTable
