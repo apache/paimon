@@ -662,7 +662,7 @@ public class SnapshotManager implements Serializable {
         try {
             return tryGetSnapshot(id);
         } catch (FileNotFoundException ignored) {
-            // Expiration can remove a snapshot after the range was determined.
+            LOG.debug("Skipping missing snapshot {} during range scan.", id);
             return null;
         }
     }
