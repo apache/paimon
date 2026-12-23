@@ -1466,7 +1466,7 @@ public class DataEvolutionCompactCoordinatorTest {
     public void testBlobCompactionDeleteRatioThresholdValidation(double invalidRatio) {
         CoreOptions defaults = new CoreOptions(new Options());
         assertThat(defaults.blobCompactionRemoveDeletedPayloads()).isFalse();
-        assertThat(defaults.blobCompactionDeleteRatioThreshold()).isEqualTo(0.3d);
+        assertThat(defaults.blobCompactionDeleteRatioThreshold()).isEqualTo(0.2d);
 
         Options options = new Options();
         options.set(CoreOptions.BLOB_COMPACTION_DELETE_RATIO_THRESHOLD, invalidRatio);

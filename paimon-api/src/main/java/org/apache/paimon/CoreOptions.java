@@ -2873,7 +2873,7 @@ public class CoreOptions implements Serializable {
     public static final ConfigOption<Double> BLOB_COMPACTION_DELETE_RATIO_THRESHOLD =
             key("blob-compaction.delete-ratio-threshold")
                     .doubleType()
-                    .defaultValue(0.3d)
+                    .defaultValue(0.2d)
                     .withDescription(
                             "Minimum fraction of deleted rows that triggers blob deletion-vector "
                                     + "reclamation when blob-compaction.remove-deleted-payloads is "
