@@ -87,7 +87,7 @@ def test_fixed_buckets_are_visible_to_both_readers(
         writer.write_arrow(pa.Table.from_pylist(expected, schema=_SCHEMA))
         writer.write_row(GenericRow([11, 'b', 999], table.fields))
         messages = writer.prepare_commit()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert messages and all(m.bucket >= 0 for m in messages)
         for message in messages:
             count = 5 if explicit_plan and message.partition == ('b',) else 3
@@ -181,7 +181,7 @@ def test_provided_plan_does_not_fill_missing_partitions_from_default(tmp_path):
         with pytest.raises(Exception, match='closed or failed'):
             writer.prepare_commit()
         assert table.snapshot_manager().get_latest_snapshot() is None
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     finally:
         writer.abort()
 
@@ -293,7 +293,7 @@ def test_native_writer_does_not_expose_python_diagnostics(tmp_path, write_first)
         for name in ('file_store_write', 'row_key_extractor', 'table_pyarrow_schema', 'restore_snapshot_id'):
             with pytest.raises(AttributeError, match=name):
                 getattr(writer, name)
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         if not write_first:
             writer.write_arrow_batch(_batch([(1, 'a', 10)]))
         assert writer.prepare_commit()

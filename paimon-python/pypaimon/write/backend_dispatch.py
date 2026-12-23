@@ -19,7 +19,7 @@
 
 Only preparation belongs in the fallback boundary. An execution failure must
 reach the caller: a writer or committer may already have produced side effects.
-The independent plan/read/write/commit options keep their existing meaning.
+A selected writer keeps its execution backend throughout its lifetime.
 """
 
 import logging
@@ -155,18 +155,6 @@ def prepare_batch_write(owner):
     return owner._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
-def switch_writer_to_python(owner):
-    """Switch only before the native writer has accepted its first mutation."""
-    if owner._python_writer is not None:
-        return owner._python_writer
-    if owner._written:
-        raise RuntimeError('Cannot switch to the Python writer after native data was written')
-    owner._native_writer.close()
-    owner._native_writer = None
-    owner._python_writer = owner._new_python_writer()
-    return owner._python_writer
-
-
 def create_postpone_bucket_planner(table, known_num_buckets=None):
     """Resolve metadata before Ray materializes or writes any input."""
     if table.options.native_write_enabled():
@@ -245,10 +233,7 @@ def prepare_native_commit(owner, messages, *, batch=False):
     if owner._python_commit is not None or not owner.table.options.native_commit_enabled():
         return None
 
-    # Native publication lacks REST leases and duplicate file filtering. Select the backend
-    # before any mutation, independently of the data writer.
-    if (owner.table.options.rest_commit_retry_acquire_lock() is True
-            or owner.table.options.commit_discard_duplicate_files() is True):
+    if owner.table.options.commit_discard_duplicate_files() is True:
         return None
 
     def prepare():

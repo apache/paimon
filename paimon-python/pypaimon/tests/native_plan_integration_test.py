@@ -183,7 +183,8 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('fr_t', [{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}])
         self._write('fr_t', [{'k': 1, 'v': 'X'}, {'k': 3, 'v': 'c'}])  # k=1 stays 'a'
         self._assert_matches('fr_t')
-        self.assertEqual(self._plan_and_read('fr_t', native=False)[1], [])
+        self.assertEqual(self._plan_and_read('fr_t', native=True)[1], [
+            {'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}, {'k': 3, 'v': 'c'}])
 
     def test_append_matches_normal_plan(self):
         self.cat.create_table(

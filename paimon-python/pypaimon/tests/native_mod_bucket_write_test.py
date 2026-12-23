@@ -137,7 +137,9 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog, native)
         assert isinstance(writer, NativeTableWrite) == native
         with ExitStack() as guard:
             if native:
-                guard.enter_context(patch.object(writer, '_switch_to_python', side_effect=AssertionError('fallback')))
+                guard.enter_context(patch(
+                    'pypaimon.write.backend_dispatch.create_python_write',
+                    side_effect=AssertionError('fallback')))
                 guard.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.commit',
                                           side_effect=AssertionError('Python commit fallback')))
@@ -178,7 +180,9 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
         assert isinstance(writer, NativeTableWrite) == native
         with ExitStack() as guards:
             if native:
-                guards.enter_context(patch.object(writer, '_switch_to_python', side_effect=AssertionError('fallback')))
+                guards.enter_context(patch(
+                    'pypaimon.write.backend_dispatch.create_python_write',
+                    side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',
                                            side_effect=AssertionError('Python commit fallback')))

@@ -150,7 +150,7 @@ def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
             with pytest.raises(AttributeError):
                 getattr(writer, attribute)
             core.close.assert_not_called()
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
     finally:
         writer.close()
     core.close.assert_called_once_with()

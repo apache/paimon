@@ -44,7 +44,6 @@ from pypaimon.multimodal.lerobot.metadata import (
     _EMPTY_EPISODES_SCHEMA,
     _companion_table_identifiers,
     _managed_table_options,
-    _metadata_write_tables,
     _json_value,
     _overwrite_arrow,
     _plan_metadata_tables,
@@ -344,7 +343,7 @@ class PaimonLeRobotWriter:
             0,
             "LeRobot",
         )
-        self._metadata_tables = _metadata_write_tables(
+        self._metadata_tables = (
             _prepare_metadata_tables(
                 connection, _plan_metadata_tables(metadata, self._table.raw_table.schema()))
             if created else self._open_metadata_tables(
@@ -806,8 +805,7 @@ class PaimonLeRobotWriter:
                 # leave the published group unchanged and resumable.
                 self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
                     _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
-                datasets = _metadata_write_tables({
-                    "datasets": self._table.catalog.get_table(datasets.identifier)})["datasets"]
+                datasets = self._table.catalog.get_table(datasets.identifier)
                 self._metadata_tables["datasets"] = datasets
             dataset_schema = _target_schema(datasets)
             if _WRITER_FORMAT_COLUMN in dataset_schema.names:

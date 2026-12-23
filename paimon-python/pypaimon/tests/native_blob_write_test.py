@@ -163,7 +163,7 @@ def test_native_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize
                     groups[-1][file.write_cols[0]].append(file.row_count)
             assert groups == [{'large': [1, 1], 'small': [2]}] * 3
             commit.commit(messages, identifier)
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
             for planner in (False, True):
                 for reader in (False, True):
                     assert _read(table, planner, reader) == expected
@@ -338,7 +338,7 @@ def test_blob_object_rows_keep_native_writer(tmp_path):
         writer.write_row(GenericRow([0, b'bytes', None], table.fields))
         writer.write_row(GenericRow([1, blob, None], table.fields))
         writer.write_arrow(_data(2))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
         assert blob.opened
         expected = [{'id': 0, 'large': b'bytes', 'small': None},
@@ -358,7 +358,7 @@ def test_blob_object_rows_mix_with_native_arrow_writes(tmp_path):
         writer.write_arrow(_data())
         writer.write_row(GenericRow([2, blob, None], table.fields))
         assert blob.opened
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
         assert _read(table, True, True) == _data().to_pylist() + [
             {'id': 2, 'large': b'stream', 'small': None}]
@@ -607,7 +607,7 @@ def test_http_descriptors_follow_uri_scheme(tmp_path, http_blob_uri, inline, len
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
         if native:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
         expected = [{'id': 0, 'large': b'pay' if length == 3 else b'payload', 'small': None}]
         expected += expected if inline else prior.to_pylist()
         for planner in (False, True):

@@ -22,24 +22,21 @@ from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.read.native_search_plan import _unrefined_string_fields
-from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.table_factory import is_builtin_file_store_table
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
+from pypaimon.table.table_factory import is_rust_table
 
 
 def _native_builder(builder, executor=None):
     """Qualify the complete request before executing or capturing any route."""
     table = builder._table
-    if not is_builtin_file_store_table(table):
+    if not is_rust_table(table):
         return None
     reject_search_under_query_auth(table)
     if (not table.options.native_read_enabled()
             or not table.options.row_tracking_enabled()
             or table.is_primary_key_table
             or table.options.file_format() != 'parquet'
-            or not native_runtime_available()
-            or not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table))):
+            or not native_runtime_available()):
         return None
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
@@ -126,7 +123,6 @@ def _captured_routes(builder, native):
                   execution._new_full_text_search_builder(route))
         # Capture the execution engine for separately executed routes, including
         # range vector and full-text routes of a filesystem hybrid search.
-        search._native_hybrid_route = True
         routes.append(HybridSearchRouteBuilder(route, search))
     return routes
 

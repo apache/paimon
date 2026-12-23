@@ -251,7 +251,7 @@ def test_direct_native_writer_preserves_public_batch_override(tmp_path, writer_c
 
 @pytest.mark.parametrize('writer_class', WRITERS)
 @pytest.mark.parametrize('pandas', [False, True])
-def test_direct_writer_pk_subset_fallback_preserves_outer_batch_override(tmp_path, writer_class, pandas):
+def test_direct_writer_pk_subset_rejection_preserves_outer_batch_override(tmp_path, writer_class, pandas):
     table, schema = _table(tmp_path, writer_class, primary_key=True)
 
     class ObservingWriter(writer_class):
@@ -259,16 +259,14 @@ def test_direct_writer_pk_subset_fallback_preserves_outer_batch_override(tmp_pat
             self.observed.append(data)
             return super().write_arrow_batch(data, bucket)
 
-    with _native_backend(forbid_python=False) as (core, create):
+    with _native_backend() as (core, create):
         writer = _construct(ObservingWriter, table)
         writer.observed = []
         try:
-            # PK partial writes select Python before mutation; the public
-            # subclass must continue observing its batch override.
-            assert writer.with_write_type(['id']) is writer
-            core.close.assert_called_once_with()
-            # Restoring a supported full PK schema keeps the selected Python
-            # executor and must preserve the outer public batch override.
+            with pytest.raises(ValueError, match='sparse-update'):
+                writer.with_write_type(['id'])
+            core.close.assert_not_called()
+            # A rejected write type leaves the outer hook and the native writer intact.
             assert writer.with_write_type(['id', 'value']) is writer
             data = pa.table({'id': [1], 'value': [10]}, schema=schema)
             writer.write_pandas(data.to_pandas()) if pandas else writer.write_arrow(data)
@@ -276,8 +274,8 @@ def test_direct_writer_pk_subset_fallback_preserves_outer_batch_override(tmp_pat
             assert writer.observed[0].to_pydict() == data.to_pydict()
             assert _prepare(writer)
             create.assert_called_once_with(table)
-            core.write_arrow.assert_not_called()
-            core.prepare_commit.assert_not_called()
+            core.write_arrow.assert_called_once()
+            core.prepare_commit.assert_called_once()
         finally:
             writer.close()
     core.close.assert_called_once_with()

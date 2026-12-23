@@ -68,7 +68,7 @@ def _write(table, groups, native, streaming):
                     commit.close()
                     commit = builder.new_commit()
                 if native:
-                    assert writer._python_writer is None
+                    assert writer._native_writer is not None
             finally:
                 writer.close()
     finally:

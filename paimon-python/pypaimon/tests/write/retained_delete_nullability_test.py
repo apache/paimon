@@ -104,7 +104,7 @@ def test_retained_delete_persists_only_required_values(tmp_path, native, input_,
             assert _read(table, predicate) == expected
             assert not table.table_schema.fields[2].type.nullable
             if native:
-                assert writer._python_writer is None
+                assert writer._native_writer is not None
         finally:
             writer.close()
             commit.close()

@@ -18,7 +18,7 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
@@ -101,12 +101,12 @@ class NativeTableWrite:
 
     def with_write_type(self, write_cols):
         names = validate_write_columns(write_cols)
-        if self.table.is_primary_key_table:
+        if self.table.is_primary_key_table and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE:
             if len(names) == len(self._table_schema.names) and set(names) == set(self._table_schema.names):
                 # Python treats a complete PK write type as the unchanged table
                 # schema. It does not configure a PK column-subset writer.
                 return self
-            raise ValueError('Column-subset primary-key writes require the Python executor')
+            raise ValueError('Column-subset primary-key writes require the sparse-update merge engine')
         self._configure_native('with_write_type', names)
         self._schema = pa.schema([self._table_schema.field(name) for name in names])
         self._write_cols = names

@@ -77,7 +77,7 @@ def _write(table, data, native, streaming=False, identifier=1):
         else:
             commit.commit(messages)
         if native:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()

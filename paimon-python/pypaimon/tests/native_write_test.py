@@ -158,8 +158,9 @@ def test_native_vector_write_preserves_slices_and_nulls(
     ], schema=schema).slice(1)
     try:
         assert isinstance(writer, NativeTableWrite)
-        assert writer._python_writer is None
-        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Vector fallback')):
+        assert writer._native_writer is not None
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Vector fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
         commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -183,7 +184,8 @@ def test_native_vortex_vector_write(native_rest_catalog, streaming):
     try:
         assert isinstance(writer, NativeTableWrite)
         data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
-        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Vortex fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Vortex fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
         assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
@@ -396,12 +398,12 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
     writer = builder.new_write()
     try:
         assert writer.with_write_type(['pt', 'id']) is writer
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         partial = pa.schema([PyarrowFieldParser.from_paimon_schema(table.fields).field(name)
                              for name in ['pt', 'id']])
         data = pa.table({'pt': ['b', 'a', None], 'id': [1, 2, 3]}, schema=partial)
-        with patch.object(NativeTableWrite, '_switch_to_python',
-                          side_effect=AssertionError('Partial write fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Partial write fallback')):
             if input_kind == 'arrow':
                 writer.write_arrow(data)
             elif input_kind == 'full-arrow':
@@ -485,8 +487,8 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
         writer.close()
     writer = builder.new_write().with_write_type(['payload'])
     try:
-        with patch.object(NativeTableWrite, '_switch_to_python',
-                          side_effect=AssertionError('Blob-only write fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Blob-only write fallback')):
             writer.write_arrow(pa.table(
                 {'payload': [b'first', None, b'third']},
                 schema=pa.schema([schema.field('payload')]),
@@ -511,7 +513,7 @@ def test_primary_key_full_write_type_keeps_native_writer(tmp_path, streaming):
     writer = builder.new_write()
     try:
         assert writer.with_write_type(table.field_names) is writer
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         writer.write_arrow_batch(_batch([1], ['a']))
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
         commit = builder.new_commit()
@@ -531,7 +533,7 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
     writer = builder.new_write()
     assert isinstance(writer, NativeTableWrite)
     assert writer.with_blob_uri_reader_factory(None) is writer
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
     writer.write_arrow_batch(_batch([1], ['a']))
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()

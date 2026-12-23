@@ -60,24 +60,15 @@ def _prepare(builder, ids, partition='a', identifier=None):
 def _commit(builder, messages, identifier=None, overwrite=False):
     commit = builder.new_commit()
     try:
-        row_id_update = any(file.first_row_id is not None for message in messages for file in message.new_files)
-        with ExitStack() as stack:
-            if row_id_update:
-                stack.enter_context(patch(
-                    'pypaimon.execution.native.write.native_commit.create_native_commit',
-                    side_effect=AssertionError('Row-ID publication requires Python validation')))
-            else:
-                stack.enter_context(patch(
-                    'pypaimon.execution.python.write.file_store_commit.'
-                    'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
-                    side_effect=AssertionError('Python commit fallback')))
+        with patch('pypaimon.execution.python.write.file_store_commit.'
+                   'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
+                   side_effect=AssertionError('Python commit fallback')):
             if identifier is None:
                 commit.commit(messages)
             else:
                 commit.commit(messages, identifier)
-        if row_id_update:
-            assert commit._native_commit is None
-            assert commit._python_commit is not None
+        assert commit._native_commit is not None
+        assert commit._python_commit is None
     finally:
         commit.close()
 
@@ -213,7 +204,7 @@ def test_deletion_vector_commit_preserves_row_id_high_watermark(native_rest_cata
 
 
 @pytest.mark.parametrize('rewrite_size', [None, '0 B', '256 MB'])
-def test_preassigned_row_id_updates_retain_python_publication_validation(native_rest_catalog, rewrite_size):
+def test_preassigned_row_id_updates_use_native_commit(native_rest_catalog, rewrite_size):
     options = {} if rewrite_size is None else {
         'data-evolution.row-id-conflict-rewrite.max-size': rewrite_size}
     table = _table(native_rest_catalog, options)

@@ -417,7 +417,7 @@ def test_native_writer_attribute_queries_never_select_python(tmp_path, stream, w
         for name in dir(TableWrite):
             if not name.startswith('_') and callable(getattr(TableWrite, name)):
                 assert callable(getattr(writer, name))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         core.close.assert_not_called()
         writer.close()
     core.close.assert_called_once_with()
@@ -437,7 +437,7 @@ def test_native_batch_preparation_failure_retains_execution_lifecycle_state_with
             writer.prepare_commit()
         assert raised.value is failure
         assert writer._execution._batch_committed is True
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     writer.close()
 
 
@@ -458,12 +458,12 @@ def test_native_preparation_is_one_attempt_without_exposing_executor_state(tmp_p
         else:
             assert writer.prepare_commit() == []
     assert writer._execution._batch_committed is True
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
 
     for attribute in ('file_store_write', 'row_key_extractor', 'batch_committed'):
         with pytest.raises(AttributeError):
             getattr(writer, attribute)
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
     with pytest.raises(RuntimeError, match='one-time committing'):
         writer.prepare_commit()
     core.prepare_commit.assert_called_once_with()

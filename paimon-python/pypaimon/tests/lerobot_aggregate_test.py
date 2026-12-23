@@ -21,7 +21,7 @@ from contextlib import closing, nullcontext
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -30,7 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon import Schema as PaimonSchema, Table
+from pypaimon import Schema as PaimonSchema
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
 import pypaimon.multimodal as pm
@@ -40,7 +40,6 @@ from pypaimon.multimodal.lerobot.dataset import (
 )
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats, _transform_frames
-from pypaimon.multimodal.lerobot.metadata import _metadata_write_tables
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -48,34 +47,14 @@ from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
 
 
-@pytest.mark.parametrize("episodes_path, datasets_path", [
-    ("oss://bucket/episodes", "oss://bucket/datasets"),
-    ("file:///tmp/episodes", "oss://bucket/datasets"),
-])
-def test_metadata_writers_use_each_companion_location(episodes_path, datasets_path):
-    locations = {"episodes": episodes_path, "datasets": datasets_path}
-    tables = {name: Mock(spec=Table) for name in locations}
-    for name, table in tables.items():
-        table.location.return_value = locations[name]
-    writable = _metadata_write_tables(tables)
-
-    for name, table in tables.items():
-        if locations[name].startswith("oss://"):
-            table._python_execution_view.assert_called_once_with()
-            assert writable[name] is table._python_execution_view.return_value
-        else:
-            table._python_execution_view.assert_not_called()
-            assert writable[name] is table
-
-
-def test_metadata_writer_fallback_covers_import_and_append(setup):
+def test_metadata_writers_keep_catalog_backend_on_import_and_append(setup):
     conn, sources = setup
-    with patch.object(aggregate, "_metadata_write_tables",
-                      wraps=_metadata_write_tables) as select_writers:
-        conn.load_from_lerobot("metadata_writers", sources[0])
-        conn.append_to_lerobot("metadata_writers", sources[1])
-
-    assert select_writers.call_count == 2
+    conn.load_from_lerobot("metadata_writers", sources[0])
+    conn.append_to_lerobot("metadata_writers", sources[1])
+    frames = conn.get_table("metadata_writers_frames").raw_table
+    for name in ("episodes", "datasets"):
+        companion = conn.get_table("metadata_writers_" + name).raw_table
+        assert type(companion) is type(frames)
     assert rows(conn, "metadata_writers_frames").num_rows == 10
 
 

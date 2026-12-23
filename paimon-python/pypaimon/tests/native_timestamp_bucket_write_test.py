@@ -256,7 +256,9 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
         assert isinstance(writer, NativeTableWrite) == native
         with ExitStack() as guards:
             if native:
-                guards.enter_context(patch.object(writer, '_switch_to_python', side_effect=AssertionError('fallback')))
+                guards.enter_context(patch(
+                    'pypaimon.write.backend_dispatch.create_python_write',
+                    side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',
                                            side_effect=AssertionError('Python commit fallback')))

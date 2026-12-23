@@ -17,10 +17,10 @@
 
 """Global-index builds delegated to Rust, retaining Python's commit API."""
 
-from pypaimon.execution.native.table import (_filesystem_vector_table_supported, _native_table, _options_to_native)
+from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported, from_native_commit_messages
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 
@@ -40,9 +40,6 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
             or table.is_primary_key_table
             or table.options.file_format() != 'parquet'
             or not native_runtime_available()):
-        return None
-    native_vector = builder._centroid_sharding or builder._multi_vector
-    if not (_rest_catalog_supported(table) or (native_vector and _filesystem_vector_table_supported(table))):
         return None
     from pypaimon_rust.datafusion import GlobalIndexBuildBuilder
     if not GlobalIndexBuildBuilder.supports_index_type(builder._index_type):

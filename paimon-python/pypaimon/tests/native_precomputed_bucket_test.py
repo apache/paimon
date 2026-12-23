@@ -30,15 +30,14 @@ from pypaimon.write.write_dispatch import NativeTableWrite
 pytestmark = pytest.mark.native_plan
 
 
-def _table(tmp_path, bucket, partitioned=False, options=None, primary_key=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, bucket, partitioned=False, options=None, primary_key=True, native=True):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('pt', pa.string())]),
         primary_keys=(['id', 'pt'] if partitioned else ['id']) if primary_key else [],
         partition_keys=['pt'] if partitioned else [],
         options={'bucket': str(bucket), 'file.format': 'parquet',
-                 'write.native.enabled': 'true', 'read.native.enabled': 'true',
                  'dynamic-bucket.target-row-num': '1', **(options or {})}), False)
     return catalog.get_table('default.t')
 
@@ -69,7 +68,8 @@ def test_native_precomputed_fixed_bucket_after_regular_write(tmp_path, streaming
     writer = builder.new_write()
     assert isinstance(writer, NativeTableWrite)
     try:
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python fallback')):
             writer.write_arrow_batch(_batch([1], ['regular']))
             writer.write_arrow(_batch([2, 2], ['old', 'new']), bucket=3)
             messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
@@ -93,7 +93,8 @@ def test_native_dynamic_index_keeps_upstream_bucket_on_restart(tmp_path, partiti
         writer = builder.new_write()
         assert isinstance(writer, NativeTableWrite)
         try:
-            with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')):
+            with patch('pypaimon.write.backend_dispatch.create_python_write',
+                       side_effect=AssertionError('Python fallback')):
                 writer.write_arrow(_batch(ids, values), bucket=17)
                 messages = writer.prepare_commit()
             assert {message.bucket for message in messages} == {17}
@@ -119,7 +120,8 @@ def test_native_computes_java_hashes_for_multiple_batches(tmp_path, streaming, p
     writer = builder.new_write()
     first = _batch([1, 2], ['one', 'two'])
     try:
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python fallback')):
             writer.write_arrow(first, bucket=12)
             # A second batch can refer to this writer's uncommitted mappings.
             updated = _batch([2, 3], ['updated', 'three'])
@@ -153,7 +155,8 @@ def test_invalid_precomputed_group_cannot_stage_half_a_partition(tmp_path, bucke
     if invalid == 'partition':
         batch = _batch([1, 2], ['a', 'b'], ['a', 'b'])
     try:
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python fallback')):
             with pytest.raises(ValueError):
                 writer.write_arrow(batch, bucket=-1 if invalid == 'bucket' else 0)
             assert writer.prepare_commit() == []
@@ -170,7 +173,8 @@ def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
     try:
         assert table.options.native_write_enabled()
         assert isinstance(writer, NativeTableWrite)
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python fallback')):
             writer.with_write_type(['pt', 'id'])
             writer.write_arrow(_batch([1], ['omitted']), bucket=3)
             writer.write_arrow(_batch([2], ['omitted']).select(['pt', 'id']), bucket=3)
@@ -326,7 +330,8 @@ def test_arrow_table_keeps_explicit_zero_bucket_across_chunks(tmp_path, streamin
     data = pa.Table.from_batches([_batch([1, 2], ['old', 'other']), _batch([1], ['new'])])
     assert len(data.to_batches()) == 2
     try:
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python fallback')):
             writer.write_arrow(data, bucket=0)
             messages = writer.prepare_commit(1) if streaming else writer.prepare_commit()
         assert {message.bucket for message in messages} == {0}
@@ -355,9 +360,9 @@ def test_builder_rejects_invalid_index_snapshot_before_native_selection(tmp_path
     assert table.snapshot_manager().get_latest_snapshot() is None
 
 
-@pytest.mark.parametrize('python_fallback', [False, True])
-def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path, python_fallback):
-    table = _table(tmp_path, -1)
+@pytest.mark.parametrize('native', [False, True])
+def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path, native):
+    table = _table(tmp_path, -1, native=native)
     initial = table.new_batch_write_builder()
     first = initial.new_write()
     first.write_arrow(_batch([1, 2], ['one', 'two']), bucket=0)
@@ -366,8 +371,6 @@ def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path, python_fa
     builder = table.new_batch_write_builder().with_restore_snapshot(0)
     writer = builder.new_write()
     try:
-        if python_fallback:
-            writer._switch_to_python()
         writer.write_arrow(_batch([3], ['empty-base']), bucket=0)
         messages = writer.prepare_commit()
         assert messages[0].new_files[0].min_sequence_number == 0
@@ -385,13 +388,11 @@ def test_empty_restore_does_not_apply_select_policy_to_python_writes(tmp_path, o
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 
-    table = _table(tmp_path, -1)
+    table = _table(tmp_path, -1, native=False)
     builder = table.new_batch_write_builder().with_restore_snapshot(0)
     if overwrite:
         builder.overwrite()
     writer = builder.new_write()
-    # Exercise the ordinary writer selected before any Native data is staged.
-    writer._switch_to_python()
     auth = TableQueryAuthResult(None, {'value': '{"name":"NULL"}'})
     authorize = Mock(return_value=auth)
     try:
@@ -413,11 +414,10 @@ def test_empty_restore_does_not_apply_select_policy_to_python_writes(tmp_path, o
 def test_python_pk_file_sequence_range_matches_deduplicated_rows(tmp_path):
     import pyarrow.parquet as pq
 
-    table = _table(tmp_path, -1)
+    table = _table(tmp_path, -1, native=False)
     builder = table.new_batch_write_builder().with_restore_snapshot(0)
     writer = builder.new_write()
     try:
-        writer._switch_to_python()
         writer.write_arrow(_batch([1, 1], ['old', 'new']), bucket=0)
         messages = writer.prepare_commit()
         file = messages[0].new_files[0]

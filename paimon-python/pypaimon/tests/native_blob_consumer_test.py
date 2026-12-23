@@ -48,7 +48,7 @@ def test_blob_consumer_keeps_native_writer(tmp_path):
         writer.write_arrow(_data())
         messages = writer.prepare_commit()
         commit.commit(messages)
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert [descriptor.length if descriptor is not None else None
                 for name, descriptor in received if name == 'large'] == [40, None]
         assert [descriptor.length for name, descriptor in received if name == 'small'] == [0, 3]
@@ -137,7 +137,7 @@ def test_blob_consumer_ranges_nulls_and_collection_elements(tmp_path, native, st
                 for reader in (False, True):
                     assert _read(table, planner, reader) == expected
             if native:
-                assert writer._python_writer is None
+                assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()
@@ -161,7 +161,7 @@ def test_blob_consumer_failure_preserves_exception_and_does_not_retry(tmp_path):
             writer.write_arrow(data)
         assert caught.value is failure
         assert len(calls) == 1
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert table.snapshot_manager().get_latest_snapshot() is None
         # Java relinquishes deletion rights as soon as a consumer is installed.
         # The descriptor may already have been handed to another application.
@@ -204,7 +204,7 @@ def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, native, act
         assert list(tmp_path.rglob('*.blob'))
         if native:
             assert not list(tmp_path.rglob('*.parquet'))
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
     finally:
         writer.close()
 
@@ -219,7 +219,7 @@ def test_blob_consumer_flush_makes_local_payload_visible_before_prepare(tmp_path
         # No roll or prepare can hide a no-op flush by closing the output.
         assert [_payload_at(descriptor) for _, descriptor in received] == [b'\x01' * 40, b'']
         assert table.snapshot_manager().get_latest_snapshot() is None
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     finally:
         writer.close()
 
@@ -251,7 +251,7 @@ def test_blob_consumer_can_be_replaced_and_cleared_before_and_after_write(tmp_pa
             commit.commit(writer.prepare_commit())
         assert _read(table, True, True) == _data().to_pylist() + _data(2).to_pylist()
         if native:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()
@@ -293,12 +293,13 @@ def test_blob_consumer_reentrant_native_read_and_write_type_projection(tmp_path)
 
     try:
         writer.with_blob_consumer(consumer).with_write_type(['id', 'small'])
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python writer fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python writer fallback')):
             writer.write_arrow(_data(2))
             commit.commit(writer.prepare_commit())
         assert [name for name, _ in received] == ['small', 'small']
         assert [_payload_at(descriptor) for _, descriptor in received] == [b'', b'abc']
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()

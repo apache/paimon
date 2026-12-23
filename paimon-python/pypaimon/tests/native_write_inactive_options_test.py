@@ -90,8 +90,9 @@ def _write(table, rows, stream=False, overwrite=None):
     native = table.options.native_write_enabled()
     with ExitStack() as stack:
         if native:
-            stack.enter_context(patch.object(
-                NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Python write fallback')))
+            stack.enter_context(patch(
+                'pypaimon.write.backend_dispatch.create_python_write',
+                side_effect=AssertionError('Python write fallback')))
         writer, commit = builder.new_write(), builder.new_commit()
         if native:
             assert isinstance(writer, NativeTableWrite)

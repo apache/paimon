@@ -171,7 +171,7 @@ def test_native_ray_planning_uses_native_metadata_and_input_routing(
             native_table.new_postpone_fixed_bucket_write_builder.assert_not_called()
         else:
             native_table.new_postpone_fixed_bucket_write_builder.return_value.resolve_bucket_plan.assert_called_once()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         core.write_arrow.assert_not_called()
     writer.close()
 
@@ -228,7 +228,7 @@ def test_native_ray_execution_failure_does_not_replay_python_planning(tmp_path, 
             writer.write_ray(dataset)
         assert raised.value is failure
         write.assert_called_once()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     writer.close()
 
 

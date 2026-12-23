@@ -57,10 +57,9 @@ def test_commit_lock_wire_format():
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
-    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'true',
-               'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
+    options = {'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
                'commit.max-retries': '2', 'commit.min-retry-wait': '1 ms'}
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options=options), False)
@@ -198,7 +197,7 @@ def test_renewal_and_release():
 def test_no_lease_without_opt_in(table):
     catalog = Mock()
     catalog.commit_snapshot.side_effect = [False, True]
-    publish(table.copy({'rest.commit.retry-acquire-lock': 'false'})._python_execution_view(), catalog)
+    publish(table.copy({'rest.commit.retry-acquire-lock': 'false'}), catalog)
     assert catalog.commit_snapshot.call_count == 2
     catalog.rest_api.acquire_commit_lock.assert_not_called()
 

@@ -58,7 +58,7 @@ def _write(table, batch, native=True):
     try:
         writer.write_arrow_batch(batch)
         if native:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
         messages = writer.prepare_commit()
         commit.commit(messages)
         return messages

@@ -61,7 +61,7 @@ def _write(table, rows, native_write, stream=False):
         for values, kind in rows:
             writer.write_row(GenericRow(values, table.fields, kind))
         if native_write:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
         if stream:
             commit.commit(writer.prepare_commit(1), 1)
         else:
@@ -137,7 +137,7 @@ def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, native_write, row_f
             writer.write_row(GenericRow([1, 20], table.fields, RowKind.DELETE))
         if native_write:
             assert isinstance(writer, NativeTableWrite)
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()

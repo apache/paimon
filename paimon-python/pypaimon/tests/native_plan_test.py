@@ -26,6 +26,7 @@ import pytest
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
+from pypaimon.catalog.rust_catalog import RustCatalogLoader
 from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
@@ -56,6 +57,10 @@ def _variant_read_type_json(read_type, options):
         read_type, options)).to_dict())
 
 
+def _rust_loader(context):
+    return RustCatalogLoader(context, config_required=False)
+
+
 def _scan(native_enabled, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
@@ -76,7 +81,7 @@ def _scan(native_enabled, file_scanner):
     scan.table.table_schema.id = 1
     scan.table.schema_manager.latest.return_value.id = 1   # loaded schema is latest
     scan.table.identifier.get_database_name.return_value = 'default'
-    scan.table.catalog_environment.catalog_loader = FileSystemCatalogLoader(
+    scan.table.catalog_environment.catalog_loader = _rust_loader(
         CatalogContext.create_from_options(Options({})))           # filesystem catalog
     file_scanner.idx_of_this_subtask = None       # no shard
     file_scanner.start_pos_of_this_subtask = None  # no slice
@@ -316,16 +321,16 @@ class NativePlanTest(unittest.TestCase):
         table.catalog_environment = CustomEnvironment()
         self.assertIsNone(_resolved_schema_file_io_options(table))
         table.catalog_environment = CatalogEnvironment.empty()
-        for loader_type in (RESTCatalogLoader, CustomLoader, CustomJdbcLoader):
+        for loader_type in (FileSystemCatalogLoader, RESTCatalogLoader, JdbcCatalogLoader, CustomLoader,
+                            CustomJdbcLoader):
             table.catalog_environment.catalog_loader = loader_type(
                 CatalogContext.create_from_options(Options({})))
             self.assertIsNone(_resolved_schema_file_io_options(table))
-        for loader_type in (FileSystemCatalogLoader, JdbcCatalogLoader):
-            for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
-                context = CatalogContext.create_from_options(Options({}))
-                setattr(context, attr, object())
-                table.catalog_environment.catalog_loader = loader_type(context)
-                self.assertEqual(_resolved_schema_file_io_options(table), {})
+        for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
+            context = CatalogContext.create_from_options(Options({}))
+            setattr(context, attr, object())
+            table.catalog_environment.catalog_loader = _rust_loader(context)
+            self.assertEqual(_resolved_schema_file_io_options(table), {})
 
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):
@@ -514,8 +519,8 @@ class NativePlanTest(unittest.TestCase):
         check(lambda s, fs: setattr(s.table.options, 'query_auth_enabled', True))
 
         def unknown_rest_database(scan, fs):
-            scan.table.catalog_environment.catalog_loader = RESTCatalogLoader(
-                CatalogContext.create_from_options(Options({})))
+            scan.table.catalog_environment.catalog_loader = _rust_loader(
+                CatalogContext.create_from_options(Options({'metastore': 'rest'})))
             scan.table.identifier.get_database_name.return_value = 'unknown'
 
         check(unknown_rest_database)
@@ -660,17 +665,14 @@ class NativePlanTest(unittest.TestCase):
                 scan.plan()
         fs.scan.assert_not_called()
 
-    def test_plan_uses_resolved_schema_for_jdbc_catalog_loader(self):
+    def test_jdbc_catalog_does_not_use_native_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(native_enabled=True, file_scanner=fs)
         scan.table.catalog_environment.catalog_loader = JdbcCatalogLoader(
             CatalogContext.create_from_options(Options({})))
-
-        with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 1)) as np:
-            self.assertEqual(scan.plan().snapshot_id, 1)
-
-        np.assert_called_once()
-        fs.scan.assert_not_called()
+        with patch('pypaimon.execution.native.read.plan.native_plan') as native:
+            self.assertIs(scan.plan(), fs.scan.return_value)
+        native.assert_not_called()
 
     def test_plan_falls_back_for_builtin_catalog_loader_subclasses(self):
         class RoutedFileSystemLoader(FileSystemCatalogLoader):
@@ -715,7 +717,7 @@ class NativePlanTest(unittest.TestCase):
 
     def test_catalog_options_are_normalized_for_rust(self):
         table = Mock()
-        table.catalog_environment.catalog_loader = FileSystemCatalogLoader(
+        table.catalog_environment.catalog_loader = _rust_loader(
             CatalogContext.create_from_options(Options({
                 'warehouse': '/tmp/warehouse',
                 'data-token.enabled': True,
@@ -733,9 +735,9 @@ class NativePlanTest(unittest.TestCase):
 
     def test_catalog_options_use_actual_rest_loader_type(self):
         table = Mock()
-        table.catalog_environment.catalog_loader = RESTCatalogLoader(
+        table.catalog_environment.catalog_loader = _rust_loader(
             CatalogContext.create_from_options(Options({
-                'uri': 'http://localhost:8181',
+                'metastore': 'rest', 'uri': 'http://localhost:8181',
             })))
 
         self.assertEqual(_catalog_options(table), {
@@ -747,7 +749,7 @@ class NativePlanTest(unittest.TestCase):
         'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True)
     def test_native_plan_prefers_installed_jindo_for_oss(self):
         table = Mock(table_path='oss://bucket/table')
-        table.catalog_environment.catalog_loader = FileSystemCatalogLoader(
+        table.catalog_environment.catalog_loader = _rust_loader(
             CatalogContext.create_from_options(Options({})))
 
         self.assertEqual(_catalog_options(table), {
@@ -759,7 +761,7 @@ class NativePlanTest(unittest.TestCase):
         'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', False)
     def test_native_plan_uses_opendal_without_jindo(self):
         table = Mock(table_path='oss://bucket/table')
-        table.catalog_environment.catalog_loader = FileSystemCatalogLoader(
+        table.catalog_environment.catalog_loader = _rust_loader(
             CatalogContext.create_from_options(Options({})))
 
         self.assertEqual(_catalog_options(table), {
@@ -770,7 +772,7 @@ class NativePlanTest(unittest.TestCase):
         'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True)
     def test_native_plan_respects_explicit_legacy_oss(self):
         table = Mock(table_path='oss://bucket/table')
-        table.catalog_environment.catalog_loader = FileSystemCatalogLoader(
+        table.catalog_environment.catalog_loader = _rust_loader(
             CatalogContext.create_from_options(Options({
                 'fs.oss.impl': 'legacy',
             })))
@@ -787,9 +789,10 @@ class NativePlanTest(unittest.TestCase):
         options = Options({'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
                            'fs.oss.cpp.library.path': '/test/libbridge.so',
                            'fs.oss.cpp.max.concurrent.requests': '4'})
-        for loader_class in (FileSystemCatalogLoader, RESTCatalogLoader):
+        for metastore in ('filesystem', 'rest'):
+            options.data['metastore'] = metastore
             table = Mock(table_path='oss://bucket/table')
-            table.catalog_environment.catalog_loader = loader_class(
+            table.catalog_environment.catalog_loader = _rust_loader(
                 CatalogContext.create_from_options(options))
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
                     'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True):
@@ -797,7 +800,7 @@ class NativePlanTest(unittest.TestCase):
                 native_options = _catalog_options(table)
             for key, value in options.to_map().items():
                 self.assertEqual(native_options[key], value)
-            if loader_class is FileSystemCatalogLoader:
+            if metastore == 'filesystem':
                 self.assertEqual(_resolved_schema_file_io_options(table), options.to_map())
 
     def test_catalog_options_reject_loader_subclass(self):
@@ -917,7 +920,7 @@ class NativePlanTest(unittest.TestCase):
         from pypaimon.execution.native.table import _resolved_rest_table_response
 
         table = Mock(table_path='/warehouse/t', identifier=Identifier('db', 't'))
-        loader = RESTCatalogLoader(CatalogContext.create_from_options(Options({})))
+        loader = _rust_loader(CatalogContext.create_from_options(Options({'metastore': 'rest'})))
         response = '{"path": "/warehouse/t", "name": "t"}'
         table.catalog_environment = CatalogEnvironment(
             catalog_loader=loader, rest_table_response=response)
@@ -934,7 +937,7 @@ class NativePlanTest(unittest.TestCase):
         from pypaimon.execution.native.table import _resolved_rest_table_response
 
         table = Mock(table_path='/warehouse/t', identifier=Identifier('db', 't', branch='dev'))
-        loader = RESTCatalogLoader(CatalogContext.create_from_options(Options({})))
+        loader = _rust_loader(CatalogContext.create_from_options(Options({'metastore': 'rest'})))
         table.catalog_environment = CatalogEnvironment(catalog_loader=loader)
         for identity, matches in [
                 ({'name': 't'}, False),
@@ -1304,14 +1307,14 @@ class NativePlanTest(unittest.TestCase):
                 native_plan(table)
 
     def test_native_read_builder_requires_resolved_schema(self):
-        for loader_type in (FileSystemCatalogLoader, RESTCatalogLoader):
-            with self.subTest(loader=loader_type):
+        for metastore in ('filesystem', 'rest'):
+            with self.subTest(metastore=metastore):
                 table = _scan(True, Mock()).table
                 table.table_path = '/native/resolved-table'
                 table.table_schema = TableSchema(0, [], options={'read.batch-size': 32})
                 table.options = CoreOptions(Options(table.table_schema.options))
-                table.catalog_environment.catalog_loader = loader_type(
-                    CatalogContext.create_from_options(Options({})))
+                table.catalog_environment.catalog_loader = _rust_loader(
+                    CatalogContext.create_from_options(Options({'metastore': metastore})))
                 incomplete_table = SimpleNamespace(
                     location=lambda: table.table_path, new_read_builder=Mock())
                 with patch('pypaimon_rust.datafusion.Table', type('Table', (), {}), create=True), \

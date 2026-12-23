@@ -29,7 +29,7 @@ from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, VectorType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.table.table_factory import is_builtin_file_store_table
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_commit import (
     create_native_write_table, from_native_commit_messages,
 )
@@ -45,7 +45,7 @@ def _native_update_formats_supported(table):
 
 def _native_update_table(table, *, allow_changelog=False):
     """Resolve common native update prerequisites before preparing changes."""
-    if (not is_builtin_file_store_table(table)
+    if (not is_rust_table(table)
             or not table.options.native_write_enabled()
             or not _native_update_formats_supported(table)
             or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
@@ -61,7 +61,7 @@ def _native_update_table(table, *, allow_changelog=False):
 
 def _native_row_id_table(table):
     """Row-level operations additionally require a data-evolution table."""
-    if (not is_builtin_file_store_table(table)
+    if (not is_rust_table(table)
             or not table.options.data_evolution_enabled()
             or not table.options.row_tracking_enabled()
             or table.is_primary_key_table):
@@ -255,7 +255,7 @@ def _native_upsert_key_compatible(source, target):
 
 def _native_update_columns_supported(table, columns):
     """Core writes Parquet columns and Java-compatible sparse Blob deltas."""
-    if not is_builtin_file_store_table(table):
+    if not is_rust_table(table):
         return False
     names = set(table.field_names if columns is None else columns)
     return not names.intersection(table.options.video_frame_fields())
@@ -413,7 +413,7 @@ def create_native_predicate_update(table, commit_user, predicate, columns=None):
 def create_native_predicate_delete(table, commit_user, predicate):
     """Delegate matching and partition metadata deletion to the core updater."""
     from pypaimon.execution.native.read.builder import _predicate_to_native
-    if not is_builtin_file_store_table(table):
+    if not is_rust_table(table):
         return None
 
     def canonical_paths(node):

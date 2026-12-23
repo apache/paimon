@@ -203,7 +203,8 @@ def test_primary_key_shards_preserve_all_selected_commits(native, catalog):
 @pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
 def test_raw_primary_key_incremental_shards_preserve_file_events(native, catalog, engine, dv):
     table = _table(catalog, 'raw_pk_shards', True, {
-        'bucket': '1', 'merge-engine': engine,
+        # Keep the raw L0 events and snapshot IDs stable across backends.
+        'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
         'deletion-vectors.enabled': str(dv).lower(),
         'source.split.target-size': '1b',
     })
@@ -303,7 +304,8 @@ def test_invalid_timestamp_window_is_rejected_even_for_empty_tables(catalog, win
     ('partial-update', False), ('first-row', False)])
 def test_incremental_includes_l0_across_merge_engines(catalog, native, engine, dv):
     table = _table(catalog, 'engines', True, {
-        'bucket': '1', 'merge-engine': engine,
+        # Keep the raw L0 events and snapshot IDs stable across backends.
+        'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
         'deletion-vectors.enabled': str(dv).lower(), 'source.split.target-size': '1b'})
     _write(table, 100, [{'k': 1, 'v': 'old'}])
     _write(table, 200, [{'k': 1, 'v': 'new'}])

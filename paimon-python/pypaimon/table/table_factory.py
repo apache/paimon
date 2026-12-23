@@ -50,8 +50,7 @@ def create_table(file_io: "FileIO", identifier: "Identifier", table_path: str,
     return FileStoreTable(file_io, identifier, table_path, schema, catalog_environment)
 
 
-def is_builtin_file_store_table(table: Table) -> bool:
-    """User-defined tables may override metadata or I/O and must not be bypassed."""
-    from pypaimon.table.file_store_table import FileStoreTable
+def is_rust_table(table: Table) -> bool:
+    """Only a built-in RustTable owns a native execution context."""
     from pypaimon.table.rust_table import RustTable
-    return type(table) in (FileStoreTable, RustTable)
+    return type(table) is RustTable

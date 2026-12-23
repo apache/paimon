@@ -30,22 +30,11 @@ from pypaimon.write.commit_message_serializer import (
 )
 
 
-def native_messages_supported(table, messages, *, for_commit=False) -> bool:
+def native_messages_supported(table, messages) -> bool:
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
                 or message.compact_index_adds or message.compact_index_deletes):
-            return False
-        # Python checks retained field IDs and centroid groups against each
-        # publication attempt for changes to existing Data Evolution rows.
-        if (for_commit and table.options.data_evolution_enabled()
-                and any(file.first_row_id is not None for file in message.new_files + message.deleted_files)):
-            return False
-        if for_commit and any(entry.index_file.global_index_meta is not None
-                              and entry.index_file.global_index_meta.is_centroid_index()
-                              for entry in message.index_adds + message.index_deletes):
-            # Java checks intervening COMPACT snapshots and complete centroid
-            # groups during publication. Keep those checks on each Python CAS attempt.
             return False
         partition = tuple(message.partition)
         for file in message.new_files + message.changelog_files:
@@ -60,8 +49,8 @@ def native_messages_supported(table, messages, *, for_commit=False) -> bool:
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
-    """Return a native committer only when its publication protocol matches Python."""
-    if not _rest_catalog_supported(table) or not native_runtime_available():
+    """Use the same table and snapshot publisher as the native writer."""
+    if not native_runtime_available():
         return None
     native_table = create_native_write_table(table)
     if native_table is None:
@@ -84,7 +73,7 @@ def _rest_catalog_supported(table):
     from pypaimon.filesystem.oss_file_io import OssFileIO
     from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-    from pypaimon.table.table_factory import is_builtin_file_store_table
+    from pypaimon.table.table_factory import is_rust_table
 
     environment = table.catalog_environment
     loader = getattr(environment, 'catalog_loader', None)
@@ -92,7 +81,7 @@ def _rest_catalog_supported(table):
     file_io = table.file_io
     if type(file_io) is CachingFileIO:
         file_io = file_io._delegate
-    return (is_builtin_file_store_table(table)
+    return (is_rust_table(table)
             and type(environment) is CatalogEnvironment
             and type(file_io) in (LocalFileIO, FuseLocalFileIO, PyArrowFileIO, OssFileIO,
                                   ResolvingFileIO, RESTTokenFileIO)
@@ -156,10 +145,10 @@ def create_native_write_table(table):
     from pypaimon.filesystem.local_file_io import LocalFileIO
     from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-    from pypaimon.table.table_factory import is_builtin_file_store_table
+    from pypaimon.table.table_factory import is_rust_table
 
     environment = table.catalog_environment
-    if (not is_builtin_file_store_table(table)
+    if (not is_rust_table(table)
             or type(environment) is not CatalogEnvironment):
         return None
 

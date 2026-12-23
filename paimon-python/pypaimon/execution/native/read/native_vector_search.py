@@ -18,42 +18,12 @@
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
-from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.execution.native.table import (
-    _catalog_metastore, _filesystem_vector_table_supported, _native_table, _options_to_native)
+from pypaimon.execution.native.table import _native_table, _options_to_native
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
-
-
-def _filesystem_vector_search_supported(table):
-    return (_filesystem_vector_table_supported(table) and table.options.data_evolution_enabled()
-            and native_runtime_available())
-
-
-def _multi_vector_requested(builder):
-    return (getattr(builder, '_multi_vector', None) is not None
-            or is_multi_vector_type(getattr(builder._vector_column, 'type', None)))
-
-
-def _filesystem_vector_search_view(table, partition_filter):
-    """Capture the search snapshot and its index entries in the selected partitions."""
-    from pypaimon.index.index_file_handler import IndexFileHandler
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
-    view = table if hasattr(table, '_read_snapshot') else table._copy_with_snapshot(snapshot)
-    if snapshot is None or snapshot.index_manifest is None:
-        return view, []
-    predicate = None if partition_filter is None else lambda entry: partition_filter.test(entry.partition)
-    return view, IndexFileHandler(view).scan(snapshot, predicate)
-
-
-def _has_centroid_indexes(entries, fields):
-    field_ids = {field.id for field in fields}
-    return any(meta is not None and meta.index_field_id in field_ids and meta.is_centroid_index()
-               for meta in (entry.index_file.global_index_meta for entry in entries))
 
 
 def _native_vector_builder(builder, batch=False):
@@ -64,17 +34,11 @@ def _native_vector_builder(builder, batch=False):
     """
     table = builder._table
     reject_search_under_query_auth(table)
-    native_enabled = getattr(getattr(table, 'options', None), 'native_read_enabled', None)
-    if not callable(native_enabled) or not native_enabled():
+    if not is_rust_table(table) or not table.options.native_read_enabled():
         return None
-    loader = getattr(getattr(table, 'catalog_environment', None), 'catalog_loader', None)
-    catalog = _catalog_metastore(loader)
-    if catalog != 'rest' and not _filesystem_vector_search_supported(table):
-        return None
-    # Python's batch reader currently supports only global row-ID results.
     if batch and builder._is_primary_key_vector_search():
         return None
-    if catalog == 'rest' and not native_runtime_available():
+    if not native_runtime_available():
         return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else

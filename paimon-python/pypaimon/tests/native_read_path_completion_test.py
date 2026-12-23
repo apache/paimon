@@ -29,6 +29,7 @@ import pytest
 
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.table.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -68,22 +69,27 @@ def test_historical_schema_resolution_reuses_the_captured_snapshot(schema_id):
     native.copy_with_pinned_snapshot.assert_called_once_with('captured', with_schema=schema_id == 0)
 
 
+def _rest_loader(context):
+    from pypaimon.catalog.rust_catalog import RustCatalogLoader
+
+    context.options.data['metastore'] = 'rest'
+    return RustCatalogLoader(context, config_required=False)
+
+
 def test_copied_branch_does_not_rebind_an_existing_fuse_mount(tmp_path):
     from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't')
     options = {'fuse.enabled': 'true', 'fuse.root': str(tmp_path), 'fuse.validation-mode': 'none'}
-    loader = RESTCatalogLoader(CatalogContext.create_from_options(options))
+    loader = _rest_loader(CatalogContext.create_from_options(options))
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
     location = 'oss://bucket/warehouse/default/t'
     file_io = FuseLocalFileIO(location, str(tmp_path / 'default/t'))
-    table = FileStoreTable(file_io, identifier, location, TableSchema(), environment)
+    table = RustTable(file_io, identifier, location, TableSchema(), environment)
     branch = table.copy_without_time_travel({'branch': 'dev'})
     assert branch.file_io is table.file_io
     assert branch.identifier.get_object_name() == 't$branch_dev'
@@ -106,55 +112,53 @@ def test_copied_branch_does_not_rebind_an_existing_fuse_mount(tmp_path):
 def test_copied_fuse_view_reconstructs_original_non_main_binding(tmp_path, target_branch, mode):
     from pypaimon.catalog.catalog_context import CatalogContext
     from pypaimon.catalog.rest.fuse_support import FusePathResolver
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options.options import Options
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't', branch='dev')
     options = Options({'fuse.enabled': 'true', 'fuse.root': tmp_path.as_uri(),
                        'fuse.mode': mode, 'fuse.validation-mode': 'none'})
-    loader = RESTCatalogLoader(CatalogContext.create_from_options(options))
+    loader = _rest_loader(CatalogContext.create_from_options(options))
     location = 'oss://bucket/warehouse/default/t'
     response = json.dumps({'database': 'default', 'name': 't$branch_dev',
                            'path': location, 'id': 'original-uuid'})
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader,
                                      uuid='original-uuid', rest_table_response=response)
     mount = FusePathResolver(options, None).resolve_local_path(location, identifier)
-    table = FileStoreTable(FuseLocalFileIO(location, mount), identifier, location, TableSchema(), environment)
+    table = RustTable(FuseLocalFileIO(location, mount), identifier, location, TableSchema(), environment)
     table = table.copy_without_time_travel({'branch': target_branch})
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     native_table = Mock(spec=['copy', 'branch'])
     native_table.copy.return_value = native_table
     native_table.branch.return_value = target_branch
-    module.Table.from_rest_response.return_value = native_table
+    module.PaimonCatalog = Mock()
+    module.PaimonCatalog.return_value.table_from_rest_response.return_value = native_table
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
             patch('pypaimon.execution.native.table._with_native_resolved_schema', return_value=native_table):
         assert _native_table(table) is native_table
-    assert module.Table.from_rest_response.call_args[1]['table'] == 't$branch_dev'
+    restore = module.PaimonCatalog.return_value.table_from_rest_response
+    assert restore.call_args[0][0] == ('default', 't$branch_dev')
     native_table.copy.assert_called_once_with({'branch': target_branch})
 
 
 def test_native_fuse_binding_rejects_unreconstructible_mount_before_catalog_io(tmp_path):
     from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't')
-    loader = RESTCatalogLoader(CatalogContext.create_from_options({
+    loader = _rest_loader(CatalogContext.create_from_options({
         'fuse.enabled': 'true', 'fuse.root': str(tmp_path / 'configured')}))
     location = 'oss://bucket/warehouse/default/t'
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
-    table = FileStoreTable(FuseLocalFileIO(location, str(tmp_path / 'custom')), identifier,
-                           location, TableSchema(), environment)
+    table = RustTable(FuseLocalFileIO(location, str(tmp_path / 'custom')), identifier,
+                      location, TableSchema(), environment)
     with patch('pypaimon.execution.native.table._load_native_table') as load:
         with pytest.raises(RuntimeError, match='cannot reconstruct'):
             _native_table(table)
@@ -166,26 +170,24 @@ def test_native_fuse_binding_rejects_unreconstructible_mount_before_catalog_io(t
 def test_native_catalog_preserves_a_reconstructible_fuse_binding(tmp_path, mode, branch, cached):
     from pypaimon.catalog.catalog_context import CatalogContext
     from pypaimon.catalog.rest.fuse_support import FusePathResolver
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options.options import Options
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't', branch='main' if mode == 'raw' else branch)
     options = Options({'fuse.enabled': 'on', 'fuse.root': tmp_path.as_uri(),
                        'fuse.mode': mode, 'fuse.validation-mode': 'none'})
-    loader = RESTCatalogLoader(CatalogContext.create_from_options(options))
+    loader = _rest_loader(CatalogContext.create_from_options(options))
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
     location = 'oss://bucket/warehouse/default/t'
     mount = FusePathResolver(options, None).resolve_local_path(location, identifier)
     file_io = FuseLocalFileIO(location, mount)
     if cached:
         file_io = CachingFileIO(file_io, Mock())
-    table = FileStoreTable(file_io, identifier, location, TableSchema(), environment)
+    table = RustTable(file_io, identifier, location, TableSchema(), environment)
     if mode == 'raw':
         table = table.copy_without_time_travel({'branch': branch})
     module = ModuleType('pypaimon_rust.datafusion')

@@ -62,29 +62,7 @@ def _catalog_metastore(loader) -> Optional[str]:
     from pypaimon.catalog.rust_catalog import RustCatalogLoader
     if type(loader) is RustCatalogLoader:
         return loader.metastore
-    from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
-
-    # Subclasses may override load() with routing or option semantics which
-    # cannot be reproduced from context().options alone.
-    if type(loader) is FileSystemCatalogLoader:
-        return 'filesystem'
-    if type(loader) is RESTCatalogLoader:
-        return 'rest'
     return None
-
-
-def _filesystem_vector_table_supported(table):
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.filesystem.local_file_io import LocalFileIO
-    from pypaimon.table.table_factory import is_builtin_file_store_table
-
-    if not is_builtin_file_store_table(table) or type(table.file_io) is not LocalFileIO:
-        return False
-    environment = table.catalog_environment
-    return (type(environment) is CatalogEnvironment
-            and _catalog_metastore(environment.catalog_loader) == 'filesystem'
-            and table.options.file_format() == 'parquet')
 
 
 def _catalog_options(table) -> dict:
@@ -143,15 +121,12 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
                 or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
             return None
         return _options_to_native(table.file_io.properties.to_map())
-    from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
-    if _catalog_metastore(loader) != 'filesystem' and type(loader) is not JdbcCatalogLoader:
+    if _catalog_metastore(loader) != 'filesystem':
         # REST tables must retain catalog snapshot loading and token refresh.
         return None
     context = loader.context()
     if context.options is None:
         return None
-    # JDBC, like filesystem catalogs, uses on-disk snapshots. Its already
-    # resolved table does not need another database connection during planning.
     return _catalog_context_options(table)
 
 
