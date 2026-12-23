@@ -51,7 +51,7 @@ public class ManifestFileMeta {
                             new DataField(1, "_FILE_SIZE", new BigIntType(false)),
                             new DataField(2, "_NUM_ADDED_FILES", new BigIntType(false)),
                             new DataField(3, "_NUM_DELETED_FILES", new BigIntType(false)),
-                            new DataField(4, "_PARTITION_STATS", SimpleStats.SCHEMA),
+                            new DataField(4, "_PARTITION_STATS", SimpleStats.SCALAR_SCHEMA),
                             new DataField(5, "_SCHEMA_ID", new BigIntType(false)),
                             new DataField(6, "_MIN_BUCKET", new IntType(true)),
                             new DataField(7, "_MAX_BUCKET", new IntType(true)),

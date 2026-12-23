@@ -18,6 +18,8 @@
 
 package org.apache.paimon.format;
 
+import org.apache.paimon.geo.BoundingBox;
+
 import javax.annotation.Nullable;
 
 import java.util.Arrays;
@@ -30,6 +32,7 @@ import java.util.Objects;
  *   <li>min: the minimum value of the column
  *   <li>max: the maximum value of the column
  *   <li>nullCount: the number of nulls
+ *   <li>geometryBounds: optional XY bounds for a GEOMETRY column
  * </ul>
  */
 public class SimpleColStats {
@@ -39,11 +42,21 @@ public class SimpleColStats {
     @Nullable private final Object min;
     @Nullable private final Object max;
     private final Long nullCount;
+    @Nullable private final BoundingBox geometryBounds;
 
     public SimpleColStats(@Nullable Object min, @Nullable Object max, @Nullable Long nullCount) {
+        this(min, max, nullCount, null);
+    }
+
+    public SimpleColStats(
+            @Nullable Object min,
+            @Nullable Object max,
+            @Nullable Long nullCount,
+            @Nullable BoundingBox geometryBounds) {
         this.min = min;
         this.max = max;
         this.nullCount = nullCount;
+        this.geometryBounds = geometryBounds;
     }
 
     @Nullable
@@ -61,8 +74,13 @@ public class SimpleColStats {
         return nullCount;
     }
 
+    @Nullable
+    public BoundingBox geometryBounds() {
+        return geometryBounds;
+    }
+
     public boolean isNone() {
-        return min == null && max == null && nullCount == null;
+        return min == null && max == null && nullCount == null && geometryBounds == null;
     }
 
     @Override
@@ -73,7 +91,8 @@ public class SimpleColStats {
         SimpleColStats that = (SimpleColStats) o;
         return Objects.deepEquals(min, that.min)
                 && Objects.deepEquals(max, that.max)
-                && Objects.equals(nullCount, that.nullCount);
+                && Objects.equals(nullCount, that.nullCount)
+                && Objects.equals(geometryBounds, that.geometryBounds);
     }
 
     @Override
@@ -81,7 +100,8 @@ public class SimpleColStats {
         return Objects.hash(
                 min instanceof byte[] ? Arrays.hashCode((byte[]) min) : min,
                 max instanceof byte[] ? Arrays.hashCode((byte[]) max) : max,
-                nullCount);
+                nullCount,
+                geometryBounds);
     }
 
     @Override

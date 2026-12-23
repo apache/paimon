@@ -40,9 +40,12 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class ChangelogCompactTaskSerializer
         implements SimpleVersionedSerializer<ChangelogCompactTask> {
 
-    private static final int CURRENT_VERSION = 3;
+    private static final int LEGACY_STATS_VERSION = 3;
+    private static final int CURRENT_VERSION = 4;
 
     private final DataFileMetaSerializer dataFileSerializer;
+    private final DataFileMetaSerializer legacyDataFileSerializer =
+            DataFileMetaSerializer.legacyStatsSerializer();
 
     public ChangelogCompactTaskSerializer() {
         this.dataFileSerializer = new DataFileMetaSerializer();
@@ -77,16 +80,18 @@ public class ChangelogCompactTaskSerializer
     }
 
     private ChangelogCompactTask deserialize(int version, DataInputView view) throws IOException {
-        if (version != getVersion()) {
+        if (version != CURRENT_VERSION && version != LEGACY_STATS_VERSION) {
             throw new RuntimeException("Can not deserialize version: " + version);
         }
 
+        DataFileMetaSerializer serializer =
+                version == LEGACY_STATS_VERSION ? legacyDataFileSerializer : dataFileSerializer;
         return new ChangelogCompactTask(
                 view.readLong(),
                 deserializeBinaryRow(view),
                 view.readInt(),
-                deserializeMap(view),
-                deserializeMap(view));
+                deserializeMap(view, serializer),
+                deserializeMap(view, serializer));
     }
 
     private void serializeMap(Map<Integer, List<DataFileMeta>> map, DataOutputView view)
@@ -102,12 +107,13 @@ public class ChangelogCompactTaskSerializer
         }
     }
 
-    private Map<Integer, List<DataFileMeta>> deserializeMap(DataInputView view) throws IOException {
+    private Map<Integer, List<DataFileMeta>> deserializeMap(
+            DataInputView view, DataFileMetaSerializer serializer) throws IOException {
         final int size = view.readInt();
 
         final Map<Integer, List<DataFileMeta>> map = new HashMap<>(size);
         for (int i = 0; i < size; i++) {
-            map.put(view.readInt(), dataFileSerializer.deserializeList(view));
+            map.put(view.readInt(), serializer.deserializeList(view));
         }
 
         return map;

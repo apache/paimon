@@ -55,7 +55,7 @@ public class ChainSplit implements Split {
     private static final long serialVersionUID = 1L;
 
     private static final int VERSION_1 = 1;
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
 
     private BinaryRow logicalPartition;
     private List<DataFileMeta> dataFiles;
@@ -238,7 +238,9 @@ public class ChainSplit implements Split {
         ObjectSerializer<DataFileMeta> dataFileSer =
                 version <= 2
                         ? new DataFileMetaWriteColsLegacySerializer()
-                        : new DataFileMetaSerializer();
+                        : version == 3
+                                ? DataFileMetaSerializer.legacyStatsSerializer()
+                                : new DataFileMetaSerializer();
         for (int i = 0; i < n; i++) {
             dataFiles.add(dataFileSer.deserialize(in));
         }

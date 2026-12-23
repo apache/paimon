@@ -41,9 +41,12 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class MultiTableCompactionTaskSerializer
         implements VersionedSerializer<MultiTableAppendCompactTask> {
 
-    private static final int CURRENT_VERSION = 2;
+    private static final int LEGACY_STATS_VERSION = 2;
+    private static final int CURRENT_VERSION = 3;
 
     private final DataFileMetaSerializer dataFileSerializer;
+    private final DataFileMetaSerializer legacyDataFileSerializer =
+            DataFileMetaSerializer.legacyStatsSerializer();
 
     private final IdentifierSerializer identifierSerializer;
 
@@ -77,13 +80,16 @@ public class MultiTableCompactionTaskSerializer
             throws IOException {
         checkVersion(version);
         DataInputDeserializer view = new DataInputDeserializer(serialized);
-        return deserialize(view);
+        return deserialize(version, view);
     }
 
-    private MultiTableAppendCompactTask deserialize(DataInputView view) throws IOException {
+    private MultiTableAppendCompactTask deserialize(int version, DataInputView view)
+            throws IOException {
+        DataFileMetaSerializer serializer =
+                version == LEGACY_STATS_VERSION ? legacyDataFileSerializer : dataFileSerializer;
         return new MultiTableAppendCompactTask(
                 deserializeBinaryRow(view),
-                dataFileSerializer.deserializeList(view),
+                serializer.deserializeList(view),
                 identifierSerializer.deserialize(view));
     }
 
@@ -93,7 +99,7 @@ public class MultiTableCompactionTaskSerializer
         int length = readCount(view, getClass().getSimpleName());
         List<MultiTableAppendCompactTask> list = new ArrayList<>(presizedCapacity(length));
         for (int i = 0; i < length; i++) {
-            list.add(deserialize(view));
+            list.add(deserialize(version, view));
         }
         return list;
     }
@@ -107,7 +113,7 @@ public class MultiTableCompactionTaskSerializer
     }
 
     private void checkVersion(int version) {
-        if (version != CURRENT_VERSION) {
+        if (version != CURRENT_VERSION && version != LEGACY_STATS_VERSION) {
             throw new UnsupportedOperationException(
                     "Expecting MultiTableCompactionTaskSerializer version to be "
                             + CURRENT_VERSION
