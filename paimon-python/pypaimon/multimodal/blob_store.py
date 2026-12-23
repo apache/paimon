@@ -24,7 +24,6 @@ from urllib.parse import urlparse
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.filesystem.uri_utils import table_relative_path
 from pypaimon.schema.data_types import is_blob_type
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
@@ -105,10 +104,8 @@ def _resolve_blob_ref(file_io, table_root, descriptor):
                 managed_uri = table_root.rstrip("/") + "/" + relative_path
                 return Blob.from_file(file_io, managed_uri, descriptor.offset, descriptor.length)
 
-    factory = getattr(file_io, "uri_reader_factory", None)
-    if factory is None:
-        factory = UriReaderFactory.from_file_io(file_io)
-    return Blob.from_descriptor(factory.create(descriptor.uri), descriptor)
+    reader = file_io.uri_reader_factory.create(descriptor.uri)
+    return Blob.from_descriptor(reader, descriptor)
 
 
 class BlobStore:

@@ -19,6 +19,7 @@ import io
 import pickle
 import struct
 import wave
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -62,6 +63,11 @@ class _CountingIO:
 
     def new_input_stream(self, uri):
         return _CountingStream(self.file_io_impl.new_input_stream(uri), self.reads)
+
+
+def _counting_reader(counter, root, **kwargs):
+    table = SimpleNamespace(file_io=counter, table_path=str(root))
+    return pmm.AudioBlobReader(table, **kwargs)
 
 
 def _table(path, field_option="blob-field"):
@@ -122,7 +128,7 @@ def test_audio_bounds(tmp_path, start, valid, pad):
     samples = np.arange(1, 17, dtype=np.int16)
     desc = _blob(tmp_path, _wav(samples))
     counter = _CountingIO(_table(tmp_path).raw_table.file_io)
-    reader = pmm.AudioBlobReader(counter)
+    reader = _counting_reader(counter, tmp_path)
     args = dict(start_sample=start, sample_count=4)
     with pytest.raises(ValueError, match="bounds"):
         reader.read(desc, **args)
@@ -147,7 +153,9 @@ def test_audio_blob_table(tmp_path):
     assert desc.uri.endswith(".blob") and desc.length == 5760044
     file_io = table.raw_table.file_io
     requests = [pmm.AudioWindowRequest(rows[i], start_sample=1, sample_count=2) for i in (1, 2)]
-    for source in (table, file_io):
+    with pytest.raises(TypeError, match="requires a table"):
+        pmm.AudioBlobReader(file_io)
+    for source in (table, table.raw_table):
         batch_reader = pmm.AudioBlobReader(source)
         batch_reader.read_batch(requests)
         with patch.object(file_io, "read_ranges_coalesced", wraps=file_io.read_ranges_coalesced) as read_ranges:
@@ -156,7 +164,7 @@ def test_audio_blob_table(tmp_path):
         for (data, _), sign in zip(results, (1, -1)):
             np.testing.assert_array_equal(data[:, 0], sign * samples[1:3] / 32768)
     counter = _CountingIO(table.raw_table.file_io)
-    reader = pmm.AudioBlobReader(counter)
+    reader = _counting_reader(counter, tmp_path)
     reader.read(desc, sample_count=1)
     assert counter.reads == [(desc.offset, 44), (desc.offset + 44, 2)]
     counter.reads.clear()
@@ -210,7 +218,7 @@ def test_flac_blob_table(tmp_path):
     table.add([{"id": 1, "audio": buf.getvalue()}])
     blob = table.scan().to_list()[0]["audio"]
     counter = _CountingIO(table.raw_table.file_io)
-    reader = pmm.AudioBlobReader(counter)
+    reader = _counting_reader(counter, tmp_path)
     actual, _ = reader.read(blob, offset=90, duration=3)
     expected, _ = sf.read(io.BytesIO(buf.getvalue()), dtype="float32")
     np.testing.assert_array_equal(actual[:, 0], expected[90 * 16000:93 * 16000])
@@ -237,7 +245,7 @@ def test_header_lru(tmp_path):
     table.add([{"id": i, "audio": _wav(np.arange(i, dtype=np.int16))} for i in (10, 20)])
     first, second = [r["audio"] for r in table.scan().to_list()]
     counter = _CountingIO(table.raw_table.file_io)
-    reader = pmm.AudioBlobReader(counter, header_cache_size=1)
+    reader = _counting_reader(counter, tmp_path, header_cache_size=1)
     for blob, sizes in [(first, [44, 2]), (first, [2]), (second, [44, 2]), (first, [44, 2])]:
         counter.reads.clear()
         reader.read(blob, sample_count=1)
@@ -254,7 +262,7 @@ def test_audio_batch_cached_ranges(tmp_path, monkeypatch):
         return file_io.read_ranges_coalesced(ranges, parallelism)
 
     monkeypatch.setattr(counter, "read_ranges_coalesced", read_ranges, raising=False)
-    reader = pmm.AudioBlobReader(counter, range_parallelism=2)
+    reader = _counting_reader(counter, tmp_path, range_parallelism=2)
     data = np.arange(16, dtype=np.int16)
     clips = []
     for i in range(3):
@@ -314,7 +322,8 @@ def test_audio_hdfs():
             return _HdfsReaderAdapter(io.BytesIO(wav))
 
     desc = pmm.BlobDescriptor("hdfs://cluster/audio", 0, len(wav))
-    samples, rate = pmm.AudioBlobReader(HdfsIO()).read(desc, start_sample=2)
+    table = SimpleNamespace(file_io=HdfsIO(), table_path="hdfs://cluster/")
+    samples, rate = pmm.AudioBlobReader(table).read(desc, start_sample=2)
     assert rate == 16000
     np.testing.assert_array_equal(samples[:, 0], np.array([2, 3]) / 32768)
 
@@ -353,10 +362,31 @@ def test_audio_external_s3_descriptor(tmp_path):
 
     with patch.object(FileIO, "get") as get:
         get.return_value.new_input_stream.side_effect = lambda uri: io.BytesIO(wav)
-        for source in (table, table.raw_table.file_io):
+        for source in (table, table.raw_table):
             reader = pmm.AudioBlobReader(source)
             for blob in (serialized, desc):
                 samples, rate = reader.read(blob, start_sample=2, sample_count=3)
                 assert rate == 16000
                 np.testing.assert_array_equal(samples[:, 0], np.arange(2, 5) / 32768)
         get.return_value.new_input_stream.assert_called_with(desc.uri)
+
+
+def test_audio_local_descriptor_from_s3_table(tmp_path):
+    from pypaimon.common.uri_reader import UriReaderFactory
+
+    local = tmp_path / "clip.wav"
+    local.write_bytes(_wav(np.arange(4) + 100))
+
+    class S3IO:
+        uri_reader_factory = UriReaderFactory({})
+
+        def new_input_stream(self, uri):
+            return io.BytesIO(_wav(np.arange(4)))
+
+    table = SimpleNamespace(file_io=S3IO(), table_path="s3://recordings")
+    reader = pmm.AudioBlobReader(table)
+    requests = [pmm.AudioWindowRequest(pmm.BlobDescriptor(uri, 0, -1), start_sample=2, sample_count=1)
+                for uri in (local.as_uri(), "s3://recordings/clip.wav")]
+    for _ in range(2):
+        results = reader.read_batch(requests)
+        assert [samples[0, 0] * 32768 for samples, _ in results] == [102, 2]
