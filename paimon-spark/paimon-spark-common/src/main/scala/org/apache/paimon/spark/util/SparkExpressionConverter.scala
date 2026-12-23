@@ -191,7 +191,15 @@ object SparkExpressionConverter {
           case CONCAT => convertChildren(s.children()).map(i => new ConcatTransform(i))
           case UPPER => convertChildren(s.children()).map(i => new UpperTransform(i))
           case LOWER => convertChildren(s.children()).map(i => new LowerTransform(i))
-          case SUBSTRING => convertChildren(s.children()).map(i => new SubstringTransform(i))
+          case SUBSTRING =>
+            // Spark also slices binary values, but SubstringTransform reads character strings.
+            convertChildren(s.children()).flatMap {
+              inputs =>
+                inputs.get(0) match {
+                  case ref: FieldRef if !ref.`type`().is(DataTypeFamily.CHARACTER_STRING) => None
+                  case _ => Some(new SubstringTransform(inputs))
+                }
+            }
           case CHAR_LENGTH => convertChildren(s.children()).map(i => new LengthTransform(i))
           case BIT_LENGTH => convertChildren(s.children()).map(i => new BitLengthTransform(i))
           case TRANSLATE => convertChildren(s.children()).map(i => new TranslateTransform(i))

@@ -352,6 +352,16 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
     }
   }
 
+  test("Paimon push down: skip SUBSTRING on a binary partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, b BINARY) USING paimon PARTITIONED BY (b)")
+      sql("INSERT INTO t VALUES (1, X'616263'), (2, NULL)")
+      val query = "SELECT id FROM t WHERE SUBSTRING(b, 1, 2) IS NOT NULL"
+      checkAnswer(spark.sql(query), Seq(Row(1)))
+      assert(checkFilterExists(query))
+    }
+  }
+
   test(s"Paimon push down: apply CAST") {
     if (gteqSpark3_4) {
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
