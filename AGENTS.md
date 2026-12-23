@@ -10,9 +10,10 @@
   row ID. Do not add fallback logic to reconcile misaligned versions at read time.
 - A vector column uses one distance metric for indexing, exact search, and reranking.
   Do not propose or implement support for mixing metrics within a vector search.
-- Operators must manually restart affected processes after a table rollback. Do not add
-  cache validation checks or bypass the cache solely because a later commit could reuse
-  a snapshot ID with different snapshot file contents.
+- Operators must manually restart affected processes after a table rollback or a branch
+  fast-forward. A commit after rollback can reuse a snapshot ID, and a fast-forward can
+  replace a snapshot file at the same path. Do not propose or add extra cache invalidation,
+  validation, or bypass logic solely to handle these cases.
 - Keep shared code compatible with Java 8 and Scala 2.12.
 
 ## Code Navigation
