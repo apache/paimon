@@ -45,8 +45,10 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -97,6 +99,7 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
     private static final Logger LOG = LoggerFactory.getLogger(MySqlSyncDatabaseAction.class);
 
     private boolean ignoreIncompatible = false;
+    private boolean addMissingColumnsOnStartup;
 
     // for test purpose
     private final List<Identifier> monitoredTables = new ArrayList<>();
@@ -113,8 +116,26 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
         return this;
     }
 
+    public MySqlSyncDatabaseAction withAddMissingColumnsOnStartup(boolean enabled) {
+        this.addMissingColumnsOnStartup = enabled;
+        return this;
+    }
+
     @Override
     protected void beforeBuildingSourceSink() throws Exception {
+        if (addMissingColumnsOnStartup) {
+            // Validate user-supplied source options before any table changes.
+            validateRuntimeExecutionMode();
+            recordParse();
+            String sourcePattern =
+                    String.format(
+                            "(%s)\\.(%s)",
+                            cdcSourceConfig.get(MySqlSourceOptions.DATABASE_NAME), includingTables);
+            MySqlActionUtils.buildMySqlSource(cdcSourceConfig, sourcePattern, typeMapping)
+                    .getConfigFactory()
+                    .createConfig(Math.max(0, env.getParallelism() - 1));
+        }
+
         Pattern includingPattern = Pattern.compile(includingTables);
         Pattern excludingPattern =
                 excludingTables == null ? null : Pattern.compile(excludingTables);
@@ -129,30 +150,56 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
         logNonPkTables(mySqlSchemasInfo.nonPkTables());
         List<JdbcTableInfo> jdbcTableInfos = mySqlSchemasInfo.toMySqlTableInfos(mergeShards);
 
+        // Merging shards with different primary keys drops the keys from the merged schema, so keep
+        // the keys of every source table to know which columns must never be added.
+        Map<Identifier, Schema> sourceSchemas =
+                mySqlSchemasInfo.pkTables().stream()
+                        .collect(
+                                Collectors.toMap(
+                                        JdbcSchemasInfo.JdbcSchemaInfo::identifier,
+                                        JdbcSchemasInfo.JdbcSchemaInfo::schema));
+
         checkArgument(
                 !jdbcTableInfos.isEmpty(),
                 "No tables found in MySQL database "
                         + cdcSourceConfig.get(MySqlSourceOptions.DATABASE_NAME)
                         + ", or MySQL database does not exist.");
 
+        // Startup schema evolution modifies existing tables, so it has to resolve the target like
+        // the runtime parser does. Without the option the legacy converter and resolution are
+        // kept, so that existing jobs are not affected.
         TableNameConverter tableNameConverter =
-                new TableNameConverter(
-                        caseSensitive, mergeShards, tablePrefix, tableSuffix, tableMapping);
+                addMissingColumnsOnStartup
+                        ? new TableNameConverter(
+                                caseSensitive,
+                                mergeShards,
+                                dbPrefix,
+                                dbSuffix,
+                                tablePrefix,
+                                tableSuffix,
+                                tableMapping)
+                        : new TableNameConverter(
+                                caseSensitive, mergeShards, tablePrefix, tableSuffix, tableMapping);
 
         // DML records of MySQL carry no schema, so computed columns must be part of the tables
         // created below. Resolve them first and reject unsupported ones before any table is
         // created.
         resolveComputedColumns();
+        Set<Identifier> targets = new HashSet<>();
         for (JdbcTableInfo tableInfo : jdbcTableInfos) {
-            Schema fromMySql = buildPaimonSchema(tableInfo, tableNameConverter);
+            Identifier identifier =
+                    resolveTarget(
+                            database, addMissingColumnsOnStartup, tableInfo, tableNameConverter);
+            if (addMissingColumnsOnStartup) {
+                // The repair validates the source tables of one target table, so two groups must
+                // not share a target. Check this before any table is created or altered.
+                MySqlStartupSchemaEvolution.checkUniqueTarget(targets, identifier);
+            }
+            Schema fromMySql = buildPaimonSchema(tableInfo, identifier);
             // An existing destination table keeps its own primary keys: createTable(..., true)
             // ignores fromMySql. Validate the computed columns against the actual sink keys.
             List<String> sinkPrimaryKeys = fromMySql.primaryKeys();
             try {
-                Identifier identifier =
-                        Identifier.create(
-                                database,
-                                tableNameConverter.convert("", tableInfo.toPaimonTableName()));
                 Table existing = catalog.getTable(identifier);
                 if (existing instanceof FileStoreTable) {
                     sinkPrimaryKeys = ((FileStoreTable) existing).schema().primaryKeys();
@@ -170,26 +217,48 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
 
         for (JdbcTableInfo tableInfo : jdbcTableInfos) {
             Identifier identifier =
-                    Identifier.create(
-                            database,
-                            tableNameConverter.convert("", tableInfo.toPaimonTableName()));
+                    resolveTarget(
+                            database, addMissingColumnsOnStartup, tableInfo, tableNameConverter);
             FileStoreTable table;
-            Schema fromMySql = buildPaimonSchema(tableInfo, tableNameConverter);
+            Map<String, String> targetOptions =
+                    tableConfig(tableInfo.identifiers().get(0).getObjectName());
+            Schema fromMySql = buildPaimonSchema(tableInfo, identifier);
             try {
                 table = (FileStoreTable) catalog.getTable(identifier);
                 Supplier<String> errMsg =
                         incompatibleMessage(table.schema(), tableInfo, identifier);
-                if (shouldMonitorTable(table.schema(), fromMySql, errMsg)) {
-                    table =
-                            alterTableOptions(
-                                    identifier,
-                                    table,
-                                    tableConfig(tableInfo.identifiers().get(0).getObjectName()));
-                    tables.add(table);
-                    monitoredTables.addAll(tableInfo.identifiers());
+                if (addMissingColumnsOnStartup) {
+                    try {
+                        table =
+                                MySqlStartupSchemaEvolution.addMissingColumns(
+                                        catalog,
+                                        identifier,
+                                        table,
+                                        fromMySql,
+                                        tableInfo.schema(),
+                                        tableInfo.identifiers().stream()
+                                                .map(sourceSchemas::get)
+                                                .filter(schema -> schema != null)
+                                                .collect(Collectors.toList()),
+                                        caseSensitive,
+                                        targetOptions);
+                    } catch (MySqlStartupSchemaEvolution.IncompatibleSchemaException e) {
+                        if (!ignoreIncompatible) {
+                            throw new IllegalArgumentException(errMsg.get() + e.getMessage(), e);
+                        }
+                        LOG.warn("{}{} This table will be ignored.", errMsg.get(), e.getMessage());
+                        excludedTables.addAll(tableInfo.identifiers());
+                        continue;
+                    }
                 } else {
-                    excludedTables.addAll(tableInfo.identifiers());
+                    if (!shouldMonitorTable(table.schema(), fromMySql, errMsg)) {
+                        excludedTables.addAll(tableInfo.identifiers());
+                        continue;
+                    }
+                    table = alterTableOptions(identifier, table, targetOptions);
                 }
+                tables.add(table);
+                monitoredTables.addAll(tableInfo.identifiers());
             } catch (Catalog.TableNotExistException e) {
                 catalog.createTable(identifier, fromMySql, false);
                 table = (FileStoreTable) catalog.getTable(identifier);
@@ -295,11 +364,40 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
         return false;
     }
 
-    private Schema buildPaimonSchema(
-            JdbcTableInfo tableInfo, TableNameConverter tableNameConverter) {
-        Identifier identifier =
-                Identifier.create(
-                        database, tableNameConverter.convert("", tableInfo.toPaimonTableName()));
+    /**
+     * Resolves the Paimon table of a source group. Startup schema evolution modifies existing
+     * tables, so it resolves the target from the real source identifiers like the runtime parser
+     * does; without the option the legacy resolution is kept.
+     */
+    static Identifier resolveTarget(
+            String database,
+            boolean addMissingColumnsOnStartup,
+            JdbcTableInfo tableInfo,
+            TableNameConverter tableNameConverter) {
+        if (!addMissingColumnsOnStartup) {
+            return Identifier.create(
+                    database, tableNameConverter.convert("", tableInfo.toPaimonTableName()));
+        }
+        return targetIdentifier(database, tableInfo.identifiers(), tableNameConverter);
+    }
+
+    /**
+     * Resolves the Paimon table of a source group exactly like the runtime parser does, from the
+     * real source identifiers, so that startup schema evolution never modifies another table than
+     * the one which is synchronized. Shards which do not resolve to the same table are rejected.
+     */
+    static Identifier targetIdentifier(
+            String database, List<Identifier> sources, TableNameConverter tableNameConverter) {
+        String target = tableNameConverter.convert(sources.get(0));
+        for (Identifier source : sources) {
+            checkArgument(
+                    target.equals(tableNameConverter.convert(source)),
+                    "Source shards resolve to different target tables.");
+        }
+        return Identifier.create(database, target);
+    }
+
+    private Schema buildPaimonSchema(JdbcTableInfo tableInfo, Identifier identifier) {
         return CdcActionCommonUtils.buildPaimonSchema(
                 identifier.getFullName(),
                 partitionKeys,

@@ -215,6 +215,38 @@ public class FileSystemSchemaManager implements SchemaManager {
     public TableSchema commitChanges(List<SchemaChange> changes, boolean allowSchemaReuse)
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException {
+        // Without an expected version this keeps retrying until a version is published.
+        return commitChanges(changes, allowSchemaReuse, null)
+                .orElseThrow(() -> new IllegalStateException("This is unexpected."));
+    }
+
+    /**
+     * Update {@link SchemaChange}s only if the table is still at the expected schema version.
+     *
+     * <p>The changes are generated against the expected version and published only if no other
+     * writer has published a newer version in the meantime, so a caller can validate against that
+     * version and rely on the outcome.
+     *
+     * <p>LIMITATION: the expected version identifies a state of the table, not the table itself.
+     * Versions start again at 0 when the table is dropped and created again, and a rollback deletes
+     * the versions after its target, so changes validated against an earlier table with the same
+     * version can be applied to a different table. Only concurrent ALTERs of the same table are
+     * covered; see {@link org.apache.paimon.catalog.Catalog#alterTableIfSchemaIdMatches}.
+     *
+     * @return the resulting schema, or empty if the table is no longer at the expected version and
+     *     nothing was applied
+     */
+    public Optional<TableSchema> commitChangesIfSchemaIdMatches(
+            List<SchemaChange> changes, long expectedSchemaId)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
+        return commitChanges(changes, true, expectedSchemaId);
+    }
+
+    private Optional<TableSchema> commitChanges(
+            List<SchemaChange> changes, boolean allowSchemaReuse, @Nullable Long expectedSchemaId)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
         SnapshotManager snapshotManager =
                 new SnapshotManager(fileIO, tableRoot, branch, null, null);
         LazyField<Boolean> hasSnapshots =
@@ -227,6 +259,9 @@ public class FileSystemSchemaManager implements SchemaManager {
                                             new Catalog.TableNotExistException(
                                                     SchemaManager.identifierFromPath(
                                                             tableRoot.toString(), true, branch)));
+            if (expectedSchemaId != null && oldTableSchema.id() != expectedSchemaId) {
+                return Optional.empty();
+            }
             LazyField<Identifier> lazyIdentifier =
                     new LazyField<>(
                             () ->
@@ -236,26 +271,34 @@ public class FileSystemSchemaManager implements SchemaManager {
                     SchemaManager.generateTableSchema(
                             oldTableSchema, changes, hasSnapshots, lazyIdentifier);
             // Ignore the revision ID and timestamp without normalizing the persisted content.
-            if (allowSchemaReuse
-                    && oldTableSchema.version() == newTableSchema.version()
-                    && oldTableSchema.highestFieldId() == newTableSchema.highestFieldId()
-                    && oldTableSchema.fields().equals(newTableSchema.fields())
-                    && oldTableSchema.partitionKeys().equals(newTableSchema.partitionKeys())
-                    && oldTableSchema.primaryKeys().equals(newTableSchema.primaryKeys())
-                    && oldTableSchema.options().equals(newTableSchema.options())
-                    && Objects.equals(oldTableSchema.comment(), newTableSchema.comment())) {
+            if (allowSchemaReuse && isUnchanged(oldTableSchema, newTableSchema)) {
                 validateSchema(newTableSchema);
-                return oldTableSchema;
+                return Optional.of(oldTableSchema);
             }
             try {
-                boolean success = commit(newTableSchema);
-                if (success) {
-                    return newTableSchema;
+                // Only a lost race on the atomic publish is a version conflict. An exception may
+                // have been thrown after this writer already published its version, so it must
+                // never be reported as "nothing was applied".
+                if (commit(newTableSchema)) {
+                    return Optional.of(newTableSchema);
                 }
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
+            if (expectedSchemaId != null) {
+                return Optional.empty();
+            }
         }
+    }
+
+    private static boolean isUnchanged(TableSchema oldSchema, TableSchema newSchema) {
+        return oldSchema.version() == newSchema.version()
+                && oldSchema.highestFieldId() == newSchema.highestFieldId()
+                && oldSchema.fields().equals(newSchema.fields())
+                && oldSchema.partitionKeys().equals(newSchema.partitionKeys())
+                && oldSchema.primaryKeys().equals(newSchema.primaryKeys())
+                && oldSchema.options().equals(newSchema.options())
+                && Objects.equals(oldSchema.comment(), newSchema.comment());
     }
 
     /**
