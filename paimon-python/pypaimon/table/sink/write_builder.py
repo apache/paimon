@@ -89,9 +89,6 @@ class BatchTableCommit(ABC):
 
 
 class BatchWriteBuilder(ABC):
-    # Writers that clear directories before writing must own the entire overwrite.
-    supports_parallel_overwrite = True
-
     @abstractmethod
     def overwrite(self, static_partition: Optional[dict] = None) -> "BatchWriteBuilder":
         """Overwrite the table or a specified partition."""

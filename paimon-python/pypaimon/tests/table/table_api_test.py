@@ -82,7 +82,10 @@ def test_table_metadata_and_copy(catalog, tmp_path, kind):
     assert isinstance(table, Table)
     assert table.name() == "events"
     assert table.full_name() == "db.events"
-    assert table.uuid() == ("db.events" if kind == "paimon" else "catalog-uuid")
+    if kind == "paimon":
+        assert table.uuid() == f"db.events.{table.schema_manager.earliest_creation_time()}"
+    else:
+        assert table.uuid() == "catalog-uuid"
     assert table.comment() == "events"
     assert table.row_type().fields == table.fields
     assert table.field_names == [f.name for f in table.fields]
@@ -135,6 +138,23 @@ def test_key_metadata_and_options(catalog, primary_keys, options):
     assert table.options().get("bucket") != "5"
     _write(table)
     assert _read(table, ["id"]) == {"id": [7]}
+
+
+def test_from_path_uses_catalog_identity(catalog, tmp_path):
+    from pathlib import Path
+    from shutil import copytree
+
+    events = catalog.get_table("db.events")
+    catalog.create_table("db.other", Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])), False)
+    restored = Table.from_path(events.location() + "/")
+    other = Table.from_path(catalog.get_table("db.other").location())
+    assert restored.full_name() == "db.events"
+    assert other.full_name() == "db.other"
+    mtime = (Path(events.location()) / "schema/schema-0").stat().st_mtime_ns // 1_000_000
+    assert restored.uuid() == events.uuid() == f"db.events.{mtime}"
+    assert other.uuid() != restored.uuid()
+    standalone = copytree(events.location(), tmp_path / "standalone")
+    assert Table.from_path(str(standalone)).full_name() == "standalone"
 
 
 def test_format_table_as_merge_source(catalog, tmp_path):
@@ -231,6 +251,9 @@ def test_system_table_uses_its_own_schema_and_builder(catalog):
 @pytest.mark.parametrize("selection", [
     {"snapshot_id": 123456}, {"tag_name": "missing"},
     {"dynamic_options": {"scan.timestamp-millis": "123456"}},
+    {"dynamic_options": {"incremental-between-timestamp": "0,1"}},
+    {"dynamic_options": {"incremental-between": "1,2"}},
+    {"dynamic_options": {"scan.mode": "latest-delta"}},
 ])
 @pytest.mark.parametrize("kind", ["format", "object"])
 def test_ray_provider_rejects_unsupported_time_travel(catalog, tmp_path, selection, kind):
@@ -245,3 +268,22 @@ def test_ray_provider_rejects_unsupported_time_travel(catalog, tmp_path, selecti
         provider = CatalogSplitProvider(table.full_name(), {}, **selection)
         with pytest.raises(NotImplementedError, match="time travel"):
             provider.splits()
+
+
+@pytest.mark.parametrize("kind", ["format", "object"])
+def test_read_checks_catalog_and_mutable_options(catalog, tmp_path, kind):
+    base = catalog.get_table("db.events")
+    options = {"scan.snapshot-id": "999999"}
+    if kind == "format":
+        table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "fmt"),
+                            Format.PARQUET, options=options)
+    else:
+        table = ObjectTable(base.file_io, base.identifier, TableSchema(), str(tmp_path / "obj"), options=options)
+    with pytest.raises(NotImplementedError, match="time travel"):
+        table.new_read_builder().new_scan().plan()
+    cleared = table.copy({"scan.snapshot-id": None})
+    scan = cleared.new_read_builder().new_scan()
+    scan.plan()
+    cleared.options()["incremental-to-auto-tag"] = "tag"
+    with pytest.raises(NotImplementedError, match="incremental"):
+        scan.plan()

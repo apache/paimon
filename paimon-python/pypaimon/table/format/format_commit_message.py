@@ -16,7 +16,7 @@
 # under the License.
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 from pypaimon.table.sink import BatchCommitMessage, WrittenFile
 
@@ -25,6 +25,7 @@ from pypaimon.table.sink import BatchCommitMessage, WrittenFile
 class FormatTableCommitMessage(BatchCommitMessage):
     written_paths: List[str]
     file_stats: List[WrittenFile] = field(default_factory=list)
+    overwrite_partition: Optional[dict] = None
 
     def written_files(self) -> List[WrittenFile]:
         return self.file_stats

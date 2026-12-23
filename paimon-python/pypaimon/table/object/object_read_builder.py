@@ -42,10 +42,6 @@ class ObjectReadBuilder(ReadBuilder):
         self._predicate = predicate
         return self
 
-    def with_projection(self, projection: List[str]) -> "ObjectReadBuilder":
-        self._projection = projection
-        return self
-
     def with_limit(self, limit: int) -> "ObjectReadBuilder":
         self._limit = limit
         return self
@@ -62,9 +58,9 @@ class ObjectReadBuilder(ReadBuilder):
 
     def new_read(self):
         from pypaimon.table.object.object_table_read import ObjectTableRead
-        return ObjectTableRead(
+        return self._project_reader(ObjectTableRead(
             table=self.table,
             predicate=self._predicate,
             projection=self._projection,
             limit=self._limit,
-        )
+        ))

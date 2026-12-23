@@ -34,7 +34,6 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.datasource.split_provider import SplitProvider
 from pypaimon.read.split import DataSplit, Split
-from pypaimon.schema.data_types import PyarrowFieldParser
 
 logger = logging.getLogger(__name__)
 
@@ -138,25 +137,15 @@ class RayDatasource(Datasource):
         # provider-method dispatch over all chunks.
         table = self._split_provider.table()
         predicate = self._split_provider.predicate()
-        read_type = self._split_provider.read_type()
-        output_projection = self._split_provider.output_projection()
         splits = self._split_provider.splits()
         limit = self._split_provider.limit()
         if per_task_row_limit is not None:
             limit = per_task_row_limit if limit is None else min(limit, per_task_row_limit)
-        include_row_kind = self._split_provider.include_row_kind()
         if not splits:
             return []
 
         if self._schema is None:
-            self._schema = PyarrowFieldParser.from_paimon_schema(read_type)
-            if output_projection is not None:
-                from pypaimon.read.table_read import TableRead
-                self._schema = TableRead._apply_output_projection_to_schema(
-                    self._schema, output_projection)
-            if include_row_kind:
-                from pypaimon.read.table_read import TableRead
-                self._schema = TableRead._add_row_kind_to_schema(self._schema)
+            self._schema = self._split_provider.arrow_schema()
         schema = self._schema
 
         if parallelism > len(splits):

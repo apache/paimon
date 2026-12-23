@@ -19,8 +19,8 @@ from typing import List, Optional, Set
 
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.identifier import Identifier, UNKNOWN_DATABASE
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder
@@ -70,6 +70,7 @@ class FileStoreTable(Table):
         This is useful for reading tables created by Java without going through a catalog.
         ``file_io_options`` configures storage access; use ``copy`` for table read options.
         """
+        table_path = str(table_path).rstrip("/")
         file_io = FileIO.get(table_path, Options(file_io_options or {}))
         schema_manager = SchemaManager(file_io, table_path)
         table_schema = schema_manager.latest()
@@ -77,8 +78,10 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
-        # Create a placeholder identifier
-        identifier = Identifier("default", "table")
+        parent, _, name = table_path.rpartition("/")
+        directory = parent.rsplit("/", 1)[-1]
+        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
+        identifier = Identifier(database, name)
 
         return cls(file_io, identifier, table_path, table_schema)
 
@@ -86,7 +89,9 @@ class FileStoreTable(Table):
         return self.table_path
 
     def uuid(self) -> str:
-        return self.catalog_environment.uuid or super().uuid()
+        if self.catalog_environment.uuid:
+            return self.catalog_environment.uuid
+        return f"{self.full_name()}.{self.schema_manager.earliest_creation_time()}"
 
     def schema(self) -> TableSchema:
         """Get the table schema."""
@@ -594,6 +599,33 @@ class FileStoreTable(Table):
         return view.copy_with_snapshot(snapshot)
 
     def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
+        """Pin the snapshot without widening delta or file-filtered scans to full reads."""
+        if snapshot is None:
+            return self._copy_with_snapshot(None)
+        mode = self.options.startup_mode()
+        if mode == StartupMode.FROM_CREATION_TIMESTAMP:
+            from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+            cutoff = self.options.scan_creation_time_millis()
+            start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
+            if start is None or start.id > snapshot.id:
+                # The timestamp fell outside the retained snapshots. Freeze the
+                # fallback file filter even if a later commit changes that range.
+                return self.copy_without_time_travel({
+                    CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
+                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): None,
+                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
+                }).copy_with_snapshot(snapshot)
+        if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
+            table = self.copy_without_time_travel({})
+            table._read_snapshot = snapshot
+            if mode == StartupMode.INCREMENTAL:
+                from pypaimon.read.scan_config import resolve_incremental_snapshot_range
+                bounds = (self._read_incremental_range if self.is_snapshot_pinned()
+                          else resolve_incremental_snapshot_range(self))
+                table._read_incremental_range = None
+                if bounds is not None and bounds[0] < snapshot.id:
+                    table._read_incremental_range = bounds[0], min(snapshot.id, bounds[1])
+            return table
         return self._copy_with_snapshot(snapshot)
 
     def _copy_with_snapshot(self, snapshot):
@@ -676,6 +708,8 @@ class FileStoreTable(Table):
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
             new_table._read_snapshot = self._read_snapshot
+            if hasattr(self, "_read_incremental_range"):
+                new_table._read_incremental_range = self._read_incremental_range
             # Copies of one pinned view share lazily allocated backend
             # resources. Copying a Python table must not initialize a backend.
             new_table._pinned_read_resources = vars(self).setdefault('_pinned_read_resources', {})

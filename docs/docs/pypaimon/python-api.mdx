@@ -74,6 +74,10 @@ If you previously accessed the `comment` attribute of a format, object, or Icebe
 
 Write Arrow or pandas batches, publish a snapshot, overwrite data, and register commit callbacks.
 
+For format tables, create the writers and committer from the same overwrite builder. Each writer stages hidden files. Pass all writers' messages to one commit, including an empty list when there is no output. An empty overwrite clears an unpartitioned table or a fully specified partition. Dynamic partition overwrite replaces only partitions present in the output.
+
+Format tables publish files individually. Readers may see both old and new files during a commit. Avoid concurrent overwrite jobs on the same partition.
+
 [Read the guide](./writing).
 
 ## Batch reads
@@ -92,6 +96,8 @@ Write Arrow or pandas batches, publish a snapshot, overwrite data, and register 
 <span id="predicate"></span>
 
 Push down predicates and projections, plan splits, and read Arrow, pandas, Python iterators, or DuckDB results. Includes incremental scans, sharding, and plan inspection.
+
+Use `table.pin_read_view()` on a Paimon table to keep the same snapshot and scan boundaries across reads. An empty pinned view stays empty after later commits. Format and object tables reject snapshot and incremental selectors.
 
 [Read the guide](./reading).
 

@@ -173,10 +173,6 @@ class PaimonDataSink(DataSink[list[Any]]):
         if self._mode == "overwrite":
             self._write_builder.overwrite({})
 
-    @property
-    def requires_single_writer(self) -> bool:
-        return self._mode == "overwrite" and not self._write_builder.supports_parallel_overwrite
-
     def name(self) -> str:
         return "Paimon Write"
 

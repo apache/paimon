@@ -22,6 +22,7 @@ from typing import Dict, Optional, TypeVar
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.table import Table, TableOptions
@@ -65,14 +66,19 @@ class SimpleTable(Table):
     def comment(self) -> Optional[str]:
         return self._comment
 
+    def _validate_read_options(self) -> None:
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        options = self.options()
+        mode = options.get(CoreOptions.SCAN_MODE.key(), "default")
+        if (any(options.get(key) is not None for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
+                or mode not in ("default", "latest-full", "full", "latest")):
+            raise self._unsupported("time travel or incremental scans")
+
     def copy(self: _T, options: Optional[dict] = None, *, dynamic_options: Optional[dict] = None) -> _T:
         # ObjectTable and IcebergTable previously named this argument dynamic_options.
         if options is not None and dynamic_options is not None:
             raise TypeError("Specify either options or dynamic_options")
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         overrides = options or dynamic_options or {}
-        if any(overrides.get(key) is not None for key in SCAN_KEYS):
-            raise self._unsupported("time travel")
         merged = dict(self.options())
         for key, value in overrides.items():
             if value is None:
@@ -82,4 +88,5 @@ class SimpleTable(Table):
         result = copy(self)
         result.options = _SimpleTableOptions(Options(merged))
         result.table_schema = self.table_schema.copy(new_options=merged)
+        result._validate_read_options()
         return result

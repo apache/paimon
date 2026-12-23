@@ -35,18 +35,6 @@ from pypaimon.table.format.format_table import (
 from pypaimon.execution.python.write.writer.parquet_writer_options import create_parquet_writer_options
 
 
-def _partition_path(
-    partition_spec: dict, partition_keys: List[str], only_value: bool
-) -> str:
-    parts = []
-    for k in partition_keys:
-        v = partition_spec.get(k)
-        if v is None:
-            break
-        parts.append(str(v) if only_value else f"{k}={v}")
-    return "/".join(parts)
-
-
 def _validate_partition_columns(
     partition_keys: List[str],
     data: pyarrow.RecordBatch,
@@ -104,16 +92,9 @@ class PythonFormatTableWrite:
     ):
         self.table = table
         self._overwrite = overwrite
-        self._static_partitions = (
-            static_partitions if static_partitions is not None else {}
-        )
+        self._static_partitions = dict(static_partitions or {})
         self._written_paths: List[str] = []
         self._file_stats: List[WrittenFile] = []
-        self._overwritten_dirs: set = set()
-        opt = table.options().get(
-            "format-table.partition-path-only-value", "false"
-        )
-        self._partition_only_value = opt.lower() == "true"
         self._file_format = table.format()
         options = CoreOptions.from_dict(table.options())
         self._parquet_writer_options = (
@@ -173,37 +154,11 @@ class PythonFormatTableWrite:
     ) -> None:
         if data.num_rows == 0:
             return
-        location = self.table.location()
-        partition_only_value = self._partition_only_value
-        part_path = _partition_path(
-            partition_spec,
-            self.table.partition_keys,
-            partition_only_value,
-        )
-        if part_path:
-            dir_path = f"{location}/{part_path}"
-        else:
-            dir_path = location
-        # When overwrite: clear partition dir only once per write session
-        overwrite_this = (
-            self._overwrite
-            and dir_path not in self._overwritten_dirs
-        )
-        if overwrite_this:
-            should_delete = (
-                not self._static_partitions
-                or all(
-                    str(partition_spec.get(k)) == str(v)
-                    for k, v in self._static_partitions.items()
-                )
-            )
-            if should_delete:
-                if self.table.file_io.exists(dir_path):
-                    from pypaimon.execution.python.write.format_table_commit import (
-                        _delete_data_files_in_path,
-                    )
-                    _delete_data_files_in_path(self.table.file_io, dir_path)
-                self._overwritten_dirs.add(dir_path)
+        if self._overwrite and any(
+                (partition_spec[k] is None) != (v is None) or str(partition_spec[k]) != str(v)
+                for k, v in self._static_partitions.items()):
+            raise ValueError("Row does not match the static overwrite partition")
+        dir_path = self.table.partition_directory(partition_spec)
         self.table.file_io.check_or_mkdirs(dir_path)
 
         if data.num_rows <= self._target_file_row_num:
@@ -223,7 +178,8 @@ class PythonFormatTableWrite:
         dir_path: str,
     ) -> None:
         file_name = f"{self._data_file_prefix}{uuid.uuid4().hex}{self._suffix}"
-        path = f"{dir_path}/{file_name}"
+        # Keep replacement files invisible until the coordinator has all workers' messages.
+        path = f"{dir_path}/.{file_name}" if self._overwrite else f"{dir_path}/{file_name}"
 
         fmt = self._file_format
         tbl = pyarrow.Table.from_batches([data])
@@ -288,7 +244,8 @@ class PythonFormatTableWrite:
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return [
             FormatTableCommitMessage(
-                written_paths=list(self._written_paths), file_stats=list(self._file_stats)
+                written_paths=list(self._written_paths), file_stats=list(self._file_stats),
+                overwrite_partition=dict(self._static_partitions) if self._overwrite else None,
             )
         ]
 

@@ -368,10 +368,7 @@ def write_paimon_dataset(
             ray_remote_args=ray_remote_args,
         )
 
-    if (overwrite or static_partition is not None) and not table.new_batch_write_builder().supports_parallel_overwrite:
-        dataset = dataset.repartition(1)
-    else:
-        dataset = maybe_apply_repartition(dataset, table, hash_fixed_precluster)
+    dataset = maybe_apply_repartition(dataset, table, hash_fixed_precluster)
     datasink = PaimonDatasink(
         table,
         overwrite=overwrite,

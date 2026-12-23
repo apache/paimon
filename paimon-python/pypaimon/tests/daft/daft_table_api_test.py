@@ -54,11 +54,36 @@ def test_format_table_commit_and_read(rest):
     assert len(set(summary["file_name"])) == 2
     assert sorted(_read_table(table, options).to_pydict()["id"]) == [1, 2]
 
-    replacement = daft.from_pydict({"id": [3, 4, 5, 6]}).into_partitions(2)
+    # NativeRunner can ignore into_partitions(). Supply independent input partitions.
+    replacement = daft.from_arrow([pa.table({"id": [i]}) for i in range(3, 7)])
     summary = _write_table(replacement, table, mode="overwrite").to_pydict()
     assert sum(summary["rows"]) == 4
     assert set(summary["operation"]) == {"OVERWRITE"}
     assert sorted(_read_table(table, options).to_pydict()["id"]) == [3, 4, 5, 6]
+    _write_table(replacement.where(daft.col("id") > 6), table, mode="overwrite").to_pydict()
+    assert _read_table(table, options).to_pydict()["id"] == []
+
+
+def test_overwrite_null_partition_and_filter(rest):
+    catalog, options = rest
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([("id", pa.int64()), ("pt", pa.string())]), partition_keys=["pt"],
+        options={"type": "format-table", "file.format": "parquet"})
+    catalog.create_table("default.partitioned", schema, False)
+    table = catalog.get_table("default.partitioned")
+    _write_table(daft.from_pydict({"id": [99, 98], "pt": ["old", None]}), table)
+    replacement = daft.from_pydict({"id": [1, 2], "pt": ["A", None]})
+    _write_table(replacement, table, mode="overwrite").to_pydict()
+    assert sorted(_read_table(table, options).to_pydict()["id"]) == [1, 2, 99]
+    df = _read_table(table, options)
+    assert df.where(daft.col("pt").is_null()).select("id").to_pydict() == {"id": [2]}
+    # Older writers stopped constructing the path at the first null key.
+    import pyarrow.parquet as pq
+    with table.file_io.new_output_stream(table.location() + "/legacy.parquet") as out:
+        pq.write_table(pa.table({"id": [3, 4], "pt": [None, "B"]}), out)
+    df = _read_table(table, options)
+    assert sorted(df.where(daft.col("pt").is_null()).select("id").to_pydict()["id"]) == [2, 3]
+    assert df.where(daft.col("pt") == "B").select("id").to_pydict() == {"id": [4]}
 
 
 def test_system_table_restores_full_identifier_and_reader(tmp_path):
@@ -76,8 +101,13 @@ def test_system_table_restores_full_identifier_and_reader(tmp_path):
     assert "read.parallelism" in data["key"]
 
     base = catalog.get_table("db.events")
-    for value in (1, 2):
-        _write_table(daft.from_pydict({"id": [value]}), base)
+    empty = pickle.dumps(_source_for_table(base.copy_with_snapshot(None), options))
+    _write_table(daft.from_pydict({"id": [1]}), base)
+    delta = base.copy({"scan.mode": "latest-delta"}).pin_read_view()
+    captured = pickle.dumps(_source_for_table(delta, options))
+    _write_table(daft.from_pydict({"id": [2]}), base)
+    assert pickle.loads(empty).read().to_pydict() == {"id": []}
+    assert pickle.loads(captured).read().to_pydict() == {"id": [1]}
     files = catalog.get_table("db.events$files").copy({"scan.snapshot-id": "1"})
     historical = pickle.loads(pickle.dumps(_source_for_table(files, options)))
     assert historical.read().select("record_count").to_pydict() == {"record_count": [1]}
@@ -92,3 +122,10 @@ def test_object_table_uses_own_reader(rest):
         out.write(b"abc")
     data = _read_table(table, options).where(daft.col("name") == "sample")
     assert data.select("length").limit(1).to_pydict() == {"length": [3]}
+    table.file_io.check_or_mkdirs(table.location() + "/images")
+    with table.file_io.new_output_stream(table.location() + "/images/img.jpg") as out:
+        out.write(b"image")
+    df = _read_table(table, options)
+    assert df.where(daft.col("path").endswith(".jpg")).select("name").to_pydict() == {"name": ["img.jpg"]}
+    assert df.where(daft.col("path").startswith("images/")).select("name", "path").to_pydict() == {
+        "name": ["img.jpg"], "path": ["images/img.jpg"]}

@@ -31,13 +31,12 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import DataField, RowType
-from pypaimon.table.source import ReadBuilder
+from pypaimon.table.source import ReadBuilder, TableRead
 from pypaimon.table.table import Table, TableOptions
 
 if TYPE_CHECKING:  # pragma: no cover - import for type hints only
     import pyarrow
 
-    from pypaimon.table.system.system_table_read import SystemTableRead
     from pypaimon.table.system.system_table_scan import SystemTableScan
 
 
@@ -146,10 +145,6 @@ class SystemReadBuilder(ReadBuilder):
         self._predicate = predicate
         return self
 
-    def with_projection(self, projection: List[str]) -> "SystemReadBuilder":
-        self._projection = list(projection)
-        return self
-
     def with_limit(self, limit: int) -> "SystemReadBuilder":
         self._limit = limit
         return self
@@ -170,11 +165,11 @@ class SystemReadBuilder(ReadBuilder):
             table = table._with_scan_filter(self._predicate)
         return SystemTableScan(table)
 
-    def new_read(self) -> "SystemTableRead":
+    def new_read(self) -> TableRead:
         from pypaimon.table.system.system_table_read import SystemTableRead
-        return SystemTableRead(
+        return self._project_reader(SystemTableRead(
             system_table=self.system_table,
             read_type=self.read_type(),
             predicate=self._predicate,
             limit=self._limit,
-        )
+        ))

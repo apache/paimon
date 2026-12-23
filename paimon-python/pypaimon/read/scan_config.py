@@ -19,7 +19,7 @@
 
 import re
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, IncrementalBetweenScanMode
 
 
 def _validate_scan_mode(table):
@@ -174,3 +174,80 @@ def validate_scan_options(table):
             "point-in-time scan options: %s" % SCAN_KEYS)
     return _parse_incremental_timestamp_window(
         options.get(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP))
+
+
+def resolve_incremental_snapshot_range(table):
+    """Resolve inclusive end and exclusive start IDs for a scan or a pinned read view."""
+    window = validate_scan_options(table)
+    if table.options.options.contains(CoreOptions.INCREMENTAL_BETWEEN):
+        return _resolve_incremental_ids(table)
+    if window is None:
+        return None
+    start_timestamp, end_timestamp = window
+    snapshot_manager = table.snapshot_manager()
+    latest_snapshot = snapshot_manager.get_latest_snapshot()
+    earliest_snapshot = snapshot_manager.try_get_earliest_snapshot() if latest_snapshot is not None else None
+    if earliest_snapshot is None or latest_snapshot is None:
+        return None
+    if start_timestamp > end_timestamp:
+        raise ValueError(
+            "Ending timestamp %s should be >= starting timestamp %s."
+            % (end_timestamp, start_timestamp))
+    if (start_timestamp == end_timestamp or start_timestamp > latest_snapshot.time_millis
+            or end_timestamp < earliest_snapshot.time_millis):
+        return None
+
+    starting_snapshot = snapshot_manager.earlier_or_equal_time_mills(start_timestamp)
+    earliest_snapshot = snapshot_manager.try_get_earliest_snapshot()
+    if starting_snapshot is None or (earliest_snapshot and earliest_snapshot.time_millis > start_timestamp):
+        start_id = earliest_snapshot.id - 1 if earliest_snapshot else -1
+    else:
+        start_id = starting_snapshot.id
+    end_snapshot = snapshot_manager.earlier_or_equal_time_mills(end_timestamp)
+    latest_snapshot = snapshot_manager.get_latest_snapshot()
+    end_id = end_snapshot.id if end_snapshot else (latest_snapshot.id if latest_snapshot else -1)
+    return start_id, end_id
+
+
+def _resolve_incremental_ids(table):
+    start, end = table.options.incremental_between()
+    tag_manager = table.tag_manager()
+    start_tag, end_tag = tag_manager.get(start), tag_manager.get(end)
+    if start_tag is not None and end_tag is not None:
+        start_id, end_id = start_tag.id, end_tag.id
+        if not table.options.incremental_between_tag_to_snapshot():
+            if end_id < start_id:
+                raise ValueError(
+                    "Tag end %s with snapshot id %s should be >= tag start %s with snapshot id %s"
+                    % (end, end_id, start, start_id))
+            if start_id == end_id:
+                return None
+            raise NotImplementedError(
+                "Incremental diff between tags is not supported in pypaimon. "
+                "Set incremental-between-tag-to-snapshot=true to scan snapshot deltas or changelogs.")
+        if table.options.incremental_between_scan_mode() == IncrementalBetweenScanMode.DIFF:
+            raise NotImplementedError("Unsupported incremental scan mode DIFF")
+    else:
+        try:
+            if any(re.fullmatch(r'[+-]?[0-9]+', value) is None for value in (start, end)):
+                raise ValueError()
+            start_id, end_id = int(start), int(end)
+            if not all(-(1 << 63) <= value < (1 << 63) for value in (start_id, end_id)):
+                raise ValueError()
+        except ValueError:
+            raise ValueError(
+                "Didn't find two tags for start '%s' and end '%s', and they are not two snapshot Ids. "
+                "Please set two tags or two snapshot Ids." % (start, end))
+        if end_id < start_id:
+            raise ValueError("Ending snapshotId should >= starting snapshotId %s. [%s]" % (end_id, start_id))
+        if table.snapshot_manager().get_latest_snapshot() is None or start_id == end_id:
+            return None
+
+    snapshot_manager = table.snapshot_manager()
+    latest_id = snapshot_manager.get_latest_snapshot().id
+    earliest_id = snapshot_manager.try_get_earliest_snapshot(latest_id).id
+    if start_id < earliest_id - 1 or end_id > latest_id:
+        raise ValueError(
+            "The specified scan snapshotId range [%s, %s] is out of available snapshotId range [%s, %s]."
+            % (start_id, end_id, earliest_id, latest_id))
+    return start_id, end_id

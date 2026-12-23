@@ -82,19 +82,19 @@ def test_format_table_write_without_snapshot_callback(tmp_path):
     table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "format"),
                         format=Format.PARQUET)
     dataset = Mock()
-    dataset.repartition.return_value = dataset
 
     def run(sink, **kwargs):
         sink.on_write_start()
-        messages = sink.write([pa.table({"id": [1]}), pa.table({"id": [2]})], None)
-        sink.on_write_complete([messages])
+        sink.on_write_complete([sink.write([pa.table({"id": [value]})], None) for value in (1, 2)])
 
     dataset.write_datasink.side_effect = run
     assert write_paimon_dataset(dataset, table, overwrite=True) is None
-    dataset.repartition.assert_called_once_with(1)
+    dataset.repartition.assert_not_called()
     reader = table.new_read_builder()
     rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
     assert sorted(rows["id"].to_pylist()) == [1, 2]
+    PaimonDatasink(table, overwrite=True).on_write_complete([])
+    assert not reader.new_scan().plan().splits()
 
 
 def test_ray_worker_write_retains_public_hook_and_serializable_row_count():

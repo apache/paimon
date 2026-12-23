@@ -20,6 +20,7 @@ from typing import Dict, Optional
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.simple_table import SimpleTable
 
@@ -60,6 +61,31 @@ class FormatTable(SimpleTable):
 
     def format(self) -> Format:
         return self._format
+
+    def partition_default_name(self) -> str:
+        name = self.options.options.get(CoreOptions.PARTITION_DEFAULT_NAME)
+        if self.partition_path_only_value() and name.lower() in ("schema", "_schema"):
+            raise ValueError("Invalid default partition directory: %r" % name)
+        return name
+
+    def partition_path_only_value(self) -> bool:
+        return self.options().get("format-table.partition-path-only-value", "false").lower() == "true"
+
+    def partition_directory(self, spec: dict) -> str:
+        only_value = self.partition_path_only_value()
+        default = self.partition_default_name()
+        parts = [self.location()]
+        for key in self.partition_keys:
+            value = spec[key]
+            if value is not None and str(value) == default:
+                raise ValueError("Partition value conflicts with partition.default-name")
+            text = default if value is None else str(value)
+            part = text if only_value else f"{key}={text}"
+            if (not part or "/" in part or part in (".", "..") or part.lower() in ("schema", "_schema")
+                    or (part.startswith(("_", ".")) and not (only_value and part == default))):
+                raise ValueError(f"Invalid partition directory: {part!r}")
+            parts.append(part)
+        return "/".join(parts)
 
     def new_read_builder(self):
         from pypaimon.table.format.format_read_builder import FormatReadBuilder

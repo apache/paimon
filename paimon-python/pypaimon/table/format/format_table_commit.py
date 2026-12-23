@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List
+from typing import List, Optional
 
 from pypaimon.table.sink import BatchTableCommit
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
@@ -25,10 +25,10 @@ from pypaimon.table.format.format_table import FormatTable
 class FormatTableCommit(BatchTableCommit):
     """Public commit API for the Python-only format-table implementation."""
 
-    def __init__(self, table: FormatTable):
+    def __init__(self, table: FormatTable, overwrite_partition: Optional[dict] = None):
         from pypaimon.execution.python.write.format_table_commit import PythonFormatTableCommit
 
-        self._execution = PythonFormatTableCommit(table)
+        self._execution = PythonFormatTableCommit(table, overwrite_partition)
 
     @property
     def table(self):

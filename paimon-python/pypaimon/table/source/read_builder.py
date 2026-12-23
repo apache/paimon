@@ -18,7 +18,7 @@
 """Batch read interfaces shared by data tables and system tables."""
 
 from abc import ABC, abstractmethod
-from typing import List, TYPE_CHECKING
+from typing import Dict, List, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     import pandas
@@ -55,12 +55,54 @@ class TableRead(ABC):
         return self.to_arrow(splits).to_pandas()
 
 
+class _NamedTableRead(TableRead):
+    """Apply top-level aliases after the table's own filtering and projection."""
+
+    def __init__(self, reader, columns):
+        self.reader = reader
+        self.columns = columns
+
+    def to_arrow(self, splits):
+        result = self.reader.to_arrow(splits)
+        return result.select([path[0] for _, path in self.columns]).rename_columns(
+            [alias for alias, _ in self.columns])
+
+
 class ReadBuilder(ABC):
     """Configure a scan and a reader for the same table and projection."""
 
-    @abstractmethod
-    def with_projection(self, projection: List[str]) -> "ReadBuilder":
-        """Select columns by name."""
+    _output_projection = None
+
+    def with_projection(self, projection: Union[List[str], Dict[str, str]]) -> "ReadBuilder":
+        """Select columns by name, optionally mapping output names to source columns."""
+        if isinstance(projection, dict):
+            from pypaimon.read.read_type import OutputProjection
+            if not projection or not all(isinstance(k, str) and k and isinstance(v, str) and v
+                                         for k, v in projection.items()):
+                raise ValueError("Expected a non-empty mapping of output names to column names")
+            from copy import copy
+            sources = list(dict.fromkeys(projection.values()))
+            fields = copy(self).with_projection(sources).read_type()
+            missing = set(sources).difference(field.name for field in fields)
+            if missing:
+                raise ValueError("Unknown projection columns: %s" % sorted(missing))
+            self._projection = sources
+            self._output_projection = OutputProjection(
+                [(alias, [name]) for alias, name in projection.items()], named=True)
+        else:
+            self._projection = list(projection) if projection is not None else None
+            self._output_projection = None
+        return self
+
+    def _project_reader(self, reader: TableRead) -> TableRead:
+        if self._output_projection is None:
+            return reader
+        return _NamedTableRead(reader, self._output_projection.columns)
+
+    def arrow_schema(self):
+        """Arrow types of the columns before output aliases are applied."""
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        return PyarrowFieldParser.from_paimon_schema(self.read_type())
 
     @abstractmethod
     def with_limit(self, limit: int) -> "ReadBuilder":
@@ -82,7 +124,7 @@ class ReadBuilder(ABC):
 
     def output_projection(self):
         """Return any additional output mapping needed after reading the fields."""
-        return None
+        return self._output_projection
 
     @abstractmethod
     def new_scan(self) -> TableScan:

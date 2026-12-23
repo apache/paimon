@@ -37,6 +37,18 @@ from pypaimon.table.table import Table
 class SplitProvider(ABC):
     """Source of the planning artefacts required by ``RayDatasource``."""
 
+    def _read_schema(self):
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+
+    def arrow_schema(self):
+        from pypaimon.read.read_type import output_schema
+        schema = output_schema(self._read_schema(), self.output_projection())
+        if self.include_row_kind():
+            from pypaimon.read.table_read import TableRead
+            schema = TableRead._add_row_kind_to_schema(schema)
+        return schema
+
     @abstractmethod
     def table(self) -> Table:
         """Return the table to read."""
@@ -203,6 +215,10 @@ class CatalogSplitProvider(SplitProvider):
     def output_projection(self):
         self._ensure_planned()
         return self._read_builder.output_projection()
+
+    def _read_schema(self):
+        self._ensure_planned()
+        return self._read_builder.arrow_schema()
 
     def reader_factory(self, limit):
         self._ensure_planned()

@@ -134,7 +134,10 @@ def test_format_overwrite_and_explicit_abort_keep_other_files(tmp_path):
     overwrite.write_arrow_batch(pa.record_batch([[4], ['a']], names=['id', 'pt']))
     messages = overwrite.prepare_commit()
     assert marker.read_text() == 'keep'
-    assert not Path(old_paths[0]).exists()
+    # Pending overwrite files are hidden and abort leaves the previous view intact.
+    assert Path(old_paths[0]).exists()
+    reader = table.new_read_builder()
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist()) == [1, 2]
     assert Path(old_paths[1]).exists()
     assert _rows(messages[0].written_paths) == [3, 4]
     overwrite.close()
@@ -142,9 +145,113 @@ def test_format_overwrite_and_explicit_abort_keep_other_files(tmp_path):
     commit = builder.new_commit()
     commit.abort(messages)
     assert all(not Path(path).exists() for path in messages[0].written_paths)
+    assert Path(old_paths[0]).exists()
     assert marker.read_text() == 'keep'
     assert Path(old_paths[1]).exists()
     commit.close()
+
+
+@pytest.mark.parametrize('only_value', [False, True])
+def test_format_overwrite_multiple_keys_and_null(tmp_path, only_value):
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int32()), ('pt', pa.string()), ('region', pa.string())]),
+        partition_keys=['pt', 'region'],
+        options={'partition.default-name': '__NULL__',
+                 'format-table.partition-path-only-value': str(only_value).lower()})
+    table = _table(tmp_path, schema=schema)
+    writer = FormatTableWrite(table)
+    writer.write_arrow(pa.table({'id': [1, 2, 3], 'pt': [None, None, 'a'], 'region': ['x', 'y', 'x']}))
+    writer.close()
+    writer = FormatTableWrite(table, overwrite=True)
+    writer.write_arrow(pa.table({'id': [4], 'pt': pa.array([None], pa.string()), 'region': ['x']}))
+    messages = writer.prepare_commit()
+    writer.close()
+    assert '__NULL__' in messages[0].written_paths[0]
+    FormatTableCommit(table).commit(messages)
+    assert _rows(messages[0].written_paths) == [4]
+    reader = table.new_read_builder()
+    splits = reader.new_scan().plan().splits()
+    assert len(splits) == 3
+    assert {'pt': None, 'region': 'x'} in [split.partition for split in splits]
+    assert sorted(reader.new_read().to_arrow(splits)['id'].to_pylist()) == [2, 3, 4]
+    table.new_batch_write_builder().overwrite({'pt': None, 'region': 'x'}).new_commit().commit([])
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [2, 3]
+
+
+def test_legacy_null_overwrite_checks_files_in_parent(tmp_path):
+    table = _table(tmp_path)
+    root = Path(table.location())
+    root.mkdir()
+    legacy = root / 'legacy.parquet'
+    pq.write_table(pa.table({'id': [1], 'pt': pa.array([None], pa.string())}), legacy)
+    pq.write_table(pa.table({'id': [2], 'pt': ['other']}), root / 'other.parquet')
+    builder = table.new_batch_write_builder().overwrite({'pt': None})
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [3], 'pt': pa.array([None], pa.string())}))
+    builder.new_commit().commit(writer.prepare_commit())
+    writer.close()
+    assert not legacy.exists()
+    reader = table.new_read_builder()
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [2, 3]
+    pq.write_table(pa.table({'id': [4, 5], 'pt': [None, 'other']}), legacy)
+    with pytest.raises(ValueError, match='mixed partitions'):
+        builder.new_commit().commit([])
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [2, 3, 4, 5]
+
+
+def test_static_overwrite_rejects_reserved_or_mismatched_partition(tmp_path):
+    table = _table(tmp_path, {'format-table.partition-path-only-value': 'true'})
+    for name in ('schema', '_schema', 'SCHEMA', '..'):
+        with pytest.raises(ValueError, match='partition directory'):
+            table.new_batch_write_builder().overwrite({'pt': name}).new_commit().commit([])
+    with pytest.raises(ValueError, match='partition directory'):
+        table.copy({'partition.default-name': 'schema'}).new_read_builder().new_scan().plan()
+    writer = table.new_batch_write_builder().overwrite({'pt': 'None'}).new_write()
+    with pytest.raises(ValueError, match='static overwrite'):
+        writer.write_arrow(pa.table({'id': [1], 'pt': [None]}))
+    writer.close()
+
+
+def test_format_overwrite_captures_static_partition(tmp_path):
+    table = _table(tmp_path)
+    writer = FormatTableWrite(table)
+    writer.write_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'b']}))
+    writer.close()
+    spec = {'pt': 'a'}
+    builder = table.new_batch_write_builder().overwrite(spec)
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [3], 'pt': ['a']}))
+    spec['pt'] = 'b'
+    builder.new_commit().commit(writer.prepare_commit())
+    writer.close()
+    reader = table.new_read_builder()
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [2, 3]
+
+
+def test_format_overwrite_failed_publish_keeps_old_files(tmp_path):
+    table = _table(tmp_path, {'target-file-row-num': '1'})
+    writer = FormatTableWrite(table)
+    writer.write_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'b']}))
+    writer.close()
+    builder = table.new_batch_write_builder().overwrite()
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [3, 4], 'pt': ['a', 'b']}))
+    messages = writer.prepare_commit()
+    writer.close()
+    commit = builder.new_commit()
+    rename = table.file_io.rename
+
+    def fail_second(src, dst):
+        return False if src == messages[0].written_paths[1] else rename(src, dst)
+
+    with patch.object(table.file_io, 'rename', side_effect=fail_second):
+        with pytest.raises(IOError, match='Failed to publish'):
+            commit.commit(messages)
+    commit.abort(messages)
+    commit.close()
+    reader = table.new_read_builder()
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [1, 2]
+    assert not list(Path(table.location()).rglob('.data-*'))
 
 
 @pytest.mark.parametrize('value', ['0', '-1', str(2 ** 63)])

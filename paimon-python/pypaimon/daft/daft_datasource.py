@@ -224,11 +224,17 @@ def _extract_table_options(table: Table) -> dict[str, Any]:
     return dict(table.options())
 
 
+def _pinned_view(table: Table):
+    # An empty pinned view has no snapshot id to encode in the scan options.
+    return table.metadata_reader().pinned_view() if table.is_snapshot_pinned() else None
+
+
 def _load_table(
     catalog_options: dict[str, Any],
     table_identifier: Identifier | None,
     table_path: str | None,
     table_options: dict[str, Any],
+    pinned_view=None,
 ) -> Table:
     if catalog_options and table_identifier is not None:
         from pypaimon.catalog.catalog_factory import CatalogFactory
@@ -244,6 +250,8 @@ def _load_table(
             "Unable to reconstruct Paimon table while deserializing PaimonDataSource."
         )
 
+    if pinned_view is not None:
+        return pinned_view.restore(table)
     if table_options:
         table = table.copy(table_options)
     return table
@@ -293,11 +301,15 @@ class _PaimonPKSplitTask(DataSourceTask):
         explicit_io_config_bytes: bytes | None = None,
         array_blob_column_names: set[str] | None = None,
         map_blob_column_names: set[str] | None = None,
+        pinned_view=None,
+        partition_filter=None,
     ) -> None:
         self._table_catalog_options = table_catalog_options
         self._table_identifier = table_identifier
         self._table_path = table_path
         self._table_options = table_options
+        self._pinned_view = pinned_view
+        self._partition_filter = partition_filter
         self._split = split
         self._schema = schema
         self._read_columns = read_columns
@@ -319,6 +331,7 @@ class _PaimonPKSplitTask(DataSourceTask):
             self._table_identifier,
             self._table_path,
             self._table_options,
+            self._pinned_view,
         )
         read_builder = table.new_read_builder()
         if self._read_columns is not None:
@@ -338,6 +351,9 @@ class _PaimonPKSplitTask(DataSourceTask):
         )
         reader = read_builder.new_read().to_arrow_batch_reader([self._split])
         for batch in iter(reader.read_next_batch, None):
+            if self._partition_filter is not None:
+                rb = RecordBatch.from_arrow_record_batches([batch], batch.schema)
+                batch = rb.filter(ExpressionsProjection([self._partition_filter])).to_arrow_record_batch()
             if self._output_columns is not None:
                 batch = batch.select(self._output_columns)
             if batch.num_columns == 0:
@@ -587,6 +603,7 @@ class PaimonDataSource(DataSource):
             "_table_identifier": self._table_identifier,
             "_table_path": self._table_path,
             "_table_options": self._table_options,
+            "_pinned_view": _pinned_view(self._table),
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -602,6 +619,7 @@ class PaimonDataSource(DataSource):
             self._table_identifier,
             self._table_path,
             self._table_options,
+            state.get("_pinned_view"),
         )
         self._storage_config = _build_storage_config(
             table,
@@ -782,21 +800,38 @@ class PaimonDataSource(DataSource):
                         storage_config=self._storage_config,
                     )
             else:
+                task_columns = read_pushdowns.task_columns
+                read_columns = read_pushdowns.read_columns
+                partition_filter = None
+                if not isinstance(split, DataSplit):
+                    # Daft binds residual expressions to positions in the source schema.
+                    if task_columns is not None:
+                        task_columns = [field.name for field in self._schema if field.name in task_columns]
+                    # Legacy format files may lack the partition directory. Evaluate
+                    # the partition predicate on their rows before projecting columns.
+                    if (read_table.partition_keys and pushdowns.partition_filters is not None
+                            and split.partition is None):
+                        partition_filter = pushdowns.partition_filters
+                        if read_columns is not None:
+                            read_columns = self._append_existing_columns(
+                                read_table, list(read_columns), set(read_table.partition_keys))
                 yield _PaimonPKSplitTask(
                     self._table_catalog_options,
                     self._table_identifier,
                     self._table_path,
                     _extract_table_options(read_table),
                     split,
-                    self._project_schema(read_pushdowns.task_columns),
-                    read_pushdowns.read_columns,
+                    self._project_schema(task_columns),
+                    read_columns,
                     read_pushdowns.source_limit,
                     read_pushdowns.reader_predicate,
-                    read_pushdowns.task_columns,
+                    task_columns,
                     self._scalar_blob_column_names,
                     self._explicit_io_config_bytes,
                     self._array_blob_column_names,
                     self._map_blob_column_names,
+                    pinned_view=_pinned_view(read_table),
+                    partition_filter=partition_filter,
                 )
 
     def explain_scan(self, pushdowns: Pushdowns, verbose: bool = False) -> PaimonScanExplain:
@@ -1115,7 +1150,7 @@ class PaimonDataSource(DataSource):
 
     def _build_partition_values(self, split: Split) -> daft.recordbatch.RecordBatch | None:
         """Build a single-row RecordBatch encoding the partition values for a split."""
-        return self._build_partition_values_from_dict(split.partition.to_dict())
+        return self._partition_values(split, {})
 
     def _partition_values(
         self,
@@ -1123,6 +1158,8 @@ class PaimonDataSource(DataSource):
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None],
     ) -> RecordBatch | None:
         partition = split.partition
+        if partition is None:
+            return None
         if isinstance(partition, dict):
             # Format splits carry directory values as strings.
             partition = {

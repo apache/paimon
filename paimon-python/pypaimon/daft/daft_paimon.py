@@ -257,10 +257,7 @@ def _write_table(
     from pypaimon.index.dynamic_bucket import SHORT_MAX_VALUE
 
     if not table.is_primary_key_table:
-        sink = PaimonDataSink(table, mode)
-        if sink.requires_single_writer:
-            df = df.into_partitions(1)
-        return df.write_sink(sink)
+        return df.write_sink(PaimonDataSink(table, mode))
 
     _validate_write_column_names(df, table)
     bucket_mode = BucketMode.from_table(table)

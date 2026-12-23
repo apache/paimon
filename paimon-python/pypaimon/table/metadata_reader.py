@@ -18,12 +18,28 @@
 
 """Access to versioned and physical metadata without exposing storage managers."""
 
-from typing import List, Optional, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import List, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.file_store_table import FileStoreTable
+
+
+@dataclass(frozen=True)
+class _PinnedReadView:
+    """Resolved metadata for a worker, independent of its local catalog and FileIO."""
+
+    schema: "TableSchema"
+    snapshot: Optional["Snapshot"]
+    incremental_range: Optional[Tuple[int, int]]
+
+    def restore(self, table: "FileStoreTable") -> "FileStoreTable":
+        view = table._with_schema(self.schema)
+        view._read_snapshot = self.snapshot
+        view._read_incremental_range = self.incremental_range
+        return view
 
 
 class TableMetadataReader:
@@ -47,6 +63,14 @@ class TableMetadataReader:
     def list_snapshots(self, limit: Optional[int] = None) -> List["Snapshot"]:
         return self._table.snapshot_manager().list_snapshots(limit)
 
+    def pinned_view(self) -> _PinnedReadView:
+        """Capture a fixed snapshot, including an explicitly empty read."""
+        table = self._table
+        if not table.is_snapshot_pinned():
+            raise ValueError("The table has no pinned read view")
+        return _PinnedReadView(
+            table.schema(), table.resolve_snapshot(), getattr(table, "_read_incremental_range", None))
+
     def consumers(self):
         return self._table.consumer_manager().consumers()
 
@@ -57,7 +81,9 @@ class TableMetadataReader:
         # File listings without an explicit version display the current column statistics.
         if snapshot is not None and (snapshot_id is not None or for_query):
             table = table._with_snapshot_schema(snapshot, use_snapshot_layout=for_query)
-        return snapshot, table.copy_with_snapshot(snapshot)
+        # An explicit metadata version selects the complete snapshot, overriding
+        # incremental and creation-time defaults configured on the catalog table.
+        return snapshot, table._copy_with_snapshot(snapshot)
 
     def _path_factory(self):
         if self._paths is None:

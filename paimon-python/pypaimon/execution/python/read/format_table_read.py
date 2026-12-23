@@ -32,10 +32,10 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import (
 from pypaimon.read.push_down_utils import (
     predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices,
 )
-from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, DataType, MapType, PyarrowFieldParser, RowType
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
+from pypaimon.table.format.format_read_builder import format_arrow_field
 from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 
 _QUOTED_INTEGER = re.compile(r'-?[0-9]+')
@@ -152,29 +152,10 @@ def _filter_table(table: FormatTable, tbl: pyarrow.Table, predicate: Predicate) 
     return tbl.filter(pyarrow.chunked_array(masks))
 
 
-def _text_field(field: pyarrow.Field, data_type: DataType) -> pyarrow.Field:
-    # Text files can contain microseconds even though TIME maps to time32[ms].
-    if pyarrow.types.is_time(field.type):
-        precision, _ = _parse_type_precision_scale(data_type)
-        # Schemas inferred from Arrow use TIME(0) even for fractional values.
-        if 1 <= precision <= 3:
-            return field
-        return field.with_type(pyarrow.time64('us' if 4 <= precision <= 6 else 'ns'))
-    if isinstance(data_type, ArrayType):
-        return field.with_type(pyarrow.list_(_text_field(field.type.value_field, data_type.element)))
-    if isinstance(data_type, MapType):
-        return field.with_type(pyarrow.map_(_text_field(field.type.key_field, data_type.key),
-                                            _text_field(field.type.item_field, data_type.value)))
-    if isinstance(data_type, RowType):
-        return field.with_type(pyarrow.struct([_text_field(child, f.type)
-                                               for child, f in zip(field.type, data_type.fields)]))
-    return field
-
-
 def _read_field(field: DataField, fmt: Format) -> pyarrow.Field:
     pa_field = PyarrowFieldParser.from_paimon_field(field)
     if fmt in (Format.CSV, Format.JSON):
-        return _text_field(pa_field, field.type)
+        return format_arrow_field(pa_field, field.type)
     return pa_field
 
 

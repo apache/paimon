@@ -1217,6 +1217,16 @@ class SchemaManager:
             self.schema_cache[schema_id] = schema
         return self.schema_cache[schema_id]
 
+    def earliest_creation_time(self) -> int:
+        """Modification time of the earliest retained schema, in milliseconds."""
+        path = self._to_schema_path(0)
+        if not self.file_io.exists(path):
+            versions = self._list_versioned_files()
+            if not versions:
+                raise FileNotFoundError(f"No schema found at {self.schema_path}")
+            path = self._to_schema_path(min(versions))
+        return self.file_io.get_file_status(path).mtime_ns // 1_000_000
+
     def _list_versioned_files(self) -> List[int]:
         # OSS FileSelector allows missing directories except in legacy mode.
         if not self._direct_oss_listing() and not self.file_io.exists(self.schema_path):

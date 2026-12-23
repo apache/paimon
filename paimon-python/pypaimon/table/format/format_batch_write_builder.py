@@ -24,17 +24,15 @@ from pypaimon.table.format.format_table_write import FormatTableWrite
 
 
 class FormatBatchWriteBuilder(BatchWriteBuilder):
-    supports_parallel_overwrite = False
-
     def __init__(self, table: FormatTable):
         self.table = table
         self._overwrite = False
         self._static_partition: Optional[dict] = None
 
     def overwrite(self, static_partition: Optional[dict] = None) -> "FormatBatchWriteBuilder":
-        self._overwrite = True
         self._validate_static_partition(static_partition)
-        self._static_partition = static_partition if static_partition is not None else {}
+        self._overwrite = True
+        self._static_partition = dict(static_partition or {})
         return self
 
     def _validate_static_partition(self, static_partition: Optional[dict]) -> None:
@@ -56,4 +54,4 @@ class FormatBatchWriteBuilder(BatchWriteBuilder):
         )
 
     def new_commit(self) -> FormatTableCommit:
-        return FormatTableCommit(table=self.table)
+        return FormatTableCommit(self.table, self._static_partition)

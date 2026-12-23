@@ -45,6 +45,7 @@ def _list_data_files_recursive(
     path: str,
     partition_keys: List[str],
     partition_only_value: bool,
+    default_partition: str,
     rel_path_parts: Optional[List[str]] = None,
 ) -> List[FormatDataSplit]:
     splits: List[FormatDataSplit] = []
@@ -63,18 +64,19 @@ def _list_data_files_recursive(
         if info.path.startswith("/") or info.path.startswith("file:"):
             full_path = info.path
         if info.type == pafs.FileType.Directory:
-            if _is_reserved_dir_name(name):
+            if _is_reserved_dir_name(name) and not (partition_only_value and name == default_partition):
                 continue
             part_value = name
             if not partition_only_value and "=" in name:
                 part_value = name.split("=", 1)[1]
-            child_parts = rel_path_parts + [part_value]
+            child_parts = rel_path_parts + [None if part_value == default_partition else part_value]
             if len(child_parts) <= len(partition_keys):
                 sub_splits = _list_data_files_recursive(
                     file_io,
                     full_path,
                     partition_keys,
                     partition_only_value,
+                    default_partition,
                     child_parts,
                 )
                 splits.extend(sub_splits)
@@ -99,20 +101,23 @@ def _list_data_files_recursive(
 
 
 def plan(self) -> Plan:
-    partition_only_value = self.table.options().get(
-        "format-table.partition-path-only-value", "false"
-    ).lower() == "true"
+    self.table._validate_read_options()
     splits = _list_data_files_recursive(
         self.table.file_io,
         self.table.location(),
         self.table.partition_keys,
-        partition_only_value,
+        self.table.partition_path_only_value(),
+        self.table.partition_default_name(),
     )
     if self.partition_filter:
         filtered = []
         for s in splits:
-            match = s.partition and all(
-                str(s.partition.get(k)) == str(v)
+            if s.partition is None:
+                if self.include_unknown_partitions:
+                    filtered.append(s)
+                continue
+            match = all(
+                k in s.partition and (s.partition[k] is None) == (v is None) and str(s.partition[k]) == str(v)
                 for k, v in self.partition_filter.items()
             )
             if match:
