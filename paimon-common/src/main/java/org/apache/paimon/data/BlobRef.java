@@ -59,7 +59,6 @@ public class BlobRef implements Blob {
 
     @Override
     public byte[] toData() {
-        byte[] data;
         try {
             long length = descriptor.length();
             if (length > MAX_ARRAY_SIZE) {
@@ -68,21 +67,17 @@ public class BlobRef implements Blob {
                                 "Blob is too large to materialize as byte[]: %d, maximum is %d",
                                 length, MAX_ARRAY_SIZE));
             }
-            // An explicit stream open and a completed whole-object read are different events.
-            try (SeekableInputStream inputStream =
-                    accessLogReference != null ? openInputStream() : newInputStream()) {
+            try (SeekableInputStream inputStream = newInputStream()) {
                 if (length >= 0) {
-                    data = new byte[(int) length];
+                    byte[] data = new byte[(int) length];
                     IOUtils.readFully(inputStream, data);
-                } else {
-                    data = IOUtils.readFully(inputStream, false);
+                    return data;
                 }
+                return IOUtils.readFully(inputStream, false);
             }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-        logContentAccess();
-        return data;
     }
 
     @Override
@@ -95,7 +90,11 @@ public class BlobRef implements Blob {
 
     @Override
     public SeekableInputStream newInputStream() throws IOException {
-        SeekableInputStream stream = openInputStream();
+        SeekableInputStream stream =
+                new OffsetSeekableInputStream(
+                        uriReader.newInputStream(descriptor.uri()),
+                        descriptor.offset(),
+                        descriptor.length());
         logContentAccess();
         return stream;
     }
@@ -104,13 +103,6 @@ public class BlobRef implements Blob {
         if (accessLogReference != null) {
             BlobAccessLogger.logContent(accessLogReference);
         }
-    }
-
-    private SeekableInputStream openInputStream() throws IOException {
-        return new OffsetSeekableInputStream(
-                uriReader.newInputStream(descriptor.uri()),
-                descriptor.offset(),
-                descriptor.length());
     }
 
     /** Package-private, see {@link ReusingBlobRefStreamProvider}. */

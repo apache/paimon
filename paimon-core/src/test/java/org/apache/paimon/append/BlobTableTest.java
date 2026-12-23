@@ -1212,10 +1212,17 @@ public class BlobTableTest extends TableTestBase {
                     .isEqualTo(descriptorEvent + contentEvent);
 
             output.reset();
-            source.fileIO().delete(new Path(descriptor.uri()), false);
+            Path blobFile = new Path(descriptor.uri());
+            source.fileIO().delete(blobFile, false);
             assertThatThrownBy(ref::newInputStream).isInstanceOf(IOException.class);
             assertThatThrownBy(ref::toData).hasCauseInstanceOf(IOException.class);
             assertThat(output.size()).isZero();
+
+            // Opening the stream counts even if the payload is truncated.
+            byte[] truncated = new byte[Math.toIntExact(descriptor.offset()) + 1];
+            writeFile(source.fileIO(), blobFile, truncated);
+            assertThatThrownBy(ref::toData).hasCauseInstanceOf(IOException.class);
+            assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
         } finally {
             logger.removeAppender(appender);
             logger.setLevel(previousLevel);

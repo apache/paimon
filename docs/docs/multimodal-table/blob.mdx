@@ -490,9 +490,10 @@ For details about the blob file format structure, see [File Format - BLOB](../co
 The Java reader logs the source table, BLOB field ID, and row ID at INFO level under
 `org.apache.paimon.data.BlobAccessLogger`. For managed `.blob` files and resolved BLOB views,
 `DESCRIPTOR_ACCESS` records retrieving an object's descriptor, including during view resolution.
-`CONTENT_ACCESS` records a successful complete read or explicit content-stream open. For collection
-fields, elements of the same field and row share a log identity. Reads outside the Java reader and
-references reconstructed from a detached descriptor are not audited.
+`CONTENT_ACCESS` records a successful inline read or a successful stream open. For a `BlobRef`,
+opening the stream counts once, including inside `toData()`, even if no bytes are read or a later
+read fails. For collection fields, elements of the same field and row share a log identity.
+Reads outside the Java reader and references reconstructed from a detached descriptor are not audited.
 
 Specifically, if the storage system of the input BlobDescriptor differs from that used by Paimon,
 you can specify the storage configuration for the input blob descriptor using the prefix
