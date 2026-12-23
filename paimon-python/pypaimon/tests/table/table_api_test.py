@@ -227,6 +227,14 @@ def test_format_table_as_merge_source(catalog, tmp_path):
     base = catalog.get_table("db.events")
     source = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "source"), Format.PARQUET)
     _write(source)
+    # A manually constructed FormatTable is a Python source.
+    if target.options.native_write_enabled():
+        with pytest.raises(ValueError, match="same execution backend"):
+            target.new_batch_write_builder().new_update().merge_into(
+                source, on=["id"], when_not_matched=[WhenNotMatched(insert="*")])
+        target = CatalogFactory.create({
+            "warehouse": str(tmp_path / "warehouse"), "native.enabled": False,
+        }).get_table("db.target")
     builder = target.new_batch_write_builder()
     messages = builder.new_update().merge_into(
         source, on=["id"], when_not_matched=[WhenNotMatched(insert="*")])
