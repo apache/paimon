@@ -453,7 +453,5 @@ def _with_native_read_snapshot(table, native_table):
     # Only explicitly stored state captures a view; None means a fixed empty view.
     table_state = vars(table)
     if '_read_snapshot' in table_state:
-        native_table = native_table.copy_with_pinned_snapshot(
-            _snapshot_json(table_state['_read_snapshot']),
-            window_json=table_state.get('_read_incremental_range'))
+        native_table = native_table.copy_with_pinned_snapshot(_snapshot_json(table_state['_read_snapshot']))
     return native_table

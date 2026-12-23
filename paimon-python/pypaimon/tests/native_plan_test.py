@@ -1002,7 +1002,7 @@ class NativePlanTest(unittest.TestCase):
             pinned_table.copy_with_pinned_snapshot.return_value = pinned_table
             table._read_snapshot = None
             self.assertIs(_native_read_builder(table), pinned_table.new_read_builder.return_value)
-            native_table.copy_with_pinned_snapshot.assert_called_once_with(None, window_json=None)
+            native_table.copy_with_pinned_snapshot.assert_called_once_with(None)
             del table._read_snapshot
             self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
         fake_df.PaimonCatalog.assert_called_once_with(

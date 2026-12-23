@@ -197,6 +197,29 @@ def test_pin_resolves_scan_version_before_checking_selectors(catalog, version, k
     assert view.options()["scan.version"] == version
 
 
+def test_restored_incremental_tag_scan_respects_captured_snapshot(catalog):
+    import pickle
+
+    table = catalog.get_table("db.events")
+    _write(table)
+    table.create_tag("start", 1)
+    _write(table)
+    head = table.latest_snapshot()
+    _write(table)
+    table.create_tag("end", 3)
+    selected = table.copy({
+        "incremental-between": "start,end",
+        "incremental-between-tag-to-snapshot": "true",
+    })
+    pinned = selected.copy_with_snapshot(head)
+    view = pickle.loads(pickle.dumps(pinned.metadata_reader().pinned_view()))
+    restored = view.restore(catalog.get_table("db.events"))
+    for source, count in [(selected, 2), (pinned, 1), (restored, 1)]:
+        builder = source.new_read_builder()
+        plan = builder.new_scan().plan()
+        assert builder.new_read().to_arrow(plan.splits()).num_rows == count
+
+
 def test_schema_refresh_preserves_empty_and_incremental_views(catalog):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange

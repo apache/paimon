@@ -88,8 +88,7 @@ class PythonTableScan:
             )
 
         if has_incremental:
-            snapshot_range = (scan.table._read_incremental_range if scan.table.is_snapshot_pinned()
-                              else resolve_incremental_snapshot_range(scan.table))
+            snapshot_range = resolve_incremental_snapshot_range(scan.table)
             if snapshot_range is None:
                 return FileScanner(
                     scan.table,

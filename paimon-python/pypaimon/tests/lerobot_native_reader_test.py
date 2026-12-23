@@ -99,7 +99,6 @@ def test_native_frame_lookup_preserves_tag_after_pickle(frames):
     })
     restored = pickle.loads(pickle.dumps(current))
     frames.add(pa.table({"index": [40], "value": [4]}))
-    frames.raw_table.replace_tag("training")
     try:
         assert current.snapshot_id == restored.snapshot_id
         assert restored.read_indices([10, 40], ["index"])["index"].to_pylist() == [10]

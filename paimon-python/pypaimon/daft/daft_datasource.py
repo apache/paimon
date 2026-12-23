@@ -263,7 +263,7 @@ def _load_table(
         table = table.copy(changes)
         # Resolving a historical schema can change merge options that initially
         # matched the catalog. Restore the driver's effective values, including
-        # explicit removals, without resolving a moving tag a second time.
+        # explicit removals, without resolving the snapshot a second time.
         overrides = _option_changes(table, table_options)
         if overrides:
             table = table.copy_without_time_travel(overrides)

@@ -172,9 +172,20 @@ def resolve_incremental_snapshot_range(table):
     """Resolve inclusive end and exclusive start IDs for a scan or a pinned read view."""
     window = validate_scan_options(table)
     if table.options.options.contains(CoreOptions.INCREMENTAL_BETWEEN):
-        return _resolve_incremental_ids(table)
-    if window is None:
+        bounds = _resolve_incremental_ids(table)
+    elif window is not None:
+        bounds = _resolve_incremental_timestamps(table, window)
+    else:
         return None
+    if bounds is None or not table.is_snapshot_pinned():
+        return bounds
+    head = table.resolve_snapshot()
+    if head is None or bounds[0] >= head.id:
+        return None
+    return bounds[0], min(bounds[1], head.id)
+
+
+def _resolve_incremental_timestamps(table, window):
     start_timestamp, end_timestamp = window
     snapshot_manager = table.snapshot_manager()
     latest_snapshot = snapshot_manager.get_latest_snapshot()

@@ -90,10 +90,8 @@ class RustTable(FileStoreTable):
     def copy_with_snapshot(self, snapshot):
         from pypaimon.execution.native.table import _snapshot_json
         native = self._native_table().copy_with_pinned_snapshot(_snapshot_json(snapshot))
-        selected, window = native.pinned_snapshot_state()
         view = self._with_schema(TableSchema.from_json(native.schema_json()))
-        view._read_snapshot = _snapshot(selected)
-        view._read_incremental_range = window
+        view._read_snapshot = _snapshot(native.pinned_snapshot())
         return view
 
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):

@@ -2034,63 +2034,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(
             "v1", aligned.resolved_snapshots["left"]["tag_name"])
 
-    def test_alignment_rejects_a_changed_tag(self):
-        table = self._table("changed_tag", {
-            "episode_id": pa.int32(),
-            "event_time": pa.int64(),
-        })
-        table.add([{"episode_id": 1, "event_time": 100}])
-        table.raw_table.create_tag("v1")
-        aligned = pmm.join_asof(
-            table.scan(tag_name="v1"), table.scan(tag_name="v1"),
-            on="event_time", by="episode_id",
-            direction="nearest", tolerance=0,
-        )
-        table.add([{"episode_id": 1, "event_time": 200}])
-        table.raw_table.replace_tag("v1")
-
-        with self.assertRaisesRegex(RuntimeError, "Tag 'v1' changed"):
-            aligned.to_list()
-
-    def test_alignment_rejects_tag_replacement_during_planning(self):
-        anchors = self._table("raced_tag_anchors", {
-            "episode_id": pa.int32(),
-            "event_time": pa.int64(),
-        })
-        source = self._table("raced_tag_source", {
-            "episode_id": pa.int32(),
-            "event_time": pa.int64(),
-            "value": pa.int32(),
-        })
-        anchors.add([{"episode_id": 1, "event_time": 100}])
-        source.add([{
-            "episode_id": 1, "event_time": 100, "value": 7,
-        }])
-        source.raw_table.create_tag("v1")
-        source.add([{
-            "episode_id": 1, "event_time": 200, "value": 99,
-        }])
-        aligned = pmm.join_asof(
-            anchors.scan(), source.scan(tag_name="v1").select("value"),
-            on="event_time", by="episode_id",
-            direction="nearest", tolerance=0,
-        )
-        original = temporal._validate_pinned_tag
-        replaced = []
-
-        def replace_after_validation(query):
-            original(query)
-            if query._temporal_tag_name == "v1" and not replaced:
-                source.raw_table.replace_tag("v1", snapshot_id=2)
-                replaced.append(True)
-
-        with mock.patch.object(
-                temporal, "_validate_pinned_tag",
-                side_effect=replace_after_validation):
-            with self.assertRaisesRegex(
-                    RuntimeError, "changed from snapshot 1 to 2"):
-                aligned.to_list()
-
     def test_alignment_normalizes_scan_mode_when_pinning(self):
         anchors = self.conn.create_table(
             "latest_full_anchors",

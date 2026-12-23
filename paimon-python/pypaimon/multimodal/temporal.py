@@ -1082,7 +1082,7 @@ def _pin_scan_to_snapshot(query):
         if options.options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
         else None
     )
-    if snapshot is not None and tag_name is None:
+    if snapshot is not None:
         table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
@@ -1168,7 +1168,6 @@ def _metadata_batches(query, on, by, batch_size):
 
 
 def _metadata_builders(query, on, by):
-    _validate_pinned_tag(query)
     key_columns = list(dict.fromkeys(by + (on,)))
     output_columns = key_columns + [_ROW_ID]
     table = query._table.copy_without_time_travel({
@@ -1237,7 +1236,6 @@ def _validate_metadata(query, metadata, key_columns):
 class _RowIdFetcher:
 
     def __init__(self, query, row_group_cache, output_names=None):
-        _validate_pinned_tag(query)
         query_schema, query_paths = _query_schema_and_paths(query)
         visible_projection = query._effective_projection()
         if output_names is None:
@@ -1543,16 +1541,6 @@ def _metadata_rows(table, on, time_type):
         for row in rows:
             row[_TIME_KEY] = row[on]
     return rows
-
-
-def _validate_pinned_tag(query):
-    tag_name = getattr(query, "_temporal_tag_name", None)
-    if tag_name is None:
-        return
-    tag = query._table.get_tag(tag_name)
-    if tag is None or tag.id != query._temporal_snapshot_id:
-        raise RuntimeError(
-            "Tag %r changed after temporal alignment was created." % tag_name)
 
 
 def _plan_with_internal_row_id(

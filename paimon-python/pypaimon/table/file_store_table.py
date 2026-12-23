@@ -554,8 +554,6 @@ class FileStoreTable(Table):
         view = self._with_schema(schema.copy(new_options=options))
         if self.is_snapshot_pinned():
             view._read_snapshot = self._read_snapshot
-            if hasattr(self, "_read_incremental_range"):
-                view._read_incremental_range = self._read_incremental_range
         return view
 
     def _with_schema(self, schema: TableSchema) -> 'FileStoreTable':
@@ -588,7 +586,7 @@ class FileStoreTable(Table):
         return hasattr(self, "_read_snapshot")
 
     def pin_read_view(self) -> 'FileStoreTable':
-        """Follow moving tags and newer commits, preserving schema-only ALTERs and pinned views."""
+        """Capture the selected snapshot while preserving schema-only ALTERs and pinned views."""
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         snapshot = self.resolve_snapshot()
         view = self
@@ -621,13 +619,6 @@ class FileStoreTable(Table):
         if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
             table = self.copy_without_time_travel({})
             table._read_snapshot = snapshot
-            if mode == StartupMode.INCREMENTAL:
-                from pypaimon.read.scan_config import resolve_incremental_snapshot_range
-                bounds = (self._read_incremental_range if self.is_snapshot_pinned()
-                          else resolve_incremental_snapshot_range(self))
-                table._read_incremental_range = None
-                if bounds is not None and bounds[0] < snapshot.id:
-                    table._read_incremental_range = bounds[0], min(snapshot.id, bounds[1])
             return table
         return self._copy_with_snapshot(snapshot)
 
@@ -711,8 +702,6 @@ class FileStoreTable(Table):
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
             new_table._read_snapshot = self._read_snapshot
-            if hasattr(self, "_read_incremental_range"):
-                new_table._read_incremental_range = self._read_incremental_range
             # Copies of one pinned view share lazily allocated backend
             # resources. Copying a Python table must not initialize a backend.
             new_table._pinned_read_resources = vars(self).setdefault('_pinned_read_resources', {})

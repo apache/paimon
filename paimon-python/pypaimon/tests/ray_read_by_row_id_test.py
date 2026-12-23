@@ -292,11 +292,9 @@ class RayReadByRowIdTest(unittest.TestCase):
                     2: {"id": 2, "age": 20, "_ROW_ID": rid[2]},
                 })
 
-    def test_rejects_tag_schema_change_during_snapshot_resolution(self):
-        import importlib
+    def test_tag_read_uses_historical_schema_after_rename(self):
         from pypaimon.schema.schema_change import SchemaChange
 
-        module = importlib.import_module("pypaimon.ray.read_by_row_id")
         target = self._create()
         self._write(target, pa.Table.from_pydict(
             {"id": [1], "name": ["a"], "age": [10]}, schema=self.pa_schema))
@@ -305,17 +303,10 @@ class RayReadByRowIdTest(unittest.TestCase):
         self.catalog.alter_table(target, [SchemaChange.rename_column("age", "years")])
         schema = pa.schema([("id", pa.int32()), ("name", pa.string()), ("years", pa.int32())])
         self._write(target, pa.table({"id": [2], "name": ["b"], "years": [20]}, schema=schema))
-        resolve = module._read_snapshot
-
-        def resolve_after_tag_moves(read_table):
-            table.replace_tag("training")
-            return resolve(read_table)
-
-        with mock.patch.object(module, "_read_snapshot", resolve_after_tag_moves):
-            with self.assertRaisesRegex(ValueError, "schema changed.*retry"):
-                read_by_row_id(
-                    target, pa.table({"_ROW_ID": [0]}), self.catalog_options,
-                    projection=["age"], dynamic_options={"scan.tag-name": "training"})
+        ds = read_by_row_id(
+            target, pa.table({"_ROW_ID": [0]}), self.catalog_options,
+            projection=["age"], dynamic_options={"scan.tag-name": "training"})
+        self.assertEqual(ds.take_all(), [{"age": 10, "_ROW_ID": 0}])
 
     def test_lazy_tag_read_keeps_resolved_snapshot(self):
         target = self._create()
@@ -330,13 +321,12 @@ class RayReadByRowIdTest(unittest.TestCase):
 
         from pypaimon.multimodal.table import MultimodalTable
         MultimodalTable(self.catalog, target, table).update("id = 1", {"age": 99})
-        table.replace_tag("training")
         table.file_io.delete(table.snapshot_manager().get_snapshot_path(1))
 
         self.assertEqual(ds.take_all(), [{"id": 1, "age": 10, "_ROW_ID": rid}])
         latest = read_by_row_id(
             target, pa.table({"_ROW_ID": [rid]}), self.catalog_options,
-            projection=["age"], dynamic_options={"scan.tag-name": "training"})
+            projection=["age"])
         self.assertEqual(latest.take_all(), [{"age": 99, "_ROW_ID": rid}])
 
     def test_row_tracking_cannot_be_enabled_after_data(self):

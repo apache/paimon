@@ -19,7 +19,7 @@
 """Access to versioned and physical metadata without exposing storage managers."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, TYPE_CHECKING, Union
+from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
@@ -33,8 +33,6 @@ class _PinnedReadView:
 
     schema: "TableSchema"
     snapshot: Optional["Snapshot"]
-    # Python carries snapshot IDs. Rust also retains resolved DIFF endpoints.
-    incremental_range: Optional[Union[Tuple[int, int], str]]
     branch: str
 
     def restore(self, table: "FileStoreTable") -> "FileStoreTable":
@@ -42,7 +40,6 @@ class _PinnedReadView:
             table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
         view._read_snapshot = self.snapshot
-        view._read_incremental_range = self.incremental_range
         return view
 
 
@@ -72,9 +69,7 @@ class TableMetadataReader:
         table = self._table
         if not table.is_snapshot_pinned():
             raise ValueError("The table has no pinned read view")
-        return _PinnedReadView(
-            table.schema(), table.resolve_snapshot(), getattr(table, "_read_incremental_range", None),
-            table.current_branch())
+        return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch())
 
     def consumers(self):
         return self._table.consumer_manager().consumers()
