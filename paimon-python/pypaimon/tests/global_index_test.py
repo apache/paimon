@@ -601,6 +601,16 @@ class PlanSnapshotFetchRegressionTest(
                 "DataEvolutionGlobalIndexScanner.create both fetch independently.")
 
     @pytest.mark.python_plan
+    def test_index_scan_rejects_missing_dynamic_snapshot(self):
+        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
+            DataEvolutionGlobalIndexScanner)
+
+        table = self._create_table().copy({'scan.snapshot-id': '42'})
+        predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
+        with self.assertRaisesRegex(ValueError, "Snapshot id '42'"):
+            DataEvolutionGlobalIndexScanner.create(table, predicate=predicate)
+
+    @pytest.mark.python_plan
     def test_time_travel_plan(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(

@@ -35,10 +35,6 @@ def _validate_scan_mode(table):
     mode = core_options.startup_mode()
     options = core_options.options
 
-    has_snapshot_id = options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
-    has_tag_name = options.contains(CoreOptions.SCAN_TAG_NAME)
-    has_version = options.contains(CoreOptions.SCAN_VERSION)
-    has_watermark = options.contains(CoreOptions.SCAN_WATERMARK)
     has_timestamp_millis = options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)
     has_timestamp = options.contains(CoreOptions.SCAN_TIMESTAMP)
     incremental_keys = [key for key in CoreOptions.INCREMENTAL_SCAN_KEYS if options.contains_key(key)]
@@ -50,18 +46,7 @@ def _validate_scan_mode(table):
         for key in (CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE, CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT):
             if options.contains(key):
                 present_keys.append(key.key())
-    if has_version:
-        present_keys.append(CoreOptions.SCAN_VERSION.key())
-    if has_snapshot_id:
-        present_keys.append(CoreOptions.SCAN_SNAPSHOT_ID.key())
-    if has_tag_name:
-        present_keys.append(CoreOptions.SCAN_TAG_NAME.key())
-    if has_watermark:
-        present_keys.append(CoreOptions.SCAN_WATERMARK.key())
-    if has_timestamp_millis:
-        present_keys.append(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
-    if has_timestamp:
-        present_keys.append(CoreOptions.SCAN_TIMESTAMP.key())
+    present_keys.extend(key for key in CoreOptions.TIME_TRAVEL_KEYS if options.contains_key(key))
     present_keys.extend(incremental_keys)
     if has_file_creation_time:
         present_keys.append(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
@@ -87,7 +72,7 @@ def _validate_scan_mode(table):
             )
     elif mode == StartupMode.FROM_SNAPSHOT_FULL:
         allowed = {CoreOptions.SCAN_SNAPSHOT_ID.key()}
-        if not has_snapshot_id:
+        if allowed.isdisjoint(present_keys):
             raise ValueError(
                 "scan.mode is 'from-snapshot-full' but scan.snapshot-id is not set."
             )
@@ -98,7 +83,7 @@ def _validate_scan_mode(table):
             CoreOptions.SCAN_WATERMARK.key(),
             CoreOptions.SCAN_VERSION.key(),
         }
-        if not (has_snapshot_id or has_tag_name or has_watermark or has_version):
+        if allowed.isdisjoint(present_keys):
             raise ValueError(
                 "scan.mode is 'from-snapshot' but none of "
                 "scan.version, scan.snapshot-id, scan.tag-name, or scan.watermark is set."

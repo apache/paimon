@@ -1382,6 +1382,36 @@ public class CoreOptions implements Serializable {
                                     + "Use a tag name, a snapshot ID, or a watermark such as 'watermark-123'. "
                                     + "A matching tag takes precedence.");
 
+    /** Point-in-time selectors are supplied dynamically for each read. */
+    public static final List<ConfigOption<?>> TIME_TRAVEL_OPTIONS =
+            Collections.unmodifiableList(
+                    Arrays.asList(
+                            SCAN_SNAPSHOT_ID,
+                            SCAN_TAG_NAME,
+                            SCAN_WATERMARK,
+                            SCAN_TIMESTAMP,
+                            SCAN_TIMESTAMP_MILLIS,
+                            SCAN_VERSION));
+
+    /** Includes legacy spellings so that pinning a read clears every selector. */
+    public static final Set<String> TIME_TRAVEL_KEYS;
+
+    static {
+        Set<String> keys = new HashSet<>();
+        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+            keys.add(option.key());
+            option.fallbackKeys().forEach(alias -> keys.add(alias.getKey()));
+        }
+        TIME_TRAVEL_KEYS = Collections.unmodifiableSet(keys);
+    }
+
+    public static void validateSchemaOption(String key) {
+        checkArgument(
+                !TIME_TRAVEL_KEYS.contains(key),
+                "Option '%s' can only be used as a dynamic option and cannot be stored in the table schema.",
+                key);
+    }
+
     public static final ConfigOption<Long> SCAN_BOUNDED_WATERMARK =
             key("scan.bounded.watermark")
                     .longType()

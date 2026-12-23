@@ -32,13 +32,6 @@ from pypaimon.read import split_serializer
 
 logger = logging.getLogger(__name__)
 
-_NATIVE_TIME_TRAVEL_OPTIONS = frozenset({
-    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-    CoreOptions.SCAN_VERSION.key(), CoreOptions.SCAN_SNAPSHOT_ID.key(),
-    CoreOptions.SCAN_TAG_NAME.key(), CoreOptions.SCAN_TIMESTAMP.key(),
-    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), CoreOptions.SCAN_WATERMARK.key(),
-})
-
 
 def native_plan(
         table,
@@ -213,7 +206,7 @@ class NativeTableScan:
     def _native_plan_supported_impl(self) -> bool:
         """Fall back to the Python scanner for scans native can't carry:
         a primary-key table whose trimmed PK is empty (PK equals the partition
-        key; Rust rejects this schema), unsupported time travel selectors,
+        key), incremental-to-auto-tag,
         custom authorization, a missing pypaimon-rust, or a catalog / identifier Rust
         cannot reconstruct. Keep this capability gate in sync when adding scan
         features."""
@@ -267,10 +260,7 @@ class NativeTableScan:
                 and (scan.table.options.deletion_vectors_enabled()
                      or (request.predicate is not None and scan.table.options.global_index_enabled()))):
             return False
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
-        unsupported_scan_keys.add(CoreOptions.INCREMENTAL_TO_AUTO_TAG.key())
-        return not any(options.contains_key(k) for k in unsupported_scan_keys)
+        return not options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG)
 
     def _native_global_index_result_supported(self, request: Optional[ScanRequest] = None) -> bool:
         scan = self._scan

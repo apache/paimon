@@ -185,8 +185,7 @@ class DataEvolutionGlobalIndexScanner:
                 return False
             return global_index_meta.index_field_id in filter_field_ids
 
-        if snapshot is None:
-            snapshot = _resolve_snapshot(table, None)
+        snapshot = _resolve_snapshot(table, snapshot)
         index_file_handler = IndexFileHandler(table=table)
         entries = index_file_handler.scan(snapshot, index_file_filter)
         scanned_index_files = [entry.index_file for entry in entries]
@@ -477,29 +476,8 @@ class _IndexMetaFileGroup:
 def _resolve_snapshot(table, snapshot):
     if snapshot is not None:
         return snapshot
-    if hasattr(table, "_read_snapshot"):
-        return table._read_snapshot
-    snapshot_manager = table.snapshot_manager()
-    if snapshot_manager is None:
-        return None
-    try:
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        table_options = getattr(table.table_schema, "options", {})
-        scan_keys = getattr(TimeTravelUtil, "SCAN_KEYS", None)
-        if scan_keys is None:
-            from pypaimon.snapshot.time_travel_util import SCAN_KEYS as scan_keys
-        has_time_travel = any(key in table_options for key in scan_keys)
-        resolved = TimeTravelUtil.try_travel_to_snapshot(
-            Options(table.table_schema.options),
-            table.tag_manager(),
-            snapshot_manager,
-        )
-        if resolved is not None and (
-                has_time_travel or getattr(resolved, "next_row_id", None) is not None):
-            return resolved
-    except Exception:
-        pass
-    return snapshot_manager.get_latest_snapshot()
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    return TimeTravelUtil.resolve_snapshot(table)
 
 
 def is_supported_scalar_index(index_file):

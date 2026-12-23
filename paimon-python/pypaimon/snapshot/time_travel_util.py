@@ -26,13 +26,7 @@ from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.tag.tag_manager import TagManager
 
-SCAN_KEYS = [
-    CoreOptions.SCAN_VERSION.key(),
-    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-    CoreOptions.SCAN_TAG_NAME.key(),
-    CoreOptions.SCAN_WATERMARK.key(),
-    CoreOptions.SCAN_TIMESTAMP.key(),
-    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
+SCAN_KEYS = CoreOptions.TIME_TRAVEL_KEYS + [
     CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
     CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
 ]

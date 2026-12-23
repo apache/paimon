@@ -33,6 +33,8 @@ from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType,
                                         DataField, DataTypeParser, MapType,
                                         RowType, VectorType)
+from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
@@ -281,6 +283,14 @@ class ApiTest(unittest.TestCase):
             # Shutdown server
             server.shutdown()
             print("Server stopped")
+
+    def test_reject_time_travel_options_before_sending_request(self):
+        api = RESTApi.__new__(RESTApi)
+        identifier = Identifier.create('db', 't')
+        with self.assertRaisesRegex(ValueError, 'scan.version.*dynamic option'):
+            api.create_table(identifier, Schema(options={'scan.version': '1'}))
+        with self.assertRaisesRegex(ValueError, 'scan.tag-name.*dynamic option'):
+            api.alter_table(identifier, [SchemaChange.set_option('scan.tag-name', 'v1')])
 
     def test_rest_api_parameter_validation(self):
         rest_api = RESTApi.__new__(RESTApi)

@@ -10,6 +10,9 @@
   row ID. Do not add fallback logic to reconcile misaligned versions at read time.
 - A vector column uses one distance metric for indexing, exact search, and reranking.
   Do not propose or implement support for mixing metrics within a vector search.
+- Time travel options (`scan.snapshot-id`, `scan.tag-name`, `scan.watermark`, `scan.timestamp`,
+  `scan.timestamp-millis`, and `scan.version`) are dynamic only. Reject them when writing a
+  schema. Do not add read-side logic to reconcile them with persisted table or branch options.
 - Operators must manually restart affected processes after a table rollback or a branch
   fast-forward. A commit after rollback can reuse a snapshot ID, and a fast-forward can
   replace a snapshot file at the same path. Do not propose or add extra cache invalidation,
