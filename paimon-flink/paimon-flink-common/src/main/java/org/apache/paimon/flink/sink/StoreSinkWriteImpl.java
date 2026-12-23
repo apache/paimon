@@ -62,6 +62,7 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     private final TableWriteFactory tableWriteFactory;
 
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
+    @Nullable private ExecutorService compactExecutor;
     @Nullable private ProjectedRow sparseUpdateProjection;
     @Nullable private RowType sparseUpdateWriteType;
 
@@ -124,6 +125,9 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
         if (metricGroup != null) {
             tableWrite.withMetricRegistry(new FlinkMetricRegistry(metricGroup));
         }
+        if (compactExecutor != null) {
+            tableWrite.withCompactExecutor(compactExecutor);
+        }
         if (sparseUpdateWriteType != null) {
             tableWrite.withWriteType(sparseUpdateWriteType);
         }
@@ -131,6 +135,7 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     }
 
     public void withCompactExecutor(ExecutorService compactExecutor) {
+        this.compactExecutor = compactExecutor;
         write.withCompactExecutor(compactExecutor);
     }
 

@@ -21,6 +21,8 @@ package org.apache.paimon.flink.sink.cdc;
 import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.types.RowKind;
 
+import javax.annotation.Nullable;
+
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.HashMap;
@@ -60,9 +62,38 @@ public class CdcRecord implements Serializable {
                 : new BinaryCdcRecord(kind, data, base64EncodedFields);
     }
 
+    /**
+     * Creates a record built from a partial image of the row, such as a retraction built from the
+     * key of a deleted document. Only the specified fields come from the row; other fields of the
+     * table are unknown rather than NULL.
+     */
+    public static CdcRecord withKnownFields(
+            RowKind kind, Map<String, String> data, Set<String> knownFields) {
+        return create(kind, data, Collections.emptySet(), knownFields);
+    }
+
+    private static CdcRecord create(
+            RowKind kind,
+            Map<String, String> data,
+            Set<String> base64EncodedFields,
+            @Nullable Set<String> knownFields) {
+        return knownFields == null
+                ? withBase64EncodedFields(kind, data, base64EncodedFields)
+                : new PartialCdcRecord(kind, data, base64EncodedFields, knownFields);
+    }
+
     /** Names of fields whose non-null values contain Base64-encoded binary data. */
     public Set<String> base64EncodedFields() {
         return Collections.emptySet();
+    }
+
+    /**
+     * Names of the fields that come from the row, or null if the record carries the whole row. See
+     * {@link #withKnownFields}.
+     */
+    @Nullable
+    public Set<String> knownFields() {
+        return null;
     }
 
     public static CdcRecord emptyRecord() {
@@ -85,11 +116,20 @@ public class CdcRecord implements Serializable {
             // silently null out the column on the record-schema join
             newData.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
         }
-        Set<String> newBase64EncodedFields = new HashSet<>();
-        for (String field : base64EncodedFields()) {
-            newBase64EncodedFields.add(field.toLowerCase(Locale.ROOT));
+        Set<String> knownFields = knownFields();
+        return create(
+                kind,
+                newData,
+                lowerCase(base64EncodedFields()),
+                knownFields == null ? null : lowerCase(knownFields));
+    }
+
+    private static Set<String> lowerCase(Set<String> fields) {
+        Set<String> lowerCased = new HashSet<>();
+        for (String field : fields) {
+            lowerCased.add(field.toLowerCase(Locale.ROOT));
         }
-        return withBase64EncodedFields(kind, newData, newBase64EncodedFields);
+        return lowerCased;
     }
 
     @Override
@@ -101,12 +141,13 @@ public class CdcRecord implements Serializable {
         CdcRecord that = (CdcRecord) o;
         return Objects.equals(kind, that.kind)
                 && Objects.equals(data, that.data)
-                && Objects.equals(base64EncodedFields(), that.base64EncodedFields());
+                && Objects.equals(base64EncodedFields(), that.base64EncodedFields())
+                && Objects.equals(knownFields(), that.knownFields());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(kind, data, base64EncodedFields());
+        return Objects.hash(kind, data, base64EncodedFields(), knownFields());
     }
 
     // Keep the serialized fields of ordinary CdcRecord unchanged. Only records with explicitly
@@ -127,6 +168,34 @@ public class CdcRecord implements Serializable {
         @Override
         public Set<String> base64EncodedFields() {
             return binaryFields;
+        }
+    }
+
+    private static class PartialCdcRecord extends CdcRecord {
+
+        private static final long serialVersionUID = 1L;
+
+        private final Set<String> base64Fields;
+        private final Set<String> rowFields;
+
+        private PartialCdcRecord(
+                RowKind kind,
+                Map<String, String> data,
+                Set<String> base64EncodedFields,
+                Set<String> knownFields) {
+            super(kind, data);
+            this.base64Fields = new HashSet<>(base64EncodedFields);
+            this.rowFields = new HashSet<>(knownFields);
+        }
+
+        @Override
+        public Set<String> base64EncodedFields() {
+            return base64Fields;
+        }
+
+        @Override
+        public Set<String> knownFields() {
+            return rowFields;
         }
     }
 

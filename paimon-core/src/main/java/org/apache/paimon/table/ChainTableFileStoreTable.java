@@ -145,8 +145,14 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
 
     @Override
     public FileStoreTable copyWithLatestSchema() {
+        return copyWithLatestSchema(false);
+    }
+
+    @Override
+    public FileStoreTable copyWithLatestSchema(boolean refreshOptions) {
         return new ChainTableFileStoreTable(
-                wrapped.copyWithLatestSchema(), other().copyWithLatestSchema());
+                wrapped.copyWithLatestSchema(refreshOptions),
+                other().copyWithLatestSchema(refreshOptions));
     }
 
     @Override

@@ -153,4 +153,28 @@ class CdcRecordUtilsTest {
         assertThat(CdcRecordUtils.projectAsInsert(kryoCopy, fields).getBinary(0))
                 .containsExactly(BINARY);
     }
+
+    @Test
+    void testKnownFieldsSurviveCaseConversionAndSerialization() throws Exception {
+        Map<String, String> data = new HashMap<>();
+        data.put("_ID", "1");
+        data.put("REGION", null);
+        CdcRecord record =
+                CdcRecord.withKnownFields(RowKind.DELETE, data, Collections.singleton("_ID"));
+        assertThat(new CdcRecord(RowKind.DELETE, data).knownFields()).isNull();
+        assertThat(record).isNotEqualTo(new CdcRecord(RowKind.DELETE, data));
+
+        CdcRecord lower = record.fieldNameLowerCase();
+        assertThat(lower.knownFields()).containsExactly("_id");
+        assertThat(lower.base64EncodedFields()).isEmpty();
+        assertThat(InstantiationUtil.clone(lower)).isEqualTo(lower);
+        KryoSerializer<CdcRecord> serializer =
+                CdcRecordSerializeITCase.createFlinkKryoSerializer(CdcRecord.class);
+        DataOutputSerializer output = new DataOutputSerializer(128);
+        serializer.serialize(lower, output);
+        CdcRecord kryoCopy =
+                serializer.deserialize(new DataInputDeserializer(output.getCopyOfBuffer()));
+        assertThat(kryoCopy).isEqualTo(lower);
+        assertThat(kryoCopy.knownFields()).containsExactly("_id");
+    }
 }
