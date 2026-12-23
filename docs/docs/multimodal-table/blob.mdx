@@ -486,16 +486,6 @@ For details about the blob file format structure, see [File Format - BLOB](../co
 | `blob-view.resolve.enabled` | `true` | Set to `false` when forwarding serialized BLOB view references. |
 | `video-frame-field` | Not set | Comma-separated scalar BLOB fields using the [video pack format](./video). |
 
-To log BLOB access, set `org.apache.paimon.data.BlobAccessLogger` to `TRACE` in the Java
-reader's logging configuration. This applies to all tables and includes compaction reads
-in the same logging context. Each event identifies the source table, BLOB field ID, and row ID.
-For managed `.blob` files and resolved BLOB views,
-`DESCRIPTOR_ACCESS` records retrieving an object's descriptor, including during view resolution.
-`CONTENT_ACCESS` records a successful inline read or a successful stream open. For a `BlobRef`,
-opening the stream counts once, including inside `toData()`, even if no bytes are read or a later
-read fails. For collection fields, elements of the same field and row share a log identity.
-Reads outside the Java reader and references reconstructed from a detached descriptor are not audited.
-
 Specifically, if the storage system of the input BlobDescriptor differs from that used by Paimon,
 you can specify the storage configuration for the input blob descriptor using the prefix
 `blob-descriptor.`. For example, if the source data is stored in a different OSS endpoint,
@@ -512,6 +502,23 @@ CREATE TABLE image_table (
     'blob-descriptor.fs.oss.endpoint' = 'bbb'    -- This is for input blob descriptors' config
 );
 ```
+
+## BLOB Access Logging
+
+Set `org.apache.paimon.data.BlobAccessLogger` to `TRACE` before initializing the Java reader.
+If you enable `TRACE` later, recreate the reader to log direct reads of managed `.blob` files.
+The setting applies to all tables in the same logging context, including compaction reads.
+
+Each event identifies the source table, BLOB field ID, and row ID:
+
+- `DESCRIPTOR_ACCESS` records descriptor retrieval, including during BLOB view resolution.
+- `CONTENT_ACCESS` records a successful inline read or stream open. For a `BlobRef`, opening
+  the stream counts once, including inside `toData()`, even if no bytes are read or a later read fails.
+
+For chained views (`v2` references `v1`, which references `assets`), reading `v2` logs
+`CONTENT_ACCESS` for the directly referenced row in `v1`, not the underlying row in `assets`.
+Collection elements in the same field and row share a log identity. Reads outside the Java
+reader and reads through detached descriptors are not logged.
 
 ## MERGE INTO Support
 
