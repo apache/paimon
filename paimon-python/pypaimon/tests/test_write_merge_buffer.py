@@ -87,7 +87,7 @@ class _Harness(KeyValueDataWriter):
         self.options = CoreOptions(Options({}))
         self.table = SimpleNamespace(
             is_primary_key_table=True, cross_partition_update=False,
-            options=self.options, table_schema=SimpleNamespace(primary_keys=['id']))
+            options=self.options, primary_keys=['id'])
         self.trimmed_primary_keys = ['id']
         self._merge_function = merge_function
         self._sparse_value_schema = None

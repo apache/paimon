@@ -63,7 +63,9 @@ class _OSSCompanionTable:
 
     def __init__(self, table):
         self._table = table
-        self.table_path = "oss://mock-bucket/" + str(table.identifier)
+
+    def location(self):
+        return "oss://mock-bucket/" + str(self._table.identifier)
 
     def copy(self, options):
         return self._table.copy(options)
