@@ -1188,7 +1188,7 @@ public class CloneActionITCase extends ActionITCaseBase {
         return new String[] {
             "Can not clone data to existed paimon table which has primary keys",
             "source table partition keys is not compatible with existed paimon table partition keys.",
-            "source table partition keys is not compatible with existed paimon table partition keys.",
+            "source table fields are not compatible with existed paimon table fields.",
             "source table format is not compatible with existed paimon table format."
         };
     }
