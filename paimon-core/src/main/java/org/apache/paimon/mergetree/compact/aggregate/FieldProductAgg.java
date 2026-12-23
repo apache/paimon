@@ -57,7 +57,7 @@ public class FieldProductAgg extends FieldAggregator {
                 BigDecimal bigDecimal = mergeFieldDD.toBigDecimal();
                 BigDecimal bigDecimal1 = inFieldDD.toBigDecimal();
                 BigDecimal mul = bigDecimal.multiply(bigDecimal1);
-                product = fromBigDecimal(mul, mergeFieldDD.precision(), mergeFieldDD.scale());
+                product = toDecimal(mul, mergeFieldDD, "*", inFieldDD);
                 break;
             case TINYINT:
                 product = multiplyByte((byte) accumulator, (byte) inputField);
@@ -85,6 +85,17 @@ public class FieldProductAgg extends FieldAggregator {
                 throw new IllegalArgumentException(msg);
         }
         return product;
+    }
+
+    private Decimal toDecimal(BigDecimal value, Decimal left, String operator, Decimal right) {
+        Decimal result = fromBigDecimal(value, left.precision(), left.scale());
+        if (failOnOverflow && result == null) {
+            throw new ArithmeticException(
+                    String.format(
+                            "Decimal overflow: %s %s %s (precision=%d, scale=%d)",
+                            left, operator, right, left.precision(), left.scale()));
+        }
+        return result;
     }
 
     private byte multiplyByte(byte a, byte b) {
@@ -171,7 +182,7 @@ public class FieldProductAgg extends FieldAggregator {
                     BigDecimal bigDecimal = mergeFieldDD.toBigDecimal();
                     BigDecimal bigDecimal1 = inFieldDD.toBigDecimal();
                     BigDecimal div = bigDecimal.divide(bigDecimal1);
-                    product = fromBigDecimal(div, mergeFieldDD.precision(), mergeFieldDD.scale());
+                    product = toDecimal(div, mergeFieldDD, "/", inFieldDD);
                     break;
                 case TINYINT:
                     product = divideByte((byte) accumulator, (byte) inputField);

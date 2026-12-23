@@ -965,6 +965,29 @@ public class FieldAggregatorTest {
     }
 
     @Test
+    public void testFieldProductDecimalOverflow() {
+        DecimalType type = new DecimalType(4, 2);
+        Decimal fifty = Decimal.fromBigDecimal(new BigDecimal("50.00"), 4, 2);
+        Decimal two = Decimal.fromBigDecimal(new BigDecimal("2.00"), 4, 2);
+
+        FieldProductAgg checked = createProductWithOverflowCheck(type);
+        assertThatThrownBy(() -> checked.agg(fifty, two)).isInstanceOf(ArithmeticException.class);
+        assertThat(new FieldProductAggFactory().create(type).agg(fifty, two)).isNull();
+    }
+
+    @Test
+    public void testFieldProductDecimalRetractOverflow() {
+        DecimalType type = new DecimalType(4, 2);
+        Decimal fifty = Decimal.fromBigDecimal(new BigDecimal("50.00"), 4, 2);
+        Decimal half = Decimal.fromBigDecimal(new BigDecimal("0.50"), 4, 2);
+
+        FieldProductAgg checked = createProductWithOverflowCheck(type);
+        assertThatThrownBy(() -> checked.retract(fifty, half))
+                .isInstanceOf(ArithmeticException.class);
+        assertThat(new FieldProductAggFactory().create(type).retract(fifty, half)).isNull();
+    }
+
+    @Test
     public void testFieldSumDecimalAgg() {
         FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new DecimalType());
         assertThat(fieldSumAgg.agg(null, toDecimal(10))).isEqualTo(toDecimal(10));
