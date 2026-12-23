@@ -16,6 +16,7 @@
 # under the License.
 
 from collections import Counter
+from contextlib import closing
 import json
 import subprocess
 import sys
@@ -107,6 +108,8 @@ def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
         lookup_batch.close()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_rejects_missing_partial_and_disabled_index(lookup):
     table, _ = lookup
     with pytest.raises(ValueError, match="ordinary.*join"):
@@ -119,6 +122,8 @@ def test_rejects_missing_partial_and_disabled_index(lookup):
         _prepare_lookup(table, "col0")
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_rejects_stale_index_after_ignore_update(lookup):
     from pypaimon.multimodal.table import MultimodalTable
     table, options = lookup
@@ -132,6 +137,8 @@ def test_rejects_stale_index_after_ignore_update(lookup):
         _prepare_lookup(CatalogFactory.create(options).get_table("default.A"), "col0")
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_deletions_and_unprojected_filter_column(lookup):
     from pypaimon.multimodal.table import MultimodalTable
     table, options = lookup
@@ -189,6 +196,8 @@ def test_unsupported_lookup_key_types_rejected(lookup, dtype):
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_string_key_and_nested_payload(lookup, kind):
     table, _ = lookup
     table.create_global_index("value", kind)
@@ -206,15 +215,21 @@ def test_string_key_and_nested_payload(lookup, kind):
 
 @pytest.mark.parametrize("lookup", [True], indirect=True, ids=["native"])
 @pytest.mark.execution_defaults
-def test_native_lookup_rejects_python_index_execution(lookup):
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+def test_native_lookup_uses_only_rust_index_execution(lookup, kind):
     table, _ = lookup
-    table.create_global_index("col0", "btree")
+    table.create_global_index("col0", kind)
     with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
                side_effect=AssertionError("Python index validation ran")), \
-            pytest.raises(NotImplementedError, match="native.enabled=false"):
-        worker(table)
+            patch("pypaimon.ray.indexed_lookup_join._LookupIndex", side_effect=AssertionError("Python index scan")):
+        with closing(worker(table)) as actor:
+            assert records(actor(SOURCE)) == Counter({
+                (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
+            assert records(actor(SOURCE.slice(3))) == Counter()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_snapshot_and_original_filter(lookup):
     table, _ = lookup
     table.create_global_index("col0", "btree")
@@ -228,6 +243,8 @@ def test_snapshot_and_original_filter(lookup):
         lookup_batch.close()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_existing_time_travel_view_is_preserved(lookup):
     table, _ = lookup
     table.create_global_index("col0", "btree")
@@ -244,6 +261,8 @@ def test_existing_time_travel_view_is_preserved(lookup):
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_lookup_accepts_historical_data_schema(lookup, kind):
     from pypaimon.schema.schema_change import SchemaChange
     table, options = lookup
@@ -319,6 +338,8 @@ def ray_cluster():
         ray.shutdown()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, monkeypatch):
     import importlib
     module = importlib.import_module("pypaimon.ray.indexed_lookup_join")
@@ -340,7 +361,8 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
             with patch.object(self.scanner, "scan", record):
                 yield from super().__call__(batch)
 
-    monkeypatch.setattr(module, "_LookupBatch", ObservedLookup)
+    if not table.options.native_read_enabled():
+        monkeypatch.setattr(module, "_LookupBatch", ObservedLookup)
     source = ray_cluster.data.from_arrow(SOURCE)
     result = indexed_lookup_join(source, "default.A", options,
                                  source_on="col00", lookup_on="col0", batch_size=2,
@@ -350,6 +372,8 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
     expected = SOURCE.join(pa.Table.from_pylist(ROWS, schema=SCHEMA),
                            keys="col00", right_keys="col0", join_type="inner")
     assert Counter(tuple(row.values()) for row in result.take_all()) == records([expected])
+    if table.options.native_read_enabled():
+        return
     calls = [json.loads(line) for line in (tmp_path / "index-calls").read_text().splitlines()]
     assert calls
     expected_rows = {1: [0, 1], 2: [2], 99: []}
@@ -357,6 +381,8 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
         assert call["rows"] == sorted({row for key in call["keys"] for row in expected_rows[key]})
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_ray_empty_source_has_schema(lookup, ray_cluster):
     table, options = lookup
     table.create_global_index("col0", "bitmap")

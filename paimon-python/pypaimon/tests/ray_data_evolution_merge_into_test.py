@@ -251,6 +251,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         mock_read_paimon.assert_called_once_with(
             source,
             self.catalog_options,
+            _for_merge=True,
             snapshot_id=expected_snapshot_id,
             projection=['id', 'name', 'age'],
         )
@@ -4493,8 +4494,7 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
         assert [call[0][2] for call in authorize.call_args_list] == [table.identifier, source.identifier]
         assert all(json.loads(call[0][1]).get('select') is None for call in authorize.call_args_list)
         read_source.assert_not_called()
-        # Rust may plan the authorized target. It must not inspect the rejected source.
-        assert all(call.args[1] == table.identifier for call in snapshot.call_args_list)
+        snapshot.assert_not_called()
     assert auth_test._files(table) == before
 
 
@@ -4514,32 +4514,21 @@ def test_merge_with_full_source_and_target_grants(rest_catalog, seed, native):
     auth_test._append(source, rows)
     catalog_options = {**catalog.context.options.to_map(), 'native.enabled': native}
 
-    def merge(matched):
-        return merge_into(
-            target='default.t', source='default.source', catalog_options=catalog_options,
-            on=['id'], when_matched=[WhenMatched.update('*')] if matched else [],
-            when_not_matched=[WhenNotMatched('*')], num_partitions=_TEST_NUM_PARTITIONS,
-        )
-
     ray.init(ignore_reinit_error=True, num_cpus=4)
     try:
-        matched = not (seed and native)
-        if not matched:
-            # RC2 ordinary distributed reads cannot project _ROW_ID even with a full grant.
-            before = auth_test._files(table)
-            with pytest.raises(NotImplementedError, match="system column '_ROW_ID'"):
-                merge(True)
-            assert auth_test._files(table) == before
         with patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle) as authorize:
-            result = merge(matched)
+            result = merge_into(
+                target='default.t', source='default.source', catalog_options=catalog_options,
+                on=['id'], when_matched=[WhenMatched.update('*')], when_not_matched=[WhenNotMatched('*')],
+                num_partitions=_TEST_NUM_PARTITIONS,
+            )
             assert [call[0][2] for call in authorize.call_args_list[:2]] == [table.identifier, source.identifier]
             assert all(json.loads(call[0][1]).get('select') is None for call in authorize.call_args_list[:2])
     finally:
         ray.shutdown()
-    assert result['num_matched'] == (1 if seed and matched else 0)
+    assert result['num_matched'] == (1 if seed else 0)
     assert result['num_inserted'] == (1 if seed else 2)
-    middle = rows[0] if matched else auth_test._ROWS[1]
-    expected = [auth_test._ROWS[0], middle, auth_test._ROWS[2], rows[1]] if seed else rows
+    expected = [auth_test._ROWS[0], rows[0], auth_test._ROWS[2], rows[1]] if seed else rows
     assert auth_test._rows(table) == expected
 
 

@@ -829,7 +829,7 @@ def _normalize_source(
             read_kwargs["snapshot_id"] = source_snapshot_id
         if projection is not None:
             read_kwargs["projection"] = projection
-        return read_paimon(source, catalog_options, **read_kwargs)
+        return read_paimon(source, catalog_options, _for_merge=True, **read_kwargs)
     if isinstance(source, pa.Table):
         return ray.data.from_arrow(source)
     try:

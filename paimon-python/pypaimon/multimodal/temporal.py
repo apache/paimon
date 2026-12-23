@@ -1476,7 +1476,7 @@ def _reference_rows(metadata, source):
 
 def _native_anchor_keys(metadata, on, by, time_type):
     targets = _time_search_keys(metadata[on].combine_chunks(), time_type)
-    if targets.dtype != np.dtype("int64") or _temporal_match_kernel() is None:
+    if targets.dtype.kind not in "if" or _temporal_match_kernel() is None:
         return None
     if len(by) == 1:
         column = metadata[by[0]].combine_chunks()
@@ -1513,19 +1513,19 @@ def _temporal_match_kernel():
 def _native_matches(source, native_keys, mode):
     if native_keys is None:
         return None
-    from pypaimon.execution import unsupported_native
-    if source._time_keys.dtype != np.dtype("int64"):
-        unsupported_native('temporal alignment keys')
     tolerance = source._tolerance_key
     preceding = getattr(source, "_preceding_key", 0)
     following = getattr(source, "_following_key", 0)
-    # Distances are integral ticks. A fractional endpoint includes the last
-    # whole tick even for an open window.
     closed = getattr(source, "closed", "both")
-    left_closed = closed in ("both", "left") or preceding != int(preceding)
-    right_closed = closed in ("both", "right") or following != int(following)
-    if any(value is not None and not 0 <= value <= _MAX_INT64 for value in (tolerance, preceding, following)):
-        unsupported_native('temporal alignment bounds')
+    left_closed = closed in ("both", "left")
+    right_closed = closed in ("both", "right")
+    if source._time_keys.dtype.kind == "i":
+        # An open fractional endpoint still includes the last whole tick.
+        left_closed |= preceding != int(preceding)
+        right_closed |= following != int(following)
+        preceding, following = int(preceding), int(following)
+        if tolerance is not None:
+            tolerance = int(tolerance)
     kernel = _temporal_match_kernel()
     targets, keys, codes = native_keys
     bounds = np.asarray([source._index.get(key, (0, 0)) for key in keys],
@@ -1533,8 +1533,8 @@ def _native_matches(source, native_keys, mode):
     result = kernel(
         pa.array(source._time_keys), pa.array(targets),
         pa.array(bounds[:, 0][codes]), pa.array(bounds[:, 1][codes]),
-        mode, exact=source.allow_exact_matches, tolerance=None if tolerance is None else int(tolerance),
-        preceding=int(preceding), following=int(following),
+        mode, exact=source.allow_exact_matches, tolerance=tolerance,
+        preceding=preceding, following=following,
         left_closed=left_closed, right_closed=right_closed)
     return tuple(column.to_numpy(zero_copy_only=False)
                  for column in result.columns)

@@ -84,7 +84,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         })
 
     def _use_python(self):
-        # Custom Python policies and floating-point time axes require the Python backend.
+        # Custom Python policies require the Python backend.
         self.conn = pmm.connect(options={
             "warehouse": os.path.join(self.temp_dir, "warehouse"), "native.enabled": False,
         })
@@ -1042,7 +1042,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(3, open_window["matches"])
 
     def test_window_join_normalizes_numpy_float_bounds(self):
-        self._use_python()
         anchors = self._table("window_numpy_float_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1584,7 +1583,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(-0.5, by_time[2]["extreme"])
 
     def test_linear_interpolation_scales_extreme_float_time_axis(self):
-        self._use_python()
         anchors = self._table("linear_extreme_time_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1610,7 +1608,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(5.0, row["value"])
 
     def test_linear_interpolation_preserves_float_time_differences(self):
-        self._use_python()
         anchors = self._table("linear_nearby_time_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),
@@ -1637,7 +1634,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(5.0, row["value"])
 
     def test_float_time_preserves_bigint_interpolation_precision(self):
-        self._use_python()
         anchors = self._table("linear_float_bigint_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.float64(),

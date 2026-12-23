@@ -230,12 +230,28 @@ def pytest_collection_modifyitems(config, items):
         config.hook.pytest_deselected(items=deselected)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def catalog_execution_default():
+    # unittest.setUpClass may open a catalog before function fixtures run.
+    from pypaimon.common.options.config import CatalogOptions
+    from pypaimon.common.options.config_options import ConfigOptions
+    default = CatalogOptions.NATIVE_ENABLED
+    if os.environ.get(_EXECUTION_ENV) == "python":
+        CatalogOptions.NATIVE_ENABLED = ConfigOptions.key("native.enabled").boolean_type().default_value(False)
+    try:
+        yield default
+    finally:
+        CatalogOptions.NATIVE_ENABLED = default
+
+
 @pytest.fixture(autouse=True)
-def enable_native_backends(request, monkeypatch):
+def enable_native_backends(request, monkeypatch, catalog_execution_default):
     global _force_native_for_test, _force_native_read_for_test
     global _force_native_write_for_test, _force_native_commit_for_test
     global _force_native_update_for_test
     if request.node.get_closest_marker("execution_defaults") is not None:
+        from pypaimon.common.options.config import CatalogOptions
+        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", catalog_execution_default)
         yield
         return
     python_plan = request.node.get_closest_marker("python_plan") is not None
@@ -255,11 +271,6 @@ def enable_native_backends(request, monkeypatch):
     from pypaimon.common.options.core_options import CoreOptions
 
     python_execution = os.environ.get(_EXECUTION_ENV) == "python"
-    if python_execution:
-        from pypaimon.common.options.config import CatalogOptions
-        from pypaimon.common.options.config_options import ConfigOptions
-        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED",
-                            ConfigOptions.key("native.enabled").boolean_type().default_value(False))
     # Backend tests exercise combinations such as a Python writer and a Rust committer.
     # Keep the per-stage switches local to those tests. Product defaults are tested
     # separately with execution_defaults, including tables carrying old options.

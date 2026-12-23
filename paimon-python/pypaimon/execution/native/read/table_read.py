@@ -46,7 +46,7 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
                          projection: Optional[List[str]] = None,
                          blob_parallelism: Optional[int] = None,
                          read_type: Optional[List[DataField]] = None,
-                         include_row_kind: bool = False):
+                         include_row_kind: bool = False, for_merge: bool = False):
     """Create the configured Core reader entrypoint."""
     if not runtime.native_runtime_available():
         raise RuntimeError(
@@ -63,7 +63,7 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
         include_row_kind=include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
-    reader = builder.new_read()
+    reader = builder._new_merge_read() if for_merge else builder.new_read()
     return reader.read_arrow
 
 
@@ -74,7 +74,7 @@ def native_read(table, splits, predicate: Optional[Predicate] = None,
                 read_type: Optional[List[DataField]] = None,
                 include_row_kind: bool = False,
                 parallelism: int = 1,
-                ordered: bool = False):
+                ordered: bool = False, for_merge: bool = False):
     """Run one Core read; ``ordered`` retains the supplied split order."""
     read_splits = _prepare_native_read(
         table,
@@ -83,7 +83,7 @@ def native_read(table, splits, predicate: Optional[Predicate] = None,
         projection=projection,
         blob_parallelism=blob_parallelism,
         read_type=read_type,
-        include_row_kind=include_row_kind)
+        include_row_kind=include_row_kind, for_merge=for_merge)
     return read_splits(splits, parallelism=parallelism, ordered=ordered)
 
 
@@ -150,6 +150,8 @@ class NativeTableRead:
         if blob_parallelism is not None:
             kwargs['blob_parallelism'] = blob_parallelism
         kwargs['read_type'] = read.read_type
+        if vars(read).get('_for_merge'):
+            kwargs['for_merge'] = True
         if read.include_row_kind:
             kwargs['include_row_kind'] = True
         return kwargs

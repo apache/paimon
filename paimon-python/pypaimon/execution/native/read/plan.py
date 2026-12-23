@@ -111,6 +111,15 @@ def native_plan(
     return _from_native_plan(table, rust_plan)
 
 
+def plan_for_merge(builder):
+    """Use the mutation scan for the distributed MERGE inputs."""
+    scan = builder.new_scan()
+    native = native_builder._configure_native_read_builder(
+        native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
+        read_type=builder.read_type())
+    return _from_native_plan(builder.table, native.new_scan()._plan_for_merge())
+
+
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
     """Create Rust's stateful StreamTableScan with the canonical reader type."""
     builder = native_builder._configure_native_read_builder(

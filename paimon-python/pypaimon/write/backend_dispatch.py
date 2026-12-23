@@ -311,8 +311,8 @@ def create_python_merge_into_operation(
 def check_update_access(table):
     """Check access before external work such as ALTER TABLE or a Ray job."""
     if table.options.native_write_enabled():
-        if table.options.query_auth_enabled:
-            table.new_read_builder().new_scan().plan_all()
+        from pypaimon.execution.native.table import _native_table
+        _native_table(table)._authorize_update()
         return
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)

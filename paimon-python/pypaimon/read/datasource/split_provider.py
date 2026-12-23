@@ -122,6 +122,7 @@ class CatalogSplitProvider(SplitProvider):
         tag_name: Optional[str] = None,
         dynamic_options: Optional[Dict[str, str]] = None,
         preserve_current_schema: bool = False,
+        for_merge: bool = False,
     ):
         if not table_identifier:
             raise ValueError("table_identifier is required")
@@ -158,6 +159,7 @@ class CatalogSplitProvider(SplitProvider):
         self._tag_name = tag_name
         self._dynamic_options = dynamic_options
         self._preserve_current_schema = preserve_current_schema
+        self._for_merge = for_merge
         self._table_cached = None
         self._splits_cached = None
         self._read_type_cached = None
@@ -195,7 +197,11 @@ class CatalogSplitProvider(SplitProvider):
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
-        self._splits_cached = rb.new_scan().plan().splits()
+        if self._for_merge and rb.table.options.native_plan_enabled():
+            from pypaimon.execution.native.read.plan import plan_for_merge
+            self._splits_cached = plan_for_merge(rb).splits()
+        else:
+            self._splits_cached = rb.new_scan().plan().splits()
 
     @property
     def table_identifier(self) -> str:
@@ -226,6 +232,12 @@ class CatalogSplitProvider(SplitProvider):
         builder = self._read_builder
         if limit is not None:
             builder = copy(builder).with_limit(limit)
+        if self._for_merge and builder.table.options.native_read_enabled():
+            def new_merge_read():
+                read = builder.new_read()
+                read._for_merge = True
+                return read
+            return new_merge_read
         return builder.new_read
 
     def predicate(self):

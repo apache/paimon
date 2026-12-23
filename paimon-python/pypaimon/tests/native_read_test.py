@@ -465,7 +465,7 @@ def test_native_read_bridge_transports_current_ordered_api(ordered):
     assert calls == [(splits, 2, False if ordered is None else ordered)]
     prepare.assert_called_once_with(
         table, predicate=None, limit=2, projection=None, blob_parallelism=None,
-        read_type=None, include_row_kind=False)
+        read_type=None, include_row_kind=False, for_merge=False)
 
 
 def test_native_batch_reader_close_closes_batch_iterator():

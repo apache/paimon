@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build pypaimon-rust 0.6.0rc2
+    name: Build pypaimon-rust 0.6.0rc2 with native bindings
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -53,6 +53,14 @@ jobs:
           python3 -m venv /tmp/packaging
           source /tmp/packaging/bin/activate
           python -m pip install 'maturin>=1.9.4,<2'
+          # Keep the CI wheel on RC2 with the bindings from paimon-rust #1819, #1820 and #1821.
+          patches=(
+            1b1e460bf77d8d566d30d3962c15d3b163186b3f
+            4a0f610a4913dc73822265b912739bb604ef2ec3
+            4c122892668fbc5920b6f35259eb503214562a59
+          )
+          git fetch --no-tags --depth=2 origin "${patches[@]}"
+          git cherry-pick --no-commit "${patches[@]}"
           python scripts/python_release_version.py --tag v0.6.0-rc2 --pyproject bindings/python/pyproject.toml
           maturin build --locked --strip --compatibility linux -m bindings/python/Cargo.toml -i python --out wheels
           sha256sum wheels/*.whl
