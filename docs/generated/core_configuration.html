@@ -1735,6 +1735,12 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td>Optional timestamp used in case of "from-timestamp" scan mode. If there is no snapshot earlier than this time, the earliest snapshot will be chosen.</td>
         </tr>
         <tr>
+            <td><h5>scan.version</h5></td>
+            <td style="word-wrap: break-word;">(none)</td>
+            <td>String</td>
+            <td>Specify the version to read for time travel, as in 'VERSION AS OF'. Use a tag name, a snapshot ID, or a watermark such as 'watermark-123'. A matching tag takes precedence.</td>
+        </tr>
+        <tr>
             <td><h5>scan.watermark</h5></td>
             <td style="word-wrap: break-word;">(none)</td>
             <td>Long</td>

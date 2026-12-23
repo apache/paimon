@@ -1373,14 +1373,14 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Optional tag name used in case of \"from-snapshot\" scan mode.");
 
-    @ExcludeFromDocumentation("Internal use only")
     public static final ConfigOption<String> SCAN_VERSION =
             key("scan.version")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Specify the time travel version string used in 'VERSION AS OF' syntax. "
-                                    + "We will use tag when both tag and snapshot of that version exist.");
+                            "Specify the version to read for time travel, as in 'VERSION AS OF'. "
+                                    + "Use a tag name, a snapshot ID, or a watermark such as 'watermark-123'. "
+                                    + "A matching tag takes precedence.");
 
     public static final ConfigOption<Long> SCAN_BOUNDED_WATERMARK =
             key("scan.bounded.watermark")
