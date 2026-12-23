@@ -291,6 +291,12 @@ def test_audio_batch_cached_ranges(tmp_path, monkeypatch):
         assert rate == 16000
         np.testing.assert_array_equal(samples[:, 0], np.array(values) / 32768)
 
+    calls.clear()
+    results = reader.read_batch([request(a, start_sample=i, sample_count=2) for i in (10, 1)])
+    assert calls == [([(a.uri, a.offset + 46, 4), (a.uri, a.offset + 64, 4)], 2)]
+    for (samples, _), start in zip(results, (10, 1)):
+        np.testing.assert_array_equal(samples[:, 0], data[start:start + 2] / 32768)
+
 
 @pytest.mark.parametrize("cache_size", [0, 2])
 def test_audio_storage_identity(tmp_path, cache_size):
@@ -442,3 +448,38 @@ def test_streaming_pcm24_padding(tmp_path):
     for truncated in (pcm[:-1], pcm + b"\x01"):
         with pytest.raises(ValueError, match="sample layout"):
             reader.read(_blob(tmp_path, header + truncated))
+
+
+@pytest.mark.parametrize("positional", [False, True])
+def test_pcm_short_reads(positional):
+    from pypaimon.multimodal.audio import _read_pcm
+
+    class ShortStream(io.BytesIO):
+        def read(self, size):
+            return super().read(min(3, size))
+
+    stream = ShortStream(b"prefix12345678")
+    if positional:
+        stream.read_at = lambda size, pos: stream.getvalue()[pos:pos + min(3, size)]
+    assert _read_pcm(stream, 6, 8) == b"12345678"
+    with pytest.raises(ValueError, match="Incomplete WAV window"):
+        _read_pcm(stream, 6, 9)
+
+
+def test_audio_request_validation():
+    for args in ({"pad_mode": "other"}, {"duration": -1}, {"sample_count": -1}):
+        with pytest.raises(ValueError):
+            pmm.AudioWindowRequest(None, **args)
+    for args in ({"start_sample": 0.0}, {"sample_count": 1.5}):
+        with pytest.raises(TypeError):
+            pmm.AudioWindowRequest(None, **args)
+
+
+def test_unsupported_wav_stops_at_fmt():
+    from pypaimon.multimodal.audio import _wav_header
+
+    wav = bytearray(_wav(np.arange(4)))
+    struct.pack_into("<H", wav, 20, 6)  # A-law
+    stream = io.BytesIO(wav)
+    assert _wav_header(stream, len(wav)) is None
+    assert stream.tell() == 36

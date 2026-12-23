@@ -114,6 +114,7 @@ class _HdfsReaderAdapter:
         return self._fr.read(-1 if size is None else size)
 
     def readinto(self, buffer):
+        buffer = memoryview(buffer).cast("B")
         data = self.read(len(buffer))
         buffer[:len(data)] = data
         return len(data)

@@ -50,13 +50,21 @@ class _AudioHeader:
 
 
 class AudioWindowRequest:
-    """Select a window in seconds or samples. Omit the length to read to the end."""
+    """Select a window in seconds or sample frames. Each frame includes all channels."""
 
     def __init__(self, blob: Optional[Union[BlobDescriptor, BlobRef, bytes, bytearray, memoryview,
                                             pa.BinaryScalar, pa.LargeBinaryScalar]], *,
                  offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
         if (offset is not None or duration is not None) and (start_sample is not None or sample_count is not None):
             raise ValueError("Specify samples or seconds, not both.")
+        if pad_mode not in ("raise", "truncate", "zero"):
+            raise ValueError("pad_mode must be 'raise', 'truncate' or 'zero'.")
+        if start_sample is not None:
+            start_sample = index(start_sample)
+        if sample_count is not None:
+            sample_count = index(sample_count)
+        if (duration is not None and duration < 0) or (sample_count is not None and sample_count < 0):
+            raise ValueError("Window length must be non-negative.")
         self.blob = blob
         self.offset = offset
         self.duration = duration
@@ -65,18 +73,12 @@ class AudioWindowRequest:
         self.pad_mode = pad_mode
 
     def _bounds(self, info):
-        if self.pad_mode not in ("raise", "truncate", "zero"):
-            raise ValueError("pad_mode must be 'raise', 'truncate' or 'zero'.")
         if self.offset is not None or self.duration is not None:
             start = int(round((self.offset or 0) * info.sample_rate))
-            if self.duration is not None and self.duration < 0:
-                raise ValueError("Window length must be non-negative.")
             count = None if self.duration is None else int(round(self.duration * info.sample_rate))
         else:
-            start = index(self.start_sample or 0)
-            count = None if self.sample_count is None else index(self.sample_count)
-        if count is not None and count < 0:
-            raise ValueError("Window length must be non-negative.")
+            start = self.start_sample or 0
+            count = self.sample_count
         end = info.num_samples if count is None else start + count
         if self.pad_mode == "raise" and (start < 0 or start > info.num_samples or end > info.num_samples):
             raise ValueError("Window exceeds audio bounds.")
@@ -110,7 +112,7 @@ def _wav_header(stream, length):
         limit = length
     else:
         limit = _CHUNK.size + size
-    fmt = data = None
+    subtype = data = None
     while stream.tell() + _CHUNK.size <= limit:
         chunk = stream.read(_CHUNK.size)
         if len(chunk) != _CHUNK.size:
@@ -126,14 +128,13 @@ def _wav_header(stream, length):
             raw = stream.read(min(size, _FMT.size))
             if len(raw) != _FMT.size:
                 raise ValueError("Invalid WAV format chunk.")
-            fmt = _FMT.unpack(raw)
+            code, channels, rate, _, width, bits = _FMT.unpack(raw)
+            subtype = _WAV_TYPES.get((code, bits))
+            if subtype is None:
+                return None
         elif name == b"data":
             data = pos, size, unknown_size
-        if fmt and data:
-            code, channels, rate, _, width, bits = fmt
-            subtype = _WAV_TYPES.get((code, bits))
-            if not subtype:
-                return None
+        if subtype and data:
             offset, size, unknown_size = data
             if not channels or not rate or width != channels * (bits // 8):
                 raise ValueError("Invalid WAV sample layout.")
@@ -155,14 +156,20 @@ def _pcm_range(info, offset, start, count):
 
 
 def _read_pcm(stream, pos, size):
-    if supports_pread(stream):
-        raw = pread(stream, size, pos)
-    else:
+    positional = supports_pread(stream)
+    if not positional:
         stream.seek(pos)
-        raw = stream.read(size)
-    if len(raw) != size:
-        raise ValueError("Incomplete WAV window.")
-    return raw
+    buf = bytearray()
+    while size:
+        chunk = pread(stream, size, pos) if positional else stream.read(size)
+        if not chunk:
+            raise ValueError("Incomplete WAV window.")
+        if not buf and len(chunk) == size:
+            return chunk
+        buf.extend(chunk)
+        pos += len(chunk)
+        size -= len(chunk)
+    return buf
 
 
 def _decode_pcm(raw, info):
@@ -262,7 +269,7 @@ class _StorageScope:
 
 
 class AudioBlobReader:
-    """Read float32 [samples, channels] windows. Only immutable header metadata is cached."""
+    """Read float32 [samples, channels] windows. Use one reader per thread."""
 
     def __init__(self, table, *, header_cache_size=1024, stream_buffer_bytes=16384, range_parallelism=4):
         table = getattr(table, "raw_table", table)
@@ -326,7 +333,10 @@ class AudioBlobReader:
                 yield header, decoder, None
 
     def read(self, blob, *, offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
-        """Return (samples, sample_rate) for a window or the entire recording by default."""
+        """Return (samples, sample_rate) for a window or the entire recording by default.
+
+        start_sample and sample_count are in frames. Each frame includes all channels.
+        """
         request = AudioWindowRequest(blob, offset=offset, duration=duration, start_sample=start_sample,
                                      sample_count=sample_count, pad_mode=pad_mode)
         result = self.read_batch([request])[0]
@@ -348,7 +358,7 @@ class AudioBlobReader:
             group.append((i, request))
 
         read_ranges = getattr(self._file_io, "read_ranges_coalesced", None)
-        if read_ranges and len(groups) > 1:
+        if read_ranges and len(requests) > 1:
             ranges, pending = [], []
             for key, (ref, group) in list(groups.items()):
                 info = self._headers.get(key)

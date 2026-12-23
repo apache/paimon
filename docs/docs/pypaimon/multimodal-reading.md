@@ -312,7 +312,8 @@ samples, rate = reader.read(blob, offset=10, duration=3)
 
 Returns a `float32[samples, channels]` array and the original sample rate.
 
-- Use `reader.read(blob)` for the whole recording or `start_sample` and `sample_count` for exact sample positions.
+- Use `reader.read(blob)` for the whole recording or `start_sample` and `sample_count` to select frames.
+  Each frame includes all channels.
 - Out-of-bounds reads raise by default. Use `pad_mode="zero"` or `"truncate"`.
 - For batch reads, pass `AudioWindowRequest` objects to `reader.read_batch()`.
 
