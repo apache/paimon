@@ -102,7 +102,14 @@ def _wav_header(stream, length):
     magic, size, kind = _RIFF.unpack(header)
     if magic != b"RIFF" or kind != b"WAVE":
         return None
-    limit = _CHUNK.size + size
+    # Streaming WAV writers leave the RIFF and data sizes unset.
+    if size == 0xFFFFFFFF:
+        if length < 0:
+            length = stream.seek(0, io.SEEK_END)
+            stream.seek(_RIFF.size)
+        limit = length
+    else:
+        limit = _CHUNK.size + size
     fmt = data = None
     while stream.tell() + _CHUNK.size <= limit:
         chunk = stream.read(_CHUNK.size)
@@ -110,6 +117,8 @@ def _wav_header(stream, length):
             break
         name, size = _CHUNK.unpack(chunk)
         pos = stream.tell()
+        if name == b"data" and size == 0xFFFFFFFF:
+            size = limit - pos
         if pos + size > limit or (length >= 0 and pos + size > length):
             raise ValueError("WAV chunk exceeds recording bounds.")
         if name == b"fmt ":
@@ -162,17 +171,51 @@ def _decode_pcm(raw, info):
     return samples
 
 
+_UNKNOWN_FRAMES = (1 << 63) - 1
+
+
 def _decoder(stream):
     try:
         import soundfile
     except ImportError as exc:
         raise ImportError("Audio decoding requires soundfile. Run pip install pypaimon[audio].") from exc
+
+    class Decoder(soundfile.SoundFile):
+        def seekable(self):
+            # SoundFile otherwise seeks after every read, which fails at unknown EOF.
+            return self.frames != _UNKNOWN_FRAMES and super().seekable()
+
     stream.seek(0)
-    return soundfile.SoundFile(stream)
+    return Decoder(stream)
 
 
-def _merged(windows):
-    windows.sort()
+def _read_unknown_length(decoder, info, group, results):
+    # Decode up to the last requested frame, keeping only blocks that overlap a window.
+    windows = [request._bounds(info)[:2] for _, request in group]
+    limit = max(right for _, right in windows)
+    blocks = []
+    pos = 0
+    while pos < limit:
+        block = decoder.read(min(65536, limit - pos), dtype="float32", always_2d=True)
+        if not len(block):
+            break
+        end = pos + len(block)
+        if any(left < end and right > pos for left, right in windows):
+            blocks.append((pos, block))
+        pos = end
+
+    # Apply the usual bounds and padding rules once the available length is known.
+    info = _AudioHeader(info.sample_rate, info.channels, pos)
+    for left, right, i, pad in _allocate_windows(info, group, results):
+        samples = results[i][0]
+        for start, block in blocks:
+            lo, hi = max(left, start), min(right, start + len(block))
+            if lo < hi:
+                samples[pad + lo - left:pad + hi - left] = block[lo - start:hi - start]
+
+
+def _merged_windows(info, group, results):
+    windows = sorted(_allocate_windows(info, group, results))
     pos = 0
     while pos < len(windows):
         start, end = windows[pos][:2]
@@ -184,14 +227,12 @@ def _merged(windows):
         pos = stop
 
 
-def _windows(info, group, results):
-    windows = []
+def _allocate_windows(info, group, results):
     for i, request in group:
         left, right, pad, length = request._bounds(info)
         results[i] = np.zeros((length, info.channels), dtype=np.float32), info.sample_rate
         if right > left:
-            windows.append((left, right, i, pad))
-    return _merged(windows)
+            yield left, right, i, pad
 
 
 def _scatter(block, start, parts, results):
@@ -309,7 +350,7 @@ class AudioBlobReader:
                 if scope.storage is not self._file_io:
                     continue
                 del groups[key]
-                for start, end, parts in _windows(info, group, results):
+                for start, end, parts in _merged_windows(info, group, results):
                     ranges.append((uri, *_pcm_range(info, offset + info.data_offset, start, end - start)))
                     pending.append((info, start, parts))
             if ranges:
@@ -318,7 +359,10 @@ class AudioBlobReader:
 
         for key, (ref, group) in groups.items():
             with self._open(key, ref) as (info, stream, offset):
-                for start, end, parts in _windows(info, group, results):
+                if info.num_samples == _UNKNOWN_FRAMES:
+                    _read_unknown_length(stream, info, group, results)
+                    continue
+                for start, end, parts in _merged_windows(info, group, results):
                     if offset is None:
                         stream.seek(start)
                         block = stream.read(end - start, dtype="float32", always_2d=True)

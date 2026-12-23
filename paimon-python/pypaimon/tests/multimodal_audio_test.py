@@ -390,3 +390,37 @@ def test_audio_local_descriptor_from_s3_table(tmp_path):
     for _ in range(2):
         results = reader.read_batch(requests)
         assert [samples[0, 0] * 32768 for samples, _ in results] == [102, 2]
+
+
+@pytest.mark.parametrize("fmt", ["WAV", "FLAC"])
+def test_audio_unknown_length(tmp_path, fmt):
+    samples = np.arange(70000, dtype=np.int16)
+    if fmt == "WAV":
+        data = bytearray(_wav(samples))
+        # Non-seekable WAV writers cannot backfill RIFF and data sizes.
+        data[4:8] = data[40:44] = b"\xff" * 4
+    else:
+        sf = pytest.importorskip("soundfile")
+        buf = io.BytesIO()
+        sf.write(buf, samples, 16000, format="FLAC", subtype="PCM_16")
+        data = bytearray(buf.getvalue())
+        # Zero the 36-bit total sample count in FLAC STREAMINFO.
+        data[21] &= 0xf0
+        data[22:26] = bytes(4)
+
+    desc = _blob(tmp_path, data)
+    reader = pmm.AudioBlobReader(_table(tmp_path))
+    actual, rate = reader.read(desc)
+    assert rate == 16000
+    np.testing.assert_array_equal(actual[:, 0], samples / 32768)
+    request = pmm.AudioWindowRequest
+    window, tail, padded = reader.read_batch([
+        request(desc, start_sample=65534, sample_count=4),
+        request(desc, start_sample=69998),
+        request(desc, start_sample=69999, sample_count=3, pad_mode="zero"),
+    ])
+    np.testing.assert_array_equal(window[0][:, 0], samples[65534:65538] / 32768)
+    np.testing.assert_array_equal(tail[0][:, 0], samples[-2:] / 32768)
+    np.testing.assert_array_equal(padded[0][:, 0], [samples[-1] / 32768, 0, 0])
+    with pytest.raises(ValueError, match="bounds"):
+        reader.read(desc, start_sample=69999, sample_count=3)
