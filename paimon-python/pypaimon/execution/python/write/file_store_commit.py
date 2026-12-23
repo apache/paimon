@@ -538,7 +538,9 @@ class FileStoreCommit:
         # Base entries for conflict detection. On retry, reuse the previous
         # attempt's base + read only the incremental changes (mirrors Java).
         base_data_files = None
-        if detect_conflicts:
+        discard_duplicates = (
+            commit_kind == "APPEND" and self.table.options.commit_discard_duplicate_files() is True)
+        if detect_conflicts or discard_duplicates:
             incremental = None
             commit_fail_retry = (
                 retry_result
@@ -566,6 +568,14 @@ class FileStoreCommit:
                     latest_snapshot, commit_entries, index_entries)
             else:
                 base_data_files = []
+
+            if discard_duplicates and base_data_files:
+                # Re-evaluate against each attempt's snapshot before assigning row IDs.
+                # Keep the extra set proportional to the incoming batch.
+                pending = {entry.identifier() for entry in commit_entries}
+                pending.difference_update(entry.identifier() for entry in base_data_files)
+                commit_entries = [entry for entry in commit_entries
+                                  if entry.identifier() in pending]
 
             conflict_exception = self.conflict_detection.check_conflicts(
                 latest_snapshot,
