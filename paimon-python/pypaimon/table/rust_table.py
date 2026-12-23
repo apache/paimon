@@ -87,6 +87,23 @@ class RustTable(FileStoreTable):
             return self._read_snapshot
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
+    def copy_with_snapshot(self, snapshot):
+        from pypaimon.common.options.core_options import StartupMode
+
+        if self.options.startup_mode() not in (
+                StartupMode.FROM_FILE_CREATION_TIME, StartupMode.FROM_CREATION_TIMESTAMP,
+                StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
+            return super().copy_with_snapshot(snapshot)
+
+        native = self._native_table().copy_with_pinned_scan(JSON.to_json(snapshot) if snapshot is not None else None)
+        selected, window = native.pinned_scan()
+        if selected is None:
+            return self._copy_with_snapshot(None)
+        view = self._with_schema(TableSchema.from_json(native.schema_json()))
+        view._read_snapshot = _snapshot(selected)
+        view._read_incremental_range = window
+        return view
+
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):
         validate_tag_retention(time_retained)
         return _table_call(self._native_table().create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)

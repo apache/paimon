@@ -126,7 +126,7 @@ def staged(catalog):
     }
 
 
-def test_pinned_scan_boundaries_after_new_commit(catalog, staged, native_plan):
+def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
     table = catalog.get_table('default.t')
     first = staged['first_snapshot_time']
     second = staged['second_snapshot_time']
@@ -153,18 +153,11 @@ def test_pinned_scan_boundaries_after_new_commit(catalog, staged, native_plan):
     snapshot_id, _ = _write(catalog, [{'id': 3, 'v': 'third'}], second + 1000)
     _set_snapshot_time(catalog, snapshot_id, second + 2000)
 
-    def check_pinned(view, expected):
-        if native_plan:
-            # Rust pinning clears scan selectors. Never silently widen the window.
-            with pytest.raises(NotImplementedError, match='pinned incremental or file creation time scan'):
-                read_ids(view)
-        else:
-            assert read_ids(view) == expected
-
-    check_pinned(future.copy_with_snapshot(before_append), [])
+    assert read_ids(future.copy_with_snapshot(before_append)) == []
     for view in pinned:
-        check_pinned(view, [2])
-        check_pinned(view.copy({'read.parallelism': '1'}).pin_read_view(), [2])
+        assert read_ids(view) == [2]
+        assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
+        assert read_ids(view.metadata_reader().pinned_view().restore(catalog.get_table('default.t'))) == [2]
 
 
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):

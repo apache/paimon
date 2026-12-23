@@ -19,7 +19,7 @@
 """Access to versioned and physical metadata without exposing storage managers."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, TYPE_CHECKING
+from typing import List, Optional, Tuple, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
@@ -33,7 +33,8 @@ class _PinnedReadView:
 
     schema: "TableSchema"
     snapshot: Optional["Snapshot"]
-    incremental_range: Optional[Tuple[int, int]]
+    # Python carries snapshot IDs. Rust also retains resolved DIFF endpoints.
+    incremental_range: Optional[Union[Tuple[int, int], str]]
     branch: str
 
     def restore(self, table: "FileStoreTable") -> "FileStoreTable":

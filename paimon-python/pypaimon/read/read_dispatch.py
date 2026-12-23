@@ -375,13 +375,7 @@ def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
 
 def native_plan_requested(scan) -> bool:
     """Resolve Native planning preference without loading a disabled backend."""
-    from pypaimon.common.options.core_options import StartupMode
-    if not scan.table.options.native_plan_enabled():
-        return False
-    if ('_read_snapshot' in vars(scan.table) and scan.table.options.startup_mode() in (
-            StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL)):
-        unsupported_native('a pinned incremental or file creation time scan')
-    return True
+    return scan.table.options.native_plan_enabled()
 
 
 def plan_system_table(scan) -> Plan:

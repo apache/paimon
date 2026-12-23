@@ -468,5 +468,8 @@ def _with_native_read_snapshot(table, native_table):
     if '_read_snapshot' in table_state:
         from pypaimon.common.json_util import JSON
         snapshot = table_state['_read_snapshot']
-        native_table = native_table.copy_with_pinned_snapshot(JSON.to_json(snapshot) if snapshot is not None else None)
+        if snapshot is None:
+            return native_table.copy_with_pinned_snapshot(None)
+        native_table = native_table.copy_with_pinned_scan(
+            JSON.to_json(snapshot), window_json=table_state.get('_read_incremental_range'))
     return native_table
