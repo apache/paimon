@@ -270,14 +270,12 @@ def _native_table(table, *, for_write=False):
 
     if ('_read_snapshot' in vars(table)
             and _catalog_metastore(table.catalog_environment.catalog_loader) == 'rest'):
-        from pypaimon.common.json_util import JSON
         environment = table.catalog_environment
         resources = vars(table).setdefault('_pinned_read_resources', {})
         cache = resources.setdefault('native_table', _ProcessLocalHandles())
         key = (table.table_path, table.identifier.get_full_name(), table.file_io,
                environment.uuid, environment.rest_table_response,
-               tuple(sorted(options.items())),
-               JSON.to_json(table._read_snapshot) if table._read_snapshot is not None else None)
+               tuple(sorted(options.items())), _snapshot_json(table._read_snapshot))
         # Keep core's verified snapshot alive for this captured view, including
         # ordinary read-option copies. Pickling/forking starts a fresh cache.
         native = cache.get_or_create(key, load)
@@ -289,14 +287,17 @@ def _native_table(table, *, for_write=False):
     return load()
 
 
-def _table_handle(table, catalog, identifier, create):
+def _snapshot_json(snapshot):
     from pypaimon.common.json_util import JSON
+    return None if snapshot is None else JSON.to_json(snapshot)
 
+
+def _table_handle(table, catalog, identifier, create):
     environment = table.catalog_environment
     key = (catalog, identifier.get_full_name(), table.identifier.get_full_name(),
            table.table_path, table.file_io, environment.uuid, environment.rest_table_response,
            _resolved_schema_json(table), '_read_snapshot' in vars(table),
-           JSON.to_json(table._read_snapshot) if vars(table).get('_read_snapshot') is not None else None)
+           _snapshot_json(vars(table).get('_read_snapshot')))
     handle = vars(table).setdefault('_native_handle', _ProcessLocalHandles())
     return handle.get_or_create(key, create)
 
@@ -442,23 +443,9 @@ def _load_native_table(table, identifier, options, *, use_catalog, catalog=None)
 
 
 def _with_native_resolved_schema(table, native_table):
-    # Resolve time travel through core before replacing options. Caller-supplied
-    # fields cannot acquire the catalog's authorization session.
-    from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-    resolved = _resolved_schema_json(table)
-    options = json.loads(resolved)['options']
-    historical = (options.get('query-auth.enabled') == 'true'
-                  and any(key in options for key in SCAN_KEYS))
-    snapshot = vars(table).get('_read_snapshot')
-    if historical and snapshot is not None:
-        from pypaimon.common.json_util import JSON
-        # A captured view can intentionally retain the current read schema
-        # while its files were written under an older snapshot schema.
-        native_table = native_table.copy_with_pinned_snapshot(
-            JSON.to_json(snapshot), with_schema=snapshot.schema_id == table.table_schema.id)
-    elif historical:
-        native_table = native_table.copy(options)
-    return native_table.copy_with_resolved_schema(resolved, branch=table.current_branch())
+    return native_table.copy_with_resolved_schema(
+        _resolved_schema_json(table), branch=table.current_branch(),
+        snapshot_json=_snapshot_json(vars(table).get('_read_snapshot')))
 
 
 def _with_native_read_snapshot(table, native_table):
@@ -466,10 +453,7 @@ def _with_native_read_snapshot(table, native_table):
     # Only explicitly stored state captures a view; None means a fixed empty view.
     table_state = vars(table)
     if '_read_snapshot' in table_state:
-        from pypaimon.common.json_util import JSON
-        snapshot = table_state['_read_snapshot']
-        if snapshot is None:
-            return native_table.copy_with_pinned_snapshot(None)
-        native_table = native_table.copy_with_pinned_scan(
-            JSON.to_json(snapshot), window_json=table_state.get('_read_incremental_range'))
+        native_table = native_table.copy_with_pinned_snapshot(
+            _snapshot_json(table_state['_read_snapshot']),
+            window_json=table_state.get('_read_incremental_range'))
     return native_table

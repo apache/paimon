@@ -1002,7 +1002,7 @@ class NativePlanTest(unittest.TestCase):
             pinned_table.copy_with_pinned_snapshot.return_value = pinned_table
             table._read_snapshot = None
             self.assertIs(_native_read_builder(table), pinned_table.new_read_builder.return_value)
-            native_table.copy_with_pinned_snapshot.assert_called_once_with(None)
+            native_table.copy_with_pinned_snapshot.assert_called_once_with(None, window_json=None)
             del table._read_snapshot
             self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
         fake_df.PaimonCatalog.assert_called_once_with(
@@ -1012,7 +1012,7 @@ class NativePlanTest(unittest.TestCase):
             ('db', 't$branch_dev'), response, initial_data_token=None)
         fake_df.Table.from_rest_response.assert_not_called()
         self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
-                         [call(resolved, branch='dev')] * 2)
+                         [call(resolved, branch='dev', snapshot_json=None)] * 2)
         self.assertEqual(native_table.new_read_builder.call_count, 4)
         pinned_table.new_read_builder.assert_called_once_with()
 

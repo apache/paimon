@@ -21,7 +21,7 @@ import json
 import shutil
 from pathlib import Path
 from contextlib import ExitStack
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock, patch
 from urllib.parse import urlparse
 
@@ -36,7 +36,6 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import (
     _NativeRestTableCache,
     _catalog_context_options,
-    _with_native_resolved_schema,
 )
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.schema_change import SchemaChange
@@ -50,23 +49,6 @@ _read = native_query_auth_test._read
 pytestmark = pytest.mark.native_plan
 completion_api = pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')
-
-
-@pytest.mark.parametrize('schema_id', [0, 1])
-def test_historical_schema_resolution_reuses_the_captured_snapshot(schema_id):
-    table = Mock()
-    table.current_branch.return_value = 'main'
-    table._read_snapshot = SimpleNamespace(schema_id=0)
-    table.table_schema.id = schema_id
-    native = Mock()
-    native.copy.return_value = native
-    native.copy_with_pinned_snapshot.return_value = native
-    resolved = json.dumps({'options': {'query-auth.enabled': 'true', 'scan.snapshot-id': '1'}})
-    with patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved), \
-            patch('pypaimon.common.json_util.JSON.to_json', return_value='captured'):
-        _with_native_resolved_schema(table, native)
-    native.copy.assert_not_called()
-    native.copy_with_pinned_snapshot.assert_called_once_with('captured', with_schema=schema_id == 0)
 
 
 def _rest_loader(context):
@@ -213,7 +195,7 @@ def test_pinned_rest_view_reuses_core_snapshot_validation(guarded_table, transpo
 
     table, _ = guarded_table
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
-    fixed = table._copy_with_snapshot(snapshot)
+    fixed = table.copy_with_snapshot(snapshot)
     with patch('pypaimon.execution.native.table._load_native_table') as load, \
             patch('pypaimon.execution.native.table._with_native_resolved_schema',
                   side_effect=lambda table, native: native), \
@@ -280,11 +262,14 @@ def test_authorized_python_and_serialized_splits_use_native_reader(guarded_table
 
 
 @completion_api
-def test_authorized_historical_schema_reads_natively(guarded_table):
+@pytest.mark.parametrize('pinned', [False, True])
+def test_authorized_historical_schema_reads_natively(guarded_table, pinned):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
     view = table.copy({'scan.snapshot-id': '1'})
+    if pinned:
+        view = view.pin_read_view()
     assert view.table_schema.id < table.table_schema.id
     assert _read(view, True, ['id']).to_pylist() == [{'id': 2}]
 
@@ -295,7 +280,7 @@ def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded
     table, server = guarded_table
     batch = _read(table, False)
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
-    fixed = table._copy_with_snapshot(snapshot)
+    fixed = table.copy_with_snapshot(snapshot)
     assert fixed.table_schema.id != snapshot.schema_id
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
