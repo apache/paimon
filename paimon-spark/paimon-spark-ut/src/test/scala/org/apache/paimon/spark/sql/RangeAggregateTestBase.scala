@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.data.Decimal
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.extensions.PaimonAppendRelation
 
@@ -52,18 +53,16 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
   private def check(query: String, merge: Boolean): Unit = {
     withSparkSQLConf(reuse -> "false") {
       val baseline = spark.sql(query)
-      val baselinePlan = baseline.queryExecution.analyzed
+      val baselinePlan = baseline.queryExecution.optimizedPlan
       assert(baselinePlan.collect { case j: Join if j.joinType == Cross => j }.isEmpty)
       val rows = baseline.collect().toList
       withSparkSQLConf(reuse -> "true", enabled -> "true") {
         val df = spark.sql(query)
-        val plan = df.queryExecution.analyzed
+        val plan = df.queryExecution.optimizedPlan
         val joins = plan.collect { case j: Join if j.joinType == Cross => j }
         assert(joins.size == (if (merge) 1 else 0), plan.treeString)
         if (merge) {
-          val scans = df.queryExecution.optimizedPlan.collect {
-            case scan: DataSourceV2ScanRelation => scan
-          }
+          val scans = plan.collect { case scan: DataSourceV2ScanRelation => scan }
           assert(scans.size == 1)
           assert(scans.head.output.map(_.name).toSet == Set("qty", "tax", "net"))
         }
@@ -105,7 +104,7 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
       other.conf.set(reuse, "true")
       withSparkSQLConf(reuse -> "true") {
         val baseline = spark.sql(query)
-        assert(baseline.queryExecution.analyzed.subqueries.nonEmpty)
+        assert(baseline.queryExecution.optimizedPlan.subqueries.nonEmpty)
         withSparkSQLConf(enabled -> "true") {
           val merged = spark.sql(query)
           def scans(df: org.apache.spark.sql.DataFrame): Int = {
@@ -114,11 +113,47 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
           }
           assert(scans(baseline) > 1, baseline.queryExecution.optimizedPlan)
           assert(scans(merged) == 1, merged.queryExecution.optimizedPlan)
-          assert(other.sql(query).queryExecution.analyzed.subqueries.nonEmpty)
+          assert(other.sql(query).queryExecution.optimizedPlan.subqueries.nonEmpty)
           assert(merged.schema == baseline.schema)
           assert(merged.collect().toList == baseline.collect().toList)
         }
-        assert(spark.sql(query).queryExecution.analyzed.subqueries.nonEmpty)
+        assert(spark.sql(query).queryExecution.optimizedPlan.subqueries.nonEmpty)
+      }
+    }
+  }
+
+  test("preserve cached aggregate results after an external append") {
+    withTable("t") {
+      sql("CREATE TABLE t (k INT, v DECIMAL(9,2)) USING paimon")
+      sql("INSERT INTO t VALUES (1,10), (2,20)")
+      withSparkSQLConf(
+        enabled -> "true",
+        reuse -> "true",
+        "spark.paimon.aggregate.merge-filtered.enabled" -> "true") {
+        val one = spark.sql("SELECT COUNT(*) FROM t WHERE k=1")
+        val counts = one.crossJoin(spark.sql("SELECT COUNT(*) FROM t WHERE k=2"))
+        val from = "FROM t WHERE k BETWEEN 1 AND 2"
+        val avg = s"SELECT AVG(v) $from"
+        val scalar = spark.sql(s"SELECT IF((SELECT COUNT(*) $from)>0, ($avg), 0)")
+        val mean = spark.sql(avg)
+        try {
+          one.cache().collect()
+          mean.cache().collect()
+          // Publish a snapshot without invalidating Spark's cache.
+          val builder = loadTable("t").newBatchWriteBuilder()
+          val writer = builder.newWrite()
+          try {
+            writer.write(GenericRow.of(1, Decimal.fromUnscaledLong(6000, 9, 2)))
+            val commit = builder.newCommit()
+            try commit.commit(writer.prepareCommit())
+            finally commit.close()
+          } finally writer.close()
+          assert(counts.collect().toList == List(Row(1L, 1L)))
+          assert(scalar.collect().head.getDecimal(0).intValueExact() == 15)
+        } finally {
+          one.unpersist()
+          mean.unpersist()
+        }
       }
     }
   }
@@ -144,6 +179,15 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
                            |(SELECT COUNT(a) ca, COUNT(b) cb FROM t WHERE p=2) y""".stripMargin)
         checkAnswer(pruned, Row(2L, 1L))
       }
+    }
+  }
+
+  test("preserve partition predicates consumed by scan pushdown") {
+    withTable("sales") {
+      sql("CREATE TABLE sales (qty INT, tax DECIMAL(9,2), p INT) USING paimon PARTITIONED BY (p)")
+      sql("INSERT INTO sales VALUES (1,10,1), (1,20,2)")
+      val from = "FROM sales WHERE p=1 AND qty BETWEEN 1 AND 2"
+      check(s"SELECT (SELECT COUNT(*) $from), (SELECT AVG(tax) $from)", merge = false)
     }
   }
 
@@ -180,7 +224,7 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
         case (key, value) =>
           withTable("sales") {
             sql(s"$definition USING paimon TBLPROPERTIES ('$key' = '$value')")
-            val plan = spark.sql(query).queryExecution.analyzed
+            val plan = spark.sql(query).queryExecution.optimizedPlan
             assert(plan.find(_.isInstanceOf[Join]).isEmpty, plan.treeString)
           }
       }

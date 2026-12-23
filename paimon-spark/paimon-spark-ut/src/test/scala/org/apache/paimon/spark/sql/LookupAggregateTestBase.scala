@@ -21,6 +21,8 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.PaimonSparkTestBase
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.plans.logical.Join
 
 abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf =
@@ -37,7 +39,7 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       sql(
         "INSERT INTO fact VALUES (1,1,3,1.23),(1,1,2,4),(1,2,1,NULL),(2,1,1,NULL),(3,1,1,9),(NULL,1,1,4)")
       sql("INSERT INTO dim VALUES (1,'A'),(1,'A'),(1,'B'),(2,'C'),(NULL,'D')")
-      sql("INSERT INTO dates VALUES (1,1998),(2,1999)")
+      sql("INSERT INTO dates VALUES (1,1998),(1,1998),(2,1999)")
       val count =
         """SELECT id AS item_id, COUNT(*) AS n FROM fact, dates, dim
           |WHERE dt=d AND k=id AND year IN (1998, 1999)
@@ -59,23 +61,10 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
         check(sum, true)
         check(sum.replace("k=id", "k=id AND name='A'"), false)
-        val lookups = sum.replace("dim WHERE", "dim, dates WHERE dt=d AND")
-        check(lookups, false)
-        val pruned = lookups.replace("dt=d", "dt=d AND year=1998")
-        check(pruned, false)
-        sql("ANALYZE TABLE dates COMPUTE STATISTICS FOR COLUMNS d")
-        check(pruned, true)
-        val byKey = pruned.replace("SUM(qty*amount)", "COUNT(*)")
-        check(byKey, true)
-        check(byKey.replace("dt=d", "dt=d AND name='A'"), false)
-        val nonNull = pruned.replace("dt=d", "dt=d AND name IS NOT NULL")
+        val nonNull = sum.replace("k=id", "k=id AND name IS NOT NULL")
         check(nonNull, false)
         sql("ANALYZE TABLE dim COMPUTE STATISTICS FOR COLUMNS name")
         check(nonNull, true)
-        sql("INSERT INTO dates VALUES (1,1998)")
-        check(pruned, false)
-        sql("ANALYZE TABLE dates COMPUTE STATISTICS FOR COLUMNS d")
-        check(pruned, false)
         check(count, true)
         check(count.replace("COUNT(*)", "COUNT(DISTINCT qty)"), false)
         check(sum.replace("SUM", "AVG"), false)
@@ -91,6 +80,26 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("keep the selective join first even when distinct count suggests a unique key") {
+    withTable("fact", "dim", "dates") {
+      sql("CREATE TABLE fact (k INT, dt INT) USING paimon PARTITIONED BY (dt)")
+      sql("CREATE TABLE dim (id INT) USING paimon")
+      sql("CREATE TABLE dates (d INT, yr INT) USING paimon")
+      sql("INSERT INTO fact SELECT IF(id=1,1,2), 1000 FROM range(10000)")
+      sql("INSERT INTO dim VALUES (1)")
+      sql("""INSERT INTO dates SELECT CAST(id AS INT), IF(id<1005,1,2) FROM range(1000,1800)
+            |UNION ALL SELECT 1000,1 FROM range(40)""".stripMargin)
+      sql("ANALYZE TABLE dates COMPUTE STATISTICS FOR COLUMNS d")
+      val df = spark.sql("""SELECT dim.id, COUNT(*) FROM fact JOIN dim ON k=dim.id
+                           |JOIN dates ON dt=d WHERE yr=1 GROUP BY dim.id""".stripMargin)
+      val joins = df.queryExecution.optimizedPlan.collect {
+        case j: Join => j.references.iterator.map(_.name).toSet
+      }
+      assert(joins == Seq(Set("dt", "d"), Set("k", "id")))
+      assert(df.collect().toList == List(Row(1, 41L)))
+    }
+  }
+
   test("keep both lookups and merge shared labels only after producing wide decimal subtotals") {
     withTable("sales", "labels", "days") {
       sql(
@@ -103,8 +112,7 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       sql(
         """INSERT INTO labels VALUES (1,'same','x'),(1,'same','x'),(2,'same','x'),
           |(2,'same','x'),(2,'other','x'),(3,NULL,'z'),(5,'missing',NULL),(NULL,'null','z')""".stripMargin)
-      sql("INSERT INTO days VALUES (1,2001),(2,2002),(3,2001)")
-      sql("ANALYZE TABLE days COMPUTE STATISTICS FOR COLUMNS d")
+      sql("INSERT INTO days VALUES (1,2001),(1,2001),(2,2002),(3,2001)")
       val base =
         """SELECT name AS customer, city, yr, SUM(v) AS total
           |FROM labels JOIN sales ON id=fk JOIN days ON dt=d
@@ -126,6 +134,9 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
         check(base, true)
         check(base.replace("labels JOIN sales", "sales JOIN labels"), true)
+        val byId = base.replace("name AS customer, city, yr", "id").replace("name, city, yr", "id")
+        check(byId, true)
+        check(byId.replace("WHERE yr BETWEEN 2001 AND 2002", ""), false)
         check(small, true)
         check(base.replace("SUM(v)", "SUM(w)"), true)
         check(base.replace("SUM(v)", "SUM(CAST(yr AS DECIMAL(10,0)))"), false)

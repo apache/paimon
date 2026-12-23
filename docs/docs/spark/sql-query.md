@@ -214,9 +214,11 @@ SET `spark.paimon.aggregate.merge-ranges.enabled`=true;
   aggregates such as counts and averages for different ranges of a quantity column.
 * `spark.paimon.aggregate.merge-filtered.enabled` combines cross joins of
   single-row aggregates over identical inputs. Common predicates stay below the aggregate.
-  Each aggregate has its own filter for the remaining predicates. Both merge rules require
-  subquery reuse. Use them on tables containing only Parquet or ORC data files. Changing
-  `file.format` does not convert existing files. The rules keep scans separate if projection
+  Each aggregate has its own filter for the remaining predicates on a single table.
+  Join conditions must match in full. Both merge rules run after Spark substitutes
+  cached plans and require subquery reuse. Use them on tables containing only Parquet
+  or ORC data files. Changing `file.format` does not convert existing files.
+  The rules keep scans separate if projection
   can change the rows read, full scans are forbidden on a partitioned table, or
   branch-specific filters use partition or bucket keys. This preserves metadata-only
   partition counts. With file-index reads enabled, a wider scan also requires the
@@ -224,10 +226,10 @@ SET `spark.paimon.aggregate.merge-ranges.enabled`=true;
   does not remove indexes from existing files.
 * `spark.paimon.aggregate.before-lookup.enabled` computes subtotals by fact key before
   an inner equality join. It handles a single `COUNT(*)` in a three-table join or a compact decimal `SUM`
-  grouped by the lookup key. A sum grouped by multiple string labels from one lookup
-  and a column from another lookup can also qualify. The rule only considers changing
-  the join order to apply a filtered lookup on a fact partition key first.
-  This requires current column statistics suggesting that the key is unique.
+  grouped by the lookup key. If a second, filtered lookup joins on a fact partition
+  key, the rule can group by both fact keys before either join. This also supports
+  sums grouped by multiple labels from the first lookup and a column from the second.
+  The rule preserves the original join order.
   A final aggregation accounts for duplicate matches, missing keys and labels
   shared by multiple keys.
   Join hints and CBO join reordering take precedence. High-cardinality keys can make

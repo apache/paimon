@@ -45,7 +45,7 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     ) {
       return plan
     }
-    plan.resolveOperatorsDown {
+    plan.transformDown {
       case join: Join if product(join) => combine(join).getOrElse(join)
     }
   }
@@ -55,18 +55,21 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
 
   private def flatten(p: LogicalPlan): Seq[LogicalPlan] = p match {
     case j: Join if product(j) => flatten(j.left) ++ flatten(j.right)
-    case a: SubqueryAlias => flatten(a.child)
     case _ => Seq(p)
   }
 
   private case class Branch(fields: Seq[Alias], predicates: Seq[Expression], input: LogicalPlan)
 
   private def branch(p: LogicalPlan): Option[Branch] = p match {
-    case GlobalAppendAggregate(fields, Filter(condition, input))
-        if fields.nonEmpty && fields.forall(supported) && allowedInput(input) =>
-      val predicate = PaimonAggregateSupport.normalizeRanges(condition)
-      if (!simple(predicate) || !predicate.references.subsetOf(input.outputSet)) return None
-      Some(Branch(fields.map(_.asInstanceOf[Alias]), splitConjunctivePredicates(predicate), input))
+    case GlobalAppendAggregate(fields, child) if fields.forall(supported) && allowedInput(child) =>
+      val predicates = child.collect { case Filter(c, _) => splitConjunctivePredicates(c) }.flatten
+      // Keep join conditions in the input compared by sameResult. In particular, a shared
+      // tenant key must not turn different composite join keys into a residual OR.
+      val input = child.transformUp {
+        case Project(_, c) => c
+        case Filter(_, c) => c
+      }
+      Some(Branch(fields.map(_.asInstanceOf[Alias]), predicates, input))
     case _ => None
   }
 
@@ -74,7 +77,10 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     val children = flatten(join)
     if (children.length > 16) return None
     val branches = children.flatMap(branch)
-    if (branches.length != children.length || branches.map(_.fields.size).sum > 32) return None
+    if (
+      branches.length != children.length || branches.forall(_.fields.isEmpty) ||
+      branches.map(_.fields.size).sum > 32
+    ) return None
     val input = branches.head.input
     if (!branches.tail.forall(b => sameInputs(input, b.input))) {
       return None
@@ -90,17 +96,16 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
           predicates = b.predicates.map(rebind))
     }
     val common = normalized.map(_.predicates).reduceLeft(_.intersect(_))
-    // Never introduce a Cartesian product below the aggregate.
-    if (!connected(input, common)) return None
     val residuals = normalized.flatMap(_.predicates.diff(common).reduceLeftOption(And))
     if (residuals.exists(_.references.isEmpty) || residuals.distinct.size != branches.size)
       return None
     val keys = AttributeSet(residuals)
-    // Spark can prune unused aggregate outputs. Count only columns used in every
-    // branch predicate as shared, even when the aggregate lists are identical.
+    val relations = sources(input)
+    if (!relations.exists(r => keys.subsetOf(r.outputSet))) return None
+    // Only predicate columns used by every branch are guaranteed to survive pruning.
     val shared = normalized.map(b => AttributeSet(b.predicates)).reduceLeft(_ intersect _)
     val extra = (keys ++ AttributeSet(normalized.flatMap(_.fields))) -- shared
-    if (!sources(input).forall(PaimonAppendRelation.canMergeScans(_, keys, extra))) return None
+    if (!relations.forall(PaimonAppendRelation.canMergeScans(_, keys, extra))) return None
 
     val fields = normalized.zip(residuals).flatMap {
       case (b, filter) =>
@@ -114,10 +119,7 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     }
     val predicate = (common :+ residuals.reduceLeft(Or)).reduceLeft(And)
     val result = Aggregate(Nil, fields, Filter(predicate, input))
-    if (result.resolved && result.schema == join.schema) {
-      // Later DataFrame operations may reference qualifiers stripped by flatten.
-      Some(Project(join.output, result))
-    } else None
+    Option(result).filter(r => r.resolved && r.schema == join.schema)
   }
 
   private def sources(p: LogicalPlan): Seq[DataSourceV2Relation] =
@@ -134,21 +136,16 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     }
   }
 
-  private def connected(plan: LogicalPlan, common: Seq[Expression]): Boolean = plan match {
-    case a: SubqueryAlias => connected(a.child, common)
-    case j: Join =>
-      common.exists {
-        case EqualTo(l: Attribute, r: Attribute) =>
-          (j.left.outputSet.contains(l) && j.right.outputSet.contains(r)) ||
-          (j.left.outputSet.contains(r) && j.right.outputSet.contains(l))
-        case _ => false
-      } && connected(j.left, common) && connected(j.right, common)
-    case _ => true
-  }
-
   private def allowedInput(p: LogicalPlan): Boolean = p match {
-    case a: SubqueryAlias => allowedInput(a.child)
-    case j: Join if product(j) => allowedInput(j.left) && allowedInput(j.right)
+    case Project(cols, child) => cols.forall(_.isInstanceOf[Attribute]) && allowedInput(child)
+    case Filter(c, child) => simple(c) && allowedInput(child)
+    case Join(left, right, Inner, Some(on), JoinHint.NONE) =>
+      splitConjunctivePredicates(on).forall {
+        case EqualTo(l: Attribute, r: Attribute) =>
+          (left.outputSet.contains(l) && right.outputSet.contains(r)) ||
+          (left.outputSet.contains(r) && right.outputSet.contains(l))
+        case _ => false
+      } && allowedInput(left) && allowedInput(right)
     case r: DataSourceV2Relation => PaimonAppendRelation.ordinaryAppend(r)
     case _ => false
   }
@@ -157,7 +154,9 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
   // evaluation even after the session switches to legacy mode.
   private def simple(e: Expression): Boolean = {
     val safe = e match {
-      case _: Literal | _: AttributeReference | _: And | _: Or | _: BinaryComparison => true
+      case _: Literal | _: AttributeReference | _: And | _: Or | _: BinaryComparison |
+          _: IsNotNull =>
+        true
       case a: Add => a == new Add(a.left, a.right)
       case s: Subtract => s == new Subtract(s.left, s.right)
       case c: Cast => !c.ansiEnabled && c.dataType.isInstanceOf[NumericType]

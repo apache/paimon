@@ -18,15 +18,16 @@
 
 package org.apache.paimon.spark.extensions
 
-import org.apache.paimon.spark.SparkConnectorOptions
+import org.apache.paimon.spark.{PaimonAppendScan, PaimonScan, SparkConnectorOptions}
 import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Complete, Count}
+import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.types.{DecimalType, IntegerType}
 
 // Spark 4 adds an optional hint to Aggregate. Match the common fields by name.
@@ -44,12 +45,11 @@ private[spark] object GlobalAppendAggregate {
   }
 }
 
-/** Share the scan before individual subqueries prune columns and push down filters. */
+/** Rebuild a shared scan from the original relation of each optimized scalar subquery. */
 private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
 
   private case class Candidate(
-      scalar: ScalarSubquery,
-      aggregate: AggregateExpression,
+      value: Expression,
       condition: Expression,
       source: DataSourceV2Relation)
 
@@ -64,7 +64,8 @@ private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
           conf.subqueryReuseEnabled && p.projectList.forall(_.deterministic) =>
       // Limit generated code and skip projections where even one subquery is unsupported.
       val scalars = p.projectList.flatMap(_.collect { case s: ScalarSubquery => s })
-      if (scalars.size < 2 || scalars.size > 32) return p
+      if (scalars.size < 2 || scalars.size > 32 || p.child.find(_.isInstanceOf[Join]).nonEmpty)
+        return p
       val inputs = scalars.flatMap(candidate)
       if (inputs.size != scalars.size) return p
       val base = inputs.head.source
@@ -74,17 +75,20 @@ private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
         i =>
           val attrs = AttributeMap(i.source.output.zip(base.output))
           def rebind(e: Expression): Expression = e.transform { case a: Attribute => attrs(a) }
-          val agg = rebind(i.aggregate).asInstanceOf[AggregateExpression]
-          GlobalAppendAggregate.filtered(agg, rebind(i.condition))
+          val condition = rebind(i.condition)
+          val value = rebind(i.value).transform {
+            case a: AggregateExpression => GlobalAppendAggregate.filtered(a, condition)
+          }
+          condition -> value
       }
-      val predicates = mapped.flatMap(_.filter).distinct
+      val (predicates, values) = mapped.unzip
       val keys = AttributeSet(predicates)
       if (
-        keys.size != 1 || mapped.groupBy(_.filter).values.exists(_.size < 2) ||
-        !PaimonAppendRelation.canMergeScans(base, keys, AttributeSet(mapped) -- keys)
+        keys.size != 1 || predicates.groupBy(identity).values.exists(_.size < 2) ||
+        !PaimonAppendRelation.canMergeScans(base, keys, AttributeSet(values) -- keys)
       ) return p
-      val aliases = mapped.zipWithIndex.map { case (a, i) => Alias(a, s"range_$i")() }
-      val aggregate = Aggregate(Nil, aliases, Filter(predicates.reduceLeft(Or), base))
+      val aliases = values.zipWithIndex.map { case (v, i) => Alias(v, s"range_$i")() }
+      val aggregate = Aggregate(Nil, aliases, Filter(predicates.distinct.reduceLeft(Or), base))
       val replacements = scalars.map(_.exprId).zip(aggregate.output).toMap
       val fields = p.projectList.map {
         field =>
@@ -105,38 +109,54 @@ private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
   }
 
   private def candidate(s: ScalarSubquery): Option[Candidate] = s.plan match {
-    case GlobalAppendAggregate(Seq(Alias(a: AggregateExpression, _)), Filter(cond, child))
-        if s.children.isEmpty && !s.plan.isStreaming && a.mode == Complete &&
-          !a.isDistinct && a.filter.isEmpty && supported(a) =>
-      val range = PaimonAggregateSupport.normalizeRanges(cond)
-      if (!isRange(range)) return None
-      stripAlias(child) match {
-        case r: DataSourceV2Relation
-            if PaimonAppendRelation.ordinaryAppend(r) &&
-              a.references.subsetOf(r.outputSet) && range.references.subsetOf(r.outputSet) =>
-          Some(Candidate(s, a, range, r))
+    case GlobalAppendAggregate(
+          Seq(Alias(value, _)),
+          PhysicalOperation(cols, filters, r: DataSourceV2ScanRelation))
+        if s.children.isEmpty && cols.forall(_.isInstanceOf[Attribute]) && supported(value) &&
+          PaimonAppendRelation.ordinaryAppend(r.relation) && isRange(filters) =>
+      val cond = filters.reduceLeft(And)
+      r.scan match {
+        // Partition predicates can disappear from the residual Filter during pushdown.
+        case scan: PaimonScan
+            if PaimonAppendScan.isSimple(scan) && scan.pushedPartitionFilters.isEmpty &&
+              (value.references ++ cond.references).subsetOf(r.relation.outputSet) =>
+          Some(Candidate(value, cond, r.relation))
         case _ => None
       }
     case _ => None
   }
 
-  private def stripAlias(plan: LogicalPlan): LogicalPlan = plan match {
-    case alias: SubqueryAlias => stripAlias(alias.child)
-    case _ => plan
-  }
-
-  private def supported(a: AggregateExpression): Boolean = a.aggregateFunction match {
-    case Count(Seq(Literal(1, IntegerType))) => true
-    case avg: Average =>
-      avg.child.isInstanceOf[Attribute] && avg.child.dataType.isInstanceOf[DecimalType]
+  private def supported(value: Expression): Boolean = value match {
+    // DecimalAggregates can wrap AVG in a scale conversion. Keep Spark's expression intact.
+    case c: Cast if !c.ansiEnabled && c.dataType.isInstanceOf[DecimalType] =>
+      c.child match {
+        case d: Divide if d.right.isInstanceOf[Literal] && d == new Divide(d.left, d.right) =>
+          supported(d.left)
+        case _ => false
+      }
+    case a: AggregateExpression if a.mode == Complete && !a.isDistinct && a.filter.isEmpty =>
+      a.aggregateFunction match {
+        case Count(Seq(Literal(1, IntegerType))) => true
+        case avg: Average =>
+          avg.child match {
+            case a: Attribute => a.dataType.isInstanceOf[DecimalType]
+            case UnscaledValue(_: Attribute) => true
+            case _ => false
+          }
+        case _ => false
+      }
     case _ => false
   }
 
-  private def isRange(e: Expression): Boolean = e match {
-    case And(
-          GreaterThanOrEqual(left: Attribute, Literal(_: Int, IntegerType)),
-          LessThanOrEqual(right: Attribute, Literal(_: Int, IntegerType))) =>
-      left.dataType == IntegerType && left.semanticEquals(right)
-    case _ => false
-  }
+  private def isRange(filters: Seq[Expression]): Boolean =
+    filters.filterNot {
+      case IsNotNull(_: Attribute) => true
+      case _ => false
+    } match {
+      case Seq(
+            GreaterThanOrEqual(left: Attribute, Literal(_: Int, IntegerType)),
+            LessThanOrEqual(right: Attribute, Literal(_: Int, IntegerType))) =>
+        left.dataType == IntegerType && left.semanticEquals(right)
+      case _ => false
+    }
 }

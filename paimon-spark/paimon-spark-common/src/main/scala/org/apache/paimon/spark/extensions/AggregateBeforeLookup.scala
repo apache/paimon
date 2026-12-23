@@ -60,32 +60,34 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       case j: Join => (j, Nil)
       case _ => return None
     }
-    if (root.joinType != Inner || root.hint != JoinHint.NONE || !ordinaryAppend(root.right))
-      return None
-    val keys = a.groupingExpressions
-    if (!keys.forall(_.isInstanceOf[Attribute])) return None
-    val labels = keys.collect { case k: Attribute if k.dataType == StringType => k }
-    val join = keys match {
-      case Seq(key: Attribute) if computed.isEmpty => lookupLast(root, key)
-      case _ if computed.isEmpty && labels.size >= 2 => lookupLast(root, labels.head)
-      case _ => root
-    }
-    val (left, right) = (join.left, join.right)
-    val (fk, key) = join.condition match {
-      case Some(EqualTo(x: Attribute, y: Attribute)) if left.outputSet.contains(x) =>
-        (x, y)
-      case Some(EqualTo(x: Attribute, y: Attribute)) => (y, x)
-      case _ => return None
-    }
-    if (
-      !left.outputSet.contains(fk) || !right.outputSet.contains(key) ||
-      (key.dataType != IntegerType && key.dataType != LongType)
-    ) return None
-    val byKey = keys.exists(_.semanticEquals(key))
-    val groupedLabels = (join ne root) && labels.size >= 2 &&
-      labels.forall(right.outputSet.contains) && keys.exists(
-        _.references.subsetOf(root.right.outputSet))
-    if (!byKey && !groupedLabels) return None
+    if (!equiJoin(root) || !ordinaryAppend(root.right)) return None
+    val keys = a.groupingExpressions.collect { case k: Attribute => k }
+    if (keys.size != a.groupingExpressions.size) return None
+    val byLastKey =
+      keys.exists(k => root.right.outputSet.contains(k) && root.references.contains(k))
+    val (join, fact, lookup) =
+      if (byLastKey) (root, root.left, root.right)
+      else {
+        if (computed.nonEmpty) return None
+        val first = root.left match {
+          case Project(cols, j: Join) if cols.forall(_.isInstanceOf[Attribute]) => j
+          case j: Join => j
+          case _ => return None
+        }
+        val labels = keys.filter(_.dataType == StringType)
+        val columns =
+          if (keys.size == 1 && first.references.contains(keys.head)) keys
+          else if (labels.size >= 2 && keys.exists(root.right.outputSet.contains)) labels
+          else return None
+        val (input, dim) =
+          if (first.left.outputSet.contains(columns.head)) (first.right, first.left)
+          else (first.left, first.right)
+        if (
+          !equiJoin(first) || !columns.forall(dim.outputSet.contains) || !ordinaryAppend(dim) ||
+          !PaimonAppendRelation.partitionedOn(input, root.references)
+        ) return None
+        (first, input, dim)
+      }
     val measures = a.aggregateExpressions.collect {
       case field @ Alias(agg: AggregateExpression, _) => (field, agg)
     }
@@ -94,28 +96,24 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
     val others = a.aggregateExpressions.filterNot(_ == field)
     if (
       agg.mode != Complete || agg.isDistinct || agg.filter.isDefined ||
-      !agg.references.subsetOf(left.outputSet) ||
+      !agg.references.subsetOf(fact.outputSet) ||
       !others.forall {
         case _: Attribute | Alias(_: Attribute, _) => true
         case _ => false
       }
     ) return None
 
-    // Group by the physical fact key before carrying any descriptive columns. Keep the
-    // original join and final grouping so missing and duplicate dimension keys still count.
     val subtotal = agg.aggregateFunction match {
       // Preserve non-default evaluation modes such as try_sum.
       case s: Sum if s != new Sum(s.child) => return None
-      case Count(Seq(Literal(1, IntegerType))) if byKey && star(left) =>
+      case Count(Seq(Literal(1, IntegerType))) if byLastKey && star(fact) =>
         agg.copy(resultId = NamedExpression.newExprId)
       case s: Sum
-          if byKey && keys.size == 1 && (ordinaryAppend(left) || star(left)) && compact(s.child) =>
+          if byLastKey && keys.size == 1 && compact(s.child) &&
+            (ordinaryAppend(fact) || star(fact)) =>
         agg.copy(resultId = NamedExpression.newExprId)
-      case s: Sum
-          if !byKey && star(left) &&
-            s.references.nonEmpty && s.references.intersect(root.right.outputSet).isEmpty &&
-            compact(s.child, wide = true) =>
-        // Different lookup keys may contribute opposite signs to the same group.
+      case s: Sum if !byLastKey && s.references.nonEmpty && compact(s.child, wide = true) =>
+        // Different fact keys may contribute opposite signs to the same group.
         // Keep the subtotal in Spark's accumulator type until the final range check.
         val d = agg.dataType.asInstanceOf[DecimalType]
         if (d.precision <= 18) {
@@ -129,7 +127,8 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
         }
       case _ => return None
     }
-    if (!shouldPreAggregate(join, root)) return None
+    if (filtered(lookup, join.references) || (!byLastKey && !filtered(root.right, root.references)))
+      return None
     val partial = Alias(subtotal, "_paimon_partial")()
     val total = new Sum(partial.toAttribute).toAggregateExpression()
     val result = agg.dataType match {
@@ -139,75 +138,40 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       case d: DecimalType => new Cast(total, d, None)
       case _ => return None
     }
-    val group =
-      (AttributeSet(keys.flatMap(_.references)) ++ AttributeSet(others.flatMap(_.references)))
-        .intersect(left.outputSet) + fk
-    val attrs = left.output.filter(group.contains)
-    val lower = Aggregate(attrs, attrs :+ partial, left)
+    // Keep both join keys in the subtotal. Neither uniqueness nor selectivity can be
+    // inferred from a distinct count estimate, so preserve the original join order.
+    val group = AttributeSet(keys ++ others) ++ join.references ++ root.references
+    val attrs = fact.output.filter(group.contains)
+    val lower = Aggregate(attrs, attrs :+ partial, fact)
     val fields = a.aggregateExpressions.map {
       case f if f == field => field.withNewChildren(Seq(result)).asInstanceOf[NamedExpression]
       case f => f
     }
-    val rebuilt = join.copy(left = lower)
+    val partialJoin = if (join.left eq fact) join.copy(left = lower) else join.copy(right = lower)
+    val rebuilt = if (byLastKey) partialJoin else root.copy(left = partialJoin)
     val source = if (computed.isEmpty) rebuilt else Project(rebuilt.output ++ computed, rebuilt)
     val upper = Aggregate(keys, fields, source)
     if (upper.resolved && upper.schema == a.schema) Some(upper) else None
   }
 
-  // An inferred null check on an equality key is redundant. Other filters can remove
-  // almost all matches, even IS NOT NULL on a grouping column.
-  private def filters(join: Join): Seq[Expression] =
-    join.right.collect { case Filter(c, _) => splitConjunctivePredicates(c) }.flatten.filterNot {
-      case IsNotNull(a: Attribute) => join.references.contains(a)
-      case _ => false
-    }
-
-  private def shouldPreAggregate(lookup: Join, root: Join): Boolean = {
-    lazy val stats = PaimonAppendRelation.lookupStats(lookup.right)
-    if (
-      filters(lookup).exists {
-        case IsNotNull(a: Attribute) =>
-          !stats.exists {
-            s => Option(s.colStats().get(a.name)).exists(_.nullCount().orElse(-1L) == 0L)
-          }
-        case _ => true
-      }
-    ) return false
-
-    if (lookup eq root) return true
-    // Only move a filtered lookup with an estimated unique key ahead of the
-    // subtotal. Both joins still run, so duplicates are never discarded.
-    val key = root.references.intersect(root.right.outputSet).head
-    filters(root).nonEmpty && PaimonAppendRelation.lookupStats(root.right).exists {
-      s =>
-        val rows = s.mergedRecordCount().orElse(0L)
-        rows > 0 && Option(s.colStats().get(key.name)).exists(_.distinctCount().orElse(0L) >= rows)
-    }
+  private def equiJoin(join: Join): Boolean = join match {
+    case Join(left, right, Inner, Some(EqualTo(x: Attribute, _: Attribute)), JoinHint.NONE) =>
+      (x.dataType == IntegerType || x.dataType == LongType) &&
+      join.references.intersect(left.outputSet).nonEmpty &&
+      join.references.intersect(right.outputSet).nonEmpty
+    case _ => false
   }
 
-  // Only consider reordering a lookup on a fact partition key.
-  private def lookupLast(root: Join, key: Attribute): Join = {
-    val first = root.left match {
-      case Project(cols, j: Join) if cols.forall(_.isInstanceOf[Attribute]) => j
-      case j: Join => j
-      case _ => return root
-    }
-    val pair =
-      if (key.dataType == StringType && first.left.outputSet.contains(key))
-        first.copy(left = first.right, right = first.left)
-      else first
-    if (
-      pair.joinType != Inner || pair.hint != JoinHint.NONE ||
-      !pair.right.outputSet.contains(key) || !ordinaryAppend(pair.right)
-    ) return root
-    root.condition match {
-      case Some(eq: EqualTo)
-          if eq.left.isInstanceOf[Attribute] && eq.right.isInstanceOf[Attribute] &&
-            eq.references.intersect(pair.right.outputSet).isEmpty &&
-            PaimonAppendRelation.partitionedOn(pair.left, eq.references) &&
-            eq.references.intersect(root.right.outputSet).nonEmpty =>
-        pair.copy(left = root.copy(left = pair.left))
-      case _ => root
+  // An inferred null check on an equality key is redundant. Other filters can remove
+  // almost all matches, even IS NOT NULL on a grouping column.
+  private def filtered(lookup: LogicalPlan, keys: AttributeSet): Boolean = {
+    lazy val stats = PaimonAppendRelation.lookupStats(lookup)
+    lookup.collect { case Filter(c, _) => splitConjunctivePredicates(c) }.flatten.exists {
+      case IsNotNull(a: Attribute) =>
+        !keys.contains(a) && !stats.exists {
+          s => Option(s.colStats().get(a.name)).exists(_.nullCount().orElse(-1L) == 0L)
+        }
+      case _ => true
     }
   }
 
@@ -240,8 +204,7 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
 
   private def star(p: LogicalPlan): Boolean = p match {
     case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => star(child)
-    case Join(l, r, Inner, Some(_: EqualTo), JoinHint.NONE) =>
-      ordinaryAppend(l) && ordinaryAppend(r)
+    case j: Join => equiJoin(j) && ordinaryAppend(j.left) && ordinaryAppend(j.right)
     case _ => false
   }
 }

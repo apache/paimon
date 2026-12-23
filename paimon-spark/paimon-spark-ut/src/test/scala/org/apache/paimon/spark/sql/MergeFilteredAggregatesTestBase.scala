@@ -70,7 +70,7 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
         check(query, 3)
       }
       check(query.replace("COUNT(v)", "SUM(v)"), 3)
-      check(query.replace("k=1", "rand() > 2"), 3)
+      check(query.replace("k=1", "rand(42) > 0.5"), 3)
     }
   }
 
@@ -146,6 +146,18 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       val query = "SELECT * FROM " + parts.mkString(", ")
       check(query, 2)
       check(query.replace("k=i", "k>=i"), 6)
+    }
+  }
+
+  test("keep branch-specific join keys even when both joins use the same tenant") {
+    withTable("facts", "dim") {
+      sql("CREATE TABLE facts (tenant INT, buyer INT, seller INT) USING paimon")
+      sql("CREATE TABLE dim (tenant INT, uid INT) USING paimon")
+      sql("INSERT INTO facts VALUES (1,1,2), (1,2,3)")
+      sql("INSERT INTO dim VALUES (1,1), (1,2)")
+      def branch(key: String) =
+        s"(SELECT COUNT(*) FROM facts f, dim d WHERE f.tenant=d.tenant AND f.$key=d.uid)"
+      check(s"SELECT * FROM ${branch("buyer")} a, ${branch("seller")} b", 4)
     }
   }
 

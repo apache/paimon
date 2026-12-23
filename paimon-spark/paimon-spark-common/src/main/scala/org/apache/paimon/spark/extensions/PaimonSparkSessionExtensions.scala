@@ -65,8 +65,6 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectPostHocResolutionRule(_ => PaimonUpdateTable)
     extensions.injectPostHocResolutionRule(_ => PaimonDeleteTable)
     extensions.injectPostHocResolutionRule(spark => PaimonMergeInto(spark))
-    extensions.injectPostHocResolutionRule(_ => MergeRangeAggregates)
-    extensions.injectPostHocResolutionRule(_ => MergeFilteredAggregates)
 
     // Spark 4.1 moved the row-level command rewrite rules (`RewriteUpdateTable` /
     // `RewriteDeleteFromTable` / `RewriteMergeIntoTable`) into the main Resolution batch and
@@ -119,6 +117,9 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectPreCBORule(_ => OptimizePaimonSemiJoins)
     extensions.injectOptimizerRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectOptimizerRule(spark => OptimizeMetadataOnlyDeleteFromPaimonTable(spark))
+    // Let Spark substitute cached plans before combining any branches.
+    extensions.injectOptimizerRule(_ => MergeRangeAggregates)
+    extensions.injectOptimizerRule(_ => MergeFilteredAggregates)
     extensions.injectOptimizerRule(_ => MergePaimonScalarSubqueries)
     // Spark 3.2 uses the V1 filter translation path, which cannot translate the
     // comparison-shaped array predicate bridge used by this rule.

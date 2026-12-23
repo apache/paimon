@@ -18,12 +18,8 @@
 
 package org.apache.paimon.spark.extensions
 
-import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 
-// Spark 3 expands BETWEEN in the parser and has no aggregate hints.
 private[spark] object PaimonAggregateSupport {
-  def normalizeRanges(e: Expression): Expression = e
-
   def hasHint(a: Aggregate): Boolean = false
 }
