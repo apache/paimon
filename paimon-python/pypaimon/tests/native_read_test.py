@@ -826,8 +826,7 @@ def test_vortex_batches_without_python_vortex():
     split = _Split('data.vortex')
     split.files[0].row_count = 3
     split._native_split = object()
-    with patch('pypaimon.execution.native.read.table_read.runtime.supports', return_value=False), \
-            patch('pypaimon.execution.native.read.table_read.find_spec', return_value=None), \
+    with patch('pypaimon.execution.native.read.table_read.find_spec', return_value=None), \
             patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1, 2, 3])]):
         batches = NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
         assert [batch.column(0).to_pylist() for batch in batches] == [[1, 2], [3]]

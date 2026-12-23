@@ -121,8 +121,8 @@ class NativeTableRead:
             runtime._raise_if_native_fork_safety_error(e)
             return self._fallback(str(e), e, log=True)
         rust_splits = []
-        legacy_batch_size = None
-        prefer_python_vortex = None
+        vortex_batch_size = None
+        prefer_python_vortex = False
         for split in splits:
             for data_file in split.files:
                 name = data_file.file_name.lower()
@@ -130,14 +130,13 @@ class NativeTableRead:
                         and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
                     return self._fallback("a split contains a file unsupported by the native reader")
                 if name.endswith('.vortex'):
-                    if prefer_python_vortex is None:
+                    if vortex_batch_size is None:
                         # RC2 materializes the entire file. Prefer vortex-data
                         # for multi-batch or large files when available.
-                        if not runtime.supports('SUPPORTS_VORTEX_RANGE_READ'):
-                            legacy_batch_size = max(1, read.table.options.read_batch_size())
-                        prefer_python_vortex = legacy_batch_size is not None and find_spec('vortex') is not None
+                        vortex_batch_size = max(1, read.table.options.read_batch_size())
+                        prefer_python_vortex = find_spec('vortex') is not None
                     if prefer_python_vortex and (
-                            data_file.row_count > legacy_batch_size or data_file.file_size > 8 * 1024 * 1024):
+                            data_file.row_count > vortex_batch_size or data_file.file_size > 8 * 1024 * 1024):
                         return self._fallback("the native Vortex reader requires a whole-file read")
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
@@ -162,7 +161,7 @@ class NativeTableRead:
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             return self._fallback(str(error), error, log=True)
-        return self.convert_batches(batches, schema, legacy_batch_size)
+        return self.convert_batches(batches, schema, vortex_batch_size)
 
     def _fallback(self, reason, error=None, log=False):
         from pypaimon.read.read_dispatch import native_read_fallback

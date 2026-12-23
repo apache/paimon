@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon.api.api_response import GetTableSnapshotResponse, ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.runtime import native_runtime_available, supports
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
@@ -142,8 +142,7 @@ def test_candidate_filter_refinement_retains_full_corpus_scores(
     table.create_global_index('label', index_type=index_type)
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     predicate = getattr(table.new_read_builder().new_predicate_builder(), method)('label', literal)
-    native = refine or index_type == 'btree' or supports('SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER')
-    scores = _compare(table, predicate=predicate, expect_native=native)
+    scores = _compare(table, predicate=predicate, expect_native=refine or index_type == 'btree')
     assert set(scores) == ({1, 5, 7, 9, 11} if refine or index_type == 'bitmap' else {9, 11})
     full = _compare(table)
     assert scores == pytest.approx({row_id: full[row_id] for row_id in scores}, abs=1e-6)
@@ -163,8 +162,7 @@ def test_bitmap_string_leaves_stay_exact_in_compounds(rest_catalog, refine, comp
     candidate = getattr(pb, method)('label', literal)
     predicate = (pb.and_predicates([pb.is_not_null('label'), candidate]) if compound == 'and'
                  else pb.or_predicates([pb.equal('label', 'drop'), candidate]))
-    native = refine or supports('SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER')
-    rows = set(_compare(table, predicate=predicate, expect_native=native))
+    rows = set(_compare(table, predicate=predicate, expect_native=refine))
     indexed = {1, 5, 7} if compound == 'and' else {0, 1, 2, 4, 5, 6, 7}
     assert rows == indexed.union({9, 11} if compound == 'and' else {8, 9, 10, 11})
     assert indexes._ids(table) == list(range(12))
@@ -243,8 +241,7 @@ def test_empty_string_filters_preserve_java_refinement(rest_catalog, refine, par
     predicate = getattr(table.new_read_builder().new_predicate_builder(), method)('label', literal)
     indexed = {0, 4} if method == 'like' and literal == '' else {0, 2, 3, 4, 5, 6}
     raw = ({8} if method == 'like' and literal == '' else {8, 10, 11}) if partial else set()
-    native = (refine or method == 'startswith' or index_type == 'btree'
-              or supports('SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER'))
+    native = refine or method == 'startswith' or index_type == 'btree'
     expected = (indexed if refine or method == 'startswith' or index_type == 'bitmap' else set()).union(raw)
     assert set(_compare(table, predicate=predicate, expect_native=native)) == expected
     assert indexes._ids(table) == list(range(len(labels)))
@@ -263,8 +260,7 @@ def test_escaped_bitmap_like_is_exact_without_prefix_rewrite(rest_catalog, refin
     table.create_global_index('content', index_type='full-text')
     table.create_global_index('label', index_type='bitmap')
     predicate = table.new_read_builder().new_predicate_builder().like('label', r'ke\%')
-    native = refine or supports('SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER')
-    assert set(_compare(table, predicate=predicate, expect_native=native)) == {0}
+    assert set(_compare(table, predicate=predicate, expect_native=refine)) == {0}
     assert indexes._ids(table) == list(range(3))
 
 

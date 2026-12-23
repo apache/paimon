@@ -22,7 +22,6 @@ import json
 
 from pypaimon.common.json_util import JSON
 from pypaimon.common.like_optimization import string_match_fields
-from pypaimon.execution.native.runtime import supports
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.native.table import _partition_fields
@@ -38,10 +37,9 @@ from pypaimon.utils.range import Range
 from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
 
 
-def _legacy_string_filter(builder):
-    """Older search readers need the planned scalar shards to decide exactness."""
-    if (builder._filter is None or builder._table.options.global_index_filter_refine_from_data()
-            or supports('SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER')):
+def _unrefined_string_fields(builder):
+    """RC2 needs the planned scalar shards to decide which string matches are exact."""
+    if builder._filter is None or builder._table.options.global_index_filter_refine_from_data():
         return set()
     return string_match_fields(builder._filter)
 
@@ -234,7 +232,7 @@ class NativeSearchRead:
         self._full_text = full_text
         self._builder = builder
         self._batch = batch
-        self._string_fields = set() if primary_key or builder is None else _legacy_string_filter(builder)
+        self._string_fields = set() if primary_key or builder is None else _unrefined_string_fields(builder)
 
     def requires_python(self, plan, splits):
         # Use only the supplied plan. The latest manifest can change after planning.

@@ -21,7 +21,7 @@ from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.read.native_search_plan import _legacy_string_filter
+from pypaimon.execution.native.read.native_search_plan import _unrefined_string_fields
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.file_store_table import FileStoreTable
@@ -69,7 +69,7 @@ def try_native_hybrid_search(builder, executor=None):
     if configured is None:
         return None
     table, native = configured
-    if _legacy_string_filter(builder):
+    if _unrefined_string_fields(builder):
         # Capture one snapshot for both routes. Centroid vectors still need Rust.
         results = []
         for route in _captured_routes(builder, native):

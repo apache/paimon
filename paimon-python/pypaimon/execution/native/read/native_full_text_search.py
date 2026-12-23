@@ -23,7 +23,7 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.execution.native.read.native_search_plan import _result, _legacy_string_filter
+from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
 
@@ -71,7 +71,7 @@ def try_native_full_text_search(builder):
         return None
     table = builder._table
     primary_key = builder._primary_key_full_text_definition() is not None
-    if not primary_key and _legacy_string_filter(builder):
+    if not primary_key and _unrefined_string_fields(builder):
         return None
     # Once execution starts, propagate errors instead of running a second search.
     result = native.execute()

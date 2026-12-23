@@ -26,7 +26,7 @@ from pypaimon.execution.native.table import (
     _catalog_metastore, _filesystem_vector_table_supported, _native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.native_search_plan import _result, _legacy_string_filter
+from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
 
 
 def _has_vector_layout_api():
@@ -116,7 +116,7 @@ def try_native_vector_search(builder, queries, batch=False):
     if native is None:
         return None
     table = builder._table
-    if _legacy_string_filter(builder) and not builder._is_primary_key_vector_search():
+    if _unrefined_string_fields(builder) and not builder._is_primary_key_vector_search():
         return None
     # Once the Native route is chosen, errors must not trigger another search
     # against a potentially newer snapshot.

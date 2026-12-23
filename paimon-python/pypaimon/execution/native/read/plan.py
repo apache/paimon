@@ -265,8 +265,7 @@ class NativeTableScan:
              or options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS))
                 and scan.table.options.data_evolution_enabled()
                 and (scan.table.options.deletion_vectors_enabled()
-                     or (request.predicate is not None and scan.table.options.global_index_enabled()))
-                and not runtime.supports('SUPPORTS_DE_CREATION_TIME_FILTER')):
+                     or (request.predicate is not None and scan.table.options.global_index_enabled()))):
             return False
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
