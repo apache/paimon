@@ -106,6 +106,13 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
 
     @Nullable
     @Override
+    public SinkRecord writeAndReturn(InternalRow row, PartitionBucketMapping partitionBucketMapping)
+            throws Exception {
+        return super.writeAndReturn(projection.expand(row), partitionBucketMapping);
+    }
+
+    @Nullable
+    @Override
     public SinkRecord writeAndReturn(InternalRow row, int bucket, int totalBuckets)
             throws Exception {
         return super.writeAndReturn(projection.expand(row), bucket, totalBuckets);
