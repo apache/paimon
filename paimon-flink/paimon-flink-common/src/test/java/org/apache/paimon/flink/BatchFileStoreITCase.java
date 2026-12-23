@@ -1146,6 +1146,29 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
         String query =
                 "SELECT Q.id, P.v FROM Q INNER JOIN P /*+ OPTIONS('scan.partitions' = 'pt=b;pt=c') */ ON Q.id = P.id ORDER BY Q.id, P.v";
         assertThat(sql(query)).containsExactly(Row.of(1, 11), Row.of(1, 12), Row.of(2, 22));
+
+        assertThat(
+                        sql(
+                                "SELECT v FROM P /*+ OPTIONS('scan.partitions' = 'pt=b;pt=c') */ "
+                                        + "WHERE pt NOT LIKE 'c%%'"))
+                .containsExactlyInAnyOrder(Row.of(11), Row.of(31));
+
+        String count =
+                "SELECT COUNT(*) FROM P /*+ OPTIONS('scan.partitions' = 'pt=b;pt=c') */ WHERE pt <> 'c'";
+        assertThat(sql(count)).containsExactly(Row.of(2L));
+        validateCount1PushDown(count);
+    }
+
+    @Test
+    public void testDeleteWithSpecifiedPartitionsAndLike() {
+        sql(
+                "CREATE TABLE P (id INT, pt STRING, PRIMARY KEY (id, pt) NOT ENFORCED) "
+                        + "PARTITIONED BY (pt) WITH ('bucket' = '1', 'scan.partitions' = 'pt=east;pt=west')");
+        sql("INSERT INTO P VALUES (1, 'east'), (2, 'west'), (3, 'north')");
+
+        sql("DELETE FROM P WHERE pt LIKE '%%ast'");
+        sql("ALTER TABLE P RESET ('scan.partitions')");
+        assertThat(sql("SELECT id FROM P")).containsExactlyInAnyOrder(Row.of(2), Row.of(3));
     }
 
     @Test

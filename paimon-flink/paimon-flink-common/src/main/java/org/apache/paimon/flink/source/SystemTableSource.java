@@ -130,7 +130,7 @@ public class SystemTableSource extends FlinkTableSource {
         if (predicate != null) {
             readBuilder.withFilter(predicate);
         }
-        readBuilder.withPartitionFilter(partitionPredicate);
+        readBuilder.withPartitionFilter(scanPartitionPredicate());
 
         if (unbounded && table instanceof DataTable) {
             source =

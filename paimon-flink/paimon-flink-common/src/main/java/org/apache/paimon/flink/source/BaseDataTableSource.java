@@ -204,7 +204,7 @@ public abstract class BaseDataTableSource extends FlinkTableSource
                         .sourceBounded(!unbounded)
                         .projection(projectFieldsForScan())
                         .predicate(predicate)
-                        .partitionPredicate(partitionPredicate)
+                        .partitionPredicate(scanPartitionPredicate())
                         .limit(limit)
                         .watermarkStrategy(watermarkStrategy)
                         .dynamicPartitionFilteringFields(dynamicPartitionFilteringFields());
@@ -373,7 +373,7 @@ public abstract class BaseDataTableSource extends FlinkTableSource
                 AggregatePushDownUtils.tryPushdownAggregation(
                         (FileStoreTable) table,
                         predicate,
-                        partitionPredicate,
+                        scanPartitionPredicate(),
                         projectFields,
                         groupingSets,
                         aggregateExpressions,

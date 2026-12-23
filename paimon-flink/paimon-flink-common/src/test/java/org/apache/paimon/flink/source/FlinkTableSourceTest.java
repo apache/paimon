@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.source;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -45,6 +46,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /** Test for {@link FlinkTableSource}. */
@@ -155,6 +157,21 @@ public class FlinkTableSourceTest extends TableTestBase {
         filters = ImmutableList.of(p2Like("a%"), and(col1Equal1(), p1Equal1()));
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
                 .isEqualTo(ImmutableList.of(filters.get(1)));
+
+        // Only (1, east) matches both scan.partitions and the SQL partition filter.
+        write(
+                table,
+                GenericRow.of(1, 1, 1, BinaryString.fromString("east")),
+                GenericRow.of(2, 2, 1, BinaryString.fromString("west")),
+                GenericRow.of(3, 3, 2, BinaryString.fromString("east")));
+        DataTableSource source =
+                dataTableSource(
+                        table.copy(
+                                Collections.singletonMap(
+                                        "scan.partitions", "p1=1,p2=east;p1=1,p2=west")));
+        filters = ImmutableList.of(p2Like("%ast"));
+        Assertions.assertThat(source.applyFilters(filters).getRemainingFilters()).isEmpty();
+        Assertions.assertThat(source.copy().reportStatistics().getRowCount()).isEqualTo(1L);
     }
 
     @Test
