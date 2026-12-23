@@ -185,6 +185,20 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
+def _cast_timestamp(value_str: str) -> datetime.datetime:
+    """Parse a timestamp without a time zone, preserving microseconds."""
+    parts = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:[ T](\S+))?', value_str.strip())
+    if parts is not None:
+        date_str, time_str = parts.groups()
+        try:
+            date = _cast_date(date_str)
+            time = _cast_time(time_str) if time_str else datetime.time()
+            return datetime.datetime.combine(date, time)
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid TIMESTAMP literal: {value_str!r}") from None
+
+
 def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     """Cast a literal string to the appropriate Python type based on the field type."""
     if value_str is None:
@@ -205,13 +219,11 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     if base_type == 'BOOLEAN':
         return value_str.lower() in ('true', '1', 'yes')
     if base_type == 'DATE':
-        # DATE/TIME columns read back as datetime.date / datetime.time; leaving the
-        # literal a string makes the arrow comparison kernel raise instead of
-        # filtering. TIMESTAMP is intentionally left out: its LOCAL TIME ZONE form
-        # reads back tz-aware and needs dedicated normalization.
         return _cast_date(value_str)
     if base_type == 'TIME':
         return _cast_time(value_str)
+    if re.fullmatch(r'TIMESTAMP\b(?:\s*\(\s*\d+\s*\))?(?:\s*WITHOUT\s+TIME\s+ZONE)?', type_name):
+        return _cast_timestamp(value_str)
     return value_str
 
 

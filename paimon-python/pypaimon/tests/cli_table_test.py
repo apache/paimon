@@ -2513,6 +2513,18 @@ class CliTableTest(unittest.TestCase):
                 self.assertNotIn('Alice', output)
                 self.assertNotIn('Bob', output)
 
+    def test_cli_table_read_with_where_timestamp(self):
+        identifier = 'test_db.where_timestamp'
+        pa_schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('ts', pa.timestamp('us'))])
+        schema = Schema.from_pyarrow_schema(pa_schema, primary_keys=['id'], options={'bucket': '1'})
+        self.catalog.create_table(identifier, schema, False)
+        self._append_table_row(identifier, id=1, ts=datetime(2020, 1, 1, microsecond=123456))
+
+        output = self._run_table_command_success(
+            'read', identifier, '--snapshot-id', '1', '--select', 'id', '--format', 'json',
+            '--where', "ts = '2020-01-01 00:00:00.123456'")
+        self.assertEqual([{'id': 1}], json.loads(output))
+
     def test_cli_table_read_with_where_and(self):
         """Test table read with --where AND condition via CLI."""
         with patch('sys.argv',
