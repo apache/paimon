@@ -224,6 +224,12 @@ def _extract_table_options(table: Table) -> dict[str, Any]:
     return dict(table.options())
 
 
+def _option_changes(table: Table, expected: dict[str, Any]) -> dict[str, Any]:
+    current = table.options()
+    return {key: expected.get(key) for key in current.keys() | expected.keys()
+            if current.get(key) != expected.get(key)}
+
+
 def _pinned_view(table: Table):
     # An empty pinned view has no snapshot id to encode in the scan options.
     return table.metadata_reader().pinned_view() if table.is_snapshot_pinned() else None
@@ -252,10 +258,15 @@ def _load_table(
 
     if pinned_view is not None:
         return pinned_view.restore(table)
-    current = table.options()
-    if current != table_options:
-        table = table.copy({key: table_options.get(key) for key in current.keys() | table_options.keys()
-                            if current.get(key) != table_options.get(key)})
+    changes = _option_changes(table, table_options)
+    if changes:
+        table = table.copy(changes)
+        # Resolving a historical schema can change merge options that initially
+        # matched the catalog. Restore the driver's effective values, including
+        # explicit removals, without resolving a moving tag a second time.
+        overrides = _option_changes(table, table_options)
+        if overrides:
+            table = table.copy_without_time_travel(overrides)
     return table
 
 

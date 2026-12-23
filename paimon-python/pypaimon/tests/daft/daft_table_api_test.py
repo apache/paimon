@@ -154,6 +154,37 @@ def test_system_table_restores_full_identifier_and_reader(tmp_path):
     assert historical.read().select("record_count").to_pydict() == {"record_count": [1]}
 
 
+@pytest.mark.parametrize("descending", [True, False])
+def test_historical_worker_retains_explicit_merge_order(tmp_path, descending):
+    from pypaimon import CatalogFactory
+    from pypaimon.daft import PaimonTable
+    from pypaimon.schema.schema_change import SchemaChange
+
+    options = {"warehouse": str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database("db", False)
+    key = "sequence.field.sort-order"
+    settings = {"sequence.field": "seq", "bucket": "1", "write-only": "true"}
+    if not descending:
+        settings[key] = "descending"
+    catalog.create_table("db.events", Schema.from_pyarrow_schema(
+        pa.schema([("id", pa.int64()), ("seq", pa.int64())]), primary_keys=["id"], options=settings), False)
+    table = catalog.get_table("db.events")
+    for seq in [20, 10]:
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        writer.write_arrow(pa.table({"id": [1], "seq": [seq]}))
+        builder.new_commit().commit(writer.prepare_commit())
+        writer.close()
+    change = SchemaChange.set_option(key, "descending") if descending else SchemaChange.remove_option(key)
+    catalog.alter_table("db.events", [change])
+    # Explicitly select the same order as the current schema, including
+    # removal. Snapshot 2 was written under the opposite order.
+    view = catalog.get_table("db.events").copy({"scan.snapshot-id": "2", key: "descending" if descending else None})
+    for source in [view, view.pin_read_view()]:
+        assert PaimonTable(source, options).read().to_pydict() == {"id": [1], "seq": [10 if descending else 20]}
+
+
 def test_path_based_pinned_incremental_source_restores_branch(tmp_path):
     from pypaimon import CatalogFactory
     from pypaimon.table.table import Table
