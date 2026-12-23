@@ -381,6 +381,8 @@ class TestTimeTravelSchemaEvolution:
             dev.copy({'branch': 'main'})
 
     def test_commit_retry_refreshes_snapshot_schema(self, monkeypatch):
+        # Retry injection patches the Python snapshot publisher.
+        self.catalog = CatalogFactory.create({'warehouse': str(self.root / 'warehouse'), 'native.enabled': False})
         original = self._create([DataField(0, 'id', AtomicType('INT'))])
         self._write(original, {'id': 1})
         builder = original.new_batch_write_builder()
