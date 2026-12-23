@@ -25,6 +25,7 @@ import unittest
 from unittest import mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 
@@ -83,6 +84,36 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
     def test_timestamp_filter(self):
         self._assert_rows([2], lambda pb: pb.equal('ts', datetime.datetime(2024, 1, 2)))
 
+    @pytest.mark.native_plan
+    def test_native_vortex_predicate_on_unprojected_column(self):
+        pytest.importorskip('pypaimon_rust')
+        table = self.table.copy({
+            'file.format': 'VoRtEx', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        reader = table.new_read_builder()
+        predicate = reader.new_predicate_builder().equal('ts', datetime.datetime(2024, 1, 2))
+        reader.with_filter(predicate).with_projection(['id'])
+        with mock.patch('pypaimon.read.read_dispatch._python_scan_execution',
+                        side_effect=AssertionError('Python scan fallback')), \
+                mock.patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+                           side_effect=AssertionError('Python Vortex read fallback')):
+            plan = reader.new_scan().plan()
+            result = reader.new_read().to_arrow(plan.splits())
+        self.assertEqual({'id': [2]}, result.to_pydict())
+
+    @pytest.mark.native_plan
+    def test_vortex_projected_batch_size(self):
+        pytest.importorskip('pypaimon_rust')
+        table = self.table.copy({
+            'read.batch-size': '2', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        reader = table.new_read_builder().with_projection(['id'])
+        splits = reader.new_scan().plan().splits()
+        with mock.patch('pypaimon.execution.native.read.table_read.native_read',
+                        side_effect=AssertionError('RC2 would load the entire Vortex file')) as native, \
+                reader.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
+            self.assertEqual([[1, 2], [3, 4]], [batch.column(0).to_pylist() for batch in batches])
+        native.assert_not_called()
+
+    @pytest.mark.python_read
     def test_float_filters_reach_vortex(self):
         from vortex.arrow.expression import arrow_to_vortex
 
@@ -98,6 +129,7 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
             self._assert_rows([1, 2, 3, 4], lambda pb: pb.not_equal('d', float('nan')))
         self.assertEqual(len(converted), 2)
 
+    @pytest.mark.python_read
     def test_signed_zero_keeps_paimon_equality(self):
         # PyArrow comparisons treat 0.0 and -0.0 as equal.
         self._assert_rows([1, 2], lambda pb: pb.equal('d', 0.0))
@@ -106,6 +138,7 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
         # PyArrow set membership distinguishes the two zeros.
         self._assert_rows([1, 4], lambda pb: pb.is_in('d', [0.0, 1.5]))
 
+    @pytest.mark.python_read
     def test_nan_follows_paimon_comparison_semantics(self):
         # Ordered comparisons exclude NaN. NaN compares unequal to every value, including itself.
         self._assert_rows([4], lambda pb: pb.greater_than('d', 1.0))

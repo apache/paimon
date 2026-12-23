@@ -134,6 +134,7 @@ batch = (BatchVectorSearchBuilderImpl(table).with_vector_column('embedding')
 text = FullTextSearchBuilderImpl(table).with_query('body', 'term').with_limit(2)
 native = Mock()
 native.available.return_value = True
+native.requires_python.return_value = False
 expected = object()
 for name in ['scan', 'read_plan', 'read_batch_plan']:
     getattr(native, name).return_value = expected

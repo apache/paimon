@@ -208,8 +208,10 @@ class DataEvolutionGlobalIndexScanner:
             partition_filter=partition_filter,
         )
 
-    def scan(self, predicate: Optional[Predicate]) -> Optional[GlobalIndexResult]:
+    def scan(self, predicate: Optional[Predicate], eligible_rows=None) -> Optional[GlobalIndexResult]:
         """Scan the global index with the given predicate."""
+        if eligible_rows is not None:
+            return self._evaluator.evaluate(predicate, eligible_rows)
         evaluation = self.scan_with_coverage(predicate)
         return evaluation.result if evaluation is not None else None
 

@@ -157,8 +157,10 @@ def test_native_statistics_follow_distributed_limit(rest_catalog, selection, lim
         scan.with_shard(0, 1 if selection == 'whole_shard' else 2)
     else:
         scan.with_slice(0 if selection == 'whole_slice' else 1, 3)
-    with patch('pypaimon.read.scan_stats.ScanStats.from_native',
-               side_effect=AssertionError('planning eagerly converted Native statistics')):
+    with patch('pypaimon.read.scan_request.apply_push_down_limit',
+               side_effect=AssertionError('Python reapplied the distributed LIMIT')), \
+            patch('pypaimon.read.scan_stats.ScanStats.from_native',
+                  side_effect=AssertionError('planning eagerly converted Native statistics')):
         plan = scan.plan()
     stats = plan.stats()
     assert stats.native_planned
@@ -169,7 +171,7 @@ def test_native_statistics_follow_distributed_limit(rest_catalog, selection, lim
     assert counters['final_files'] == sum(len(split.files) for split in plan.splits()) == limit
     assert counters['planned_data_file_bytes'] == sum(split.file_size for split in plan.splits())
     assert counters['limit'] == limit
-    assert not counters['limit_early_stopped']  # Native built all candidates before Python applied LIMIT.
+    assert not counters['limit_early_stopped']  # All candidates are needed to assign positions.
     assert plan.stats() is stats
     assert pickle.loads(pickle.dumps(plan)).stats() == stats
     assert len(reader.new_read().to_arrow(plan.splits())) == limit

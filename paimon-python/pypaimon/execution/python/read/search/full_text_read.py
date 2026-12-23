@@ -117,7 +117,6 @@ class DataEvolutionFullTextRead(FullTextRead):
             DataEvolutionGlobalIndexCoverage,
         )
         from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        from pypaimon.execution.python.read.search.global_index_row_filter import is_exact
 
         covered = RoaringBitmap64()
         files = {}
@@ -143,7 +142,7 @@ class DataEvolutionFullTextRead(FullTextRead):
                 scalar_result = self._scalar_index_result(scalar_files, snapshot)
             if scalar_result is not None:
                 candidates = RoaringBitmap64.and_(scalar_result.results(), decided)
-                if is_exact(self._filter, scalar_result):
+                if scalar_result.is_exact():
                     matched = candidates
                 elif self._table.options.global_index_filter_refine_from_data():
                     matched = self._matching_rows(candidates)
@@ -152,19 +151,9 @@ class DataEvolutionFullTextRead(FullTextRead):
         return RoaringBitmap64.or_(matched, self._matching_rows(unindexed))
 
     def _scalar_index_result(self, scalar_files, snapshot):
-        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-            DataEvolutionGlobalIndexScanner,
-        )
+        from pypaimon.execution.python.read.search.global_index_row_filter import scalar_index_result
 
-        scanner = DataEvolutionGlobalIndexScanner.create(
-            self._table, index_files=scalar_files, snapshot=snapshot, partition_filter=self._partition_filter)
-        if scanner is None:
-            return None
-        try:
-            evaluation = scanner.scan_with_coverage(self._filter)
-            return None if evaluation is None else evaluation.result
-        finally:
-            scanner.close()
+        return scalar_index_result(self._table, self._filter, scalar_files, self._partition_filter, snapshot)
 
     def _eval_column_query(
             self,

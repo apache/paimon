@@ -197,7 +197,7 @@ class TestTableQueryAuthResultConvertPlan(unittest.TestCase):
         plan = Plan([_FakeSplit("s1")], snapshot_id=7, _native_stats=handle)
         counters = ScanStats.empty_native()
         counters.entries_total = 10
-        counters.planning_counters['manifest_entries_read'] = 10
+        counters.planning_counters.update(manifest_entries_read=10, final_splits=1, splits_after_limit=1)
         with patch.object(ScanStats, 'from_native', return_value=counters) as convert:
             wrapped = result.convert_plan(plan)
             convert.assert_not_called()

@@ -35,6 +35,33 @@ from pypaimon.schema.data_types import PyarrowFieldParser, RowType
 pytestmark = pytest.mark.native_plan
 
 
+def test_selected_map_value_retains_required_child_on_native_read(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    value_type = pa.struct([pa.field('x', pa.int64(), nullable=False)])
+    schema = pa.schema([('metrics', pa.map_(pa.string(), value_type))])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'fields.metrics.map.storage-layout': 'shared-shredding',
+        'read.native.enabled': 'true',
+        'scan.native-plan.enabled': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.Table.from_pydict({'metrics': [[('a', {'x': 5})], []]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    reader = table.new_read_builder().with_projection(["metrics['a']"])
+    with patch.object(NativeTableRead, '_fallback', side_effect=AssertionError('Python fallback')):
+        result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert result.column(0).to_pylist() == [{'x': 5}, None]
+    assert result.column(0).type.field('x').nullable
+    assert not table.fields[0].type.value.fields[0].type.nullable
+
+
 def _table(tmp_path, mode, shredded, variant_shredded=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

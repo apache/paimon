@@ -22,19 +22,24 @@ from typing import List, Optional
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import table as native_table
+from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import DataField, RowType
 
 
 def _predicate_to_native(predicate: Predicate) -> dict:
     """Convert PyPaimon's predicate tree to pypaimon-rust's dict API."""
     if predicate.method in ('and', 'or'):
-        children = predicate.literals or []
+        children = predicate.literals
         if not children:
+            # Keep malformed subtrees out of native updates and deletes.
             raise ValueError("Native compound predicate requires children")
         return {
             'method': predicate.method,
             'children': [_predicate_to_native(child) for child in children],
         }
+    if predicate.has_null_literal():
+        # Java binary and ternary comparisons with NULL never match, even under negation.
+        return {'method': 'alwaysFalse'}
     result = {
         'method': predicate.method,
         'field': predicate.field,
@@ -47,11 +52,8 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     return result
 
 
-def _native_read_builder(table, scan_options=None):
-    native = native_table._native_table(table)
-    if scan_options:
-        return native.new_read_builder(scan_options)
-    return native.new_read_builder()
+def _native_read_builder(table):
+    return native_table._native_table(table).new_read_builder()
 
 
 def _configure_native_read_builder(builder, predicate, limit, projection,
@@ -59,7 +61,7 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
                                    include_row_kind=False):
     if read_type is not None:
         builder = builder.with_read_type(
-            json.dumps(RowType(True, read_type).to_dict()))
+            json.dumps(runtime_read_type(RowType(True, read_type)).to_dict()))
     if projection is not None and read_type is None:
         builder = builder.with_projection(projection)
     if predicate is not None:

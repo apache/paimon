@@ -114,17 +114,13 @@ def test_native_default_update_preserves_shared_shredding_map_layout(tmp_path):
 @pytest.mark.parametrize('layout', ['default', 'shared-shredding'])
 @pytest.mark.parametrize('overrides', [
     {}, {'file.format': 'parquet'}, {'fields.metrics.map.storage-layout': 'default'}])
-def test_orc_shared_shredding_is_qualified_before_native_read(tmp_path, layout, overrides):
+def test_native_read_accepts_orc_map_files_after_option_changes(tmp_path, layout, overrides):
     table = _table(tmp_path, layout, **{'file.format': 'orc'}).copy(overrides)
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
         result = NativeTableRead(table.new_read_builder().new_read()).read_batches([split], _SCHEMA)
-        if layout == 'shared-shredding':
-            assert result is None
-            native.assert_not_called()
-        else:
-            assert list(result) == []
-            native.assert_called_once()
+        assert list(result) == []
+        native.assert_called_once()
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -153,12 +149,12 @@ def test_native_default_bucketed_append_restores_advancing_sequence_ranges(nativ
 
 
 @pytest.mark.parametrize('kind', ['ordinary', 'fork', 'cause', 'context'])
-def test_orc_schema_probe_selects_fallback_but_propagates_fork_errors(tmp_path, kind):
+def test_orc_native_read_selects_fallback_but_propagates_fork_errors(tmp_path, kind):
     from pypaimon_rust import ForkSafetyError
 
     table = _table(tmp_path, 'default', **{'file.format': 'orc'})
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
-    error = OSError('schema probe failed')
+    error = OSError('native read failed')
     if kind != 'ordinary':
         fork = ForkSafetyError('Native runtime cannot be reused after fork')
         if kind == 'fork':
@@ -167,15 +163,14 @@ def test_orc_schema_probe_selects_fallback_but_propagates_fork_errors(tmp_path, 
             error.__cause__ = fork
         else:
             error.__context__ = fork
-    with patch.object(table.schema_manager, 'get_schema', side_effect=error), \
-            patch('pypaimon.execution.native.read.table_read.native_read') as native:
+    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=error) as native:
         read = NativeTableRead(table.new_read_builder().new_read())
         if kind == 'ordinary':
             assert read.read_batches([split], _SCHEMA) is None
         else:
             with pytest.raises(ForkSafetyError):
                 read.read_batches([split], _SCHEMA)
-    native.assert_not_called()
+    native.assert_called_once()
 
 
 @pytest.mark.parametrize('option', ['variant.shreddingSchema', 'parquet.variant.shreddingSchema'])

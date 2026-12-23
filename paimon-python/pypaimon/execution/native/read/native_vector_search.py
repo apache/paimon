@@ -22,10 +22,11 @@ from importlib import import_module
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vector_table_supported, _native_table)
+from pypaimon.execution.native.table import (
+    _catalog_metastore, _filesystem_vector_table_supported, _native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
+from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
 
 
 def _has_vector_layout_api():
@@ -89,7 +90,7 @@ def _native_vector_builder(builder, batch=False):
               native_table.new_vector_search_builder())
     if builder._vector_column is not None:
         native.with_vector_column(builder._vector_column.name)
-    native.with_limit(builder._limit).with_options(_native_prefilter_options(table, builder._options))
+    native.with_limit(builder._limit).with_options(_options_to_native(builder._options))
     try:
         if builder._filter is not None:
             native.with_filter(_predicate_to_native(builder._filter))
@@ -115,6 +116,8 @@ def try_native_vector_search(builder, queries, batch=False):
     if native is None:
         return None
     table = builder._table
+    if _unrefined_string_fields(builder) and not builder._is_primary_key_vector_search():
+        return None
     # Once the Native route is chosen, errors must not trigger another search
     # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)

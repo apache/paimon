@@ -10,7 +10,10 @@ This PyPi package contains the Python APIs for using Paimon.
 
 Pypaimon requires Python 3.6+.
 
-On Python 3.10+, `pip install pypaimon` also installs `pypaimon-rust>=0.5.0`.
+Python 3.10+ requires `pypaimon-rust>=0.6.0rc2`. To test the release candidate,
+install its wheel before installing PyPaimon. CI builds the wheel from the
+[0.6.0 RC2 tag](https://github.com/apache/paimon-rust/tree/v0.6.0-rc2).
+
 Native split planning, reads, writes, updates and commits are enabled by default
 for supported operations. Older Python versions and unsupported operations use
 Python execution. To select Python execution explicitly, set
@@ -472,7 +475,7 @@ not installed, commits use Python. The current native route supports main-branch
 tables using filesystem/JDBC catalogs or `FileStoreTable.from_path()` with
 standard FileIO. Truncate, REST/catalog-managed publication, custom
 FileIO/environments, commit callbacks, and snapshot properties use Python.
-With Native 0.5.0, Data Evolution commits containing retained row-ID files use
+Data Evolution commits containing retained row-ID files use
 Python publication to validate written field IDs against the schema of each
 snapshot attempt. Native write and update preparation remain available.
 Compact increments remain unsupported by both committers.
@@ -504,8 +507,10 @@ and split metadata plus counters for actual Native planning work, available in
 `explanation.planning_counters`. Statistics collection retains early manifest,
 sidecar and LIMIT optimizations. The Python scanner's before/after pruning funnel
 is unavailable for Native plans because skipped entries are not decoded.
-Final split, file and byte totals describe the returned Plan after Python's
-post-processing and deferred LIMIT; decoding counters retain the Native work.
+Rust prunes partitions and applies LIMIT after shard or slice selection.
+The returned plan uses the final split, file and byte totals from Rust.
+Selecting a subset of splits for a row-ID update changes only the output
+totals and preserves the original planning counters.
 Every Native plan includes lightweight counters. Use
 `plan = builder.new_scan().plan()` followed by `plan.stats()`; conversion to
 Python counters is deferred until this getter is called. The existing
@@ -622,10 +627,12 @@ split/file order, while Data Evolution assigns positions before group pruning.
 Selection occurs before reader filtering and deletion vectors, so surviving row
 counts can differ between shards. Limits are applied after shard/slice selection.
 
-Timestamp incremental scans require `ReadBuilder.new_incremental_scan()` and
-stream-aware splits exposing `Split.is_streaming()`. Python resolves
-`(start_timestamp, end_timestamp]` to snapshot IDs; Rust packs the selected APPEND
-deltas into one plan. Equal timestamp bounds produce an empty result, as in Java.
+Rust plans batch windows specified by snapshot IDs, tags or timestamps.
+For `incremental-between-timestamp`, the start is exclusive and the end
+is inclusive. Equal timestamp bounds produce an empty result.
+`scan.mode=latest-delta` reads the latest delta manifest. Creation-time
+windows and latest-delta scans on Data Evolution tables return only the
+selected files. Columns missing from those files read as null.
 AUTO selects physical changelog files when a changelog producer is configured;
 each split carries the selected ending snapshot ID. Numeric bounds use signed
 64-bit milliseconds and Java's integer syntax. Continuous streaming uses the same native path for initial
@@ -636,9 +643,8 @@ streaming reads them while Java and Rust range-based incremental scans skip
 OVERWRITE; the resulting splits can still use native reads.
 Like Java, readers retain physical change events, including repeated primary
 keys and retracts across commits. They do not merge the window into a final
-table state or apply endpoint deletion vectors or global indexes. Other commit
-kinds are excluded; the ending snapshot still supplies plan metadata. Rebuild
-development wheels from Rust main to obtain this contract.
+table state or apply endpoint deletion vectors or global indexes. The ending
+snapshot still supplies plan metadata.
 
 `scan.version` supports tags, snapshot IDs and `watermark-<value>`, resolving tags
 first and using the historical schema. Ordinary postpone-bucket batch scans can

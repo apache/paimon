@@ -30,6 +30,10 @@ from pypaimon.common.options.config_options import ConfigOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
+# Java String.trim() leaves non-breaking spaces in column names intact.
+JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
+
+
 class ExternalPathStrategy(str, Enum):
     """
     Strategy for selecting external paths.
@@ -1474,7 +1478,7 @@ class CoreOptions:
         return self.options.get(CoreOptions.MANIFEST_SORT_ENABLED)
 
     def file_format(self, default=None):
-        return self.options.get(CoreOptions.FILE_FORMAT, default)
+        return self.options.get(CoreOptions.FILE_FORMAT, default).lower()
 
     def parquet_write_page_index_enabled(self) -> Optional[bool]:
         return self.options.get(CoreOptions.PARQUET_WRITE_PAGE_INDEX_ENABLED)
@@ -1598,7 +1602,8 @@ class CoreOptions:
         return size
 
     def vector_file_format(self, default=None):
-        return self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
+        value = self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
+        return value.lower() if value is not None else None
 
     def with_vector_format(self) -> bool:
         return self.options.contains(CoreOptions.VECTOR_FILE_FORMAT)
@@ -1803,7 +1808,7 @@ class CoreOptions:
         segments = raw.split(",")
         while segments and segments[-1] == "":
             segments.pop()
-        return [name.strip() for name in segments]
+        return [name.strip(JAVA_TRIM_CHARACTERS) for name in segments]
 
     def sequence_field_sort_order_is_ascending(self) -> bool:
         """Whether ``sequence.field.sort-order`` is ascending (the default).

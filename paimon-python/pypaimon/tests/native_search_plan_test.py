@@ -404,11 +404,28 @@ def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, f
     _assert_results(_read(_reader(classic, family), family, transported), expected)
 
 
+def test_pk_native_search_uses_one_metric(pk_vector_table):
+    from pypaimon.tests.primary_key_global_index_golden_test import _append_unindexed_vector
+
+    table = pk_vector_table.copy({
+        'write.native.enabled': 'false', 'read.native.enabled': 'true', 'vector-index.search-mode': 'full'})
+    _append_unindexed_vector(table)
+    predicate = table.new_read_builder().new_predicate_builder().is_in('id', [2, 5])
+    search = vectors._single(table, [.1, 0., 0., 0.], 2).with_filter(predicate)
+    with _native_only():
+        plan = search.new_vector_search_scan().scan()
+        assert any(s.uncovered_data_files for s in plan.splits())
+        direct = search.execute_local()
+        captured = search.new_vector_search_read().read_plan(plan)
+    for result in [direct, captured]:
+        assert sorted(vectors._rows(table, result).column('id').to_pylist()) == [2, 5]
+        assert [p.score for p in result.positions] == pytest.approx([0.09, 0.0])
+
+
 @pytest.mark.parametrize('mode', ['fast', 'detail'])
 def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
         pk_vector_table, mode, monkeypatch):
     import sys
-    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
     from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
     from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.table.source.search_types import (
@@ -458,17 +475,6 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
 
     expected = classic.new_vector_search_read().read_plan(transported)
     assert vectors._rows(pk_vector_table, expected).column('id').to_pylist() == [3]
-    uncovered_expected = None
-    if mode == 'detail' and not native_pk_vector_pruned_sources_supported():
-        uncovered_split = PrimaryKeyVectorSearchSplit(
-            base_split.data_split,
-            (),
-            tuple(f.file_name for f in base_split.data_split.files),
-            base_split.row_ranges_by_file,
-        )
-        uncovered_expected = classic.new_vector_search_read().read_plan(
-            PrimaryKeyVectorScanPlan(
-                base_plan.snapshot_id, [uncovered_split], base_plan.snapshot()))
 
     # Native consumer must work without optional paimon_vindex installed or repeating the filter.
     for name in [k for k in sys.modules if k == 'paimon_vindex' or k.startswith('paimon_vindex.')]:
@@ -478,17 +484,9 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     with _native_only():
         actual = native_reader.read_plan(transported)
         actual_from_splits = native_reader.read(transported.splits())
-    if native_pk_vector_pruned_sources_supported():
-        _assert_results([actual], [expected])
-        _assert_results([actual_from_splits], [expected])
-        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
-    elif mode == 'detail':
-        _assert_results([actual], [uncovered_expected])
-        _assert_results([actual_from_splits], [uncovered_expected])
-        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
-    else:
-        assert actual.positions == ()
-        assert actual_from_splits.positions == ()
+    _assert_results([actual], [expected])
+    _assert_results([actual_from_splits], [expected])
+    assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
 
 
 @pytest.mark.parametrize('family', ['vector', 'full-text'])

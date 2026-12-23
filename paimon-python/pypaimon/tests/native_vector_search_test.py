@@ -185,6 +185,9 @@ def pk_vector_table(rest_catalog, golden_catalog):
     golden = golden_catalog.get_table('default.test_pk_vector_golden')
     schema = golden.table_schema
     options = {key: value for key, value in schema.options.items() if key != 'path'}
+    # The Java fixture stores an inner-product index despite its legacy
+    # ivf-flat.metric setting. Use that same metric for the REST table.
+    options['ivf-flat.metric'] = 'inner_product'
     catalog.create_table('default.pk_vectors', Schema(
         schema.fields, schema.partition_keys, schema.primary_keys, options), False)
     source = Path(golden.table_path)
