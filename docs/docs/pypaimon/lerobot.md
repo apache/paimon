@@ -369,10 +369,14 @@ numeric widening. Reopen existing table handles before scanning newly written
 files with widened columns. A handle opened before widening can still read
 the original snapshot or a Tag created before the append.
 
-Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
-boundary. For an empty group, only the recorded initial import can be rolled back.
-Recovery blocks delayed Dataset commits before rolling back a first import.
-If recovery fails, keep writes paused and rerun it after resolving the error.
+On REST catalogs, temporary tags protect pre-append snapshots. Pause writes
+before recovery and retry if interrupted.
+
+Before upgrading, resolve interrupted appends with the original PyPaimon version.
+If only Frames committed, verify that the extra rows belong to the failed append
+before calling `conn.recover_lerobot_append(table_name)`. Recovery requires an append
+ID or matching Episodes to verify ownership after the upgrade.
+
 A Dataset commit can succeed even if its response is lost; recovery returning
 `[]` does not mean the import failed. Record Dataset IDs before appending and
 compare them after recovery, with group writes paused:
