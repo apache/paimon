@@ -40,7 +40,8 @@ public class BlobViewStruct implements Serializable {
     private static final long serialVersionUID = 1L;
 
     private static final long MAGIC = 0x424C4F4256494557L; // "BLOBVIEW"
-    private static final byte CURRENT_VERSION = 1;
+    private static final byte LEGACY_VERSION = 1;
+    private static final byte CURRENT_VERSION = 2;
 
     private final Identifier identifier;
     private final int fieldId;
@@ -70,14 +71,20 @@ public class BlobViewStruct implements Serializable {
                     "Blob view upstream table identifier must include database name: "
                             + identifier.getFullName());
         }
-        byte[] identifierBytes = identifier.getFullName().getBytes(UTF_8);
-
-        int totalSize = 1 + 8 + 4 + identifierBytes.length + 4 + 8;
-        ByteBuffer buffer = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN);
-        buffer.put(CURRENT_VERSION);
+        // Keep v1 byte-for-byte for existing databases, including dotted object names.
+        // V2 stores the database and object as two length-prefixed UTF-8 strings.
+        boolean nested = identifier.getDatabaseName().contains(".");
+        byte[] database = nested ? identifier.getDatabaseName().getBytes(UTF_8) : null;
+        byte[] name =
+                (nested ? identifier.getObjectName() : identifier.getFullName()).getBytes(UTF_8);
+        int size = 1 + 8 + 4 + name.length + 4 + 8 + (nested ? 4 + database.length : 0);
+        ByteBuffer buffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.put(nested ? CURRENT_VERSION : LEGACY_VERSION);
         buffer.putLong(MAGIC);
-        buffer.putInt(identifierBytes.length);
-        buffer.put(identifierBytes);
+        if (nested) {
+            buffer.putInt(database.length).put(database);
+        }
+        buffer.putInt(name.length).put(name);
         buffer.putInt(fieldId);
         buffer.putLong(rowId);
         return buffer.array();
@@ -91,9 +98,9 @@ public class BlobViewStruct implements Serializable {
         ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         byte version = buffer.get();
 
-        if (version != CURRENT_VERSION) {
+        if (version != LEGACY_VERSION && version != CURRENT_VERSION) {
             throw new UnsupportedOperationException(
-                    "Expecting BlobViewStruct version to be "
+                    "Expecting BlobViewStruct version to be 1 or "
                             + CURRENT_VERSION
                             + ", but found "
                             + version
@@ -110,25 +117,24 @@ public class BlobViewStruct implements Serializable {
                             + magic);
         }
 
+        Identifier identifier =
+                version == LEGACY_VERSION
+                        ? Identifier.fromString(readString(buffer))
+                        : Identifier.create(readString(buffer), readString(buffer));
+        checkRemaining(buffer, Integer.BYTES + Long.BYTES, "missing fieldId/rowId");
+        return new BlobViewStruct(identifier, buffer.getInt(), buffer.getLong());
+    }
+
+    private static String readString(ByteBuffer buffer) {
         checkRemaining(buffer, Integer.BYTES, "too short");
-        int identifierLength = buffer.getInt();
-        if (identifierLength < 0) {
-            throw invalidPayload("negative identifier length: " + identifierLength);
+        int length = buffer.getInt();
+        if (length < 0) {
+            throw invalidPayload("negative identifier length: " + length);
         }
-        if (identifierLength > buffer.remaining()) {
-            throw invalidPayload("identifier length exceeds data size");
-        }
-        if (buffer.remaining() - identifierLength < Integer.BYTES + Long.BYTES) {
-            throw invalidPayload("missing fieldId/rowId");
-        }
-
-        byte[] identifierBytes = new byte[identifierLength];
-        buffer.get(identifierBytes);
-
-        int fieldId = buffer.getInt();
-        long rowId = buffer.getLong();
-        return new BlobViewStruct(
-                Identifier.fromString(new String(identifierBytes, UTF_8)), fieldId, rowId);
+        checkRemaining(buffer, length, "identifier length exceeds data size");
+        byte[] bytes = new byte[length];
+        buffer.get(bytes);
+        return new String(bytes, UTF_8);
     }
 
     private static void checkRemaining(ByteBuffer buffer, int length, String message) {
@@ -147,7 +153,8 @@ public class BlobViewStruct implements Serializable {
         }
         ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         byte version = buffer.get();
-        return version == CURRENT_VERSION && MAGIC == buffer.getLong();
+        return (version == LEGACY_VERSION || version == CURRENT_VERSION)
+                && MAGIC == buffer.getLong();
     }
 
     @Override

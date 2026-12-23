@@ -257,9 +257,15 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise DatabaseNoPermissionException(database_name) from e
 
+    @staticmethod
+    def _resolve_table_identifier(identifier: Union[str, Identifier]) -> Identifier:
+        """REST table names use the last unquoted dot as the database boundary."""
+        if isinstance(identifier, Identifier):
+            return identifier
+        return Identifier.from_string(identifier, multi_level_namespace=True)
+
     def get_table(self, identifier: Union[str, Identifier]) -> Table:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         if identifier.is_system_table():
             return self._load_system_table(identifier)
         return self._load_data_table(identifier)
@@ -305,8 +311,7 @@ class RESTCatalog(Catalog):
         return sys_table
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         check_not_branch(identifier, "create_table")
         check_not_system_table(identifier, "create_table")
         try:
@@ -338,10 +343,8 @@ class RESTCatalog(Catalog):
 
     def rename_table(self, source_identifier: Union[str, Identifier],
                      target_identifier: Union[str, Identifier]) -> None:
-        if not isinstance(source_identifier, Identifier):
-            source_identifier = Identifier.from_string(source_identifier)
-        if not isinstance(target_identifier, Identifier):
-            target_identifier = Identifier.from_string(target_identifier)
+        source_identifier = self._resolve_table_identifier(source_identifier)
+        target_identifier = self._resolve_table_identifier(target_identifier)
         check_not_branch(source_identifier, "rename_table")
         check_not_branch(target_identifier, "rename_table")
         check_not_system_table(source_identifier, "rename_table")
@@ -356,8 +359,7 @@ class RESTCatalog(Catalog):
             raise TableNoPermissionException(source_identifier) from e
 
     def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         check_not_branch(identifier, "drop_table")
         check_not_system_table(identifier, "drop_table")
         try:
@@ -375,8 +377,7 @@ class RESTCatalog(Catalog):
         ignore_if_exists: bool = True,
     ) -> None:
         """Register partitions. A catalog operation: it does not touch table data."""
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.create_partitions(identifier, partitions, ignore_if_exists)
         except NoSuchResourceException as e:
@@ -395,8 +396,7 @@ class RESTCatalog(Catalog):
         identifier: Union[str, Identifier],
         partitions: List[Dict[str, str]],
     ) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
         table = self.get_table(identifier)
@@ -419,8 +419,7 @@ class RESTCatalog(Catalog):
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
     ) -> PagedList[Partition]:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             return self.rest_api.list_partitions_paged(
                 identifier,
@@ -460,8 +459,7 @@ class RESTCatalog(Catalog):
         changes: List[SchemaChange],
         ignore_if_not_exists: bool = False
     ) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         check_not_system_table(identifier, "alter_table")
         try:
             self.rest_api.alter_table(identifier, changes)
@@ -493,8 +491,7 @@ class RESTCatalog(Catalog):
             TableNotExistException: If the table does not exist.
             TableNoPermissionException: If no permission to access this table.
         """
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.rollback_to(
                 identifier, instant, from_snapshot, table_uuid=table_uuid)
@@ -522,8 +519,7 @@ class RESTCatalog(Catalog):
             TableNotExistException: If the table does not exist.
             TableNoPermissionException: If no permission to access this table.
         """
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             return self.rest_api.load_snapshot(identifier)
         except NoSuchResourceException as e:
@@ -736,8 +732,7 @@ class RESTCatalog(Catalog):
                    snapshot_id: Optional[int] = None,
                    time_retained: Optional[str] = None,
                    ignore_if_exists: bool = False) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.create_tag(identifier, tag_name, snapshot_id, time_retained)
         except AlreadyExistsException as e:
@@ -755,8 +750,7 @@ class RESTCatalog(Catalog):
             raise IllegalArgumentError(str(e)) from e
 
     def get_tag(self, identifier: Union[str, Identifier], tag_name: str) -> GetTagResponse:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             return self.rest_api.get_tag(identifier, tag_name)
         except NoSuchResourceException as e:
@@ -770,8 +764,7 @@ class RESTCatalog(Catalog):
                         max_results: Optional[int] = None,
                         page_token: Optional[str] = None,
                         tag_name_prefix: Optional[str] = None) -> PagedList[str]:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             return self.rest_api.list_tags_paged(
                 identifier, max_results, page_token, tag_name_prefix)
@@ -781,8 +774,7 @@ class RESTCatalog(Catalog):
             raise TableNoPermissionException(identifier) from e
 
     def delete_tag(self, identifier: Union[str, Identifier], tag_name: str) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.delete_tag(identifier, tag_name)
         except NoSuchResourceException as e:
@@ -813,8 +805,7 @@ class RESTCatalog(Catalog):
     # Branch CRUD: mirrors Java RESTCatalog branch handlers.
     def create_branch(self, identifier: Union[str, Identifier], branch_name: str,
                       tag_name: Optional[str] = None) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.create_branch(identifier, branch_name, tag_name)
         except NoSuchResourceException as e:
@@ -831,8 +822,7 @@ class RESTCatalog(Catalog):
             raise IllegalArgumentError(str(e)) from e
 
     def drop_branch(self, identifier: Union[str, Identifier], branch_name: str) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.drop_branch(identifier, branch_name)
         except NoSuchResourceException as e:
@@ -845,8 +835,7 @@ class RESTCatalog(Catalog):
         raise NotImplementedError('REST branch rename is not supported, matching Java RESTCatalog.')
 
     def fast_forward(self, identifier: Union[str, Identifier], branch_name: str) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             self.rest_api.fast_forward(identifier, branch_name)
         except NoSuchResourceException as e:
@@ -855,8 +844,7 @@ class RESTCatalog(Catalog):
             raise TableNoPermissionException(identifier) from e
 
     def list_branches(self, identifier: Union[str, Identifier]) -> List[str]:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
+        identifier = self._resolve_table_identifier(identifier)
         try:
             return self.rest_api.list_branches(identifier)
         except NoSuchResourceException as e:
@@ -871,7 +859,7 @@ class RESTCatalog(Catalog):
         except NoSuchResourceException as e:
             raise TableNotExistException(identifier) from e
         except ForbiddenException as e:
-            raise TableNoPermissionException(identifier) from e
+            raise TableNoPermissionException(identifier, str(e)) from e
 
     def to_table_metadata(self, db: str, response: GetTableResponse) -> TableMetadata:
         schema = TableSchema.from_schema(response.schema_id, response.get_schema())

@@ -440,6 +440,22 @@ class BlobTest(unittest.TestCase):
         self.assertFalse(blob.is_resolved())
         self.assertEqual(blob.view_struct, view_struct)
 
+    def test_blob_view_struct_nested_database(self):
+        from pypaimon.common.identifier import Identifier
+
+        legacy = BlobViewStruct(Identifier("sales", "cn.orders.v1"), 7, 42)
+        nested = BlobViewStruct(Identifier("sales.cn", "orders.v1"), 7, 42)
+        self.assertEqual(legacy.serialize()[0], 1)
+        self.assertEqual(BlobViewStruct.deserialize(legacy.serialize()), legacy)
+        literal = BlobViewStruct(Identifier("sales", "we`ird.v1"), 7, 42)
+        self.assertEqual(BlobViewStruct.deserialize(literal.serialize()), literal)
+        data = nested.serialize()
+        self.assertEqual(data[0], 2)
+        self.assertEqual(BlobViewStruct.deserialize(data), nested)
+        self.assertEqual(Blob.from_bytes(data).view_struct, nested)
+        with self.assertRaises(ValueError):
+            BlobViewStruct.deserialize(data[:-1])
+
     def test_blob_view_struct_construct_by_field_name(self):
         from types import SimpleNamespace
         from pypaimon.common.identifier import Identifier
@@ -2868,8 +2884,8 @@ class BlobTest(unittest.TestCase):
                 raise AssertionError(
                     "HTTP descriptors must not use the table FileIO")
 
-        table_key = "db.source"
-        view_struct = BlobViewStruct(Identifier.from_string(table_key), 1, 0)
+        table_key = Identifier("db", "source")
+        view_struct = BlobViewStruct(table_key, 1, 0)
         http_uri = "https://example.com/blob.bin"
         descriptor = BlobDescriptor(http_uri, 0, 4)
         lookup = BlobViewLookup(MagicMock())
@@ -2979,8 +2995,8 @@ class BlobTest(unittest.TestCase):
         data_a = b"AAAA"
         data_b = b"BBBB"
         descriptor = BlobDescriptor(shared_uri, 0, len(data_a))
-        view_a = BlobViewStruct(Identifier.from_string("db.src_a"), 1, 0)
-        view_b = BlobViewStruct(Identifier.from_string("db.src_b"), 1, 0)
+        view_a = BlobViewStruct(Identifier("db.cn", "src"), 1, 0)
+        view_b = BlobViewStruct(Identifier("db", "cn.src"), 1, 0)
 
         class TokenFileIO:
             def __init__(self, payload):
@@ -2994,11 +3010,11 @@ class BlobTest(unittest.TestCase):
         file_io_a = TokenFileIO(data_a)
         file_io_b = TokenFileIO(data_b)
         lookup = BlobViewLookup(object())
-        lookup._uri_reader_cache["db.src_a"] = FileUriReader(file_io_a)
-        lookup._uri_reader_cache["db.src_b"] = FileUriReader(file_io_b)
-        lookup._uri_reader_factory_cache["db.src_a"] = (
+        lookup._uri_reader_cache[view_a.identifier] = FileUriReader(file_io_a)
+        lookup._uri_reader_cache[view_b.identifier] = FileUriReader(file_io_b)
+        lookup._uri_reader_factory_cache[view_a.identifier] = (
             UriReaderFactory.from_file_io(file_io_a))
-        lookup._uri_reader_factory_cache["db.src_b"] = (
+        lookup._uri_reader_factory_cache[view_b.identifier] = (
             UriReaderFactory.from_file_io(file_io_b))
         lookup._store_chunk_results(
             {view_a: descriptor, view_b: descriptor}, set())

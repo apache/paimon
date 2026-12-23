@@ -236,6 +236,61 @@ def test_create_namespace_single_part():
 
 class DaftRestReadTest(RESTBaseTest):
 
+    def test_catalog_name_is_a_namespace_component(self):
+        from pypaimon.common.identifier import Identifier as TableIdentifier
+
+        catalog = PaimonCatalog(self.rest_catalog)
+        namespace = Identifier("paimon", "sales")
+        target = namespace + Identifier("orders")
+        catalog.create_namespace(namespace)
+        catalog.create_namespace("sales")
+        original = daft.from_pydict({"id": [18]})
+        catalog.create_table("sales.orders", original.schema())
+        catalog.write_table("sales.orders", original)
+        self.assertTrue(catalog.has_namespace(namespace))
+        self.assertIn(namespace, catalog.list_namespaces())
+        self.assertFalse(catalog.has_table(target))
+        created = catalog.create_table(target, daft.from_pydict({"id": [1]}).schema())
+        self.assertEqual(created._inner.identifier, TableIdentifier("paimon.sales", "orders"))
+        self.assertIn(target, catalog.list_tables())
+        self.assertEqual(catalog.get_table(target)._inner.identifier, TableIdentifier("paimon.sales", "orders"))
+        catalog.drop_table(target)
+        self.assertEqual(self.rest_catalog.list_tables("paimon.sales"), [])
+        catalog.drop_namespace(namespace)
+        self.assertFalse(catalog.has_table(target))
+        with self.assertRaises(NotFoundError):
+            catalog.get_table(target)
+        with self.assertRaises(DatabaseNotExistException):
+            catalog.create_table_if_not_exists(target, original.schema())
+        with self.assertRaises(NotFoundError):
+            catalog.write_table("paimon.sales.orders", daft.from_pydict({"id": [36]}), mode="overwrite")
+        self.assertEqual(catalog.read_table("sales.orders").to_pydict(), {"id": [18]})
+        with self.assertRaises(NotFoundError):
+            catalog.drop_table(target)
+        self.assertEqual(self.rest_catalog.list_tables("sales"), ["orders"])
+
+    def test_nested_and_dotted_table_names_survive_worker_serialization(self):
+        from daft.pickle import dumps, loads
+
+        from pypaimon.common.identifier import Identifier as TableIdentifier
+        from pypaimon.daft.daft_datasink import PaimonDataSink
+        from pypaimon.daft.daft_paimon import _source_for_table
+
+        catalog = PaimonCatalog(self.rest_catalog)
+        for db, name in [("sales", "cn.orders"), ("sales.cn", "orders"), ("paimon.sales.cn", "orders")]:
+            self.rest_catalog.create_database(db, False)
+            self.rest_catalog.create_table(
+                TableIdentifier(db, name), pypaimon.Schema.from_pyarrow_schema(self.pa_schema), False)
+        for parts, expected in [(("sales", "cn.orders"), TableIdentifier("sales", "cn.orders")),
+                                (("sales", "cn", "orders"), TableIdentifier("sales.cn", "orders")),
+                                (("paimon", "sales", "cn", "orders"), TableIdentifier("paimon.sales.cn", "orders"))]:
+            table = catalog._get_table(Identifier(*parts))._inner
+            self.assertEqual(table.identifier, expected)
+            for task in (_source_for_table(table, catalog_options=self.options), PaimonDataSink(table)):
+                restored = loads(dumps(task))._table
+                self.assertEqual(restored.identifier, expected)
+                self.assertEqual(restored.catalog_environment.uuid, table.catalog_environment.uuid)
+
     def test_read_table_forwards_full_catalog_options_to_datasource(self):
         from pypaimon.daft.daft_datasource import PaimonDataSource
         from pypaimon.daft.daft_paimon import _read_table

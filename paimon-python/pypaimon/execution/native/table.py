@@ -39,6 +39,19 @@ def _native_variant_write_supported(table, columns=None):
                    for field in table.fields)
 
 
+def _rest_blob_view_fields(table):
+    """REST views can contain references to both flat and nested databases."""
+    fields = table.options.blob_view_fields()
+    if fields:
+        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        environment = getattr(table, 'catalog_environment', None)
+        if isinstance(environment, CatalogEnvironment) and (
+                _catalog_metastore(environment.catalog_loader) == 'rest'
+                or environment.rest_table_response is not None):
+            return fields
+    return set()
+
+
 def _native_blob_view_supported(table, read_names) -> bool:
     """Resolve Blob views natively only when Python itself can resolve them."""
     if (not (table.options.blob_view_fields() & set(read_names))
