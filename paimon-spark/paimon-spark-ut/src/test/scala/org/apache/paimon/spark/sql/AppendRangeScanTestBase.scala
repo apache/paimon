@@ -58,6 +58,22 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("keep ORC and Data Evolution files intact") {
+    Seq(
+      "'file.format'='orc'",
+      "'file.format'='parquet', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true'")
+      .foreach {
+        options =>
+          withTable("t") {
+            sql(s"CREATE TABLE t (id BIGINT) USING paimon TBLPROPERTIES ($options)")
+            sql("INSERT INTO t SELECT id FROM range(0, 64, 1, 1)")
+            withSparkSQLConf(target -> "16") {
+              assert(getPaimonScan("SELECT id FROM t").inputPartitions.size == 1)
+            }
+          }
+      }
+  }
+
   test("parallel scan keeps exact file positions including the last partial page") {
     withTable("t") {
       sql(

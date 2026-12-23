@@ -95,7 +95,7 @@ abstract class PaimonBaseScan(table: InnerTable)
       case SimplePaimonInputPartition(Seq(ds: DataSplit))
           if ds.getClass == classOf[DataSplit] && ds.rawConvertible() && !ds.isStreaming &&
             !ds.deletionFiles().isPresent && ds.dataFiles().size() == 1 &&
-            ds.dataFiles().get(0).fileFormat() == "parquet" &&
+            ds.dataFiles().get(0).fileFormat() == CoreOptions.FILE_FORMAT_PARQUET &&
             ds.rowCount() > target && ds.rowCount() <= Int.MaxValue =>
         val rows = ds.rowCount()
         val count = math.min(fanOut.toLong, 1L + (rows - 1) / target).toInt

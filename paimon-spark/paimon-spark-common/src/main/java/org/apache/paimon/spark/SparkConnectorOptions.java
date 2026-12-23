@@ -255,8 +255,8 @@ public class SparkConnectorOptions {
                     .longType()
                     .defaultValue(0L)
                     .withDescription(
-                            "Target number of rows per task for splitting a single Parquet file of an append "
-                                    + "table. Set to zero to disable splitting.");
+                            "Target rows per task for a single Parquet file in an ordinary append "
+                                    + "table. Does not apply to Data Evolution tables. Set to zero to disable splitting.");
 
     public static final ConfigOption<Boolean> FORMAT_TABLE_REPAIR_COLLECT_STATISTICS =
             key("format-table.repair.collect-statistics")

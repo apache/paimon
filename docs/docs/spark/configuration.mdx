@@ -159,8 +159,12 @@ splitting. The reader enforces exact row positions even if Parquet cannot skip p
 After runtime partition pruning, the scan does not introduce new ranges because Spark
 may have already planned a single-partition aggregate.
 
-This applies only to plain, single-file Parquet partitions of ordinary append tables.
-Bucket grouping, pushed limits, top-N, metadata, row tracking, data evolution, deletion
+Only single-file Parquet tasks on ordinary append tables are eligible. The ranges
+refer to physical positions in one file. Data Evolution tables align columns across
+files by row ID and keep their existing read plan. Other formats such as ORC can
+reread earlier rows for each task and are excluded.
+
+Bucket grouping, pushed limits, top-N, metadata, row tracking, deletion
 vectors and query authorization keep the original partitions. Scans that ignore corrupt
 or missing files also keep each file intact. Each task opens the file separately.
 Check storage requests, bytes read and task duration before reducing the target.
