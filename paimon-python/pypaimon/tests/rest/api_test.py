@@ -291,6 +291,8 @@ class ApiTest(unittest.TestCase):
             api.create_table(identifier, Schema(options={'scan.version': '1'}))
         with self.assertRaisesRegex(ValueError, 'scan.tag-name.*dynamic option'):
             api.alter_table(identifier, [SchemaChange.set_option('scan.tag-name', 'v1')])
+        with self.assertRaisesRegex(TypeError, 'SchemaChange'):
+            api.alter_table(identifier, [{'action': 'setOption', 'key': 'scan.snapshot-id', 'value': '1'}])
 
     def test_rest_api_parameter_validation(self):
         rest_api = RESTApi.__new__(RESTApi)

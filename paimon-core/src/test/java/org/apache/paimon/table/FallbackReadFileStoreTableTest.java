@@ -415,6 +415,13 @@ public class FallbackReadFileStoreTableTest {
         assertThat(readAndCollect(historical, scan -> {}))
                 .containsExactlyInAnyOrder(Pair.of(1, 10), Pair.of(2, 20), Pair.of(3, 30));
         assertThat(historical.other().coreOptions().scanSnapshotId()).isEqualTo(1L);
+        FallbackReadFileStoreTable restored =
+                (FallbackReadFileStoreTable)
+                        FileStoreTableFactory.create(fileIO, tablePath, historical.schema());
+        assertThat(restored.other().coreOptions().scanSnapshotId()).isEqualTo(1L);
+        assertThat(readAndCollect(restored, scan -> {}))
+                .containsExactlyInAnyOrder(Pair.of(1, 10), Pair.of(2, 20), Pair.of(3, 30));
+
         historical =
                 (FallbackReadFileStoreTable)
                         historical.copy(
