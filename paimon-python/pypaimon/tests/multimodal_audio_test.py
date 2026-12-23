@@ -145,9 +145,16 @@ def test_audio_blob_table(tmp_path):
     rows = {row["id"]: row["audio"] for row in table.scan().to_list()}
     desc = pmm.BlobDescriptor.deserialize(rows[1])
     assert desc.uri.endswith(".blob") and desc.length == 5760044
-    with patch.object(table.raw_table.file_io.uri_reader_factory, "create") as create:
-        pmm.AudioBlobReader(table).read(desc, sample_count=1)
-        create.assert_not_called()
+    file_io = table.raw_table.file_io
+    requests = [pmm.AudioWindowRequest(rows[i], start_sample=1, sample_count=2) for i in (1, 2)]
+    for source in (table, file_io):
+        batch_reader = pmm.AudioBlobReader(source)
+        batch_reader.read_batch(requests)
+        with patch.object(file_io, "read_ranges_coalesced", wraps=file_io.read_ranges_coalesced) as read_ranges:
+            results = batch_reader.read_batch(requests)
+            read_ranges.assert_called_once()
+        for (data, _), sign in zip(results, (1, -1)):
+            np.testing.assert_array_equal(data[:, 0], sign * samples[1:3] / 32768)
     counter = _CountingIO(table.raw_table.file_io)
     reader = pmm.AudioBlobReader(counter)
     reader.read(desc, sample_count=1)
@@ -346,9 +353,10 @@ def test_audio_external_s3_descriptor(tmp_path):
 
     with patch.object(FileIO, "get") as get:
         get.return_value.new_input_stream.side_effect = lambda uri: io.BytesIO(wav)
-        reader = pmm.AudioBlobReader(table)
-        for blob in (serialized, desc):
-            samples, rate = reader.read(blob, start_sample=2, sample_count=3)
-            assert rate == 16000
-            np.testing.assert_array_equal(samples[:, 0], np.arange(2, 5) / 32768)
+        for source in (table, table.raw_table.file_io):
+            reader = pmm.AudioBlobReader(source)
+            for blob in (serialized, desc):
+                samples, rate = reader.read(blob, start_sample=2, sample_count=3)
+                assert rate == 16000
+                np.testing.assert_array_equal(samples[:, 0], np.arange(2, 5) / 32768)
         get.return_value.new_input_stream.assert_called_with(desc.uri)
