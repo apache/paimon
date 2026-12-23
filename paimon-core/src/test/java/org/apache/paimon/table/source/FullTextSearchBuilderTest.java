@@ -666,11 +666,12 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         FileStoreTable selected =
                 option.equals(CoreOptions.SCAN_PRIMARY_BRANCH.key()) ? other : table;
         commitDeletionVectors(selected, 0L, 1L);
-        if (byTag) {
-            selected.replaceTag("saved", selected.latestSnapshot().get().id(), null);
-        }
         assertThat(read.read(plan).results()).containsExactly(0L, 1L);
-        assertThat(builder.executeLocal().results()).isEmpty();
+        if (byTag) {
+            assertThat(builder.executeLocal().results()).containsExactly(0L, 1L);
+        } else {
+            assertThat(builder.executeLocal().results()).isEmpty();
+        }
     }
 
     @Test

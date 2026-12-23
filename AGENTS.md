@@ -17,6 +17,9 @@
 - An in-memory `TableSchema` can carry dynamic options from a previous table copy.
   Preserve the selected snapshot when rebuilding a table or reading across branches.
   Operations that require the branch head must reject historical views.
+- Assume a tag keeps pointing to the same snapshot throughout a read, including planning,
+  retries and worker execution. Do not add checks, fallback paths or extra state to handle
+  concurrent tag replacement or recreation. Keep explicit tag management operations supported.
 - Operators must manually restart affected processes after a table rollback or a branch
   fast-forward. A commit after rollback can reuse a snapshot ID, and a fast-forward can
   replace a snapshot file at the same path. Do not propose or add extra cache invalidation,
