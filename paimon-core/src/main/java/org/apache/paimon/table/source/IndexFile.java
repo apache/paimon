@@ -47,6 +47,11 @@ public class IndexFile {
         return Objects.equals(path, other.path);
     }
 
+    @Override
+    public int hashCode() {
+        return Objects.hash(path);
+    }
+
     public void serialize(DataOutputView out) throws IOException {
         out.writeUTF(path);
     }
