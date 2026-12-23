@@ -134,6 +134,33 @@ def arrow_schemas_compatible(source, target, check_top_level_nullability=True, a
     return True
 
 
+def cast_arrow_read_table(table, schema):
+    """Apply a declared schema to a read table without casting hidden child nulls."""
+    if table.schema == schema:
+        return table
+    # Arrow cast checks every struct child, including the unused slots of NULL
+    # parents. Restore child declarations after validating only visible values.
+    if table.column_names != schema.names:
+        return table.cast(schema)
+    columns = []
+    for i, (column, field) in enumerate(zip(table.columns, schema)):
+        if not field.nullable and column.null_count:
+            raise ValueError(f"Casting field '{field.name}' with null values to non-nullable")
+        if column.type != field.type:
+            # Preserve Arrow's read semantics for casts that can produce NULLs,
+            # e.g. an overflowing decimal inside an array after schema evolution.
+            try:
+                column = column.cast(field.type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+                if not pa.types.is_nested(column.type):
+                    raise
+                column = normalize_arrow_write_nullability(table.select([i]), pa.schema([field])).column(0)
+                if column.type != field.type:
+                    column = column.cast(field.type)
+        columns.append(column)
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
 def normalize_arrow_write_nullability(data, target):
     """Restore declared child nullability after checking visible input values.
 

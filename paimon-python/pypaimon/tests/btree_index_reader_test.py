@@ -363,6 +363,10 @@ class JavaBTreeIndexReaderTest(unittest.TestCase):
                             self.assertEqual(bloom, reader.footer.bloom_filter_handle is not None)
                             for key, expected in self.rows.items():
                                 self.assertEqual(expected, reader.visit_equal(key).results().to_list())
+                            self.assertEqual(
+                                [(key, row) for key in (1, 2, 3) for row in self.rows[key]],
+                                list(reader.iter_key_row_ids(1, 3)))
+                            self.assertEqual([], list(reader.iter_key_row_ids(6, 7)))
                             self.assertEqual([], reader.visit_equal(6).results().to_list())
                             self.assertEqual([], reader.visit_between(6, 7).results().to_list())
                             self.assertEqual(

@@ -35,7 +35,7 @@ from pypaimon.execution.python.globalindex.key_serializer import KeySerializer
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 from pypaimon.execution.python.globalindex.btree.btree_file_footer import BTreeFileFooter
 from pypaimon.execution.python.globalindex.btree.sst_file_reader import SstFileReader
-from pypaimon.execution.python.globalindex.btree.btree_posting_list import add_row_ids
+from pypaimon.execution.python.globalindex.btree.btree_posting_list import add_row_ids, posting_rows
 from pypaimon.execution.python.globalindex.sorted_file_meta_selector import SortedFileMetaSelector
 
 
@@ -163,6 +163,25 @@ class BTreeIndexReader:
                     break
                 yield entry
 
+    def iter_key_row_ids(self, lower, upper):
+        """Yield (key, file-local row ID) in key order for an inclusive range.
+
+        A range bitmap loses the association between each key and its postings.
+        """
+        for key, value in self._range_entries(lower, upper, True, True):
+            for row in posting_rows(value, self.footer.version):
+                yield key, row
+
+    def _range_entries(self, from_key, to_key, from_inclusive, to_inclusive):
+        for entry in self._entries_from(self.key_serializer.serialize(from_key)):
+            key = self.key_serializer.deserialize(entry.key)
+            if not from_inclusive and self.comparator(key, from_key) == 0:
+                continue
+            difference = self.comparator(key, to_key)
+            if difference > 0 or (not to_inclusive and difference == 0):
+                break
+            yield key, entry.value
+
     def _range_query(
         self,
         from_key: object,
@@ -171,17 +190,8 @@ class BTreeIndexReader:
         to_inclusive: bool
     ) -> RoaringBitmap64:
         result = RoaringBitmap64()
-        for entry in self._entries_from(self.key_serializer.serialize(from_key)):
-            key = self.key_serializer.deserialize(entry.key)
-
-            if not from_inclusive and self.comparator(key, from_key) == 0:
-                continue
-
-            difference = self.comparator(key, to_key)
-            if difference > 0 or (not to_inclusive and difference == 0):
-                return result
-
-            add_row_ids(entry.value, self.footer.version, result)
+        for _, value in self._range_entries(from_key, to_key, from_inclusive, to_inclusive):
+            add_row_ids(value, self.footer.version, result)
 
         return result
 

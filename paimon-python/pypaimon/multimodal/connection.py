@@ -224,7 +224,7 @@ class MultimodalConnection:
         is optional for a single source. Episode indices are source-local.
 
         Call select() to project Episode metadata, then to_arrow() or
-        to_arrow_batch_reader(). Requested video columns are
+        to_arrow_batch_reader(). Use to_ray() for distributed reads. Video columns are
         appended as unsigned clip descriptors. No media is decoded or staged.
         The first execution pins the three snapshots for this scan.
         """

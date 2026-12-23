@@ -44,6 +44,7 @@ if sys.version_info >= (3, 7):
     _TEMPORAL_READER = ContextVar("paimon_temporal_reader", default=(None, None))
 
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.multimodal._video_decoder import iter_indexed_frames
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
     _append_stats_arrays, _batch_stats, _merge_stats, _merge_stats_arrays,
@@ -3280,43 +3281,15 @@ class _PyAVVideoDecoder:
             anchor,
             targets,
             decoded):
-        anchor_ordinal, anchor_pts, unused_position = (
-            self._keyframe_index.keyframes[anchor])
-        if isinstance(self._keyframe_index, ContainerFrameIndex):
-            if self._keyframe_index.scale * stream.time_base != 1:
-                raise ValueError("MP4 time base differs from the decoder.")
-        container.seek(
-            int(anchor_pts), backward=True, any_frame=False, stream=stream)
-        ordinal = anchor_ordinal
-        found_anchor = False
-        remaining = set(targets)
+        wanted = set(targets)
         found = {}
-        for frame in container.decode(stream):
-            if not found_anchor:
-                if frame.pts != anchor_pts or not frame.key_frame:
-                    continue
-                found_anchor = True
-            if isinstance(self._keyframe_index, ContainerFrameIndex):
-                timeline = self._keyframe_index.pts
-                if (ordinal >= len(timeline) or frame.pts is None
-                        or frame.pts != timeline[int(ordinal)]):
-                    raise ValueError("Decoded PTS differs from the MP4 sample table.")
-            if ordinal in remaining:
+        for ordinal, frame in iter_indexed_frames(
+                container, stream, self._keyframe_index, anchor, targets[-1]):
+            if ordinal in wanted:
                 found[ordinal] = self._tensor(frame)
-                remaining.remove(ordinal)
-                if not remaining:
-                    decoded.update(found)
-                    for index, tensor in found.items():
-                        self._remember(index, tensor)
-                    return
-            ordinal += 1
-            if ordinal > targets[-1]:
-                break
-        missing = min(remaining) if remaining else targets[-1]
-        raise ValueError(
-            "Cannot decode indexed video frame %d from keyframe %d."
-            % (missing, anchor_ordinal)
-        )
+        decoded.update(found)
+        for index, tensor in found.items():
+            self._remember(index, tensor)
 
     def _video_length(self):
         length = getattr(self._source, "video_length", None)
