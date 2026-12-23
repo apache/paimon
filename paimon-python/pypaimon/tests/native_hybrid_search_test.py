@@ -153,13 +153,7 @@ def test_candidate_refinement_uses_java_semantics_in_both_routes(rest_catalog, i
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.contains('label', 'eep')
-    if index_type == 'bitmap' and not refine:
-        with _core_only(), pytest.raises(NotImplementedError, match='native.enabled=false'):
-            _builder(table, predicate=predicate).execute_local()
-        classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
-        scores = _scores(_builder(classic, predicate=predicate).execute_local())
-    else:
-        scores = _compare(table, predicate=predicate)
+    scores = _compare(table, predicate=predicate)
     assert set(scores) == ({1, 5, 7, 9, 11} if refine or index_type == 'bitmap' else {9, 11})
     assert indexes._ids(table) == list(range(12))
 
@@ -183,9 +177,8 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
     def by_id(row_id):
         return pb.and_predicates([contains, pb.equal('id', row_id)])
 
-    with _core_only(), pytest.raises(NotImplementedError, match='native.enabled=false'):
-        _builder(table, predicate=contains).execute_local()
-    table = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    with _core_only():
+        assert not _scores(_builder(table, predicate=contains).execute_local())
 
     # Full-text refinement applies to the final hit set. Vector search can
     # independently recover proven OR arms before ranking.

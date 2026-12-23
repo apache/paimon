@@ -85,7 +85,7 @@ def _read(table, native, projection=None, filtered=False, limit=None):
     splits = builder.new_scan().plan().splits()
     if native:
         with patch(
-            'pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+            'pypaimon.execution.python.read.table_read.PythonTableRead',
             side_effect=AssertionError('unexpected Python fallback')
         ):
             return read.to_arrow(splits), read.to_arrow_batch_reader(splits).read_all()
@@ -134,11 +134,11 @@ def test_native_update_of_normal_columns_keeps_packed_video_frames(tmp_path, nat
     commit = builder.new_commit()
     try:
         assert any(file.first_row_id is not None for message in messages for file in message.new_files)
-        with patch('pypaimon.execution.native.write.commit.NativeTableCommit.commit',
-                   side_effect=AssertionError('Retained row IDs require Python publication')):
+        with patch('pypaimon.write.backend_dispatch.python_commit',
+                   side_effect=AssertionError('unexpected Python publication')):
             commit.commit(messages)
-        assert commit._native_commit is None
-        assert commit._python_commit is not None
+        assert commit._native_commit is not None
+        assert commit._python_commit is None
     finally:
         commit.close()
     after = _read(table, True)[0].to_pylist()
@@ -175,7 +175,7 @@ def test_native_video_placeholder_preserves_older_frames_but_null_stops_them(tmp
     expected = [dict(row) for row in before]
     expected[1]['left'] = None
     with patch(
-        'pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+        'pypaimon.execution.python.read.table_read.PythonTableRead',
         side_effect=AssertionError('unexpected Python fallback')
     ):
         for result in (read.to_arrow([combined]), read.to_arrow_batch_reader([combined]).read_all()):
@@ -211,7 +211,7 @@ def test_variant_projection_with_full_video_split_stays_native(tmp_path):
     builder = table.new_read_builder().with_projection({
         'score': "try_variant_get(payload, '$.score', 'float')"})
     read = builder.new_read()
-    with patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+    with patch('pypaimon.execution.python.read.table_read.PythonTableRead',
                side_effect=AssertionError('unexpected Python fallback')):
         for result in (read.to_arrow(splits), read.to_arrow_batch_reader(splits).read_all()):
             assert result.to_pydict() == {'score': [1.5] * 6}

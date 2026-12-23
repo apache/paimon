@@ -160,12 +160,6 @@ class NativeTableWrite:
         self._write_native_batch(data, bucket)
 
     def _write_native_batch(self, data, bucket=None):
-        # Arrow's C Data importer can apply a sliced STRUCT offset twice to a
-        # nested STRUCT. Rebase only those columns before handing them to Rust.
-        for i, field in enumerate(data.schema):
-            if pa.types.is_struct(field.type) and data.column(i).offset and any(
-                    pa.types.is_struct(child.type) for child in field.type):
-                data = data.set_column(i, field, pa.concat_arrays([data.column(i)]))
         if data.num_rows:
             # A failed native write may already have produced files. Never
             # retry that batch through Python after this point.

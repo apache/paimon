@@ -112,16 +112,12 @@ class NativeTableRead:
                 "the table uses an unsupported BLOB view")
         from pypaimon.execution.native.read.split_adapter import native_split_from_python
         rust_splits = []
-        vortex_batch_size = None
         for split in splits:
             for data_file in split.files:
                 name = data_file.file_name.lower()
                 if (not name.endswith(_NATIVE_READ_FILE_SUFFIXES)
                         and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
                     unsupported_native("a split contains a file unsupported by the native reader")
-                if name.endswith('.vortex') and vortex_batch_size is None:
-                    # RC2 may return a complete file in one batch.
-                    vortex_batch_size = max(1, read.table.options.read_batch_size())
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
                 rust_split = native_split_from_python(split, ranges_use_row_ids=(
@@ -139,7 +135,7 @@ class NativeTableRead:
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             raise
-        return self.convert_batches(batches, schema, vortex_batch_size)
+        return self.convert_batches(batches, schema)
 
     def _read_kwargs(self, blob_parallelism=None):
         read = self._read
@@ -156,7 +152,7 @@ class NativeTableRead:
             kwargs['include_row_kind'] = True
         return kwargs
 
-    def convert_batches(self, batches, schema, batch_size=None):
+    def convert_batches(self, batches, schema):
         read = self._read
         failure = None
         try:
@@ -165,14 +161,7 @@ class NativeTableRead:
                     continue
                 batch = self._prepare_batch(batch)
                 batch = read._project_batch_to_output(batch)
-                batch = read._try_to_pad_batch_by_schema(batch, schema)
-                if batch_size is None or batch.num_rows <= batch_size:
-                    yield batch
-                else:
-                    # Older Vortex readers may return a single batch even
-                    # when the Python Vortex package is unavailable.
-                    for offset in range(0, batch.num_rows, batch_size):
-                        yield batch.slice(offset, batch_size)
+                yield read._try_to_pad_batch_by_schema(batch, schema)
         except BaseException as error:
             failure = error
             raise

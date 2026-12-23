@@ -39,7 +39,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import validate_decimal_formats
 from pypaimon.schema.table_schema import TableSchema
 
 
@@ -202,7 +201,6 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
             identifier = Identifier.from_string(identifier)
         check_not_branch(identifier, "create_table")
         check_not_system_table(identifier, "create_table")
-        validate_decimal_formats(schema)
         return filesystem_call(self._native.create_table, schema_json(schema), ignore_if_exists, identifier=identifier)
 
     def alter_table(self, identifier: Union[str, Identifier], changes: List[SchemaChange],

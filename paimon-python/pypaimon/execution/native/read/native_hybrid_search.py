@@ -20,7 +20,6 @@
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.read.native_search_plan import _unrefined_string_fields
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.table_factory import is_rust_table
 
@@ -63,21 +62,6 @@ def try_native_hybrid_search(builder, executor=None):
     if configured is None:
         return None
     table, native = configured
-    if _unrefined_string_fields(builder):
-        # Capture one snapshot for both routes. Centroid vectors still need Rust.
-        results = []
-        for route in _captured_routes(builder, native):
-            search = route.search_builder
-            if executor is None:
-                result = route.execute_local()
-            elif route.route.is_vector():
-                plan = search.new_vector_search_scan().scan()
-                result = search.new_vector_search_read().read_plan(plan, executor=executor)
-            else:
-                plan = search.new_full_text_scan().scan()
-                result = search.new_full_text_read().read_plan(plan, executor=executor)
-            results.append(builder.to_route_result(route, result))
-        return rank_hybrid_results(builder, results)
     # Propagate execution failures: retrying Python can select a newer snapshot.
     if executor is None:
         result = native.execute()

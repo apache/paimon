@@ -569,9 +569,40 @@ def test_authorized_index_operations_keep_empty_native_results(rest_catalog):
         native.build.assert_called_once_with()
 
 
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('kind', ['btree', 'bitmap', 'full-text'])
+@pytest.mark.parametrize('restricted', [False, True])
+def test_native_index_maintenance_authorizes_build_and_drop(rest_catalog, kind, restricted):
+    catalog, server = rest_catalog
+    table = _create(catalog)
+    _append(table, ROWS)
+    catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
+    table = catalog.get_table(table.identifier)
+    name = table.identifier.get_full_name()
+    server.table_query_auth_store[name] = AuthTableQueryResponse()
+    with patch.object(PythonGlobalIndexBuilder, '_build_sorted_index',
+                      side_effect=AssertionError('unexpected Python index build')):
+        if restricted:
+            server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'name': '{"name":"NULL"}'})
+            with pytest.raises(RuntimeError, match='unrestricted'):
+                table.create_global_index('name', index_type=kind)
+            assert not _files(table)
+            server.table_query_auth_store[name] = AuthTableQueryResponse()
+        assert table.create_global_index('name', index_type=kind)
+        assert _files(table)
+        if restricted:
+            server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'name': '{"name":"NULL"}'})
+            with pytest.raises(RuntimeError, match='unrestricted'):
+                table.drop_global_index('name', index_type=kind)
+            assert _files(table)
+        else:
+            assert table.drop_global_index('name', index_type=kind)
+            assert not _files(table)
+
+
 @pytest.mark.parametrize('restricted', [False, True])
 @pytest.mark.execution_defaults
-def test_query_authorization_requires_explicit_python_for_unsupported_builds(rest_catalog, restricted):
+def test_native_build_error_does_not_retry_python_authorization(rest_catalog, restricted):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 

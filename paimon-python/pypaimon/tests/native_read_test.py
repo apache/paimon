@@ -818,14 +818,17 @@ def test_native_format_read_uses_native_path(file_format):
     native.assert_called_once()
 
 
-def test_native_vortex_read_respects_batch_size():
-    read = _table_read()
-    read.table.options.read_batch_size.return_value = 2
-    split = _Split('data.vortex')
-    split.files[0].row_count = 3
-    split._native_split = object()
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1, 2, 3])]):
-        batches = NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
+@pytest.mark.native_plan
+def test_native_vortex_read_respects_batch_size(tmp_path):
+    import pypaimon.multimodal as pm
+
+    data = pa.Table.from_batches([_id_batch([1, 2, 3])])
+    table = pm.connect(options={'warehouse': str(tmp_path), 'native.enabled': True}).create_table(
+        'batches', schema=data.schema, options={'file.format': 'vortex', 'read.batch-size': '2'})
+    table.add(data)
+    builder = table.raw_table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    with builder.new_read().to_arrow_batch_reader(splits) as batches:
         assert [batch.column(0).to_pylist() for batch in batches] == [[1, 2], [3]]
 
 

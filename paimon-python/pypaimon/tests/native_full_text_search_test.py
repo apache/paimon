@@ -79,7 +79,6 @@ def _compare(table, *, expect_native=True, **kwargs):
     with patch.object(DataEvolutionFullTextRead, 'read_plan', autospec=True,
                       side_effect=DataEvolutionFullTextRead.read_plan) as read:
         if not expect_native:
-            # RC2 cannot preserve exact bitmap matches without data refinement.
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 _builder(table, **kwargs).execute_local()
             read.assert_not_called()
@@ -148,7 +147,7 @@ def test_candidate_filter_refinement_retains_full_corpus_scores(
     table.create_global_index('label', index_type=index_type)
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     predicate = getattr(table.new_read_builder().new_predicate_builder(), method)('label', literal)
-    scores = _compare(table, predicate=predicate, expect_native=refine or index_type == 'btree')
+    scores = _compare(table, predicate=predicate)
     assert set(scores) == ({1, 5, 7, 9, 11} if refine or index_type == 'bitmap' else {9, 11})
     full = _compare(table)
     assert scores == pytest.approx({row_id: full[row_id] for row_id in scores}, abs=1e-6)
@@ -168,7 +167,7 @@ def test_bitmap_string_leaves_stay_exact_in_compounds(rest_catalog, refine, comp
     candidate = getattr(pb, method)('label', literal)
     predicate = (pb.and_predicates([pb.is_not_null('label'), candidate]) if compound == 'and'
                  else pb.or_predicates([pb.equal('label', 'drop'), candidate]))
-    rows = set(_compare(table, predicate=predicate, expect_native=refine))
+    rows = set(_compare(table, predicate=predicate))
     indexed = {1, 5, 7} if compound == 'and' else {0, 1, 2, 4, 5, 6, 7}
     assert rows == indexed.union({9, 11} if compound == 'and' else {8, 9, 10, 11})
     assert indexes._ids(table) == list(range(12))
@@ -247,9 +246,8 @@ def test_empty_string_filters_preserve_java_refinement(rest_catalog, refine, par
     predicate = getattr(table.new_read_builder().new_predicate_builder(), method)('label', literal)
     indexed = {0, 4} if method == 'like' and literal == '' else {0, 2, 3, 4, 5, 6}
     raw = ({8} if method == 'like' and literal == '' else {8, 10, 11}) if partial else set()
-    native = refine or method == 'startswith' or index_type == 'btree'
     expected = (indexed if refine or method == 'startswith' or index_type == 'bitmap' else set()).union(raw)
-    assert set(_compare(table, predicate=predicate, expect_native=native)) == expected
+    assert set(_compare(table, predicate=predicate)) == expected
     assert indexes._ids(table) == list(range(len(labels)))
 
 
@@ -266,7 +264,7 @@ def test_escaped_bitmap_like_is_exact_without_prefix_rewrite(rest_catalog, refin
     table.create_global_index('content', index_type='full-text')
     table.create_global_index('label', index_type='bitmap')
     predicate = table.new_read_builder().new_predicate_builder().like('label', r'ke\%')
-    assert set(_compare(table, predicate=predicate, expect_native=refine)) == {0}
+    assert set(_compare(table, predicate=predicate)) == {0}
     assert indexes._ids(table) == list(range(3))
 
 
@@ -283,13 +281,9 @@ def test_string_filter_uses_indexes_captured_in_transported_plan(rest_catalog):
     indexed = pickle.loads(pickle.dumps(builder.new_full_text_scan().scan()))
     restored = pickle.loads(reader)
     assert set(restored.read_plan(before).results()) == {1, 5, 7}
-    # RC2 cannot refine this predicate using the captured bitmap. Removing
-    # the index from the current table must not change that captured plan.
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        restored.read_plan(indexed)
+    assert set(restored.read_plan(indexed).results()) == {1, 5, 7}
     table.drop_global_index('label', index_type='bitmap')
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        builder.new_full_text_read().read_plan(indexed)
+    assert set(builder.new_full_text_read().read_plan(indexed).results()) == {1, 5, 7}
     assert set(builder.execute_local().results()) == {1, 5, 7}
 
 

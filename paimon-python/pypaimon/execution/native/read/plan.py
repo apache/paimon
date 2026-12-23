@@ -227,14 +227,6 @@ class NativeTableScan:
                 and not scan.table.trimmed_primary_keys:
             return False
         options = scan.table.options.options
-        # RC2 uses the complete snapshot's scalar indexes and drops deletion
-        # vectors attached to files older than a creation-time cutoff.
-        if ((options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
-             or options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS))
-                and scan.table.options.data_evolution_enabled()
-                and (scan.table.options.deletion_vectors_enabled()
-                     or (request.predicate is not None and scan.table.options.global_index_enabled()))):
-            return False
         return not options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG)
 
     def _native_global_index_result_supported(self, request: Optional[ScanRequest] = None) -> bool:

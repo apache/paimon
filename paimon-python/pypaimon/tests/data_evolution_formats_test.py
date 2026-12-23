@@ -1384,8 +1384,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
             'vector.file.format': vector_format,
-            # Keep each Vortex file within a single RC2 native batch.
-            'read.batch-size': '2' if vector_format == 'vortex' else '1',
+            'read.batch-size': '1',
         })
         name = 'default.incremental_vector_blob_' + vector_format
         if partitioned:
@@ -1424,7 +1423,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         def read_splits(reader, splits):
             if not native:
                 return reader.new_read().to_arrow(splits)
-            with patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+            with patch('pypaimon.execution.python.read.table_read.PythonTableRead',
                        side_effect=AssertionError('unexpected Python column merge')):
                 return reader.new_read().to_arrow(splits)
 
@@ -1463,7 +1462,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         check('3,5', {'_ROW_ID': [0, 2], 'embedding': [[1., 2.], None], 'v2': [None, [7., 8.]]})
         for window, count in [({}, 3), ({'incremental-between': '3,5'}, 2)]:
             with self.subTest(empty_projection=window):
-                rb = table.copy({'read.native.enabled': 'false', **window}).new_read_builder().with_projection([])
+                rb = table.copy(window).new_read_builder().with_projection([])
                 self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (count, 0))
         rb = table.copy({'incremental-between': '3,5'}).new_read_builder().with_projection(['_ROW_ID', 'embedding'])
         splits = rb.new_scan().with_row_ranges([Range(2, 2)]).plan().splits()

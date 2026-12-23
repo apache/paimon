@@ -93,9 +93,7 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
         predicate = reader.new_predicate_builder().equal('ts', datetime.datetime(2024, 1, 2))
         reader.with_filter(predicate).with_projection(['id'])
         with mock.patch('pypaimon.read.read_dispatch._python_scan_execution',
-                        side_effect=AssertionError('Python scan fallback')), \
-                mock.patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
-                           side_effect=AssertionError('Python Vortex read fallback')):
+                        side_effect=AssertionError('Python scan fallback')):
             plan = reader.new_scan().plan()
             result = reader.new_read().to_arrow(plan.splits())
         self.assertEqual({'id': [2]}, result.to_pydict())
@@ -107,11 +105,11 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
             'read.batch-size': '2', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
         reader = table.new_read_builder().with_projection(['id'])
         splits = reader.new_scan().plan().splits()
-        with mock.patch('pypaimon.execution.native.read.table_read.native_read',
-                        side_effect=AssertionError('RC2 would load the entire Vortex file')) as native, \
+        from pypaimon.execution.native.read.table_read import native_read
+        with mock.patch('pypaimon.execution.native.read.table_read.native_read', wraps=native_read) as native, \
                 reader.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
             self.assertEqual([[1, 2], [3, 4]], [batch.column(0).to_pylist() for batch in batches])
-        native.assert_not_called()
+        native.assert_called_once()
 
     @pytest.mark.python_read
     def test_float_filters_reach_vortex(self):

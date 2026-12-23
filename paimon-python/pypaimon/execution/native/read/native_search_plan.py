@@ -20,9 +20,8 @@
 from copy import copy, deepcopy
 import json
 
-from pypaimon.execution import require_native, unsupported_native
+from pypaimon.execution import require_native
 from pypaimon.common.json_util import JSON
-from pypaimon.common.like_optimization import string_match_fields
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.native.table import _partition_fields
@@ -36,13 +35,6 @@ from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResu
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
-
-
-def _unrefined_string_fields(builder):
-    """RC2 needs the planned scalar shards to decide which string matches are exact."""
-    if builder._filter is None or builder._table.options.global_index_filter_refine_from_data():
-        return set()
-    return string_match_fields(builder._filter)
 
 
 def _range(value):
@@ -230,28 +222,6 @@ class NativeSearchRead:
         self._full_text = full_text
         self._builder = builder
         self._batch = batch
-        self._string_fields = set() if primary_key or builder is None else _unrefined_string_fields(builder)
-
-    def _validate_filter(self, plan):
-        # Use only the supplied plan. The latest manifest can change after planning.
-        if not self._string_fields:
-            return
-        ids = {field.id for field in self._table.fields if field.name in self._string_fields}
-        bitmaps, btrees = set(), set()
-        for split in plan.splits():
-            if isinstance(split, IndexVectorSearchSplit) and any(
-                    f.global_index_meta.is_centroid_index() for f in split.vector_index_files):
-                return
-            for file in getattr(split, 'scalar_index_files', ()):
-                meta = file.global_index_meta
-                if meta is None or meta.index_field_id not in ids or meta.extra_field_ids:
-                    continue
-                if file.index_type == 'bitmap':
-                    bitmaps.add(meta.index_field_id)
-                elif file.index_type == 'btree':
-                    btrees.add(meta.index_field_id)
-        if bitmaps and (self._full_text or bitmaps & btrees):
-            unsupported_native('unrefined string predicates on these scalar indexes')
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -267,7 +237,6 @@ class NativeSearchRead:
         return self._native
 
     def _plan(self, plan):
-        self._validate_filter(plan)
         if (self._primary_key and isinstance(plan, (PrimaryKeyVectorScanPlan, PrimaryKeyFullTextScanPlan))
                 and plan.snapshot() is None and plan.snapshot_id):
             snapshot = self._table.snapshot_manager().get_snapshot_by_id(plan.snapshot_id)
@@ -307,8 +276,7 @@ class NativeSearchRead:
             finally:
                 callback.cancel()
                 callback.raise_if_failed()
-        return [_result(self._table, result, False)
-                for result in results]
+        return [_result(self._table, result, self._primary_key) for result in results]
 
     def _validate_task_execution(self):
         if self._primary_key or not self._table.options.data_evolution_enabled():

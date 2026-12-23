@@ -28,16 +28,16 @@ from pypaimon.write.backend_dispatch import python_commit
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    return _create_table(tmp_path)
+
+
+def _create_table(tmp_path, **options):
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), **options})
     catalog.create_database("db", True)
     schema = Schema.from_pyarrow_schema(
         pa.schema([("id", pa.int64())]),
         options={"commit.discard-duplicate-files": "true",
-                 "row-tracking.enabled": "true",
-                 "write.native.enabled": "false",
-                 "read.native.enabled": "false",
-                 "scan.native-plan.enabled": "false",
-                 "commit.native.enabled": "false"})
+                 "row-tracking.enabled": "true"})
     catalog.create_table("db.t", schema, False)
     return catalog.get_table("db.t")
 
@@ -71,7 +71,9 @@ def test_replay_from_another_commit_user(table):
     assert latest.next_row_id == first.next_row_id
 
 
-def test_retry_discards_only_files_published_by_concurrent_append(table):
+def test_retry_discards_only_files_published_by_concurrent_append(tmp_path):
+    # This fault injection targets the Python snapshot publisher.
+    table = _create_table(tmp_path, **{"native.enabled": False})
     _publish(table, _prepare(table, 0))
     shared = _prepare(table, 1)
     fresh = _prepare(table, 2)
@@ -108,12 +110,15 @@ def test_disabled_by_default():
     assert not CoreOptions(Options({})).commit_discard_duplicate_files()
 
 
-def test_enabled_option_selects_python_commit(table):
+def test_enabled_option_keeps_selected_commit_backend(table):
     messages = _prepare(table, 1)
-    with patch.object(table.options, "native_commit_enabled", return_value=True), \
-            patch("pypaimon.write.backend_dispatch.try_prepare_native",
-                  side_effect=AssertionError("must filter files before publication")):
-        _publish(table, messages)
+    commit = table.new_batch_write_builder().new_commit()
+    try:
+        commit.commit(messages)
+        assert (commit._native_commit is not None) == table.options.native_commit_enabled()
+        assert (commit._python_commit is None) == table.options.native_commit_enabled()
+    finally:
+        commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1
 
 

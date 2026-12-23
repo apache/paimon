@@ -80,6 +80,29 @@ def _ids(table, result):
     return sorted(_rows(table, result).column('id').to_pylist())
 
 
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('execution', ['local', 'ray'])
+def test_authorized_vector_build_uses_native_grant(rest_catalog, monkeypatch, execution):
+    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, server = rest_catalog
+    table = _table(catalog)
+    indexes._append(table, ROWS, SCHEMA)
+    catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
+    table = catalog.get_table(table.identifier)
+    if execution == 'ray':
+        monkeypatch.setitem(sys.modules, 'ray', _Ray())
+    name = table.identifier.get_full_name()
+    server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'status': '{"name":"NULL"}'})
+    with pytest.raises(RuntimeError, match='unrestricted'):
+        table.create_global_index('embedding', 'ivf-flat', options=RANGE, execution=execution)
+    assert not indexes._files(table)
+    server.table_query_auth_store[name] = AuthTableQueryResponse()
+    assert table.create_global_index('embedding', 'ivf-flat', options=RANGE, execution=execution)
+    assert indexes._files(table)
+
+
 def test_centroid_hybrid_string_filter_without_python_text_reader(catalog):
     from pypaimon.tests.vector_search_filter_test import match_query
 

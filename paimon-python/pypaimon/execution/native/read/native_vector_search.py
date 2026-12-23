@@ -18,11 +18,10 @@
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import _native_table, _options_to_native
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
+from pypaimon.execution.native.read.native_search_plan import _result
 
 
 def _native_vector_builder(builder, batch=False):
@@ -33,8 +32,6 @@ def _native_vector_builder(builder, batch=False):
     """
     table = builder._table
     if not is_rust_table(table):
-        return None
-    if batch and builder._is_primary_key_vector_search():
         return None
     if not native_runtime_available():
         return None
@@ -69,15 +66,11 @@ def try_native_vector_search(builder, queries, batch=False):
     if native is None:
         return None
     table = builder._table
-    if _unrefined_string_fields(builder) and not builder._is_primary_key_vector_search():
-        scan = builder.new_vector_search_scan().scan()
-        if batch:
-            return builder.new_batch_vector_search_read().read_batch_plan(scan)
-        return builder.new_vector_search_read().read_plan(scan)
     # Once the Native route is chosen, errors must not trigger another search
     # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)
     result = native.execute()
+    primary_key = builder._is_primary_key_vector_search()
     if batch:
-        return [DictBasedScoredIndexResult(item.row_ids()) for item in result]
-    return _result(table, result, builder._is_primary_key_vector_search())
+        return [_result(table, item, primary_key) for item in result]
+    return _result(table, result, primary_key)

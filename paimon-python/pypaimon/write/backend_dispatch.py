@@ -213,9 +213,6 @@ def prepare_native_commit(owner, messages, *, batch=False):
     if not owner.table.options.native_commit_enabled():
         return None
 
-    if owner.table.options.commit_discard_duplicate_files() is True:
-        unsupported_native('commit.discard-duplicate-files')
-
     def prepare():
         from pypaimon.execution.native.write.commit import prepare_native_commit as prepare_commit
         return prepare_commit(owner, messages, batch=batch)
