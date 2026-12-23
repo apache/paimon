@@ -47,6 +47,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,8 +79,7 @@ public class DataEvolutionRangeShuffle implements Serializable {
 
     private static FileStoreTable rewriteTable(FileStoreTable table) {
         Map<String, String> options =
-                DataEvolutionCompactTask.compactOptions(
-                        table.coreOptions(), DataEvolutionCompactTask.BLOB_COMPACT_READ_OPTIONS);
+                new HashMap<>(DataEvolutionCompactTask.BLOB_COMPACT_READ_OPTIONS);
         // A replacement must fail if the source cannot be read in full.
         options.put(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "false");
         options.put(CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), "false");

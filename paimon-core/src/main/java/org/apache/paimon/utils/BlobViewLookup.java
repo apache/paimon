@@ -78,7 +78,7 @@ public class BlobViewLookup {
         PreloadedBlobViews cached = preloadDescriptors(catalogContext, viewStructs, catalogLoader);
         return new BlobViewResolver() {
 
-            private final Map<Identifier, Pair<UriReader, Boolean>> cache = new HashMap<>();
+            private final Map<Identifier, UriReader> cache = new HashMap<>();
 
             @Override
             public void resolve(BlobView blobView) {
@@ -91,21 +91,18 @@ public class BlobViewLookup {
                     }
                     throw missingBlobViewStruct(viewStruct, cached);
                 }
-                Pair<UriReader, Boolean> source =
+                UriReader uriReader =
                         cache.computeIfAbsent(
                                 viewStruct.identifier(),
                                 identifier -> {
                                     try (Catalog catalog = catalogLoader.create(catalogContext)) {
-                                        Table table = catalog.getTable(identifier);
-                                        return Pair.of(
-                                                UriReader.fromFile(table.fileIO()),
-                                                CoreOptions.fromMap(table.options())
-                                                        .blobAccessLogEnabled());
+                                        return UriReader.fromFile(
+                                                catalog.getTable(identifier).fileIO());
                                     } catch (Exception e) {
                                         throw new RuntimeException(e);
                                     }
                                 });
-                blobView.resolve(source.getLeft(), descriptor, source.getRight());
+                blobView.resolve(uriReader, descriptor);
             }
 
             @Override

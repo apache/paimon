@@ -19,6 +19,7 @@
 package org.apache.paimon;
 
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BlobAccessLogger;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.format.FileFormatDiscover;
@@ -109,7 +110,7 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
                         rowType,
                         options,
                         pathFactory(),
-                        options.blobAccessLogEnabled() ? tableIdentifier : null)
+                        BlobAccessLogger.isEnabled() ? tableIdentifier : null)
                 .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 

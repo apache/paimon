@@ -23,7 +23,6 @@ import org.apache.paimon.data.BlobConsumer;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobFetchMetricReporter;
 import org.apache.paimon.data.BlobPlaceholder;
-import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -135,11 +134,8 @@ final class RawBlobElementSerializer implements BlobElementSerializer {
         }
 
         @Override
-        public Object read(
-                long payloadPosition,
-                long payloadLength,
-                @Nullable BlobViewStruct accessLogReference) {
-            return readBlob(payloadPosition, payloadLength, accessLogReference);
+        public Object read(long payloadPosition, long payloadLength) {
+            return readBlob(payloadPosition, payloadLength);
         }
 
         @Override

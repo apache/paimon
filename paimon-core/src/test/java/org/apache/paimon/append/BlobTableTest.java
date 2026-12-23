@@ -19,7 +19,6 @@
 package org.apache.paimon.append;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.append.dataevolution.DataEvolutionBlobCompactTask;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.catalog.Identifier;
@@ -1150,8 +1149,8 @@ public class BlobTableTest extends TableTestBase {
         FileStoreTable view = getTable(viewId);
         write(view, GenericRow.of(1, Blob.fromView(new BlobViewStruct(identifier(), fieldId, 2L))));
 
-        Map<String, String> descriptorOptions =
-                Collections.singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true");
+        FileStoreTable descriptors =
+                source.copy(Collections.singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"));
 
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         OutputStreamAppender appender =
@@ -1165,27 +1164,12 @@ public class BlobTableTest extends TableTestBase {
         appender.start();
         logger.addAppender(appender);
         try {
-            logger.setLevel(Level.INFO);
-            BlobDescriptor descriptor =
-                    readBlobForAccessLog(source.copy(descriptorOptions), 2, 2).toDescriptor();
-            assertThat(readBlobForAccessLog(view, 1, 0).toData()).isEqualTo(blobBytes);
-            List<DataFileMeta> blobFiles =
-                    source.store().newScan().plan().files().stream()
-                            .map(ManifestEntry::file)
-                            .filter(file -> isBlobFile(file.fileName()))
-                            .collect(Collectors.toList());
-            Map<String, String> includeCompaction =
-                    Collections.singletonMap(
-                            CoreOptions.BLOB_ACCESS_LOG_INCLUDE_COMPACTION.key(), "true");
-            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, blobFiles)
-                    .doCompact(source.copy(includeCompaction), commitUser);
+            logger.setLevel(Level.DEBUG);
+            BlobDescriptor descriptor = readBlobs(descriptors, 2, 2, 2).get(0).toDescriptor();
+            assertThat(readBlobs(view, 1, 0, 0).get(0).toData()).isEqualTo(blobBytes);
             assertThat(output.size()).isZero();
 
-            catalog.alterTable(
-                    identifier(),
-                    SchemaChange.setOption(CoreOptions.BLOB_ACCESS_LOG_ENABLED.key(), "true"),
-                    false);
-            source = getTableDefault();
+            logger.setLevel(Level.TRACE);
             String identity =
                     String.format(
                             " source_table=%s field_id=%s row_id=2%n",
@@ -1193,21 +1177,19 @@ public class BlobTableTest extends TableTestBase {
             String contentEvent = "event=CONTENT_ACCESS" + identity;
             String descriptorEvent = "event=DESCRIPTOR_ACCESS" + identity;
 
-            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, blobFiles)
-                    .doCompact(source, commitUser);
-            assertThat(output.size()).isZero();
-            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, blobFiles)
-                    .doCompact(source.copy(includeCompaction), commitUser);
-            assertThat(output.toString(StandardCharsets.UTF_8.name()))
-                    .contains(descriptorEvent, contentEvent);
-            output.reset();
-
-            assertThat(readBlobForAccessLog(source, 2, 2).toData()).isEqualTo(blobBytes);
+            assertThat(readBlobs(source, 2, 2, 2).get(0).toData()).isEqualTo(blobBytes);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
             output.reset();
 
-            Blob ref = readBlobForAccessLog(source.copy(descriptorOptions), 2, 2);
+            List<Blob> refs = readBlobs(descriptors, 2, 1, 2);
             assertThat(output.size()).isZero();
+            // Access the previous row after the reader has advanced.
+            assertThat(refs.get(0).toData()).containsExactly((byte) 0);
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .isEqualTo(contentEvent.replace("row_id=2", "row_id=1"));
+            output.reset();
+
+            Blob ref = refs.get(1);
             assertThat(ref.toDescriptor()).isEqualTo(descriptor);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
             try (SeekableInputStream stream = ref.newInputStream()) {
@@ -1225,7 +1207,7 @@ public class BlobTableTest extends TableTestBase {
                     .isEqualTo(contentEvent + contentEvent);
             output.reset();
 
-            Blob resolved = readBlobForAccessLog(view, 1, 0);
+            Blob resolved = readBlobs(view, 1, 0, 0).get(0);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
             assertThat(resolved.toData()).isEqualTo(blobBytes);
             assertThat(output.toString(StandardCharsets.UTF_8.name()))
@@ -1250,16 +1232,16 @@ public class BlobTableTest extends TableTestBase {
         }
     }
 
-    private static Blob readBlobForAccessLog(FileStoreTable table, int column, long rowId)
+    private static List<Blob> readBlobs(FileStoreTable table, int column, int from, int to)
             throws IOException {
         ReadBuilder builder = table.newReadBuilder().withProjection(new int[] {column});
-        builder.withRowRanges(Collections.singletonList(new Range(rowId, rowId)));
+        builder.withRowRanges(Collections.singletonList(new Range(from, to)));
         List<Blob> blobs = new ArrayList<>();
         builder.newRead()
                 .createReader(builder.newScan().plan())
                 .forEachRemaining(row -> blobs.add(row.getBlob(0)));
-        assertThat(blobs.size()).isEqualTo(1);
-        return blobs.get(0);
+        assertThat(blobs.size()).isEqualTo(to - from + 1);
+        return blobs;
     }
 
     @Test

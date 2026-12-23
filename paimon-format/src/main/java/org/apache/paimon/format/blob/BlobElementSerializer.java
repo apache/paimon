@@ -84,9 +84,8 @@ interface BlobElementSerializer {
 
         Object placeholder();
 
-        Object read(
-                long payloadPosition,
-                long payloadLength,
-                @Nullable BlobViewStruct accessLogReference);
+        void setAccessLogReference(BlobViewStruct reference);
+
+        Object read(long payloadPosition, long payloadLength);
     }
 }

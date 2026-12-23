@@ -82,9 +82,7 @@ public class BlobRef implements Blob {
 
     @Override
     public BlobDescriptor toDescriptor() {
-        if (accessLogReference != null) {
-            BlobAccessLogger.logDescriptor(accessLogReference);
-        }
+        BlobAccessLogger.logDescriptor(accessLogReference);
         return descriptor;
     }
 
@@ -100,9 +98,7 @@ public class BlobRef implements Blob {
     }
 
     void logContentAccess() {
-        if (accessLogReference != null) {
-            BlobAccessLogger.logContent(accessLogReference);
-        }
+        BlobAccessLogger.logContent(accessLogReference);
     }
 
     /** Package-private, see {@link ReusingBlobRefStreamProvider}. */

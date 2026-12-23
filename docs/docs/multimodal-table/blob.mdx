@@ -481,15 +481,15 @@ For details about the blob file format structure, see [File Format - BLOB](../co
 | `row-tracking.enabled` | `false` | Set to `true` for Data Evolution append tables. |
 | `data-evolution.enabled` | `false` | Set to `true` for Data Evolution append tables. |
 | `blob-as-descriptor` | `false` | Return descriptors instead of payload bytes. Can be changed with `ALTER TABLE`. See [video reads](./video#read-frames) for engine-specific behavior. |
-| `blob-access-log.enabled` | `false` | Log BLOB descriptor and content access in the Java reader. Enable on the source table, including when it is accessed through BLOB views. |
-| `blob-access-log.include-compaction` | `false` | Include Data Evolution compaction reads when `blob-access-log.enabled` is `true`. These events have the same format as query reads. |
 | `blob.target-file-size` | `target-file-size` | Target size for managed BLOB files. |
 | `blob-write-null-on-missing-file` | `false` | On Flink writes, write `NULL` and warn if an input descriptor references a missing file. |
 | `blob-view.resolve.enabled` | `true` | Set to `false` when forwarding serialized BLOB view references. |
 | `video-frame-field` | Not set | Comma-separated scalar BLOB fields using the [video pack format](./video). |
 
-The Java reader logs the source table, BLOB field ID, and row ID at INFO level under
-`org.apache.paimon.data.BlobAccessLogger`. For managed `.blob` files and resolved BLOB views,
+To log BLOB access, set `org.apache.paimon.data.BlobAccessLogger` to `TRACE` in the Java
+reader's logging configuration. This applies to all tables and includes compaction reads
+in the same logging context. Each event identifies the source table, BLOB field ID, and row ID.
+For managed `.blob` files and resolved BLOB views,
 `DESCRIPTOR_ACCESS` records retrieving an object's descriptor, including during view resolution.
 `CONTENT_ACCESS` records a successful inline read or a successful stream open. For a `BlobRef`,
 opening the stream counts once, including inside `toData()`, even if no bytes are read or a later

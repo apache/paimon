@@ -21,6 +21,8 @@ package org.apache.paimon.data;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 /** Emits access events for identified BLOB values. */
 public final class BlobAccessLogger {
 
@@ -28,17 +30,21 @@ public final class BlobAccessLogger {
 
     private BlobAccessLogger() {}
 
-    public static void logDescriptor(BlobViewStruct reference) {
+    public static boolean isEnabled() {
+        return LOG.isTraceEnabled();
+    }
+
+    static void logDescriptor(@Nullable BlobViewStruct reference) {
         log("DESCRIPTOR_ACCESS", reference);
     }
 
-    public static void logContent(BlobViewStruct reference) {
+    public static void logContent(@Nullable BlobViewStruct reference) {
         log("CONTENT_ACCESS", reference);
     }
 
-    private static void log(String event, BlobViewStruct reference) {
-        if (LOG.isInfoEnabled()) {
-            LOG.info(
+    private static void log(String event, @Nullable BlobViewStruct reference) {
+        if (reference != null && isEnabled()) {
+            LOG.trace(
                     "event={} source_table={} field_id={} row_id={}",
                     event,
                     reference.identifier().getFullName().replace("\r", "%0D").replace("\n", "%0A"),
