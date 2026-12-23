@@ -31,9 +31,6 @@ import org.apache.paimon.utils.FunctionWithException;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
@@ -52,6 +49,7 @@ import static org.apache.paimon.CoreOptions.SCAN_SNAPSHOT_ID;
 import static org.apache.paimon.CoreOptions.SCAN_TAG_NAME;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP_MILLIS;
+import static org.apache.paimon.CoreOptions.SCAN_VERSION;
 import static org.apache.paimon.CoreOptions.SCAN_WATERMARK;
 import static org.apache.paimon.utils.DateTimeUtils.parseTimestampData;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
@@ -61,8 +59,6 @@ import static org.apache.paimon.utils.SnapshotManager.retryEarliestSnapshot;
 /** The util class of resolve snapshot from scan params for time travel. */
 public class TimeTravelUtil {
 
-    private static final Logger LOG = LoggerFactory.getLogger(TimeTravelUtil.class);
-
     private static final String WATERMARK_PREFIX = "watermark-";
 
     private static final String[] SCAN_KEYS = {
@@ -70,7 +66,8 @@ public class TimeTravelUtil {
         SCAN_TAG_NAME.key(),
         SCAN_WATERMARK.key(),
         SCAN_TIMESTAMP.key(),
-        SCAN_TIMESTAMP_MILLIS.key()
+        SCAN_TIMESTAMP_MILLIS.key(),
+        SCAN_VERSION.key()
     };
 
     @Nullable
@@ -85,6 +82,7 @@ public class TimeTravelUtil {
 
     public static Optional<Snapshot> tryTravelToSnapshot(
             Options options, SnapshotManager snapshotManager, TagManager tagManager) {
+        // Resolve the version first so a dynamic version can override a persisted snapshot ID.
         adaptScanVersion(options, tagManager);
 
         List<String> scanHandleKey = new ArrayList<>(1);
@@ -143,10 +141,6 @@ public class TimeTravelUtil {
     }
 
     public static boolean hasTimeTravelOptions(Options options) {
-        if (options.containsKey(CoreOptions.SCAN_VERSION.key())) {
-            return true;
-        }
-
         for (String key : SCAN_KEYS) {
             if (options.containsKey(key)) {
                 return true;
@@ -155,8 +149,9 @@ public class TimeTravelUtil {
         return false;
     }
 
-    private static void adaptScanVersion(Options options, TagManager tagManager) {
-        String version = options.remove(CoreOptions.SCAN_VERSION.key());
+    /** Replaces scan.version with the corresponding tag, watermark, or snapshot ID in place. */
+    public static void adaptScanVersion(Options options, TagManager tagManager) {
+        String version = options.remove(SCAN_VERSION.key());
         if (version == null) {
             return;
         }

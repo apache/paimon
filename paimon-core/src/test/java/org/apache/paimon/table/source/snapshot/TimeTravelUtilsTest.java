@@ -20,6 +20,7 @@ package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.utils.SnapshotManager;
@@ -29,12 +30,28 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for {@link TimeTravelUtil}. */
 public class TimeTravelUtilsTest extends ScannerTestBase {
+
+    @Test
+    public void testScanVersionConflictsWithTimestamp() {
+        Options options = new Options().set(CoreOptions.SCAN_VERSION, "2");
+        assertThat(TimeTravelUtil.hasTimeTravelOptions(options)).isTrue();
+
+        options.set(CoreOptions.SCAN_TIMESTAMP_MILLIS, 1L);
+        assertThatThrownBy(
+                        () ->
+                                TimeTravelUtil.tryTravelToSnapshot(
+                                        options, table.snapshotManager(), table.tagManager()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("scan.version")
+                .hasMessageContaining("scan.timestamp-millis");
+    }
 
     @Test
     public void testtryTravelToSnapshot() throws Exception {
