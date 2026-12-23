@@ -65,10 +65,6 @@ Use `table.row_type()` for the logical schema, `table.comment()` for the comment
 
 If you previously accessed the `comment` attribute of a format, object, or Iceberg table, use `table.comment()` instead.
 
-Paimon and format tables support batch reads and writes. Object and system tables are read-only. Iceberg tables currently expose metadata only. Unsupported operations raise `NotImplementedError`.
-
-For a Paimon table, `table.resolve_snapshot()` honors the configured tag or time travel options. Use `table.copy_with_snapshot(snapshot)` to keep that view across reads, including an empty view when the snapshot is `None`. Use `table.manifest_file_reader().read_snapshot(snapshot)` to list live data files for a retained snapshot. Format and object tables reject time travel options.
-
 [Read the guide](./catalogs).
 
 ## Batch writes
