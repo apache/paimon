@@ -426,28 +426,31 @@ def test_native_table_source_rejects_invalid_scan_options(tmp_path):
     source = _table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
     source = source.copy({'scan.mode': 'compacted-full'})
     before = set(tmp_path.rglob('*.parquet'))
-    with pytest.raises(ValueError, match='not yet supported|conflicts'):
+    with pytest.raises(NotImplementedError, match='scan.mode=compacted-full'):
         target.new_batch_write_builder().new_update().merge_into(
             source, on=['id'], when_matched=[WhenMatched.update({'value': source_col('value')})])
     assert set(tmp_path.rglob('*.parquet')) == before
     assert _rows(target) == [dict(id=1, value=10, name='old')]
 
 
-def test_native_merge_falls_back_for_creation_time_source(tmp_path):
-    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+@pytest.mark.parametrize('options,expected', [
+    ({'scan.file-creation-time-millis': '1'}, [1, 2]),
+    ({'scan.creation-time-millis': '4102444800000'}, []),
+    ({'scan.mode': 'latest-delta'}, [2]),
+    ({'incremental-between': '1,3'}, [2]),
+])
+def test_native_merge_uses_captured_source_scan(tmp_path, options, expected):
+    target = _table(tmp_path / 'target')
+    source = _append_table(tmp_path / 'source', [dict(id=1, value=11, name='first')])
+    _write_rows(source, _SCHEMA, [dict(id=2, value=22, name='second')])
+    captured = source.copy(options).copy_with_snapshot(source.latest_snapshot())
+    _write_rows(source, _SCHEMA, [dict(id=3, value=33, name='later')])
 
-    target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
-    source = _append_table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
-
-    assert create_native_merge_into(
-        target, source, ['id'], [], [WhenNotMatched('*')],
-        'merge', BATCH_COMMIT_IDENTIFIER) is not None
-
-    source = source.copy({'scan.file-creation-time-millis': '1'})
-    assert create_native_merge_into(
-        target, source, ['id'], [], [WhenNotMatched('*')],
-        'merge', BATCH_COMMIT_IDENTIFIER) is None
+    builder = target.new_batch_write_builder()
+    messages = builder.new_update().merge_into(captured, on=['id'], when_not_matched=[WhenNotMatched('*')])
+    if messages:
+        builder.new_commit().commit(messages)
+    assert [row['id'] for row in _rows(target)] == expected
 
 
 def test_native_table_source_keeps_its_selected_branch(tmp_path):

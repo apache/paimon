@@ -246,7 +246,7 @@ def _validate_native_fuse_binding(table):
 
 
 def _native_table(table, *, for_write=False):
-    """Transport the resolved schema, shared FileIO and captured read view."""
+    """Reuse the catalog binding and FileIO for this schema and its options."""
     from pypaimon.table.table_factory import is_rust_table
 
     if not is_rust_table(table):
@@ -268,36 +268,17 @@ def _native_table(table, *, for_write=False):
         return _load_native_table(table, identifier, options, use_catalog=file_io_options is None,
                                   catalog=catalog)
 
-    if ('_read_snapshot' in vars(table)
-            and _catalog_metastore(table.catalog_environment.catalog_loader) == 'rest'):
-        environment = table.catalog_environment
-        resources = vars(table).setdefault('_pinned_read_resources', {})
-        cache = resources.setdefault('native_table', _ProcessLocalHandles())
-        key = (table.table_path, table.identifier.get_full_name(), table.file_io,
-               environment.uuid, environment.rest_table_response,
-               tuple(sorted(options.items())), _snapshot_json(table._read_snapshot))
-        # Keep core's verified snapshot alive for this captured view, including
-        # ordinary read-option copies. Pickling/forking starts a fresh cache.
-        native = cache.get_or_create(key, load)
-        return _with_native_read_snapshot(table, _with_native_resolved_schema(table, native))
     if catalog is not None:
-        # Each RustTable owns its view. Copies share only the unpinned base
-        # through the environment and retain their own resolved options/schema.
+        # Reads of the same schema and options share a handle across snapshots.
         return _table_handle(table, catalog, identifier, load)
     return load()
-
-
-def _snapshot_json(snapshot):
-    from pypaimon.common.json_util import JSON
-    return None if snapshot is None else JSON.to_json(snapshot)
 
 
 def _table_handle(table, catalog, identifier, create):
     environment = table.catalog_environment
     key = (catalog, identifier.get_full_name(), table.identifier.get_full_name(),
            table.table_path, table.file_io, environment.uuid, environment.rest_table_response,
-           _resolved_schema_json(table), '_read_snapshot' in vars(table),
-           _snapshot_json(vars(table).get('_read_snapshot')))
+           _resolved_schema_json(table))
     handle = vars(table).setdefault('_native_handle', _ProcessLocalHandles())
     return handle.get_or_create(key, create)
 
@@ -439,19 +420,8 @@ def _load_native_table(table, identifier, options, *, use_catalog, catalog=None)
     if table.current_branch() != 'main':
         if rt.branch() != table.current_branch():
             raise RuntimeError("Native table did not resolve the requested branch")
-    return _with_native_read_snapshot(table, rt)
+    return rt
 
 
 def _with_native_resolved_schema(table, native_table):
-    return native_table.copy_with_resolved_schema(
-        _resolved_schema_json(table), branch=table.current_branch(),
-        snapshot_json=_snapshot_json(vars(table).get('_read_snapshot')))
-
-
-def _with_native_read_snapshot(table, native_table):
-    """Attach a captured read view, including a fixed empty snapshot."""
-    # Only explicitly stored state captures a view; None means a fixed empty view.
-    table_state = vars(table)
-    if '_read_snapshot' in table_state:
-        native_table = native_table.copy_with_pinned_snapshot(_snapshot_json(table_state['_read_snapshot']))
-    return native_table
+    return native_table.copy_with_resolved_schema(_resolved_schema_json(table), branch=table.current_branch())

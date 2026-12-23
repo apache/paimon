@@ -49,25 +49,14 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
                 or source.options.video_frame_fields()
                 or (source.is_primary_key_table and not source.trimmed_primary_keys)):
             return None
-        from pypaimon.read.scan_config import _validate_scan_mode
-        _validate_scan_mode(source)
         if not _native_blob_view_supported(source, source.field_names):
-            return None
-        # Core resolves a full snapshot or PyPaimon's existing timestamp window.
-        # Use the resolved startup mode so companion options that imply a mode
-        # (such as scan.file-creation-time-millis) are validated too.
-        if (source.options.startup_mode() not in (
-                'default', 'latest', 'latest-full', 'from-snapshot',
-                'from-snapshot-full', 'from-timestamp', 'incremental')
-                or any(str(key).startswith('incremental-') and key != 'incremental-between-timestamp'
-                       for key in source.table_schema.options)):
             return None
         from pypaimon.schema.data_types import PyarrowFieldParser
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
         source_fields = source.new_read_builder().with_projection(projection).read_type()
         source_schema = PyarrowFieldParser.from_paimon_schema(source_fields)
-        from pypaimon.execution.native.table import _native_table
-        native_source = _native_table(source)
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        native_source = _native_read_builder(source)
     source, matched, not_matched, context = _prepare(
         table, source, list(matched), list(not_matched), on, source_schema=source_schema)
     if not _native_update_columns_supported(table, _union_update_cols(matched)):

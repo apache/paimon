@@ -994,15 +994,11 @@ class NativePlanTest(unittest.TestCase):
                 patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved):
             for _ in range(3):
                 self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
-            native_table.copy_with_pinned_snapshot.assert_not_called()
-            # Capturing empty uses a read-view copy, keeping the cached base
-            # reusable when a later caller has no captured snapshot.
-            pinned_table = native_table.copy_with_pinned_snapshot.return_value
-            pinned_table.copy_with_resolved_schema.return_value = pinned_table
-            pinned_table.copy_with_pinned_snapshot.return_value = pinned_table
+            builder = native_table.new_read_builder.return_value
+            builder.with_snapshot.assert_not_called()
             table._read_snapshot = None
-            self.assertIs(_native_read_builder(table), pinned_table.new_read_builder.return_value)
-            native_table.copy_with_pinned_snapshot.assert_called_once_with(None)
+            self.assertIs(_native_read_builder(table), builder.with_snapshot.return_value)
+            builder.with_snapshot.assert_called_once_with(None)
             del table._read_snapshot
             self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
         fake_df.PaimonCatalog.assert_called_once_with(
@@ -1012,9 +1008,8 @@ class NativePlanTest(unittest.TestCase):
             ('db', 't$branch_dev'), response, initial_data_token=None)
         fake_df.Table.from_rest_response.assert_not_called()
         self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
-                         [call(resolved, branch='dev', snapshot_json=None)] * 2)
-        self.assertEqual(native_table.new_read_builder.call_count, 4)
-        pinned_table.new_read_builder.assert_called_once_with()
+                         [call(resolved, branch='dev')])
+        self.assertEqual(native_table.new_read_builder.call_count, 5)
 
     def test_native_rest_cache_invalidation_and_serialization(self):
         import pickle
@@ -1310,7 +1305,7 @@ class NativePlanTest(unittest.TestCase):
             plan = native_plan(table)
             self.assertEqual(plan.snapshot_id, 7)
             scan.plan.assert_called_once_with()
-            rt.copy_with_pinned_snapshot.assert_not_called()
+            rt.new_read_builder.return_value.with_snapshot.assert_not_called()
             rt.branch.return_value = 'main'
             with self.assertRaisesRegex(RuntimeError, 'requested branch'):
                 native_plan(table)

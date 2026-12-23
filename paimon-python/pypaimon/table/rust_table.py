@@ -88,10 +88,12 @@ class RustTable(FileStoreTable):
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
     def copy_with_snapshot(self, snapshot):
-        from pypaimon.execution.native.table import _snapshot_json
-        native = self._native_table().copy_with_pinned_snapshot(_snapshot_json(snapshot))
-        view = self._with_schema(TableSchema.from_json(native.schema_json()))
-        view._read_snapshot = _snapshot(native.pinned_snapshot())
+        from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        view = self._with_schema(self.table_schema)
+        view._native_handle = vars(self).setdefault('_native_handle', _ProcessLocalHandles())
+        view._read_snapshot = snapshot
+        _native_read_builder(view)  # Validate the original scan options before distribution.
         return view
 
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):

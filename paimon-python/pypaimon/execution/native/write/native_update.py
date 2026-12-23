@@ -42,11 +42,7 @@ def _native_update_table(table, *, allow_changelog=False):
             or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
             or not native_runtime_available()):
         return None
-    native_table = create_native_write_table(table)
-    if native_table is not None:
-        from pypaimon.execution.native.table import _with_native_read_snapshot
-        native_table = _with_native_read_snapshot(table, native_table)
-    return native_table
+    return create_native_write_table(table)
 
 
 def _native_row_id_table(table):
@@ -71,7 +67,17 @@ def create_native_update(table, commit_user, columns):
               .new_update())
     if columns is not None:
         writer.with_update_type(columns)
+    _apply_row_id_plan(writer, table)
     return NativeBatchTableUpdate(table, writer)
+
+
+def _apply_row_id_plan(update, table, plan=None):
+    if plan is not None:
+        from pypaimon.execution.native.write.row_id_plan import native_plan
+        update.with_plan(native_plan(plan.table, plan.plan))
+    elif table.is_snapshot_pinned():
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        update.with_plan(_native_read_builder(table).new_scan().plan_all())
 
 
 def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None):
@@ -80,17 +86,14 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     # tracks overlaps across Parquet and dedicated Blob updates.
     if not _native_update_columns_supported(table, None):
         return None
-    native_table = _native_row_id_table(
-        table._copy_with_snapshot(plan.table._read_snapshot) if plan is not None else table)
+    native_table = _native_row_id_table(table)
     if native_table is None:
         return None
     if commit_identifier == BATCH_COMMIT_IDENTIFIER:
         update = native_table.new_batch_write_builder().with_commit_user(commit_user).new_update()
     else:
         update = native_table.new_stream_write_builder().with_commit_user(commit_user).new_update()
-    if plan is not None:
-        from pypaimon.execution.native.write.row_id_plan import native_plan
-        update.with_plan(native_plan(plan.table, plan.plan))
+    _apply_row_id_plan(update, table, plan)
     writer = (update.new_update_by_row_id() if commit_identifier == BATCH_COMMIT_IDENTIFIER
               else update.new_update_by_row_id(commit_identifier))
     return NativeTableUpdateByRowId(
@@ -111,6 +114,8 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     if plan is not None:
         from pypaimon.execution.native.write.row_id_plan import native_plan
         update.with_plan(native_plan(table, plan))
+    else:
+        _apply_row_id_plan(update, table)
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
@@ -443,16 +448,13 @@ def create_native_predicate_delete(table, commit_user, predicate):
 
 def create_native_delete(table, commit_user, plan=None):
     """Select Rust's deletion-vector writer for supported batch deletes."""
-    native_table = _native_row_id_table(
-        table._copy_with_snapshot(plan.table._read_snapshot) if plan is not None else table)
+    native_table = _native_row_id_table(table)
     if native_table is None:
         return None
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user)
               .new_update())
-    if plan is not None:
-        from pypaimon.execution.native.write.row_id_plan import native_plan
-        writer.with_plan(native_plan(plan.table, plan.plan))
+    _apply_row_id_plan(writer, table, plan)
     return NativeBatchTableUpdate(table, writer)
 
 

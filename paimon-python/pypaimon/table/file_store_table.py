@@ -704,7 +704,8 @@ class FileStoreTable(Table):
             new_table._read_snapshot = self._read_snapshot
             # Copies of one pinned view share lazily allocated backend
             # resources. Copying a Python table must not initialize a backend.
-            new_table._pinned_read_resources = vars(self).setdefault('_pinned_read_resources', {})
+            if '_native_read_snapshot' in vars(self):
+                new_table._native_read_snapshot = self._native_read_snapshot
         return new_table
 
     def _travel_to_snapshot(self, options: Options):

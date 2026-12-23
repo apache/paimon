@@ -20,7 +20,8 @@
 import pyarrow
 
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.table import (_native_table)
+from pypaimon.execution.native.read.builder import _with_snapshot
+from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.table_factory import is_rust_table
 
@@ -36,7 +37,7 @@ def try_read_native_system_table(system_table):
     if name not in _NATIVE_TABLES or not is_rust_table(base) or not native_runtime_available():
         return None
     # Capture the result in the in-memory SystemSplit without transporting FileIO.
-    batch = _native_table(base).new_system_read(name).read()
+    batch = _with_snapshot(base, _native_table(base).new_system_read(name)).read()
     table = pyarrow.Table.from_batches([batch])
     schema = PyarrowFieldParser.from_paimon_schema(system_table.row_type().fields)
     return table.cast(schema)

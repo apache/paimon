@@ -19,7 +19,7 @@
 
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.table_factory import is_rust_table
 
@@ -37,7 +37,7 @@ def _native_builder(builder, executor=None):
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
         raise ValueError('Distributed search supports only data-evolution tables')
-    native = _native_table(table).new_hybrid_search_builder()
+    native = _with_snapshot(table, _native_table(table).new_hybrid_search_builder())
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
         options = _options_to_native(route.options)
