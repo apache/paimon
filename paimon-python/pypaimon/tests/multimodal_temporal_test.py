@@ -340,13 +340,11 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual([(1,), (2,)], keys)
         self.assertEqual([0, 0, 1], codes.tolist())
 
-    def test_native_temporal_kernel_is_optional(self):
-        for module in (None, mock.Mock(spec=[])):
-            with self.subTest(module=module):
-                temporal._temporal_match_kernel.cache_clear()
-                with mock.patch.dict(sys.modules, {"pypaimon_rust": module}):
-                    self.assertIsNone(temporal._temporal_match_kernel())
+    def test_temporal_kernel_without_rust_extension(self):
         temporal._temporal_match_kernel.cache_clear()
+        self.addCleanup(temporal._temporal_match_kernel.cache_clear)
+        with mock.patch.dict(sys.modules, {"pypaimon_rust": None}):
+            self.assertIsNone(temporal._temporal_match_kernel())
 
     def test_native_ci_rejects_missing_temporal_kernel(self):
         with mock.patch.dict(os.environ, {"PYPAIMON_TEST_NATIVE_READ": "1"}), \

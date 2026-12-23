@@ -47,14 +47,6 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
     from pypaimon_rust.datafusion import GlobalIndexBuildBuilder
     if not GlobalIndexBuildBuilder.supports_index_type(builder._index_type):
         return None
-    if builder._centroid_sharding:
-        from pypaimon_rust.datafusion import GlobalIndexBuildPlan
-        if not hasattr(GlobalIndexBuildPlan, 'replacement_messages'):
-            return None
-    if builder._multi_vector:
-        from pypaimon_rust.datafusion import VectorSearchBuilder
-        if not hasattr(VectorSearchBuilder, 'with_multi_vector'):
-            return None
     # Keep build parameters separate from schema defaults: alias precedence is
     # resolved within each source, then explicit build parameters win.
     options = _build_options_to_native(builder._user_options)
@@ -78,9 +70,7 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
         # another engine or restart a build that may already have side effects.
         plan = native.plan()
         messages = build_native_vector_index(table, plan, concurrency, ray_remote_args)
-        replacements = getattr(plan, 'replacement_messages', None)
-        if replacements is not None:
-            messages.extend(from_native_commit_messages(table, replacements()))
+        messages.extend(from_native_commit_messages(table, plan.replacement_messages()))
         return messages
     return from_native_commit_messages(table, native.build())
 

@@ -93,7 +93,7 @@ def _plan_from_native(table, native, full_text, primary_key):
     for split in splits:
         split._native_vector_layout = True
     raw_splits = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
-    if (raw_splits and hasattr(native, '_from_json')
+    if (raw_splits
             and any(file.global_index_meta is not None and file.global_index_meta.has_centroid_scalar_fields()
                     for split in splits if isinstance(split, IndexVectorSearchSplit)
                     for file in split.vector_index_files)):

@@ -1502,7 +1502,7 @@ def _temporal_match_kernel():
         import pypaimon_rust
     except ImportError:
         return None
-    return getattr(pypaimon_rust, "temporal_match", None)
+    return pypaimon_rust.temporal_match
 
 
 def _native_matches(source, native_keys, mode):

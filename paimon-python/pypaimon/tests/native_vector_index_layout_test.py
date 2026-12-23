@@ -51,10 +51,7 @@ CENTROID = {**RANGE, 'ivf-flat.sharding': 'centroid', 'ivf-flat.centroid.nlist':
 
 @pytest.fixture(autouse=True)
 def vector_layout_runtime():
-    sdk = pytest.importorskip('pypaimon_rust.datafusion')
-    if not (hasattr(sdk.VectorSearchBuilder, 'with_multi_vector')
-            and hasattr(sdk.GlobalIndexBuildPlan, 'replacement_messages')):
-        pytest.skip('Requires centroid and MultiVector APIs in pypaimon-rust')
+    pytest.importorskip('pypaimon_rust.datafusion')
 
 
 @pytest.fixture

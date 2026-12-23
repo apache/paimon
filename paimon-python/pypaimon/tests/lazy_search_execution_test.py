@@ -911,17 +911,17 @@ def test_search_plan_conversion_rejects_splits_from_the_other_search_family(sear
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
-def test_selected_native_reader_does_not_probe_or_replay_an_older_sdk(filesystem_search_table, family):
-    class OlderSdk(ModuleType):
+def test_native_reader_propagates_missing_plan_api(search_table, family):
+    class IncompleteSdk(ModuleType):
         def __getattr__(self, name):
             if name in ('VectorScanPlan', 'FullTextScanPlan'):
                 raise AttributeError('required typed search plan API is missing')
             raise AssertionError('Unexpected Native SDK capability probe: ' + name)
 
-    sdk, datafusion = ModuleType('pypaimon_rust'), OlderSdk('pypaimon_rust.datafusion')
+    sdk, datafusion = ModuleType('pypaimon_rust'), IncompleteSdk('pypaimon_rust.datafusion')
     sdk.datafusion = datafusion
     native, _, core_read = _native_builder(family)
-    builder = _builder(filesystem_search_table, family)
+    builder = _builder(search_table, family)
     _, read_factory = _factories(builder, family)
     with patch.dict('sys.modules', {'pypaimon_rust': sdk, 'pypaimon_rust.datafusion': datafusion}), \
             _forbid_python_execution(), patch(_native_factory(family), return_value=native):

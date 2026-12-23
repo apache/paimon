@@ -17,8 +17,6 @@
 
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
-from importlib import import_module
-
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
@@ -29,15 +27,9 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.native_search_plan import _result, _unrefined_string_fields
 
 
-def _has_vector_layout_api():
-    sdk = import_module('pypaimon_rust.datafusion')
-    # Check optional exports without invoking module-level attribute resolution.
-    return hasattr(vars(sdk).get('VectorSearchBuilder'), 'with_multi_vector')
-
-
 def _filesystem_vector_search_supported(table):
     return (_filesystem_vector_table_supported(table) and table.options.data_evolution_enabled()
-            and native_runtime_available() and _has_vector_layout_api())
+            and native_runtime_available())
 
 
 def _multi_vector_requested(builder):
@@ -82,8 +74,7 @@ def _native_vector_builder(builder, batch=False):
     # Python's batch reader currently supports only global row-ID results.
     if batch and builder._is_primary_key_vector_search():
         return None
-    if catalog == 'rest' and (not native_runtime_available()
-                              or (_multi_vector_requested(builder) and not _has_vector_layout_api())):
+    if catalog == 'rest' and not native_runtime_available():
         return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
