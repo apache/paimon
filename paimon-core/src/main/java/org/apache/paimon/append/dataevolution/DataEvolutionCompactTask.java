@@ -66,6 +66,15 @@ public abstract class DataEvolutionCompactTask {
         this.compactAfter = new ArrayList<>();
     }
 
+    static Map<String, String> compactOptions(
+            CoreOptions tableOptions, Map<String, String> overrides) {
+        Map<String, String> options = new HashMap<>(overrides);
+        if (!tableOptions.blobAccessLogIncludeCompaction()) {
+            options.put(CoreOptions.BLOB_ACCESS_LOG_ENABLED.key(), "false");
+        }
+        return options;
+    }
+
     private static Map<String, String> dynamicWriteOptions() {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.TARGET_FILE_SIZE.key(), "99999 G");

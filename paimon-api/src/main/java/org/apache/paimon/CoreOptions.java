@@ -3085,6 +3085,14 @@ public class CoreOptions implements Serializable {
                                     + "and row ID in the Java reader. Enable on the source table, "
                                     + "including when it is accessed through BLOB views.");
 
+    public static final ConfigOption<Boolean> BLOB_ACCESS_LOG_INCLUDE_COMPACTION =
+            key("blob-access-log.include-compaction")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Include Data Evolution compaction reads in the BLOB access log. "
+                                    + "Requires 'blob-access-log.enabled' to be true.");
+
     public static final ConfigOption<Boolean> BLOB_AS_DESCRIPTOR =
             key("blob-as-descriptor")
                     .booleanType()
@@ -5162,6 +5170,10 @@ public class CoreOptions implements Serializable {
 
     public boolean blobAccessLogEnabled() {
         return options.get(BLOB_ACCESS_LOG_ENABLED);
+    }
+
+    public boolean blobAccessLogIncludeCompaction() {
+        return options.get(BLOB_ACCESS_LOG_INCLUDE_COMPACTION);
     }
 
     public boolean blobAsDescriptor() {

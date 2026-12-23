@@ -115,7 +115,7 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
 
         RowType blobWriteType = new RowType(Collections.singletonList(blobField));
 
-        FileStoreTable readTable = table.copy(BLOB_COMPACT_READ_OPTIONS);
+        FileStoreTable readTable = table.copy(compactOptions(options, BLOB_COMPACT_READ_OPTIONS));
         AppendOnlyFileStore store = (AppendOnlyFileStore) readTable.store();
         DataFilePathFactory pathFactory =
                 store.pathFactory().createDataFilePathFactory(partition, 0);

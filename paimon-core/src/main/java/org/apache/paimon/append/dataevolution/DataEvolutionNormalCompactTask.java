@@ -125,7 +125,7 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
 
         boolean splitLargeFiles =
                 !partialRewrite && options.dataEvolutionCompactionSplitLargeFiles();
-        Map<String, String> writeOptions = new HashMap<>(DYNAMIC_WRITE_OPTIONS);
+        Map<String, String> writeOptions = compactOptions(options, DYNAMIC_WRITE_OPTIONS);
         if (splitLargeFiles) {
             writeOptions.put(CoreOptions.TARGET_FILE_SIZE.key(), Long.MAX_VALUE + " b");
         }

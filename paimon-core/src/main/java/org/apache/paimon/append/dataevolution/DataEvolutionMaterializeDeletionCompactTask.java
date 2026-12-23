@@ -84,7 +84,7 @@ public class DataEvolutionMaterializeDeletionCompactTask extends DataEvolutionCo
 
     @Override
     public CommitMessage doCompact(FileStoreTable table, String commitUser) throws Exception {
-        table = table.copy(DYNAMIC_WRITE_OPTIONS);
+        table = table.copy(compactOptions(table.coreOptions(), DYNAMIC_WRITE_OPTIONS));
         FileStorePathFactory pathFactory = table.store().pathFactory();
         AppendOnlyFileStore store = (AppendOnlyFileStore) table.store();
 

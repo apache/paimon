@@ -63,6 +63,12 @@ under the License.
             <td>Log BLOB descriptor and content access by source table, field ID, and row ID in the Java reader. Enable on the source table, including when it is accessed through BLOB views.</td>
         </tr>
         <tr>
+            <td><h5>blob-access-log.include-compaction</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Include Data Evolution compaction reads in the BLOB access log. Requires 'blob-access-log.enabled' to be true.</td>
+        </tr>
+        <tr>
             <td><h5>blob-as-descriptor</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>

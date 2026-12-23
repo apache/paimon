@@ -103,7 +103,13 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
                     "Field merge read is only supported when data-evolution.enabled is true.");
         }
         return new DataEvolutionSplitRead(
-                        fileIO, schemaManager, schema, rowType, options, pathFactory())
+                        fileIO,
+                        schemaManager,
+                        schema,
+                        rowType,
+                        options,
+                        pathFactory(),
+                        options.blobAccessLogEnabled() ? tableIdentifier : null)
                 .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 

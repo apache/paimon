@@ -151,9 +151,9 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
     private final CoreOptions coreOptions;
     private final boolean fileIndexReadEnabled;
     private final boolean statsPushDownEnabled;
+    @Nullable private final Identifier blobAccessLogIdentifier;
 
     protected RowType readRowType;
-    @Nullable private Identifier blobAccessTable;
     @Nullable private List<Predicate> filters;
     @Nullable private ReadBatchSizer readBatchSizer;
     @Nullable private FileReadCache fileFormatMetadataCache;
@@ -166,7 +166,19 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType rowType,
             CoreOptions coreOptions,
             FileStorePathFactory pathFactory) {
+        this(fileIO, schemaManager, schema, rowType, coreOptions, pathFactory, null);
+    }
+
+    public DataEvolutionSplitRead(
+            FileIO fileIO,
+            SchemaManager schemaManager,
+            TableSchema schema,
+            RowType rowType,
+            CoreOptions coreOptions,
+            FileStorePathFactory pathFactory,
+            @Nullable Identifier blobAccessLogIdentifier) {
         this.fileIO = fileIO;
+        this.blobAccessLogIdentifier = blobAccessLogIdentifier;
         final Map<Long, TableSchema> cache = new HashMap<>();
         this.schemaFetcher =
                 schemaId -> cache.computeIfAbsent(schemaId, key -> schemaManager.schema(schemaId));
@@ -184,11 +196,6 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
     @Override
     public SplitRead<InternalRow> forceKeepDelete() {
-        return this;
-    }
-
-    public DataEvolutionSplitRead withBlobAccessLog(@Nullable Identifier sourceTable) {
-        this.blobAccessTable = sourceTable;
         return this;
     }
 
@@ -1004,9 +1011,10 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             formatReaderContext.withFallbackFields(SpecialFields.ROW_TRACKING_FIELD_NAMES);
         }
         FormatReaderFactory readerFactory = formatReaderMapping.getReaderFactory();
-        if (blobAccessTable != null && file.firstRowId() != null) {
+        if (blobAccessLogIdentifier != null && file.firstRowId() != null) {
             readerFactory =
-                    BlobFileFormat.withAccessLog(readerFactory, blobAccessTable, file.firstRowId());
+                    BlobFileFormat.withAccessLog(
+                            readerFactory, blobAccessLogIdentifier, file.firstRowId());
         }
         FileRecordReader<InternalRow> fileRecordReader =
                 new DataFileRecordReader(

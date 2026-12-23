@@ -19,6 +19,7 @@
 package org.apache.paimon.append;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.append.dataevolution.DataEvolutionBlobCompactTask;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.catalog.Identifier;
@@ -1130,7 +1131,7 @@ public class BlobTableTest extends TableTestBase {
     void testBlobAccessLog() throws Exception {
         createTableDefault();
         FileStoreTable source = getTableDefault();
-        write(source, GenericRow.of(0, null, null));
+        write(source, GenericRow.of(0, null, new BlobData(new byte[] {1})));
         write(
                 source,
                 GenericRow.of(1, null, new BlobData(new byte[] {0})),
@@ -1168,6 +1169,16 @@ public class BlobTableTest extends TableTestBase {
             BlobDescriptor descriptor =
                     readBlobForAccessLog(source.copy(descriptorOptions), 2, 2).toDescriptor();
             assertThat(readBlobForAccessLog(view, 1, 0).toData()).isEqualTo(blobBytes);
+            List<DataFileMeta> blobFiles =
+                    source.store().newScan().plan().files().stream()
+                            .map(ManifestEntry::file)
+                            .filter(file -> isBlobFile(file.fileName()))
+                            .collect(Collectors.toList());
+            Map<String, String> includeCompaction =
+                    Collections.singletonMap(
+                            CoreOptions.BLOB_ACCESS_LOG_INCLUDE_COMPACTION.key(), "true");
+            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, blobFiles)
+                    .doCompact(source.copy(includeCompaction), commitUser);
             assertThat(output.size()).isZero();
 
             catalog.alterTable(
@@ -1181,6 +1192,15 @@ public class BlobTableTest extends TableTestBase {
                             identifier().getFullName(), fieldId);
             String contentEvent = "event=CONTENT_ACCESS" + identity;
             String descriptorEvent = "event=DESCRIPTOR_ACCESS" + identity;
+
+            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, blobFiles)
+                    .doCompact(source, commitUser);
+            assertThat(output.size()).isZero();
+            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, blobFiles)
+                    .doCompact(source.copy(includeCompaction), commitUser);
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .contains(descriptorEvent, contentEvent);
+            output.reset();
 
             assertThat(readBlobForAccessLog(source, 2, 2).toData()).isEqualTo(blobBytes);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
