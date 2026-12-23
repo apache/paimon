@@ -117,7 +117,8 @@ def _wav_header(stream, length):
             break
         name, size = _CHUNK.unpack(chunk)
         pos = stream.tell()
-        if name == b"data" and size == 0xFFFFFFFF:
+        unknown_size = name == b"data" and size == 0xFFFFFFFF
+        if unknown_size:
             size = limit - pos
         if pos + size > limit or (length >= 0 and pos + size > length):
             raise ValueError("WAV chunk exceeds recording bounds.")
@@ -127,14 +128,21 @@ def _wav_header(stream, length):
                 raise ValueError("Invalid WAV format chunk.")
             fmt = _FMT.unpack(raw)
         elif name == b"data":
-            data = pos, size
+            data = pos, size, unknown_size
         if fmt and data:
             code, channels, rate, _, width, bits = fmt
             subtype = _WAV_TYPES.get((code, bits))
             if not subtype:
                 return None
-            offset, size = data
-            if not channels or not rate or width != channels * (bits // 8) or size % width:
+            offset, size, unknown_size = data
+            if not channels or not rate or width != channels * (bits // 8):
+                raise ValueError("Invalid WAV sample layout.")
+            # An odd-sized data chunk may end with a zero byte for RIFF word alignment.
+            if unknown_size and size % 2 == 0 and size % width == 1:
+                stream.seek(offset + size - 1)
+                if stream.read(1) == b"\x00":
+                    size -= 1
+            if size % width:
                 raise ValueError("Invalid WAV sample layout.")
             return _AudioHeader(rate, channels, size // width, subtype, offset)
         stream.seek(pos + size + (size & 1))

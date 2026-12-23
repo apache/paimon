@@ -424,3 +424,21 @@ def test_audio_unknown_length(tmp_path, fmt):
     np.testing.assert_array_equal(padded[0][:, 0], [samples[-1] / 32768, 0, 0])
     with pytest.raises(ValueError, match="bounds"):
         reader.read(desc, start_sample=69999, sample_count=3)
+
+
+def test_streaming_pcm24_padding(tmp_path):
+    samples = [-8388608, -1, 0, 1, 8388607]
+    pcm = b"".join(value.to_bytes(3, "little", signed=True) for value in samples)
+    fmt = struct.pack("<HHIIHH", 1, 1, 16000, 48000, 3, 24)
+    header = b"RIFF\xff\xff\xff\xffWAVEfmt " + struct.pack("<I", len(fmt)) + fmt + b"data\xff\xff\xff\xff"
+    desc = _blob(tmp_path, header + pcm + b"\x00")
+    reader = pmm.AudioBlobReader(_table(tmp_path), header_cache_size=0)
+    actual, rate = reader.read(desc)
+    assert rate == 16000
+    np.testing.assert_array_equal(actual[:, 0], np.array(samples) / 2**23)
+    tail, _ = reader.read(desc, start_sample=4)
+    np.testing.assert_array_equal(tail, actual[-1:])
+
+    for truncated in (pcm[:-1], pcm + b"\x01"):
+        with pytest.raises(ValueError, match="sample layout"):
+            reader.read(_blob(tmp_path, header + truncated))
