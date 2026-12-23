@@ -137,9 +137,7 @@ class PythonFormatTableWrite:
     def _align_task_batch(self, data: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
         target = self._task_schema
         names = data.schema.names
-        if (len(set(names)) != len(names) or len(names) != len(target)
-                or set(names) != set(target.names)):
-            raise ValueError(f"Format table write schema mismatch: expected {target.names}, got {names}")
+        self.table.validate_write_columns(names)
         if names != target.names:
             data = data.select(target.names)
         for field, column in zip(target, data.columns):

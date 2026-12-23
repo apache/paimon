@@ -17,13 +17,16 @@
 
 from collections import defaultdict
 from typing import List, Optional
+import uuid
 
 import pyarrow as pa
 import pyarrow.fs as pafs
 
 from pypaimon.table.format.format_table import Format, FormatTable
 from pypaimon.execution.python.read.format_table_read import _partition_key_types
-from pypaimon.execution.python.read.format_table_scan import _is_data_file_name, _is_reserved_dir_name
+from pypaimon.execution.python.read.format_table_scan import (
+    _is_data_file_name, _is_reserved_dir_name, _partition_token,
+)
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage, NULL_TEXT_FILE_PREFIX
 from pypaimon.table.format.format_data_split import FormatDataSplit
 
@@ -35,6 +38,26 @@ class PythonFormatTableCommit:
         self.table = table
         self._overwrite_partition = None if overwrite_partition is None else dict(overwrite_partition)
         self._committed = False
+
+    def _move(self, source, target):
+        file_io = self.table.file_io
+        if file_io.exists(target):
+            return False
+        try:
+            if file_io.rename(source, target):
+                return True
+        except OSError:
+            # A remote move can finish before the client times out. Some
+            # FileIO implementations return False for the same error.
+            if not file_io.exists(target):
+                raise
+        if not file_io.exists(target):
+            return False
+        if file_io.exists(source):
+            # A copy followed by a failed delete left an extra file.
+            file_io.delete_quietly(target)
+            return False
+        return True
 
     def commit(self, commit_messages: List[FormatTableCommitMessage]) -> None:
         if self._committed:
@@ -71,20 +94,36 @@ class PythonFormatTableCommit:
 
         file_io = self.table.file_io
         published = []
+        retired = {}
         try:
             old_files = list(self._old_files(directories)) if overwrite is not None else []
             for staged, target in replacements.items():
-                if not file_io.rename(staged, target):
+                if not self._move(staged, target):
                     raise IOError(f"Failed to publish format file {target}")
                 published.append(target)
+            # Keep the previous files recoverable until all of them have
+            # left the visible namespace, including for empty overwrites.
+            for path in old_files:
+                hidden = path.rsplit("/", 1)[0] + "/.replaced-" + uuid.uuid4().hex
+                if not self._move(path, hidden):
+                    raise IOError(f"Failed to retire old format file {path}")
+                retired[hidden] = path
         except Exception:
+            unrestored = {}
+            for hidden, original in retired.items():
+                try:
+                    if self._move(hidden, original):
+                        continue
+                except Exception:
+                    pass
+                unrestored[hidden] = original
             file_io.delete_files_quietly(published)
             file_io.delete_files_quietly(list(replacements))
+            if unrestored:
+                raise IOError(f"Failed to restore old format files: {unrestored}")
             raise
 
-        for path in old_files:
-            if not file_io.delete(path, False) and file_io.exists(path):
-                raise IOError(f"Failed to remove old format file {path}")
+        file_io.delete_files_quietly(list(retired))
 
         for message in commit_messages:
             message.written_paths = [replacements[path] for path in message.written_paths]
@@ -108,7 +147,7 @@ class PythonFormatTableCommit:
                     or not name.startswith(prefix) or name == marker):
                 continue
             try:
-                value = pa.scalar(name[len(prefix):]).cast(dtype).as_py()
+                value = _partition_token(name[len(prefix):], dtype)
             except (ValueError, TypeError, OverflowError):
                 continue
             index[value].add(parent + "/" + name)
@@ -119,7 +158,8 @@ class PythonFormatTableCommit:
         # while the declared type writes pt=1.00. Index siblings once per
         # parent, without walking unrelated partition subtrees.
         types = {key: dtype for key, dtype in (_partition_key_types(self.table) or {}).items()
-                 if pa.types.is_decimal(dtype) or pa.types.is_integer(dtype) or pa.types.is_boolean(dtype)}
+                 if pa.types.is_decimal(dtype) or pa.types.is_integer(dtype) or pa.types.is_boolean(dtype)
+                 or pa.types.is_timestamp(dtype)}
         if not types:
             return directories
         default = self.table.partition_default_name()
@@ -134,7 +174,7 @@ class PythonFormatTableCommit:
                 value = part[len(prefix):]
                 children = {parent + "/" + part for parent in parents}
                 if value != default and key in types:
-                    token = pa.scalar(value).cast(types[key]).as_py()
+                    token = _partition_token(value, types[key])
                     for parent in parents:
                         if parent not in indexes:
                             indexes[parent] = self._partition_index(parent, prefix, types[key])

@@ -137,6 +137,8 @@ class PaimonDatasink(_DatasinkBase):
         logger.info(f"Starting write job for table {self._table_name}")
 
         self._writer_builder = self.table.new_batch_write_builder()
+        if schema is not None:
+            self._writer_builder.validate_input_columns(schema.names)
         if self._is_overwrite():
             self._writer_builder = self._writer_builder.overwrite(self.static_partition)
 
@@ -170,6 +172,8 @@ class PaimonDatasink(_DatasinkBase):
                 block_arrow: pa.Table = BlockAccessor.for_block(block).to_arrow()
 
                 if block_arrow.num_rows == 0:
+                    if block_arrow.num_columns:
+                        writer_builder.validate_input_columns(block_arrow.column_names)
                     continue
                 row_count += block_arrow.num_rows
 
@@ -375,6 +379,12 @@ def write_paimon_dataset(
         overwrite=overwrite,
         static_partition=static_partition,
     )
+    if datasink._is_overwrite():
+        # Ray may go directly to on_write_complete([]) for a filtered dataset.
+        # Use its known schema without executing a lazy source a second time.
+        schema = dataset.schema(fetch_if_missing=False)
+        if schema is not None and isinstance(schema.names, (list, tuple)):
+            table.new_batch_write_builder().validate_input_columns(schema.names)
     dataset.write_datasink(
         datasink,
         concurrency=concurrency,

@@ -34,8 +34,11 @@ class _PinnedReadView:
     schema: "TableSchema"
     snapshot: Optional["Snapshot"]
     incremental_range: Optional[Tuple[int, int]]
+    branch: str
 
     def restore(self, table: "FileStoreTable") -> "FileStoreTable":
+        if table.current_branch() != self.branch:
+            table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
         view._read_snapshot = self.snapshot
         view._read_incremental_range = self.incremental_range
@@ -69,7 +72,8 @@ class TableMetadataReader:
         if not table.is_snapshot_pinned():
             raise ValueError("The table has no pinned read view")
         return _PinnedReadView(
-            table.schema(), table.resolve_snapshot(), getattr(table, "_read_incremental_range", None))
+            table.schema(), table.resolve_snapshot(), getattr(table, "_read_incremental_range", None),
+            table.current_branch())
 
     def consumers(self):
         return self._table.consumer_manager().consumers()

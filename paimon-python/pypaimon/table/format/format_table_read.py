@@ -34,11 +34,14 @@ class FormatTableRead(TableRead):
         projection: Optional[List[str]] = None,
         limit: Optional[int] = None,
         predicate: Optional[Predicate] = None,
+        *,
+        partition_filter: Optional[dict] = None,
     ):
         self.table = table
         self.projection = projection
         self.limit = limit
         self.predicate = predicate
+        self.partition_filter = dict(partition_filter or {})
 
     def to_arrow(self, splits: List[FormatDataSplit]) -> pyarrow.Table:
         from pypaimon.execution.python.read.format_table_read import to_arrow

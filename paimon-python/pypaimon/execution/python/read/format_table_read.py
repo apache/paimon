@@ -449,6 +449,31 @@ def _partition_key_types(
     return result if result else None
 
 
+def _split_predicate(reader, split, types):
+    if not reader.partition_filter:
+        return reader.predicate
+    from pypaimon.common.predicate_builder import PredicateBuilder
+
+    # Exact path selections need no conversion back from a directory string
+    # (notably for binary and TIME keys). Check ambiguous or missing keys
+    # against the file's columns before projecting them away.
+    builder = PredicateBuilder(reader.table.fields)
+    predicates = [reader.predicate] if reader.predicate is not None else []
+    for name, value in reader.partition_filter.items():
+        if not types or name not in types:
+            raise ValueError(f"Unknown partition column: {name}")
+        if value is None:
+            predicates.append(builder.is_null(name))
+            continue
+        if split.partition and split.partition.get(name) == str(value):
+            continue
+        dtype = types[name]
+        if isinstance(value, str) and not pyarrow.types.is_timestamp(dtype):
+            value = _cast_time(value) if pyarrow.types.is_time(dtype) else pyarrow.scalar(value).cast(dtype).as_py()
+        predicates.append(builder.equal(name, value))
+    return builder.and_predicates(predicates)
+
+
 def to_arrow(
     self,
     splits: List[FormatDataSplit],
@@ -478,7 +503,7 @@ def to_arrow(
             partition_key_types,
             text_column_name=text_col,
             text_line_delimiter=text_delim,
-            predicate=self.predicate,
+            predicate=_split_predicate(self, split, partition_key_types),
         )
         if t.num_rows > 0:
             tables.append(t)
@@ -534,7 +559,7 @@ def to_iterator(
             partition_key_types,
             text_column_name=text_col,
             text_line_delimiter=text_delim,
-            predicate=self.predicate,
+            predicate=_split_predicate(self, split, partition_key_types),
         )
         for batch in t.to_batches():
             for i in range(batch.num_rows):

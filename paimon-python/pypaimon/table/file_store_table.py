@@ -551,7 +551,9 @@ class FileStoreTable(Table):
             raise RuntimeError('Cannot load the current schema for table %s' % self.full_name())
         if schema.id == self.table_schema.id:
             return self
-        view = self._with_schema(schema.copy(new_options=self.options()))
+        options = self._exclude_current_schema_field_options(
+            schema, self.options.options, set(getattr(self, '_applied_dynamic_options', {})))
+        view = self._with_schema(schema.copy(new_options=options))
         if self.is_snapshot_pinned():
             view._read_snapshot = self._read_snapshot
             if hasattr(self, "_read_incremental_range"):
@@ -577,13 +579,7 @@ class FileStoreTable(Table):
             raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
         options = self._exclude_current_schema_field_options(schema, self.options.options, set(dynamic_options))
         if use_snapshot_layout:
-            # Use the snapshot's directory layout and honor explicit overrides of its merge options.
-            merge_keys = {'bucket', 'bucket-key', 'merge-engine', 'sequence.field', 'sequence.field.sort-order',
-                          'ignore-delete', 'changelog-producer', 'deletion-vectors.enabled',
-                          'deletion-vectors.merge-on-read'}
-            prefixes = ('fields.', 'aggregation.', 'partial-update.', 'deduplicate.', 'first-row.')
-            merge_keys.update(key for key in options.keys() | schema.options.keys() if key.startswith(prefixes))
-            for key in layout_keys | (merge_keys - dynamic_options.keys()):
+            for key in layout_keys:
                 if key in schema.options:
                     options[key] = schema.options[key]
                 else:
@@ -754,6 +750,19 @@ class FileStoreTable(Table):
             historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
         # Keep scan and runtime options, but restore column declarations to match historical fields.
         historical_options = dict(options.to_map())
+        # Bind merge semantics to the same schema as the columns. A renamed
+        # sequence field can otherwise silently refer to a newly added column.
+        merge_keys = {'bucket', 'bucket-key', 'merge-engine', 'sequence.field', 'sequence.field.sort-order',
+                      'ignore-delete', 'changelog-producer', 'deletion-vectors.enabled',
+                      'deletion-vectors.merge-on-read'}
+        prefixes = ('fields.', 'aggregation.', 'partial-update.', 'deduplicate.', 'first-row.')
+        merge_keys.update(key for key in historical_options.keys() | historical_schema.options.keys()
+                          if key.startswith(prefixes))
+        for key in merge_keys - dynamic_option_keys:
+            if key in historical_schema.options:
+                historical_options[key] = historical_schema.options[key]
+            else:
+                historical_options.pop(key, None)
         for keys in (
                 (CoreOptions.VECTOR_FIELD.key(),),
                 (CoreOptions.BLOB_FIELD.key(),),

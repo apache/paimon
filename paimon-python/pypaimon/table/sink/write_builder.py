@@ -95,6 +95,9 @@ class BatchTableCommit(ABC):
 
 
 class BatchWriteBuilder(ABC):
+    def validate_input_columns(self, names: List[str]) -> None:
+        """Check known task columns before an empty write can skip all workers."""
+
     @abstractmethod
     def overwrite(self, static_partition: Optional[dict] = None) -> "BatchWriteBuilder":
         """Overwrite the table or a specified partition."""

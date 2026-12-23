@@ -252,8 +252,10 @@ def _load_table(
 
     if pinned_view is not None:
         return pinned_view.restore(table)
-    if table_options:
-        table = table.copy(table_options)
+    current = table.options()
+    if current != table_options:
+        table = table.copy({key: table_options.get(key) for key in current.keys() | table_options.keys()
+                            if current.get(key) != table_options.get(key)})
     return table
 
 
@@ -1152,8 +1154,14 @@ class PaimonDataSource(DataSource):
         # Legacy format files may have no partition directory, or store the
         # literal default partition name in a column. Check their actual rows.
         partition = split.partition
-        return partition is None or (isinstance(partition, dict) and (
-            len(partition) < len(self._partition_field_arrow_types) or None in partition.values()))
+        if not isinstance(partition, dict):
+            return partition is None
+        types = self._partition_field_arrow_types
+        # A binary directory is a Python representation and TIME cannot be
+        # recovered from directory text at the original precision.
+        return (len(partition) < len(types) or None in partition.values()
+                or any(pa.types.is_binary(t) or pa.types.is_large_binary(t) or pa.types.is_time(t)
+                       for t in types.values()))
 
     def _partition_values(
         self,

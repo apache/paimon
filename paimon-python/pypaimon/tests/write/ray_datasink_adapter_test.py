@@ -118,6 +118,32 @@ def test_format_ray_attempts_publish_only_selected_files(tmp_path):
     assert sorted(rows["id"].to_pylist()) == [1, 2]
 
 
+def test_format_ray_empty_overwrite_validates_available_columns(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+    from pypaimon.write.ray_datasink import write_paimon_dataset
+
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])))
+    sink = PaimonDatasink(table)
+    sink.on_write_complete([sink.write([pa.table({"id": [1]})], None)])
+    dataset = Mock()
+    dataset.write_datasink.side_effect = lambda sink, **kwargs: sink.on_write_complete([])
+    invalid = pa.table({"typo": pa.array([], pa.int32())})
+    dataset.schema.return_value = invalid.schema
+    with pytest.raises(ValueError, match="typo"):
+        write_paimon_dataset(dataset, table, overwrite=True)
+    dataset.schema.assert_called_once_with(fetch_if_missing=False)
+    dataset.write_datasink.assert_not_called()
+    with pytest.raises(ValueError, match="typo"):
+        PaimonDatasink(table, overwrite=True).on_write_start(invalid.schema)
+    with pytest.raises(ValueError, match="typo"):
+        PaimonDatasink(table, overwrite=True).write([invalid], None)
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {"id": [1]}
+    dataset.schema.return_value = pa.schema([("id", pa.int32())])
+    write_paimon_dataset(dataset, table, overwrite=True)
+    assert not reader.new_scan().plan().splits()
+
+
 def test_format_ray_append_after_inferred_local_write(tmp_path):
     from pypaimon.tests.format_write_execution_test import _table
 
@@ -150,6 +176,24 @@ def test_format_ray_overwrites_equivalent_decimal_directories(tmp_path, static):
     assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist()) == [2, 3]
     PaimonDatasink(table, static_partition=partition).on_write_complete([])
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist() == [3]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows disallows colons in directory names")
+def test_format_ray_overwrites_duplicate_timestamp_partitions(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    dtype = pa.timestamp("ms", tz="Asia/Shanghai")
+    table = _table(tmp_path, pa_schema=pa.schema([("id", pa.int32()), ("pt", dtype)]))
+    partition = pa.array([1700000000000], type=dtype)
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({"id": [1], "pt": partition}))
+    writer.close()
+    sink = PaimonDatasink(table, overwrite=True)
+    sink.on_write_complete([sink.write([pa.table({"id": [2], "pt": partition})], None)])
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist() == [2]
+    table.new_batch_write_builder().overwrite({"pt": "2023-11-14T22:13:20Z"}).new_commit().commit([])
+    assert not reader.new_scan().plan().splits()
 
 
 def test_format_ray_overwrite_rejects_incompatible_input_before_publish(tmp_path):

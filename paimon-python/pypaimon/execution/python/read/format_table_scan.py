@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import re
 from typing import List, Optional
 
 import pyarrow as pa
@@ -23,6 +24,7 @@ import pyarrow.fs as pafs
 from pypaimon.common.file_io import FileIO
 from pypaimon.read.plan import Plan
 from pypaimon.table.format.format_data_split import FormatDataSplit
+from pypaimon.table.format.format_table import Format
 
 
 def _is_data_file_name(name: str) -> bool:
@@ -47,6 +49,7 @@ def _list_data_files_recursive(
     partition_keys: List[str],
     partition_only_value: bool,
     default_partition: str,
+    text_format: bool,
     rel_path_parts: Optional[List[str]] = None,
 ) -> List[FormatDataSplit]:
     splits: List[FormatDataSplit] = []
@@ -78,6 +81,7 @@ def _list_data_files_recursive(
                     partition_keys,
                     partition_only_value,
                     default_partition,
+                    text_format,
                     child_parts,
                 )
                 splits.extend(sub_splits)
@@ -86,6 +90,10 @@ def _list_data_files_recursive(
             # Older writers stopped at the first null key. Keep the prefix
             # for files such as TEXT that do not store partition columns.
             part_spec = dict(zip(partition_keys, rel_path_parts)) or None
+            if text_format and part_spec and re.fullmatch(r"data-[0-9a-f]{32}\.txt", name):
+                # Python used to omit the null suffix entirely. In a legacy
+                # writer's directory the marker therefore denotes a literal.
+                part_spec = {key: default_partition if val is None else val for key, val in part_spec.items()}
             splits.append(
                 FormatDataSplit(
                     file_path=full_path,
@@ -94,6 +102,21 @@ def _list_data_files_recursive(
                 )
             )
     return splits
+
+
+def _partition_token(value, data_type):
+    try:
+        scalar = pa.scalar(str(value)).cast(data_type)
+    except (ValueError, NotImplementedError):
+        if not (pa.types.is_timestamp(data_type) and data_type.tz):
+            raise
+        # Arrow 6 does not parse numeric UTC offsets.
+        import pandas as pd
+        stamp = pd.Timestamp(value)
+        if stamp.tz is None:
+            raise
+        scalar = pa.scalar(stamp.asm8).cast(data_type)
+    return scalar.value if pa.types.is_timestamp(data_type) else scalar.as_py()
 
 
 def _partition_matches(actual, expected, data_type, recheck, default_partition):
@@ -108,7 +131,7 @@ def _partition_matches(actual, expected, data_type, recheck, default_partition):
     if pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
         return False
     try:
-        return pa.scalar(str(actual)).cast(data_type).equals(pa.scalar(str(expected)).cast(data_type))
+        return _partition_token(actual, data_type) == _partition_token(expected, data_type)
     except (ValueError, TypeError, OverflowError, NotImplementedError):
         # A failed conversion is insufficient evidence to prune a file.
         return recheck
@@ -123,6 +146,7 @@ def plan(self) -> Plan:
         self.table.partition_keys,
         self.table.partition_path_only_value(),
         default_partition,
+        self.table.format() == Format.TEXT,
     )
     if self.partition_filter:
         from pypaimon.execution.python.read.format_table_read import _partition_key_types

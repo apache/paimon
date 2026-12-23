@@ -154,6 +154,55 @@ def test_system_table_restores_full_identifier_and_reader(tmp_path):
     assert historical.read().select("record_count").to_pydict() == {"record_count": [1]}
 
 
+def test_path_based_pinned_incremental_source_restores_branch(tmp_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.table.table import Table
+
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    catalog.create_database("db", False)
+    catalog.create_table("db.events", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
+    main = catalog.get_table("db.events")
+    _write_table(daft.from_pydict({"id": [1]}), main)
+    main.create_tag("base", 1)
+    main.create_branch("dev", tag_name="base")
+    _write_table(daft.from_pydict({"id": [2]}), main)
+    _write_table(daft.from_pydict({"id": [3]}), catalog.get_table("db.events$branch_dev"))
+    pinned = Table.from_path(main.location()).copy({"branch": "dev", "incremental-between": "1,2"}).pin_read_view()
+    source = pickle.loads(pickle.dumps(_source_for_table(pinned, {})))
+    assert source._table.current_branch() == "dev"
+    assert source.read().to_pydict() == {"id": [3]}
+
+
+def test_format_worker_restores_removed_option(rest):
+    catalog, options = rest
+    name = "default.text_delimiter"
+    catalog.create_table(name, Schema.from_pyarrow_schema(
+        pa.schema([("data", pa.string())]),
+        options={"type": "format-table", "file.format": "text", "text.line-delimiter": "|"}), False)
+    table = catalog.get_table(name).copy({"text.line-delimiter": None})
+    _write_table(daft.from_pydict({"data": ["a", "b"]}), table)
+    source = pickle.loads(pickle.dumps(_source_for_table(table, options)))
+    assert "text.line-delimiter" not in source._table.options()
+    assert source.read().to_pydict() == {"data": ["a", "b"]}
+
+
+@pytest.mark.parametrize("dtype,value", [(pa.binary(), b"abc"), (pa.time64("us"), 123456)])
+def test_format_partition_filter_uses_physical_values(rest, dtype, value):
+    catalog, options = rest
+    name = "default.typed_partition"
+    catalog.create_table(name, Schema.from_pyarrow_schema(
+        pa.schema([("id", pa.int64()), ("pt", dtype)]), partition_keys=["pt"],
+        options={"type": "format-table", "file.format": "parquet"}), False)
+    table = catalog.get_table(name)
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({"id": [1, 2], "pt": pa.array([value, None], type=dtype)}))
+    writer.close()
+    df = _read_table(table, options)
+    assert df.where(daft.col("pt").is_null()).select("id").to_pydict() == {"id": [2]}
+    if pa.types.is_binary(dtype):
+        assert df.where(daft.col("pt") == value).select("id").to_pydict() == {"id": [1]}
+
+
 def test_object_table_uses_own_reader(rest):
     catalog, options = rest
     catalog.create_table("default.objects", Schema(options={"type": "object-table"}), False)

@@ -210,6 +210,9 @@ def test_null_overwrite_rejects_old_literal_default_name(tmp_path, only_value):
     reader = table.new_read_builder()
     reader.with_filter(reader.new_predicate_builder().equal('pt', 'unknown'))
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == [1]
+    for value, expected in [('unknown', [1]), (None, [])]:
+        reader = table.new_read_builder().with_partition_filter({'pt': value}).with_projection(['id'])
+        assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == expected
     builder = table.new_batch_write_builder().overwrite()
     writer = builder.new_write()
     writer.write_arrow(pa.table({'id': [2], 'pt': pa.array([None], pa.string())}))
@@ -219,6 +222,39 @@ def test_null_overwrite_rejects_old_literal_default_name(tmp_path, only_value):
     with pytest.raises(ValueError, match='partition.default-name'):
         table.new_batch_write_builder().overwrite({'pt': None}).new_commit().commit([])
     assert _rows(list(directory.iterdir())) == [1]
+
+
+def test_legacy_text_marker_is_a_literal_in_python_writer_files(tmp_path):
+    table = _table(tmp_path, {'partition.default-name': 'unknown'},
+                   pa_schema=pa.schema([('data', pa.string()), ('pt', pa.string())]))
+    table._format = Format.TEXT
+    directory = Path(table.location()) / 'pt=unknown'
+    directory.mkdir(parents=True)
+    (directory / ('data-' + 'a' * 32 + '.txt')).write_text('legacy\n')
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({'data': ['new'], 'pt': pa.array([None], pa.string())}))
+    writer.close()
+    reader = table.new_read_builder()
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist(),
+                  key=lambda row: row['data']) == [{'data': 'legacy', 'pt': 'unknown'}, {'data': 'new', 'pt': None}]
+    for value, expected in [('unknown', ['legacy']), (None, ['new'])]:
+        reader = table.new_read_builder().with_partition_filter({'pt': value}).with_projection(['data'])
+        assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['data'].to_pylist() == expected
+
+
+@pytest.mark.parametrize('dtype,value', [(pa.binary(), b'abc'), (pa.time64('ns'), 123456789)])
+def test_format_partition_directory_filter_round_trip(tmp_path, dtype, value):
+    if sys.platform == 'win32' and pa.types.is_time(dtype):
+        pytest.skip('Windows disallows colons in directory names')
+    table = _table(tmp_path, pa_schema=pa.schema([('id', pa.int32()), ('pt', dtype)]))
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({'id': [1], 'pt': pa.array([value], type=dtype)}))
+    writer.close()
+    split, = table.new_read_builder().new_scan().plan().splits()
+    reader = table.new_read_builder().with_partition_filter(split.partition).with_projection(['id'])
+    splits = reader.new_scan().plan().splits()
+    assert reader.new_read().to_arrow(splits).to_pydict() == {'id': [1]}
+    assert [row.to_pydict() for row in reader.new_read().to_iterator(splits)] == [{'id': [1]}]
 
 
 def test_text_legacy_null_partition_projection_and_overwrite(tmp_path):
@@ -313,6 +349,80 @@ def test_format_overwrite_failed_publish_keeps_old_files(tmp_path):
     reader = table.new_read_builder()
     assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [1, 2]
     assert not list(Path(table.location()).rglob('.data-*'))
+
+
+@pytest.mark.parametrize('empty', [True, False])
+def test_format_overwrite_failed_retirement_restores_previous_files(tmp_path, empty):
+    table = _table(tmp_path, {'target-file-row-num': '1'})
+    writer = FormatTableWrite(table)
+    writer.write_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'a']}))
+    old_paths = set(writer.prepare_commit()[0].written_paths)
+    writer.close()
+    builder = table.new_batch_write_builder().overwrite({'pt': 'a'})
+    writer = builder.new_write()
+    if not empty:
+        writer.write_arrow(pa.table({'id': [3], 'pt': ['a']}))
+    messages = writer.prepare_commit()
+    writer.close()
+    rename = table.file_io.rename
+    retired = []
+
+    def fail_second(src, dst):
+        if src in old_paths:
+            retired.append(src)
+            if len(retired) == 2:
+                return False
+        return rename(src, dst)
+
+    with patch.object(table.file_io, 'rename', side_effect=fail_second):
+        with pytest.raises(IOError, match='old format file'):
+            builder.new_commit().commit(messages)
+    assert set(str(p) for p in (Path(table.location()) / 'pt=a').iterdir()) == old_paths
+    assert _rows(old_paths) == [1, 2]
+
+
+@pytest.mark.parametrize('during_publish', [True, False])
+@pytest.mark.parametrize('raises', [True, False])
+def test_format_overwrite_checks_uncertain_rename(tmp_path, during_publish, raises):
+    table = _table(tmp_path)
+    writer = FormatTableWrite(table)
+    writer.write_arrow(pa.table({'id': [1], 'pt': ['a']}))
+    writer.close()
+    builder = table.new_batch_write_builder().overwrite()
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [2], 'pt': ['a']}))
+    messages = writer.prepare_commit()
+    writer.close()
+    rename = table.file_io.rename
+
+    def lose_ack(src, dst):
+        assert rename(src, dst)
+        if ('/.data-' in src) == during_publish:
+            if raises:
+                raise TimeoutError('lost rename acknowledgement')
+            return False
+        return True
+
+    with patch.object(table.file_io, 'rename', side_effect=lose_ack):
+        builder.new_commit().commit(messages)
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == [2]
+
+
+def test_format_overwrite_cleanup_failure_leaves_only_new_rows_visible(tmp_path):
+    table = _table(tmp_path, {'target-file-row-num': '1'})
+    writer = FormatTableWrite(table)
+    writer.write_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'a']}))
+    writer.close()
+    builder = table.new_batch_write_builder().overwrite()
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [3], 'pt': ['a']}))
+    messages = writer.prepare_commit()
+    writer.close()
+    with patch.object(table.file_io, 'delete', return_value=False):
+        builder.new_commit().commit(messages)
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == [3]
 
 
 @pytest.mark.parametrize('value', ['0', '-1', str(2 ** 63)])

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Optional
+from typing import List, Optional
 
 from pypaimon.table.sink import BatchWriteBuilder
 from pypaimon.table.format.format_table import FormatTable
@@ -28,6 +28,9 @@ class FormatBatchWriteBuilder(BatchWriteBuilder):
         self.table = table
         self._overwrite = False
         self._static_partition: Optional[dict] = None
+
+    def validate_input_columns(self, names: List[str]) -> None:
+        self.table.validate_write_columns(names)
 
     def overwrite(self, static_partition: Optional[dict] = None) -> "FormatBatchWriteBuilder":
         self._validate_static_partition(static_partition)

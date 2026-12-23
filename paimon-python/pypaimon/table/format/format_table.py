@@ -62,6 +62,11 @@ class FormatTable(SimpleTable):
     def format(self) -> Format:
         return self._format
 
+    def validate_write_columns(self, names) -> None:
+        target = self.field_names
+        if len(set(names)) != len(names) or len(names) != len(target) or set(names) != set(target):
+            raise ValueError(f"Format table write schema mismatch: expected {target}, got {names}")
+
     def partition_default_name(self) -> str:
         name = self.options.options.get(CoreOptions.PARTITION_DEFAULT_NAME)
         if self.partition_path_only_value() and name.lower() in ("schema", "_schema"):

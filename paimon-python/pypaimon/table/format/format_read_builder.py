@@ -81,9 +81,8 @@ class FormatReadBuilder(ReadBuilder):
             partition_filter = extract_partition_spec_from_predicate(
                 self._predicate, self.table.partition_keys
             )
-        # Only a predicate-derived filter is rechecked against the actual rows.
         return FormatTableScan(self.table, partition_filter=partition_filter,
-                               include_unknown_partitions=self._partition_filter is None)
+                               include_unknown_partitions=True)
 
     def new_read(self) -> TableRead:
         return self._project_reader(FormatTableRead(
@@ -91,6 +90,7 @@ class FormatReadBuilder(ReadBuilder):
             projection=self._projection,
             limit=self._limit,
             predicate=self._predicate,
+            partition_filter=self._partition_filter,
         ))
 
     def read_type(self) -> List[DataField]:
