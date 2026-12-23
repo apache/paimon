@@ -28,6 +28,7 @@ from typing import List, Optional, TYPE_CHECKING
 
 import pyarrow
 
+from pypaimon.table.source import TableScan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.plan import Plan
 from pypaimon.read.split import Split
@@ -63,7 +64,7 @@ class SystemSplit(Split):
         return self._arrow_table
 
 
-class SystemTableScan:
+class SystemTableScan(TableScan):
     """Returns a one-element plan containing the entire system table."""
 
     def __init__(self, system_table: "SystemTable"):

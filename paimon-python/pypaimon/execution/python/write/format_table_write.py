@@ -24,6 +24,7 @@ import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.table.sink import WrittenFile
 from pypaimon.table.format.format_commit_message import (
     FormatTableCommitMessage,
 )
@@ -107,6 +108,7 @@ class PythonFormatTableWrite:
             static_partitions if static_partitions is not None else {}
         )
         self._written_paths: List[str] = []
+        self._file_stats: List[WrittenFile] = []
         self._overwritten_dirs: set = set()
         opt = table.options().get(
             "format-table.partition-path-only-value", "false"
@@ -281,11 +283,12 @@ class PythonFormatTableWrite:
             out.write(raw)
 
         self._written_paths.append(path)
+        self._file_stats.append(WrittenFile(file_name, data.num_rows, len(raw)))
 
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return [
             FormatTableCommitMessage(
-                written_paths=list(self._written_paths)
+                written_paths=list(self._written_paths), file_stats=list(self._file_stats)
             )
         ]
 

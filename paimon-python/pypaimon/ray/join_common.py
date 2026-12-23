@@ -47,12 +47,12 @@ def get_table(table_id, catalog_options, schema_id=None, join_name="join"):
         table = _TABLE_CACHE.get(key)
         if table is None:
             table = CatalogFactory.create(catalog_options).get_table(table_id)
-            if table.table_schema.id != schema_id:
+            if table.schema().id != schema_id:
                 # get_table loads the latest schema; a mismatch means the schema moved
                 # after the driver planned, so the split plan is stale -- fail fast.
                 raise ValueError(
                     f"{table_id} schema changed during {join_name} (planned {schema_id}, "
-                    f"now {table.table_schema.id}); retry.")
+                    f"now {table.schema().id}); retry.")
             _TABLE_CACHE[key] = table
         return table
 
@@ -75,7 +75,7 @@ def pin_latest_snapshot(table) -> Optional[int]:
     """Pin the table instance to its latest snapshot; returns the snapshot id or None
     when the table is empty. Pinning keeps every manifest read of a plan consistent."""
     from pypaimon.common.options.core_options import CoreOptions
-    snapshot = table.snapshot_manager().get_latest_snapshot()
+    snapshot = table.latest_snapshot()
     if snapshot is None:
         return None
     # Drop any existing scan.mode / point-in-time options first so snapshot-id

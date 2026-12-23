@@ -179,7 +179,7 @@ class PartitionsTableTest(unittest.TestCase):
             "deletion_vectors_enabled",
             return_value=True,
         ), patch(
-            "pypaimon.table.system.partitions_table.IndexFileHandler.scan",
+            "pypaimon.manifest.reader.IndexManifestFileReader.read_snapshot",
             return_value=entries,
         ):
             arrow_table = _read(table)

@@ -49,7 +49,7 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
@@ -417,7 +417,7 @@ class JdbcCatalog(Catalog):
             catalog_loader=JdbcCatalogLoader(self.context),
             supports_version_management=False
         )
-        return FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        return table_factory.create_table(self.file_io, identifier, table_path, table_schema, catalog_environment)
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         from pypaimon.common.options.options_utils import OptionsUtils

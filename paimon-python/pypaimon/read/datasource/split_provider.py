@@ -26,17 +26,20 @@ bridge (which already has a fully resolved ``TableRead``).
 """
 
 from abc import ABC, abstractmethod
+from copy import copy
+from functools import partial
 from typing import Dict, List, Optional, Union
 
 from pypaimon.read.split import Split
+from pypaimon.table.table import Table
 
 
 class SplitProvider(ABC):
     """Source of the planning artefacts required by ``RayDatasource``."""
 
     @abstractmethod
-    def table(self):
-        """Return the ``FileStoreTable`` to read."""
+    def table(self) -> Table:
+        """Return the table to read."""
 
     @abstractmethod
     def splits(self) -> List[Split]:
@@ -71,9 +74,21 @@ class SplitProvider(ABC):
         """Whether Arrow output should include the row kind column."""
         return False
 
+    def reader_factory(self, limit):
+        """Create a worker reader without serializing the provider or its full split list."""
+        return partial(_resolved_reader, self.table(), self.predicate(), self.read_type(),
+                       limit, self.output_projection(), self.include_row_kind())
+
     def output_projection(self):
         """Final result aliases/order, separate from the canonical reader type."""
         return None
+
+
+def _resolved_reader(table, predicate, read_type, limit, output_projection, include_row_kind):
+    # TableRead.to_ray() already resolved its physical fields and output mapping.
+    from pypaimon.read.table_read import TableRead
+    return TableRead(table, predicate, read_type, limit=limit,
+                     output_projection=output_projection, include_row_kind=include_row_kind)
 
 
 class CatalogSplitProvider(SplitProvider):
@@ -134,7 +149,7 @@ class CatalogSplitProvider(SplitProvider):
         self._table_cached = None
         self._splits_cached = None
         self._read_type_cached = None
-        self._output_projection_cached = None
+        self._read_builder = None
 
     def _ensure_table(self):
         if self._table_cached is None:
@@ -159,8 +174,7 @@ class CatalogSplitProvider(SplitProvider):
     def _ensure_planned(self):
         if self._splits_cached is not None and self._read_type_cached is not None:
             return
-        from pypaimon.read.read_builder import ReadBuilder
-        rb = ReadBuilder(self._ensure_table())
+        rb = self._ensure_table().new_read_builder()
         if self._predicate is not None:
             rb = rb.with_filter(self._predicate)
         if self._projection is not None:
@@ -168,7 +182,7 @@ class CatalogSplitProvider(SplitProvider):
         if self._limit is not None:
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
-        self._output_projection_cached = rb._output_projection
+        self._read_builder = rb
         self._splits_cached = rb.new_scan().plan().splits()
 
     @property
@@ -188,7 +202,15 @@ class CatalogSplitProvider(SplitProvider):
 
     def output_projection(self):
         self._ensure_planned()
-        return self._output_projection_cached
+        return self._read_builder.output_projection()
+
+    def reader_factory(self, limit):
+        self._ensure_planned()
+        # A per-task limit must not change the cached plan or other tasks.
+        builder = self._read_builder
+        if limit is not None:
+            builder = copy(builder).with_limit(limit)
+        return builder.new_read
 
     def predicate(self):
         return self._predicate

@@ -77,12 +77,12 @@ class _FakeSchema:
         self.fields = fields
 
 
-class _FakeSchemaManager:
+class _FakeMetadataReader:
     def __init__(self, fields, error=None):
         self._fields = fields
         self._error = error
 
-    def latest(self):
+    def latest_schema(self):
         if self._error is not None:
             raise self._error
         return _FakeSchema(self._fields)
@@ -106,8 +106,11 @@ class _FakeTable:
     def __init__(self, fields, latest_fields=None, latest_error=None):
         self.fields = fields
         self.options = _FakeOptions()
-        self.schema_manager = _FakeSchemaManager(
+        self._metadata = _FakeMetadataReader(
             fields if latest_fields is None else latest_fields, latest_error)
+
+    def metadata_reader(self):
+        return self._metadata
 
 
 def _make_scan(auth_result, read_type, table):
@@ -790,10 +793,10 @@ class _CountingCatalog:
         return SimpleNamespace(fields=self._fields)
 
 
-def _exploding_schema_manager():
+def _exploding_metadata_reader():
     def boom():
         raise AssertionError("the schema directory must not be listed")
-    return SimpleNamespace(latest=boom)
+    return SimpleNamespace(latest_schema=boom)
 
 
 @pytest.mark.python_read
@@ -803,7 +806,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
         return SimpleNamespace(
             fields=cached, options=CoreOptions(Options({})),
             is_primary_key_table=False,
-            schema_manager=_exploding_schema_manager(),
+            metadata_reader=_exploding_metadata_reader,
             catalog_environment=_CountingCatalog(latest))
 
     def test_a_catalog_backed_table_never_lists_the_schema_directory(self):
@@ -878,9 +881,10 @@ class TestReaderAppliesTheRules(unittest.TestCase):
 
     def _read(self, fields, data, latest=None, projected=None):
         latest_schema = SimpleNamespace(fields=fields if latest is None else latest)
+        metadata = SimpleNamespace(latest_schema=lambda: latest_schema)
         table = SimpleNamespace(
             fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False,
-            schema_manager=SimpleNamespace(latest=lambda: latest_schema))
+            metadata_reader=lambda: metadata)
         read = TableRead(table, None, fields if projected is None else projected)
 
         def storage(split, **kwargs):
@@ -951,7 +955,7 @@ class TestReaderAppliesTheRules(unittest.TestCase):
 
         def boom():
             raise RuntimeError("no schema")
-        read.table.schema_manager.latest = boom
+        read.table.metadata_reader().latest_schema = boom
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
         with self.assertRaises(RuntimeError):
             self._rows(read, auth)

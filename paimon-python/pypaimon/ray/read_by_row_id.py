@@ -35,6 +35,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     _read_output_schema,
     distributed_read_by_row_id,
 )
+from pypaimon.table.table import Table
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,
@@ -43,7 +44,7 @@ from pypaimon.ray.partitioning import (
 __all__ = ["read_by_row_id"]
 
 
-def _empty_result(table: "FileStoreTable", read_cols: List[str]):
+def _empty_result(table: Table, read_cols: List[str]):
     """An empty ``ray.data.Dataset`` with the projected read schema (empty source
     or target). Uses the same schema builder as the read path so they can't drift."""
     import ray
@@ -53,14 +54,10 @@ def _empty_result(table: "FileStoreTable", read_cols: List[str]):
 
 def _read_snapshot(table):
     """The snapshot to route/read on: a time-travel dynamic option if set, else the latest."""
-    from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+    from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 
-    opts = table.options.options
-    if not any(opts.contains_key(k) for k in SCAN_KEYS):
-        return table.snapshot_manager().get_latest_snapshot()
-    snap = TimeTravelUtil.try_travel_to_snapshot(
-        opts, table.tag_manager(), table.snapshot_manager())
-    if snap is None:
+    snap = table.resolve_snapshot()
+    if snap is None and not set(SCAN_KEYS).isdisjoint(table.options()):
         raise ValueError("could not resolve the time-travel snapshot from dynamic_options.")
     return snap
 
@@ -164,8 +161,8 @@ def read_by_row_id(
         # than deep in the planner (the persisted-table check above cannot see this).
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.common.options.options import Options
-        base_schema = table.schema_manager.get_schema(base.schema_id)
-        if table.table_schema.id != base_schema.id:
+        base_schema = table.metadata_reader().schema(base.schema_id)
+        if table.schema().id != base_schema.id:
             raise ValueError(
                 "The time-travel schema changed while resolving the read snapshot; "
                 "retry read_by_row_id.")
@@ -181,7 +178,7 @@ def read_by_row_id(
         return _empty_result(table, read_cols)
     # Carry the resolved metadata into planning and workers: a tag can retain its
     # snapshot after the main snapshot file expires, or move before lazy execution.
-    table = table._copy_with_snapshot(base)
+    table = table.copy_with_snapshot(base)
     try:
         result = distributed_read_by_row_id(
             rid_ds, table, projection,

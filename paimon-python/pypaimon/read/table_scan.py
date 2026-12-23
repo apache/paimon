@@ -20,19 +20,20 @@ from typing import Optional, Tuple, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.auth_support import (
-    authorize, latest_auth_fields, validate_auth_rules)
+    authorize, latest_auth_fields, table_query_auth, validate_auth_rules)
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_config import (
     _validate_scan_mode, _parse_incremental_timestamp_window, validate_scan_options)
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.scan_stats import ScanStats
+from pypaimon.table import source
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
-class TableScan:
+class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
     def __init__(
@@ -42,13 +43,12 @@ class TableScan:
         limit: Optional[int],
         partition_predicate: Optional[Predicate] = None,
     ):
-        self.table: "FileStoreTable" = table
+        self.table: "Table" = table
         self.predicate = predicate
         self.limit = limit
         self.partition_predicate = partition_predicate
         self._read_type = None
-        self._query_auth_fn = self.table.catalog_environment.table_query_auth(
-            self.table.options, self.table.identifier)
+        self._query_auth_fn = table_query_auth(self.table)
         self._file_scanner = None
         self._execution = None
         validate_scan_options(self.table)

@@ -18,9 +18,11 @@
 import uuid
 from collections import defaultdict
 from io import BytesIO
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 
 import fastavro
+
+from pypaimon.manifest.reader import IndexManifestFileReader
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
@@ -30,6 +32,9 @@ from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+
+if TYPE_CHECKING:
+    from pypaimon.table.file_store_table import FileStoreTable
 
 # DV and global-index sub-schemas required by INDEX_MANIFEST_ENTRY_SCHEMA for
 # Avro compatibility with Java; values are always null in data-evolution tables.
@@ -84,16 +89,15 @@ _ADD = 0
 _HASH_INDEX = "HASH"
 
 
-class IndexManifestFile:
+class IndexManifestFile(IndexManifestFileReader):
 
     DELETION_VECTORS_INDEX = "DELETION_VECTORS"
     HASH_INDEX = _HASH_INDEX
 
-    def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+    def __init__(self, table: "FileStoreTable"):
         from pypaimon.manifest import avro_codec
 
-        self.table: FileStoreTable = table
+        self.table = table
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"
         self.file_io = table.file_io

@@ -21,7 +21,6 @@ import os
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 class _PaimonTableFrameReader:
@@ -34,10 +33,10 @@ class _PaimonTableFrameReader:
             frames_table, columns)
         from pypaimon.read.read_dispatch import configure_indexed_read
         self._table = configure_indexed_read(self._table)
-        snapshot = TimeTravelUtil.resolve_snapshot(self._table)
+        snapshot = self._table.resolve_snapshot()
         if snapshot is None or snapshot.id != self.snapshot_id:
             raise ValueError("LeRobot frame snapshot changed after planning.")
-        self._table = self._table._copy_with_snapshot(snapshot)
+        self._table = self._table.copy_with_snapshot(snapshot)
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
         self._locator = _FrameLocator(
@@ -220,10 +219,10 @@ def _indexed_read_table(raw_table, projection):
     read_table = raw_table.copy({
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
     })
-    snapshot = TimeTravelUtil.resolve_snapshot(read_table)
+    snapshot = read_table.resolve_snapshot()
     if snapshot is None:
         raise ValueError("Paimon LeRobot frames table has no snapshot.")
-    read_table = read_table._copy_with_snapshot(snapshot)
+    read_table = read_table.copy_with_snapshot(snapshot)
     plan = read_table.new_read_builder().with_projection(
         projection).new_scan().plan()
     splits = plan.splits()

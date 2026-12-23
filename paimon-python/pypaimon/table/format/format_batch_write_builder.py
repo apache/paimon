@@ -17,12 +17,15 @@
 
 from typing import Optional
 
+from pypaimon.table.sink import BatchWriteBuilder
 from pypaimon.table.format.format_table import FormatTable
 from pypaimon.table.format.format_table_commit import FormatTableCommit
 from pypaimon.table.format.format_table_write import FormatTableWrite
 
 
-class FormatBatchWriteBuilder:
+class FormatBatchWriteBuilder(BatchWriteBuilder):
+    supports_parallel_overwrite = False
+
     def __init__(self, table: FormatTable):
         self.table = table
         self._overwrite = False

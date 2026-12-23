@@ -17,8 +17,12 @@
 
 from typing import List, Optional
 
+from pypaimon.common.predicate import Predicate
+from pypaimon.schema.data_types import DataField
+from pypaimon.table.source import ReadBuilder
 
-class ObjectReadBuilder:
+
+class ObjectReadBuilder(ReadBuilder):
     """Read builder for ObjectTable.
 
     Supports projection (column selection) and limit (row count).
@@ -27,8 +31,16 @@ class ObjectReadBuilder:
     def __init__(self, table):
         from pypaimon.table.object.object_table import ObjectTable
         self.table: ObjectTable = table
+        self._predicate: Optional[Predicate] = None
         self._projection: Optional[List[str]] = None
         self._limit: Optional[int] = None
+
+    def with_filter(self, predicate: Predicate) -> "ObjectReadBuilder":
+        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        if not predicate_supports_arrow_filter(predicate):
+            raise NotImplementedError("Object table filter cannot be evaluated by Arrow.")
+        self._predicate = predicate
+        return self
 
     def with_projection(self, projection: List[str]) -> "ObjectReadBuilder":
         self._projection = projection
@@ -38,6 +50,12 @@ class ObjectReadBuilder:
         self._limit = limit
         return self
 
+    def read_type(self) -> List[DataField]:
+        if not self._projection:
+            return list(self.table.fields)
+        fields = {field.name: field for field in self.table.fields}
+        return [fields[name] for name in self._projection if name in fields]
+
     def new_scan(self):
         from pypaimon.table.object.object_table_scan import ObjectTableScan
         return ObjectTableScan(self.table)
@@ -46,6 +64,7 @@ class ObjectReadBuilder:
         from pypaimon.table.object.object_table_read import ObjectTableRead
         return ObjectTableRead(
             table=self.table,
+            predicate=self._predicate,
             projection=self._projection,
             limit=self._limit,
         )

@@ -17,8 +17,8 @@
 
 from typing import List, Optional
 
+from pypaimon.table.source import ReadBuilder
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.format.format_table import FormatTable
@@ -26,7 +26,7 @@ from pypaimon.table.format.format_table_scan import FormatTableScan
 from pypaimon.table.format.format_table_read import FormatTableRead
 
 
-class FormatReadBuilder:
+class FormatReadBuilder(ReadBuilder):
     def __init__(self, table: FormatTable):
         self.table = table
         self._projection: Optional[List[str]] = None
@@ -68,10 +68,8 @@ class FormatReadBuilder:
             predicate=self._predicate,
         )
 
-    def new_predicate_builder(self) -> PredicateBuilder:
-        return PredicateBuilder(self.read_type())
-
     def read_type(self) -> List[DataField]:
         if self._projection:
-            return [f for f in self.table.fields if f.name in self._projection]
+            fields = {field.name: field for field in self.table.fields}
+            return [fields[name] for name in self._projection if name in fields]
         return list(self.table.fields)

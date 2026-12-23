@@ -32,7 +32,7 @@ from pypaimon.schema.data_types import DataField
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 class StreamReadBuilder:
@@ -51,9 +51,9 @@ class StreamReadBuilder:
             process(arrow_table)
     """
 
-    def __init__(self, table):
+    def __init__(self, table: "Table"):
         """Initialize the StreamReadBuilder."""
-        self.table: "FileStoreTable" = table
+        self.table = table
         self._predicate: Optional[Predicate] = None
         self._read_builder = ReadBuilder(table)
         self._poll_interval_ms: int = 1000

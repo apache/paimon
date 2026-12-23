@@ -28,8 +28,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import Mock
 
-from pypaimon import CatalogFactory, Schema
+from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import DataField
@@ -141,19 +142,13 @@ class RestCatalogSystemTableDispatchTest(unittest.TestCase):
 
         def fake_load_data_table(identifier):
             loaded_identifiers.append(identifier)
-            # The system-table loader only needs an object that quacks like
-            # a base table; the production factories will exercise the real
-            # FileStoreTable surface.
             from pypaimon.common.identifier import Identifier as _Ident
             assert isinstance(identifier, _Ident)
             assert not identifier.is_system_table(), (
                 "dispatch must strip the $-suffix before reaching "
                 "_load_data_table; got: " + identifier.get_object_name())
 
-            class _FakeBaseTable:
-                pass
-
-            base = _FakeBaseTable()
+            base = Mock(spec=Table)
             base.identifier = identifier
             base.options = CoreOptions.from_dict(options or {})
             return base

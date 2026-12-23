@@ -19,11 +19,12 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
+from pypaimon.table.sink import BatchTableWrite
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
 from pypaimon.table.format.format_table import FormatTable
 
 
-class FormatTableWrite:
+class FormatTableWrite(BatchTableWrite):
     """Public batch writer for a format table's Python execution backend."""
 
     def __init__(
@@ -61,6 +62,10 @@ class FormatTableWrite:
 
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return self._execution.prepare_commit()
+
+    def abort(self) -> None:
+        from pypaimon.table.format.format_table_commit import FormatTableCommit
+        FormatTableCommit(self.table).abort(self.prepare_commit())
 
     def close(self) -> None:
         return self._execution.close()

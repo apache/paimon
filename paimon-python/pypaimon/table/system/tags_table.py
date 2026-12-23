@@ -49,12 +49,10 @@ class TagsTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["tag_name"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        tag_manager = self.base_table.tag_manager()
-
         names: List[str] = []
         snapshot_ids: List[int] = []
         schema_ids: List[int] = []
@@ -63,8 +61,8 @@ class TagsTable(SystemTable):
         create_times: List[Optional[int]] = []
         time_retained: List[Optional[str]] = []
 
-        for name in tag_manager.list_tags():
-            tag = tag_manager.get(name)
+        for name in self.base_table.list_tags():
+            tag = self.base_table.get_tag(name)
             if tag is None:
                 continue
             names.append(name)

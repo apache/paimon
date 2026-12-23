@@ -22,7 +22,6 @@ from typing import List, Optional
 import pyarrow
 
 from pypaimon.utils.row_to_string import cast_row_to_string
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable, metadata_snapshot
 
@@ -49,7 +48,7 @@ class ManifestsTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["file_name"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
@@ -57,7 +56,7 @@ class ManifestsTable(SystemTable):
         if snapshot is None:
             return self._empty_table()
 
-        manifest_list_manager = ManifestListManager(self.base_table)
+        manifest_list_manager = self.base_table.manifest_list_reader()
         manifests = manifest_list_manager.read_all(snapshot)
 
         file_names: List[str] = []

@@ -17,11 +17,12 @@
 
 from typing import Dict, Optional
 
+from pypaimon.table.source import TableScan
 from pypaimon.read.plan import Plan
 from pypaimon.table.format.format_table import FormatTable
 
 
-class FormatTableScan:
+class FormatTableScan(TableScan):
 
     def __init__(
         self,

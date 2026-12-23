@@ -1124,7 +1124,7 @@ class SchemaManager:
         except Exception as e:
             raise RuntimeError(f"Failed to load schema from path: {self.schema_path}") from e
 
-    def list_all(self) -> List['TableSchema']:
+    def list_all(self, limit: Optional[int] = None) -> List['TableSchema']:
         """Return every committed schema in ascending ID order.
 
         Missing IDs (deleted on disk after expiry, for instance) are
@@ -1133,6 +1133,8 @@ class SchemaManager:
         ids = sorted(self._list_versioned_files())
         schemas: List['TableSchema'] = []
         for schema_id in ids:
+            if limit is not None and len(schemas) >= limit:
+                break
             schema = self.get_schema(schema_id)
             if schema is not None:
                 schemas.append(schema)

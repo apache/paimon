@@ -671,7 +671,7 @@ class FileStoreCommit:
             # rather than relying only on the coordinator's earlier check.
             snapshot_schema = self.table.schema_manager.latest()
             if update_files:
-                validate_row_id_update_fields(snapshot_schema, self.table.schema_manager, update_files)
+                validate_row_id_update_fields(snapshot_schema, self.table.schema_manager.get_schema, update_files)
             snapshot_data = Snapshot(
                 version=3,
                 id=new_snapshot_id,

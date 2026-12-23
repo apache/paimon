@@ -17,11 +17,12 @@
 
 from typing import List
 
+from pypaimon.table.sink import BatchTableCommit
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
 from pypaimon.table.format.format_table import FormatTable
 
 
-class FormatTableCommit:
+class FormatTableCommit(BatchTableCommit):
     """Public commit API for the Python-only format-table implementation."""
 
     def __init__(self, table: FormatTable):

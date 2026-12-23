@@ -69,7 +69,7 @@ class ColumnUpdateError(RuntimeError):
     def __init__(self, operation):
         self.phase = operation.phase
         self.schema_changed = operation.schema_changed
-        self.schema_id = operation.raw.table_schema.id
+        self.schema_id = operation.raw.schema().id
         self.source_snapshot_id = operation.source_snapshot_id
         self.commit_outcome = operation.commit_outcome
         super().__init__(
@@ -81,9 +81,10 @@ class ColumnUpdateError(RuntimeError):
 
 def _validate_update(table):
     selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
-    if (hasattr(table, "_read_snapshot")
-            or any(table.table_schema.options.get(key) is not None for key in selectors)
-            or table.table_schema.options.get("scan.mode", "default")
+    options = table.options()
+    if (table.is_snapshot_pinned()
+            or any(options.get(key) is not None for key in selectors)
+            or options.get("scan.mode", "default")
             not in ("default", "latest", "latest-full")):
         raise ValueError("Column updates require a current full-table view.")
     _authorize_update(table)
@@ -93,7 +94,7 @@ class _ColumnUpdate:
     def __init__(self, owner, raw):
         self.owner = owner
         self.raw = raw
-        self.snapshot = raw.snapshot_manager().get_latest_snapshot()
+        self.snapshot = raw.latest_snapshot()
         self.source_snapshot_id = None if self.snapshot is None else self.snapshot.id
         self.added_columns = ()
         self.schema_changed = False
@@ -145,10 +146,10 @@ class _ColumnUpdate:
             commit.commit(messages)
             self.commit_outcome = "committed"
         self.phase = "result"
-        snapshot = self.raw.snapshot_manager().get_latest_snapshot()
+        snapshot = self.raw.latest_snapshot()
         return ColumnUpdateResult(
             self.source_snapshot_id, None if snapshot is None else snapshot.id,
-            self.raw.table_schema.id, updated_rows, self.added_columns)
+            self.raw.schema().id, updated_rows, self.added_columns)
 
 
 def _validate_names(names, label):
@@ -234,7 +235,7 @@ def merge_columns(owner, data, *, on):
         if source.num_rows == 0:
             return operation.finish(None)
         operation.phase = "write"
-        builder = operation.raw._copy_with_snapshot(operation.snapshot).new_batch_write_builder()
+        builder = operation.raw.copy_with_snapshot(operation.snapshot).new_batch_write_builder()
         commit = operation.keep(builder.new_commit())
         messages = builder.new_update().merge_into(
             source, on=dict(zip(target_keys, source_keys)),
@@ -277,7 +278,7 @@ def update_columns_by_row_id(owner, data, *, columns):
         if source.num_rows == 0:
             return operation.finish(0)
         operation.phase = "validate"
-        table = raw._copy_with_snapshot(operation.snapshot)
+        table = raw.copy_with_snapshot(operation.snapshot)
         read = table.new_read_builder().with_projection([row_id])
         # Read only the requested row IDs, retaining deletion-vector filtering.
         plan = read.new_scan().with_row_ranges(Range.to_ranges(row_ids.to_pylist())).plan_all()
@@ -363,7 +364,7 @@ def _compute_columns(operation, schema, inputs, fn, batch_size, *, concurrency, 
     }
     if ray_worker is not None:
         options[CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()] = "full"
-    table = operation.raw.copy_without_time_travel(options)._copy_with_snapshot(operation.snapshot)
+    table = operation.raw.copy_without_time_travel(options).copy_with_snapshot(operation.snapshot)
     builder = table.new_batch_write_builder()
     commit = operation.keep(builder.new_commit())
     if ray_worker is None:

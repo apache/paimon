@@ -45,6 +45,30 @@ Use the Python API to manage catalogs and control table reads, writes, and commi
 
 Connect to filesystem, JDBC, or REST catalogs. Create databases and tables, define partition and primary keys, and alter schemas.
 
+`catalog.get_table()` returns a `Table`. Use its builders so that planning and reading use the same table implementation.
+
+```python
+from pypaimon import Table
+
+def preview(table: Table):
+    builder = table.new_read_builder().with_limit(10)
+    splits = builder.new_scan().plan().splits()
+    return builder.new_read().to_arrow(splits)
+
+table = catalog.get_table("default.events")
+print(table.full_name(), table.field_names, table.partition_keys, table.primary_keys)
+print(preview(table))
+print(preview(catalog.get_table("default.events$snapshots")))
+```
+
+Use `table.row_type()` for the logical schema, `table.comment()` for the comment, and `table.options()` for the option map. Apply overrides with `table.copy({"read.parallelism": "2"})`. To open a Paimon table directly from its directory, use `Table.from_path(path)`.
+
+If you previously accessed the `comment` attribute of a format, object, or Iceberg table, use `table.comment()` instead.
+
+Paimon and format tables support batch reads and writes. Object and system tables are read-only. Iceberg tables currently expose metadata only. Unsupported operations raise `NotImplementedError`.
+
+For a Paimon table, `table.resolve_snapshot()` honors the configured tag or time travel options. Use `table.copy_with_snapshot(snapshot)` to keep that view across reads, including an empty view when the snapshot is `None`. Use `table.manifest_file_reader().read_snapshot(snapshot)` to list live data files for a retained snapshot. Format and object tables reject time travel options.
+
 [Read the guide](./catalogs).
 
 ## Batch writes

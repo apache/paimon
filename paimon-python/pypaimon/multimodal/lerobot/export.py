@@ -93,7 +93,7 @@ def export_to_lerobot(connection, table_name, *, output_table,
     except TableNotExistException:
         candidate = None
     if candidate is not None and all(
-            candidate.table_schema.options.get(
+            candidate.options().get(
                 "pypaimon.lerobot.%s-table" % name)
             for name in ("datasets", "episodes")):
         raw_frames = connection.get_table(table_name).raw_table

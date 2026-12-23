@@ -1072,12 +1072,12 @@ def _time_travel_table(table, snapshot_id=None, tag_name=None):
 def _validate_row_id_update_schema(owner):
     raw = owner.raw_table
     current = owner.catalog.get_table(raw.identifier)
-    if current.table_schema.id != raw.table_schema.id or current.fields != raw.fields:
+    if current.schema().id != raw.schema().id or current.fields != raw.fields:
         raise ValueError("Table schema has changed. Reopen the table before updating columns by row ID.")
 
 
 def _target_schema(table):
-    return PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    return PyarrowFieldParser.from_paimon_schema(table.fields)
 
 
 def _video_payload(video, first_frame):

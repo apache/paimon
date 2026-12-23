@@ -15,13 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List
+
+from pypaimon.table.sink import BatchCommitMessage, WrittenFile
 
 
 @dataclass
-class FormatTableCommitMessage:
+class FormatTableCommitMessage(BatchCommitMessage):
     written_paths: List[str]
+    file_stats: List[WrittenFile] = field(default_factory=list)
+
+    def written_files(self) -> List[WrittenFile]:
+        return self.file_stats
 
     def is_empty(self) -> bool:
         return not self.written_paths

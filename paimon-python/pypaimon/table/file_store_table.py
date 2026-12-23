@@ -28,7 +28,7 @@ from pypaimon.schema.data_types import contains_decimal256
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.table.table import Table
+from pypaimon.table.table import Table, TableOptions
 from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
@@ -53,7 +53,7 @@ class FileStoreTable(Table):
 
         # Native planning, reads and writes currently represent all decimals as Decimal128.
         # Keep the choice local to this schema, including when copying a historical table.
-        self.options = CoreOptions(
+        self.options = TableOptions(
             Options(table_schema.options),
             native_schema_supported=not any(contains_decimal256(f.type) for f in self.fields))
         self.cross_partition_update = self.table_schema.cross_partition_update()
@@ -82,6 +82,12 @@ class FileStoreTable(Table):
 
         return cls(file_io, identifier, table_path, table_schema)
 
+    def location(self) -> str:
+        return self.table_path
+
+    def uuid(self) -> str:
+        return self.catalog_environment.uuid or super().uuid()
+
     def schema(self) -> TableSchema:
         """Get the table schema."""
         return self.table_schema
@@ -93,6 +99,35 @@ class FileStoreTable(Table):
     def comment(self) -> Optional[str]:
         """Get the table comment."""
         return self.table_schema.comment
+
+    def latest_snapshot(self):
+        return self.snapshot_manager().get_latest_snapshot()
+
+    def snapshot(self, snapshot_id: int):
+        snapshot = self.metadata_reader().snapshot(snapshot_id)
+        if snapshot is None:
+            raise ValueError(f"Snapshot {snapshot_id} not found for table '{self.full_name()}'.")
+        return snapshot
+
+    def resolve_snapshot(self):
+        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        return TimeTravelUtil.resolve_snapshot(self)
+
+    def metadata_reader(self):
+        from pypaimon.table.metadata_reader import TableMetadataReader
+        return TableMetadataReader(self)
+
+    def manifest_list_reader(self):
+        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        return ManifestListManager(self)
+
+    def manifest_file_reader(self):
+        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        return ManifestFileManager(self)
+
+    def index_manifest_file_reader(self):
+        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        return IndexManifestFile(self)
 
     def consumer_manager(self):
         """Get the consumer manager for this table."""
@@ -143,6 +178,19 @@ class FileStoreTable(Table):
         from pypaimon.changelog.changelog_manager import ChangelogManager
         return ChangelogManager(self.file_io, self.table_path, self.current_branch())
 
+    def create_branch(self, branch_name: str, tag_name: Optional[str] = None,
+                      ignore_if_exists: bool = False) -> None:
+        self.branch_manager().create_branch(branch_name, tag_name, ignore_if_exists)
+
+    def delete_branch(self, branch_name: str) -> None:
+        self.branch_manager().drop_branch(branch_name)
+
+    def list_branches(self) -> List[str]:
+        return self.branch_manager().branches()
+
+    def fast_forward(self, branch_name: str) -> None:
+        self.branch_manager().fast_forward(branch_name)
+
     def rename_branch(self, from_branch: str, to_branch: str) -> None:
         """
         Rename a branch.
@@ -179,14 +227,12 @@ class FileStoreTable(Table):
             ValueError: If no snapshot exists or tag already exists (when ignore_if_exists=False)
         """
 
-        snapshot_mgr = self.snapshot_manager()
-
         if snapshot_id is not None:
-            snapshot = snapshot_mgr.get_snapshot_by_id(snapshot_id)
+            snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
             if snapshot is None:
                 raise ValueError(f"Snapshot with id {snapshot_id} doesn't exist.")
         else:
-            snapshot = snapshot_mgr.get_latest_snapshot()
+            snapshot = self.latest_snapshot()
             if snapshot is None:
                 raise ValueError("No snapshot exists in this table.")
 
@@ -206,7 +252,10 @@ class FileStoreTable(Table):
         tag_mgr = self.tag_manager()
         return tag_mgr.delete_tag(tag_name)
 
-    def list_tags(self):
+    def get_tag(self, tag_name: str):
+        return self.tag_manager().get(tag_name)
+
+    def list_tags(self) -> List[str]:
         """
         List all tags.
 
@@ -328,7 +377,7 @@ class FileStoreTable(Table):
             ValueError: If tag doesn't exist, or snapshot doesn't exist
         """
         if snapshot_id is None:
-            snapshot = self.snapshot_manager().get_latest_snapshot()
+            snapshot = self.latest_snapshot()
             if snapshot is None:
                 raise ValueError("Cannot replace tag because latest snapshot doesn't exist.")
         else:
@@ -373,21 +422,7 @@ class FileStoreTable(Table):
         return self.catalog_environment.snapshot_commit(self.snapshot_manager())
 
     def bucket_mode(self) -> BucketMode:
-        if self.is_primary_key_table:
-            if self.options.bucket() == -2:
-                return BucketMode.POSTPONE_MODE
-            elif self.options.bucket() == -1:
-                if self.cross_partition_update:
-                    return BucketMode.CROSS_PARTITION
-                else:
-                    return BucketMode.HASH_DYNAMIC
-            else:
-                return BucketMode.HASH_FIXED
-        else:
-            if self.options.bucket() == -1:
-                return BucketMode.BUCKET_UNAWARE
-            else:
-                return BucketMode.HASH_FIXED
+        return BucketMode.from_table(self)
 
     def new_read_builder(self) -> 'ReadBuilder':
         return ReadBuilder(self)
@@ -502,6 +537,64 @@ class FileStoreTable(Table):
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
         """Copy this table while preserving its already resolved schema."""
         return self._copy(options, resolve_time_travel=False)
+
+    def copy_with_latest_schema(self) -> 'FileStoreTable':
+        """Refresh the write schema without changing the branch or effective options."""
+        schema = self.schema_manager.latest()
+        if schema is None:
+            raise RuntimeError('Cannot load the current schema for table %s' % self.full_name())
+        if schema.id == self.table_schema.id:
+            return self
+        return self._with_schema(schema.copy(new_options=self.options()))
+
+    def _with_schema(self, schema: TableSchema) -> 'FileStoreTable':
+        view = FileStoreTable(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
+        view._applied_dynamic_options = dict(getattr(self, '_applied_dynamic_options', {}))
+        return view
+
+    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout: bool) -> 'FileStoreTable':
+        dynamic_options = getattr(self, '_applied_dynamic_options', {})
+        layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
+        if (snapshot.schema_id == self.table_schema.id
+                and (not use_snapshot_layout or layout_keys.isdisjoint(dynamic_options))):
+            return self
+        if snapshot.schema_id is None:
+            raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+
+        schema = self.schema_manager.get_schema(snapshot.schema_id)
+        if schema is None:
+            raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
+        options = self._exclude_current_schema_field_options(schema, self.options.options, set(dynamic_options))
+        if use_snapshot_layout:
+            # Use the snapshot's directory layout and honor explicit overrides of its merge options.
+            merge_keys = {'bucket', 'bucket-key', 'merge-engine', 'sequence.field', 'sequence.field.sort-order',
+                          'ignore-delete', 'changelog-producer', 'deletion-vectors.enabled',
+                          'deletion-vectors.merge-on-read'}
+            prefixes = ('fields.', 'aggregation.', 'partial-update.', 'deduplicate.', 'first-row.')
+            merge_keys.update(key for key in options.keys() | schema.options.keys() if key.startswith(prefixes))
+            for key in layout_keys | (merge_keys - dynamic_options.keys()):
+                if key in schema.options:
+                    options[key] = schema.options[key]
+                else:
+                    options.pop(key, None)
+        return self._with_schema(schema.copy(new_options=options))
+
+    def is_snapshot_pinned(self) -> bool:
+        return hasattr(self, "_read_snapshot")
+
+    def pin_read_view(self) -> 'FileStoreTable':
+        """Follow moving tags and newer commits, preserving schema-only ALTERs and pinned views."""
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        snapshot = self.resolve_snapshot()
+        view = self
+        if (snapshot is not None and not self.is_snapshot_pinned()
+                and (any(key in self.table_schema.options for key in SCAN_KEYS)
+                     or snapshot.schema_id is None or snapshot.schema_id > self.table_schema.id)):
+            view = self._with_snapshot_schema(snapshot, use_snapshot_layout=False)
+        return view.copy_with_snapshot(snapshot)
+
+    def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
+        return self._copy_with_snapshot(snapshot)
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""

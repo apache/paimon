@@ -35,8 +35,7 @@ from pypaimon.write.commit_callback import CommitCallback
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
-    from pypaimon.write.write_builder import WriteBuilder
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.table.sink import BatchCommitMessage, BatchWriteBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +92,7 @@ def _cast_binary_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> p
 
 # Python 3.8 / Ray 2.10: Datasink is not subscriptable at runtime
 try:
-    _DatasinkBase = Datasink[List["CommitMessage"]]
+    _DatasinkBase = Datasink[List["BatchCommitMessage"]]
 except TypeError:
     _DatasinkBase = Datasink
 
@@ -112,7 +111,7 @@ class PaimonDatasink(_DatasinkBase):
         self.static_partition = static_partition
         self._postpone_bucket_plan = postpone_bucket_plan
         self._table_name = table.identifier.get_full_name()
-        self._writer_builder: Optional["WriteBuilder"] = None
+        self._writer_builder: Optional["BatchWriteBuilder"] = None
         self.commit_result: Optional[PaimonWriteResult] = None
 
     def _is_overwrite(self) -> bool:
@@ -145,8 +144,8 @@ class PaimonDatasink(_DatasinkBase):
         self,
         blocks: Iterable[Block],
         ctx: TaskContext,
-    ) -> List["CommitMessage"]:
-        commit_messages_list: List["CommitMessage"] = []
+    ) -> List["BatchCommitMessage"]:
+        commit_messages_list: List["BatchCommitMessage"] = []
         row_count = 0
         table_write = None
 
@@ -163,9 +162,8 @@ class PaimonDatasink(_DatasinkBase):
                 writer_builder.with_bucket_plan(self._postpone_bucket_plan)
             table_write = writer_builder.new_write()
 
-            table_schema = self.table.table_schema
             from pypaimon.schema.data_types import PyarrowFieldParser
-            target_pa_schema = PyarrowFieldParser.from_paimon_schema(table_schema.fields)
+            target_pa_schema = PyarrowFieldParser.from_paimon_schema(self.table.fields)
 
             for block in blocks:
                 block_arrow: pa.Table = BlockAccessor.for_block(block).to_arrow()
@@ -253,7 +251,9 @@ class PaimonDatasink(_DatasinkBase):
 
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
-            table_commit.add_commit_callback(recorder)
+            # Only snapshot-producing commits report a snapshot ID.
+            if hasattr(table_commit, "add_commit_callback"):
+                table_commit.add_commit_callback(recorder)
             table_commit.commit(non_empty_messages)
             if recorder.snapshot_id is not None:
                 self.commit_result = PaimonWriteResult(
@@ -317,7 +317,7 @@ def write_paimon_dataset(
         )
 
     if (
-        table.bucket_mode() == BucketMode.POSTPONE_MODE
+        BucketMode.from_table(table) == BucketMode.POSTPONE_MODE
         and (
             postpone_bucket_planner is not None
             or (
@@ -356,7 +356,7 @@ def write_paimon_dataset(
 
     if (
         hash_fixed_precluster == HASH_FIXED_PRECLUSTER_MAP_GROUPS
-        and table.bucket_mode() == BucketMode.HASH_FIXED
+        and BucketMode.from_table(table) == BucketMode.HASH_FIXED
         and getattr(table, "is_primary_key_table", False)
     ):
         return _write_primary_key_groups(
@@ -368,7 +368,10 @@ def write_paimon_dataset(
             ray_remote_args=ray_remote_args,
         )
 
-    dataset = maybe_apply_repartition(dataset, table, hash_fixed_precluster)
+    if (overwrite or static_partition is not None) and not table.new_batch_write_builder().supports_parallel_overwrite:
+        dataset = dataset.repartition(1)
+    else:
+        dataset = maybe_apply_repartition(dataset, table, hash_fixed_precluster)
     datasink = PaimonDatasink(
         table,
         overwrite=overwrite,

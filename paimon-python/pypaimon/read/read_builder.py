@@ -30,12 +30,13 @@ from pypaimon.read.table_scan import TableScan
 from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, reader_adapter
 from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType
+from pypaimon.table import source
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.projection import MapKey, Projection, is_row_type
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 ProjectionPath = Sequence[Union[int, MapKey]]
 
@@ -145,11 +146,11 @@ class _ReadPredicateBuilder(PredicateBuilder):
         return super()._get_field_index(field)
 
 
-class ReadBuilder:
-    """Implementation of ReadBuilder for native Python reading."""
+class ReadBuilder(source.ReadBuilder):
+    """Read builder for Paimon file-store tables."""
 
-    def __init__(self, table):
-        self.table: "FileStoreTable" = table
+    def __init__(self, table: "Table"):
+        self.table = table
         self._predicate: Optional[Predicate] = None
         self._read_type: Optional[List[DataField]] = None
         self._output_projection: Optional[OutputProjection] = None
@@ -308,6 +309,9 @@ class ReadBuilder:
         and flat list-projection outputs are applied separately by TableRead.
         """
         return self._read_type if self._read_type is not None else self.table.fields
+
+    def output_projection(self) -> Optional[OutputProjection]:
+        return self._output_projection
 
     def _output_fields(self):
         return output_fields(self.read_type(), self._output_projection)

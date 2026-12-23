@@ -70,6 +70,33 @@ assert type(result).__module__ == 'pypaimon.write.ray_datasink'
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_format_table_write_without_snapshot_callback(tmp_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.table.format import Format, FormatTable
+    from pypaimon.write.ray_datasink import write_paimon_dataset
+
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
+    catalog.create_database("db", False)
+    catalog.create_table("db.t", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
+    base = catalog.get_table("db.t")
+    table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "format"),
+                        format=Format.PARQUET)
+    dataset = Mock()
+    dataset.repartition.return_value = dataset
+
+    def run(sink, **kwargs):
+        sink.on_write_start()
+        messages = sink.write([pa.table({"id": [1]}), pa.table({"id": [2]})], None)
+        sink.on_write_complete([messages])
+
+    dataset.write_datasink.side_effect = run
+    assert write_paimon_dataset(dataset, table, overwrite=True) is None
+    dataset.repartition.assert_called_once_with(1)
+    reader = table.new_read_builder()
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert sorted(rows["id"].to_pylist()) == [1, 2]
+
+
 def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
     class HookedSink(PaimonDatasink):
         def _is_overwrite(self):
@@ -78,7 +105,7 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
 
     table = Mock()
     table.identifier.get_full_name.return_value = 'default.data'
-    table.table_schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]))
+    table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
     builder = table.new_batch_write_builder.return_value
     builder.overwrite.return_value = builder
     writer = builder.new_write.return_value
@@ -154,7 +181,7 @@ from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
 
 table = Mock()
 table.identifier.get_full_name.return_value = 'default.data'
-table.table_schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]))
+table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
 builder = table.new_batch_write_builder.return_value
 writer = builder.new_write.return_value
 message = Mock()

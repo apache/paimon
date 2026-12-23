@@ -76,7 +76,7 @@ class RowIdUpdateInputMixin:
             )
 
         values_by_row = [
-            row_to_named_values(row, self.table.table_schema.fields)
+            row_to_named_values(row, self.table.fields)
             for row in rows
         ]
         for values_by_name in values_by_row:

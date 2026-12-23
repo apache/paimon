@@ -60,11 +60,11 @@ class SchemasTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["schema_id"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        schemas = self.base_table.schema_manager.list_all()
+        schemas = self.base_table.metadata_reader().list_schemas()
 
         schema_ids: List[int] = []
         fields_jsons: List[str] = []

@@ -72,6 +72,13 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
     assert rows == expected
 
 
+def test_catalog_task_uses_the_system_tables_reader(catalog_options):
+    provider = CatalogSplitProvider("default.data$snapshots", catalog_options, projection=["snapshot_id"])
+    task, = RayDatasource(provider).get_read_tasks(1)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+    assert [block.to_pydict() for block in restored()] == [{"snapshot_id": [1]}]
+
+
 def test_filter_keeps_unknown_row_count_with_limit(catalog_options):
     table = CatalogFactory.create(catalog_options).get_table("default.data")
     predicate = table.new_read_builder().new_predicate_builder().greater_than("id", 1)
