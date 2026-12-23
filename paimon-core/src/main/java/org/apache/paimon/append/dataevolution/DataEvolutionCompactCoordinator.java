@@ -329,6 +329,153 @@ public class DataEvolutionCompactCoordinator {
         return Math.max(minBase, blobMetaIndexBytes(rowCount));
     }
 
+    static boolean needsDvReclaim(
+            long rowCount, long purged, long currentDeleted, double blobDeletionRatio) {
+        long liveBefore = rowCount - purged;
+        long newDeleted = currentDeleted - purged;
+        return liveBefore > 0L
+                && newDeleted > 0L
+                && (double) newDeleted / (double) liveBefore >= blobDeletionRatio;
+    }
+
+    static BlobReclaimInfo blobReclaimInfoForCount(
+            DataFileMeta blobFile,
+            long currentDeleted,
+            long blobTargetFileSize,
+            double blobDeletionRatio) {
+        long rowCount = blobFile.rowCount();
+        long purged = Math.max(0L, Math.min(blobFile.deleteRowCount().orElse(0L), rowCount));
+        long effectiveFileSize =
+                purged > 0L
+                        ? Math.max(
+                                blobFile.fileSize(),
+                                minReclaimedBlobEstimatedSize(rowCount, blobTargetFileSize))
+                        : blobFile.fileSize();
+        if (purged >= rowCount) {
+            return new BlobReclaimInfo(false, effectiveFileSize, purged);
+        }
+        if (!needsDvReclaim(rowCount, purged, currentDeleted, blobDeletionRatio)) {
+            return new BlobReclaimInfo(false, effectiveFileSize, currentDeleted);
+        }
+        long liveBefore = rowCount - purged;
+        long newDeleted = currentDeleted - purged;
+        double remainingFraction = Math.max(0.0d, 1.0d - (double) newDeleted / (double) liveBefore);
+        long estimatedSize =
+                Math.max(
+                        Math.round(blobFile.fileSize() * remainingFraction),
+                        minReclaimedBlobEstimatedSize(rowCount, blobTargetFileSize));
+        return new BlobReclaimInfo(true, estimatedSize, currentDeleted);
+    }
+
+    static void addFileGroupsToCompact(
+            List<List<DataFileMeta>> result,
+            List<List<DataFileMeta>> continuousOrOverlapFiles,
+            Map<DataFileMeta, BlobReclaimInfo> reclaimInfoByFile,
+            long blobTargetFileSize) {
+        if (continuousOrOverlapFiles.isEmpty()) {
+            return;
+        }
+        int compactFileCount = continuousOrOverlapFiles.stream().mapToInt(List::size).sum();
+        boolean hasAnyDvReclaim =
+                continuousOrOverlapFiles.stream()
+                        .flatMap(List::stream)
+                        .anyMatch(file -> reclaimInfoByFile.get(file).needsReclaim);
+        if (compactFileCount < BLOB_COMPACT_MIN_FILE_NUM && !hasAnyDvReclaim) {
+            return;
+        }
+
+        List<DataFileMeta> taskFiles = new ArrayList<>();
+        long taskFileSize = 0L;
+        boolean taskHasDvReclaim = false;
+        for (List<DataFileMeta> fileGroup : continuousOrOverlapFiles) {
+            if (fileGroup.size() == 1) {
+                DataFileMeta file = fileGroup.get(0);
+                BlobReclaimInfo info = reclaimInfoByFile.get(file);
+                if (!info.needsReclaim && info.estimatedSize >= blobTargetFileSize) {
+                    if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                        result.add(taskFiles);
+                    }
+                    taskFiles = new ArrayList<>();
+                    taskFileSize = 0L;
+                    taskHasDvReclaim = false;
+                    continue;
+                }
+                if (info.needsReclaim && info.estimatedSize >= blobTargetFileSize) {
+                    if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                        result.add(taskFiles);
+                    }
+                    result.add(Collections.singletonList(file));
+                    taskFiles = new ArrayList<>();
+                    taskFileSize = 0L;
+                    taskHasDvReclaim = false;
+                    continue;
+                }
+                if (info.needsReclaim
+                        && !taskFiles.isEmpty()
+                        && !taskHasDvReclaim
+                        && taskFileSize + info.estimatedSize > blobTargetFileSize) {
+                    if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                        result.add(taskFiles);
+                    }
+                    taskFiles = new ArrayList<>();
+                    taskFileSize = 0L;
+                    taskHasDvReclaim = false;
+                } else if (!info.needsReclaim
+                        && taskHasDvReclaim
+                        && taskFileSize + info.estimatedSize > blobTargetFileSize) {
+                    if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                        result.add(taskFiles);
+                    }
+                    taskFiles = new ArrayList<>();
+                    taskFileSize = 0L;
+                    taskHasDvReclaim = false;
+                }
+                taskFiles.add(file);
+                taskFileSize += info.estimatedSize;
+                taskHasDvReclaim |= info.needsReclaim;
+            } else {
+                long groupEstimatedSize = 0L;
+                boolean groupHasDvReclaim = false;
+                for (DataFileMeta file : fileGroup) {
+                    BlobReclaimInfo info = reclaimInfoByFile.get(file);
+                    groupEstimatedSize += info.estimatedSize;
+                    groupHasDvReclaim |= info.needsReclaim;
+                }
+                if (taskHasDvReclaim
+                        && !taskFiles.isEmpty()
+                        && taskFileSize + groupEstimatedSize > blobTargetFileSize) {
+                    if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                        result.add(taskFiles);
+                    }
+                    taskFiles = new ArrayList<>();
+                    taskFileSize = 0L;
+                    taskHasDvReclaim = false;
+                }
+                taskFiles.addAll(fileGroup);
+                taskFileSize += groupEstimatedSize;
+                taskHasDvReclaim |= groupHasDvReclaim;
+            }
+
+            if (taskFileSize >= blobTargetFileSize
+                    && shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                result.add(taskFiles);
+                taskFiles = new ArrayList<>();
+                taskFileSize = 0L;
+                taskHasDvReclaim = false;
+            }
+        }
+
+        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+            result.add(taskFiles);
+        }
+    }
+
+    private static boolean shouldEmitBlobTask(
+            List<DataFileMeta> taskFiles, boolean taskHasDvReclaim) {
+        return taskFiles.size() >= BLOB_COMPACT_MIN_FILE_NUM
+                || (taskHasDvReclaim && !taskFiles.isEmpty());
+    }
+
     private static long blobMetaIndexBytes(long rowCount) {
         return rowCount >= Long.MAX_VALUE / BLOB_META_BYTES_PER_ROW
                 ? Long.MAX_VALUE
@@ -1179,27 +1326,8 @@ public class DataEvolutionCompactCoordinator {
 
         private BlobReclaimInfo blobReclaimInfoForCount(
                 DataFileMeta blobFile, long currentDeleted) {
-            long rowCount = blobFile.rowCount();
-            long purged = Math.max(0L, Math.min(blobFile.deleteRowCount().orElse(0L), rowCount));
-            long effectiveFileSize =
-                    purged > 0L
-                            ? Math.max(blobFile.fileSize(), minReclaimedBlobEstimatedSize(rowCount))
-                            : blobFile.fileSize();
-            if (purged >= rowCount) {
-                return new BlobReclaimInfo(false, effectiveFileSize, purged);
-            }
-            if (!needsDvReclaim(rowCount, purged, currentDeleted)) {
-                return new BlobReclaimInfo(false, effectiveFileSize, currentDeleted);
-            }
-            long liveBefore = rowCount - purged;
-            long newDeleted = currentDeleted - purged;
-            double remainingFraction =
-                    Math.max(0.0d, 1.0d - (double) newDeleted / (double) liveBefore);
-            long estimatedSize =
-                    Math.max(
-                            Math.round(blobFile.fileSize() * remainingFraction),
-                            minReclaimedBlobEstimatedSize(rowCount));
-            return new BlobReclaimInfo(true, estimatedSize, currentDeleted);
+            return DataEvolutionCompactCoordinator.blobReclaimInfoForCount(
+                    blobFile, currentDeleted, blobTargetFileSize, blobDeletionRatio);
         }
 
         private List<List<DataFileMeta>> blobFileGroupsToCompact(
@@ -1292,108 +1420,8 @@ public class DataEvolutionCompactCoordinator {
                 List<List<DataFileMeta>> result,
                 List<List<DataFileMeta>> continuousOrOverlapFiles,
                 Map<DataFileMeta, BlobReclaimInfo> reclaimInfoByFile) {
-            if (continuousOrOverlapFiles.isEmpty()) {
-                return;
-            }
-            int compactFileCount = continuousOrOverlapFiles.stream().mapToInt(List::size).sum();
-            boolean hasAnyDvReclaim =
-                    continuousOrOverlapFiles.stream()
-                            .flatMap(List::stream)
-                            .anyMatch(file -> reclaimInfoByFile.get(file).needsReclaim);
-            if (compactFileCount < BLOB_COMPACT_MIN_FILE_NUM && !hasAnyDvReclaim) {
-                return;
-            }
-
-            List<DataFileMeta> taskFiles = new ArrayList<>();
-            long taskFileSize = 0L;
-            boolean taskHasDvReclaim = false;
-            for (List<DataFileMeta> fileGroup : continuousOrOverlapFiles) {
-                if (fileGroup.size() == 1) {
-                    DataFileMeta file = fileGroup.get(0);
-                    BlobReclaimInfo info = reclaimInfoByFile.get(file);
-                    if (!info.needsReclaim && info.estimatedSize >= blobTargetFileSize) {
-                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                            result.add(taskFiles);
-                        }
-                        taskFiles = new ArrayList<>();
-                        taskFileSize = 0L;
-                        taskHasDvReclaim = false;
-                        continue;
-                    }
-                    if (info.needsReclaim && info.estimatedSize >= blobTargetFileSize) {
-                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                            result.add(taskFiles);
-                        }
-                        result.add(Collections.singletonList(file));
-                        taskFiles = new ArrayList<>();
-                        taskFileSize = 0L;
-                        taskHasDvReclaim = false;
-                        continue;
-                    }
-                    if (info.needsReclaim
-                            && !taskFiles.isEmpty()
-                            && !taskHasDvReclaim
-                            && taskFileSize + info.estimatedSize > blobTargetFileSize) {
-                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                            result.add(taskFiles);
-                        }
-                        taskFiles = new ArrayList<>();
-                        taskFileSize = 0L;
-                        taskHasDvReclaim = false;
-                    } else if (!info.needsReclaim
-                            && taskHasDvReclaim
-                            && taskFileSize + info.estimatedSize > blobTargetFileSize) {
-                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                            result.add(taskFiles);
-                        }
-                        taskFiles = new ArrayList<>();
-                        taskFileSize = 0L;
-                        taskHasDvReclaim = false;
-                    }
-                    taskFiles.add(file);
-                    taskFileSize += info.estimatedSize;
-                    taskHasDvReclaim |= info.needsReclaim;
-                } else {
-                    long groupEstimatedSize = 0L;
-                    boolean groupHasDvReclaim = false;
-                    for (DataFileMeta file : fileGroup) {
-                        BlobReclaimInfo info = reclaimInfoByFile.get(file);
-                        groupEstimatedSize += info.estimatedSize;
-                        groupHasDvReclaim |= info.needsReclaim;
-                    }
-                    if (taskHasDvReclaim
-                            && !taskFiles.isEmpty()
-                            && taskFileSize + groupEstimatedSize > blobTargetFileSize) {
-                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                            result.add(taskFiles);
-                        }
-                        taskFiles = new ArrayList<>();
-                        taskFileSize = 0L;
-                        taskHasDvReclaim = false;
-                    }
-                    taskFiles.addAll(fileGroup);
-                    taskFileSize += groupEstimatedSize;
-                    taskHasDvReclaim |= groupHasDvReclaim;
-                }
-
-                if (taskFileSize >= blobTargetFileSize
-                        && shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                    result.add(taskFiles);
-                    taskFiles = new ArrayList<>();
-                    taskFileSize = 0L;
-                    taskHasDvReclaim = false;
-                }
-            }
-
-            if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
-                result.add(taskFiles);
-            }
-        }
-
-        private static boolean shouldEmitBlobTask(
-                List<DataFileMeta> taskFiles, boolean taskHasDvReclaim) {
-            return taskFiles.size() >= BLOB_COMPACT_MIN_FILE_NUM
-                    || (taskHasDvReclaim && !taskFiles.isEmpty());
+            DataEvolutionCompactCoordinator.addFileGroupsToCompact(
+                    result, continuousOrOverlapFiles, reclaimInfoByFile, blobTargetFileSize);
         }
 
         private boolean retainedNeedsDvReclaim(
@@ -1529,11 +1557,8 @@ public class DataEvolutionCompactCoordinator {
         }
 
         private boolean needsDvReclaim(long rowCount, long purged, long currentDeleted) {
-            long liveBefore = rowCount - purged;
-            long newDeleted = currentDeleted - purged;
-            return liveBefore > 0L
-                    && newDeleted > 0L
-                    && (double) newDeleted / (double) liveBefore >= blobDeletionRatio;
+            return DataEvolutionCompactCoordinator.needsDvReclaim(
+                    rowCount, purged, currentDeleted, blobDeletionRatio);
         }
 
         private long currentDeletedCount(
@@ -1645,13 +1670,13 @@ public class DataEvolutionCompactCoordinator {
         }
     }
 
-    private static final class BlobReclaimInfo {
+    static final class BlobReclaimInfo {
 
-        private final boolean needsReclaim;
-        private final long estimatedSize;
-        private final long currentDeleted;
+        final boolean needsReclaim;
+        final long estimatedSize;
+        final long currentDeleted;
 
-        private BlobReclaimInfo(boolean needsReclaim, long estimatedSize, long currentDeleted) {
+        BlobReclaimInfo(boolean needsReclaim, long estimatedSize, long currentDeleted) {
             this.needsReclaim = needsReclaim;
             this.estimatedSize = estimatedSize;
             this.currentDeleted = currentDeleted;

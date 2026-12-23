@@ -106,7 +106,7 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         CoreOptions options = table.coreOptions();
         List<DataFileMeta> sortedCompactBefore = sortedByFirstRowId(compactBefore);
         DataField blobField = blobField(table, options, sortedCompactBefore);
-        Range compactBeforeRange = checkContiguousRowRange(sortedCompactBefore);
+        checkContiguousRowRange(sortedCompactBefore);
         checkArgument(
                 sortedCompactBefore.size() > 1 || !deletionFiles.isEmpty(),
                 "Blob compaction task %s should contain at least two files or deletion vectors to compact.",
@@ -123,23 +123,64 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                 deletionFiles.isEmpty()
                         ? null
                         : new DeletionVectorCursor(table.fileIO(), deletionFiles);
-        if (shouldSkipCompaction(options, sortedCompactBefore, deletionVectorCursor)) {
+        List<List<DataFileMeta>> groupsToCompact =
+                refineCompactionGroups(options, sortedCompactBefore, deletionVectorCursor);
+        if (groupsToCompact.isEmpty()) {
             return commitMessage(Collections.emptyList(), Collections.emptyList());
         }
 
+        List<DataFileMeta> actualCompactBefore = new ArrayList<>();
+        List<DataFileMeta> actualCompactAfter = new ArrayList<>();
+        try {
+            for (List<DataFileMeta> subGroup : groupsToCompact) {
+                DataFileMeta compactedFile =
+                        compactSingleGroup(
+                                table,
+                                options,
+                                store,
+                                pathFactory,
+                                blobWriteType,
+                                blobField.name(),
+                                subGroup,
+                                deletionVectorCursor);
+                actualCompactBefore.addAll(subGroup);
+                actualCompactAfter.add(compactedFile);
+            }
+        } catch (Exception e) {
+            for (DataFileMeta writtenFile : actualCompactAfter) {
+                table.fileIO().deleteQuietly(pathFactory.toPath(writtenFile));
+            }
+            throw e;
+        }
+
+        compactAfter.addAll(actualCompactAfter);
+        return commitMessage(actualCompactBefore, actualCompactAfter);
+    }
+
+    private DataFileMeta compactSingleGroup(
+            FileStoreTable table,
+            CoreOptions options,
+            AppendOnlyFileStore store,
+            DataFilePathFactory pathFactory,
+            RowType blobWriteType,
+            String blobFieldName,
+            List<DataFileMeta> subGroup,
+            @Nullable DeletionVectorCursor deletionVectorCursor)
+            throws Exception {
+        Range subGroupRange = checkContiguousRowRange(subGroup);
         DataSplit dataSplit =
                 DataSplit.builder()
                         .withPartition(partition)
                         .withBucket(0)
-                        .withDataFiles(sortedCompactBefore)
+                        .withDataFiles(subGroup)
                         .withBucketPath(pathFactory.parent().toString())
                         .rawConvertible(false)
                         .build();
         FileWriter<InternalRow, DataFileMeta> writer =
-                createBlobFileWriter(table, options, blobWriteType, blobField.name(), pathFactory);
+                createBlobFileWriter(table, options, blobWriteType, blobFieldName, pathFactory);
 
         GenericRow nullRow = new GenericRow(1);
-        long currentRowId = compactBeforeRange.from;
+        long currentRowId = subGroupRange.from;
         long deletedRowCount = 0L;
         try (RecordReaderIterator<InternalRow> iterator =
                 new RecordReaderIterator<>(
@@ -158,11 +199,11 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                 }
             }
             checkState(
-                    currentRowId == compactBeforeRange.to + 1,
+                    currentRowId == subGroupRange.to + 1,
                     "Expected %s rows for blob compaction range %s, but read %s.",
-                    compactBeforeRange.count(),
-                    compactBeforeRange,
-                    currentRowId - compactBeforeRange.from);
+                    subGroupRange.count(),
+                    subGroupRange,
+                    currentRowId - subGroupRange.from);
             writer.close();
         } catch (Exception e) {
             writer.abort();
@@ -171,82 +212,61 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
 
         DataFileMeta compactedFile =
                 writer.result()
-                        .assignFirstRowId(compactBeforeRange.from)
-                        .assignSequenceNumber(
-                                minSequenceId(sortedCompactBefore),
-                                maxSequenceId(sortedCompactBefore))
+                        .assignFirstRowId(subGroupRange.from)
+                        .assignSequenceNumber(minSequenceId(subGroup), maxSequenceId(subGroup))
                         .assignDeleteRowCount(deletedRowCount);
-        compactAfter.add(compactedFile);
-        checkArgument(compactAfter.size() == 1, "Blob file compaction should produce one file.");
-        checkSameRowRange("Blob compact files", sortedCompactBefore, compactAfter);
-
-        return commitMessage(sortedCompactBefore, compactAfter);
+        checkSameRowRange("Blob compact files", subGroup, Collections.singletonList(compactedFile));
+        return compactedFile;
     }
 
     /**
      * When planning uses anchor-level DV metadata without reading physical DV bitmaps on the
-     * coordinator, a skewed delete inside one normal file may emit tasks whose individual blob
-     * files fall below {@code blob-compaction.delete-ratio-threshold}. Skip rewriting them here on
-     * the worker when neither overlapping versions nor normal size-based merging require
-     * compaction.
+     * coordinator, a skewed delete inside one normal file may over-pack healthy blob files with
+     * qualifying deleted blob files into one task. Re-evaluate each disjoint file here on the
+     * worker against its exact DV count using the same target-size grouping rules so healthy files
+     * are left untouched without write amplification or oversized outputs.
      */
-    private static boolean shouldSkipCompaction(
+    private static List<List<DataFileMeta>> refineCompactionGroups(
             CoreOptions options,
             List<DataFileMeta> sortedCompactBefore,
             @Nullable DeletionVectorCursor deletionVectorCursor)
             throws IOException {
         if (deletionVectorCursor == null
                 || !options.deletionVectorsEnabled()
-                || !options.blobCompactionRemoveDeletedPayloads()) {
-            return false;
-        }
-        for (int i = 1; i < sortedCompactBefore.size(); i++) {
-            Range previous = sortedCompactBefore.get(i - 1).nonNullRowIdRange();
-            Range current = sortedCompactBefore.get(i).nonNullRowIdRange();
-            if (current.from <= previous.to) {
-                return false;
-            }
-        }
-        long blobTargetFileSize = options.blobTargetFileSize();
-        if (sortedCompactBefore.size() >= 2) {
-            int consecutiveSmallFiles = 0;
-            for (DataFileMeta file : sortedCompactBefore) {
-                long rowCount = file.rowCount();
-                long purged = Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), rowCount));
-                long effectiveSize =
-                        purged > 0L
-                                ? Math.max(
-                                        file.fileSize(),
-                                        DataEvolutionCompactCoordinator
-                                                .minReclaimedBlobEstimatedSize(
-                                                        rowCount, blobTargetFileSize))
-                                : file.fileSize();
-                if (effectiveSize < blobTargetFileSize) {
-                    consecutiveSmallFiles++;
-                    if (consecutiveSmallFiles >= 2) {
-                        return false;
-                    }
-                } else {
-                    consecutiveSmallFiles = 0;
-                }
-            }
+                || !options.blobCompactionRemoveDeletedPayloads()
+                || hasOverlappingRanges(sortedCompactBefore)) {
+            return Collections.singletonList(sortedCompactBefore);
         }
 
+        long blobTargetFileSize = options.blobTargetFileSize();
         double threshold = options.blobCompactionDeleteRatioThreshold();
+        List<List<DataFileMeta>> singleFileGroups = new ArrayList<>(sortedCompactBefore.size());
+        Map<DataFileMeta, DataEvolutionCompactCoordinator.BlobReclaimInfo> exactReclaimInfo =
+                new HashMap<>(sortedCompactBefore.size());
         for (DataFileMeta file : sortedCompactBefore) {
-            long rowCount = file.rowCount();
-            long purged = Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), rowCount));
-            long liveBefore = rowCount - purged;
-            if (liveBefore <= 0L) {
-                continue;
-            }
             long currentDeleted = deletionVectorCursor.countDeleted(file.nonNullRowIdRange());
-            long newDeleted = currentDeleted - purged;
-            if (newDeleted > 0L && (double) newDeleted / (double) liveBefore >= threshold) {
-                return false;
+            exactReclaimInfo.put(
+                    file,
+                    DataEvolutionCompactCoordinator.blobReclaimInfoForCount(
+                            file, currentDeleted, blobTargetFileSize, threshold));
+            singleFileGroups.add(Collections.singletonList(file));
+        }
+
+        List<List<DataFileMeta>> refined = new ArrayList<>();
+        DataEvolutionCompactCoordinator.addFileGroupsToCompact(
+                refined, singleFileGroups, exactReclaimInfo, blobTargetFileSize);
+        return refined;
+    }
+
+    private static boolean hasOverlappingRanges(List<DataFileMeta> sortedFiles) {
+        for (int i = 1; i < sortedFiles.size(); i++) {
+            Range previous = sortedFiles.get(i - 1).nonNullRowIdRange();
+            Range current = sortedFiles.get(i).nonNullRowIdRange();
+            if (current.from <= previous.to) {
+                return true;
             }
         }
-        return true;
+        return false;
     }
 
     private FileWriter<InternalRow, DataFileMeta> createBlobFileWriter(
