@@ -76,7 +76,7 @@ public class DedicatedFormatRollingFileWriterVectorTest {
                     .build();
 
     private static final long TARGET_FILE_SIZE = 2 * 1024 * 1024L; // 2 MB
-    private static final long VECTOR_TARGET_FILE_SIZE = 4 * 1024 * 1024L; // 4 MB
+    private static final long VECTOR_TARGET_FILE_SIZE = 3 * 1024 * 1024L; // 3 MB
     private static final long SCHEMA_ID = 1L;
     private static final String COMPRESSION = "none";
     private static final Random RANDOM = new Random(System.currentTimeMillis());
