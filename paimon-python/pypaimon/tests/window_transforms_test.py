@@ -106,6 +106,29 @@ class WindowTransformsTest(unittest.TestCase):
             self.assertEqual(torch.float32, values.dtype)
             self.assertEqual([[[[0., 1024., 65535.]]]], values.tolist())
 
+    def test_skip_transpose_for_upright_jpeg_only(self):
+        from PIL import ImageOps
+
+        image = Image.fromarray(np.arange(24, dtype=np.uint8).reshape(2, 4, 3))
+
+        def encode(orientation):
+            buffer = io.BytesIO()
+            if orientation is None:
+                image.save(buffer, format="JPEG")
+            else:
+                exif = Image.Exif()
+                exif[274] = orientation
+                image.save(buffer, format="JPEG", exif=exif)
+            return buffer.getvalue()
+
+        with patch.object(ImageOps, "exif_transpose", wraps=ImageOps.exif_transpose) as transpose:
+            upright = images_to_tensor([encode(None)], return_uint8=True)
+            explicit = images_to_tensor([encode(1)], return_uint8=True)
+            transpose.assert_not_called()
+        rotated = images_to_tensor([encode(6)], return_uint8=True)
+        self.assertTrue(torch.equal(explicit, upright))
+        self.assertTrue(torch.equal(rotated, torch.rot90(upright, -1, (2, 3))))
+
     def test_exif_orientation_is_applied_before_stacking(self):
         exif = Image.Exif()
         exif[274] = 6
