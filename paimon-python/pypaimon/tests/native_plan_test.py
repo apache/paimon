@@ -23,6 +23,7 @@ from unittest.mock import Mock, call, patch
 
 import pyarrow
 import pytest
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
@@ -390,9 +391,7 @@ class NativePlanTest(unittest.TestCase):
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([keep], 1)) as np:
             plan = scan.plan()
 
-        np.assert_called_once_with(
-            scan.table, predicate=None, limit=None, projection=None,
-            row_ranges=None, partition_predicate=pred)
+        np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
         pred.test.assert_not_called()
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [keep])
@@ -427,13 +426,7 @@ class NativePlanTest(unittest.TestCase):
             plan = scan.plan()
 
         self.assertEqual(plan.snapshot_id, 3)
-        np.assert_called_once_with(
-            scan.table,
-            predicate=scan.predicate,
-            limit=5,
-            projection=['k', 'dt'],
-            row_ranges=None,
-        )
+        np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
 
     def test_plan_forwards_global_index_result(self):
         fs = Mock(partition_key_predicate=None)
@@ -446,14 +439,7 @@ class NativePlanTest(unittest.TestCase):
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([split], 3)) as np:
             plan = scan.plan()
 
-        np.assert_called_once_with(
-            scan.table,
-            predicate=None,
-            limit=None,
-            projection=None,
-            row_ranges=None,
-            global_index_result=fs._global_index_result,
-        )
+        np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [split])
 
@@ -466,14 +452,7 @@ class NativePlanTest(unittest.TestCase):
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 1)) as np:
             plan = scan.plan()
 
-        np.assert_called_once_with(
-            scan.table,
-            predicate=None,
-            limit=None,
-            projection=None,
-            row_ranges=None,
-            global_index_result=fs._global_index_result,
-        )
+        np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [])
 
@@ -489,8 +468,8 @@ class NativePlanTest(unittest.TestCase):
         split = IndexedSplit(DataSplit([], None, 0), [Range(1, 1)], [0.75])
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([split], 9)) as np:
             plan = scan.plan()
-        self.assertIs(np.call_args[1]['global_index_result'], fs._global_index_result)
-        self.assertIsNone(np.call_args[1]['row_ranges'])
+        self.assertIs(np.call_args[0][1].global_index_result, fs._global_index_result)
+        self.assertIsNone(np.call_args[0][1].row_ranges)
         self.assertEqual(plan.splits()[0].scores(), [0.75])
         self.assertEqual(plan.snapshot_id, 9)
         fs.scan.assert_not_called()
@@ -718,9 +697,7 @@ class NativePlanTest(unittest.TestCase):
         self.assertEqual(plan.snapshot_id, 7)
         self.assertIs(stats, counters)
         self.assertIs(plan.stats(), counters)
-        np.assert_called_once_with(
-            scan.table, predicate=None, limit=None, projection=None,
-            row_ranges=None)
+        np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
         fs.scan_with_stats.assert_not_called()
         fs.scan.assert_not_called()
 
@@ -1252,12 +1229,12 @@ class NativePlanTest(unittest.TestCase):
                 patch('pypaimon.read.split_serializer.deserialize_split_v1') as des:
             decoded = Mock()
             des.return_value = decoded
-            result = native_plan(table, row_ranges=[(1, 2)])
+            result = native_plan(table, ScanRequest(row_ranges=((1, 2),)))
 
         self.assertEqual(result.splits(), [decoded])
         self.assertIs(decoded._native_split, split)
         self.assertEqual(result.snapshot_id, 3)
-        builder.with_row_ranges.assert_called_once_with([(1, 2)])
+        builder.with_row_ranges.assert_called_once_with(((1, 2),))
         des.assert_called_once_with(b'bytes', [], kfields)
 
     def test_native_plan_empty_snapshot_reports_snapshot_id(self):
@@ -1328,8 +1305,8 @@ class NativePlanTest(unittest.TestCase):
                            return_value=Plan([], 3)) as native:
                     result = scan.plan()
                 self.assertEqual(result.snapshot_id, 3)
-                self.assertEqual(native.call_args[1]['row_ranges'],
-                                 [(r.from_, r.to) for r in ranges])
+                self.assertEqual(native.call_args[0][1].row_ranges,
+                                 tuple((r.from_, r.to) for r in ranges))
                 fs.scan.assert_not_called()
 
     def test_append_distribution_uses_native_order(self):
@@ -1404,27 +1381,16 @@ class NativePlanTest(unittest.TestCase):
         scan.table.options.options = Options({'incremental-to-auto-tag': 'tag2'})
         self.assertFalse(NativeTableScan(scan)._native_plan_supported())
 
-    def test_native_plan_forwards_explicit_incremental_mode(self):
-        table = _scan(True, Mock()).table
-        table.table_schema = Mock(fields=[], partition_keys=[])
-        rust_plan = SimpleNamespace(splits=lambda: [], stats=lambda: None, snapshot_id=lambda: 4)
-        rust_scan = Mock()
-        rust_scan.plan.return_value = rust_plan
-        builder = Mock()
-        builder.new_incremental_scan.return_value = rust_scan
-        with patch('pypaimon.execution.native.runtime.native_runtime_available',
-                   return_value=True), patch(
-                'pypaimon.execution.native.read.builder._native_read_builder',
-                return_value=builder):
-            plan = native_plan(
-                table, incremental_range=(2, 4),
-                incremental_mode='changelog')
-        self.assertEqual(plan.snapshot_id, 4)
-        builder.new_incremental_scan.assert_called_once_with(
-            2, 4, 'changelog')
-
-        with self.assertRaisesRegex(ValueError, 'incremental_range'):
-            native_plan(table, incremental_mode='changelog')
+    def test_native_scan_captures_the_request_once_per_plan(self):
+        scan = _scan(True, Mock(partition_key_predicate=None))
+        with patch.object(scan, '_scan_request', wraps=scan._scan_request) as capture, \
+                patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 4)) as native:
+            scan.plan()
+            scan.limit = 1
+            scan.plan()
+        self.assertEqual(capture.call_count, 2)
+        self.assertIsNone(native.call_args_list[0][0][1].read_limit)
+        self.assertEqual(native.call_args_list[1][0][1].read_limit, 1)
 
     def test_empty_incremental_window_still_runs_core_planning(self):
         fs = Mock(partition_key_predicate=None)
@@ -1449,8 +1415,9 @@ class NativePlanTest(unittest.TestCase):
         splits = [Mock(bucket=0)]
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan(splits, 3)) as native:
             self.assertEqual(scan.plan().splits(), splits)
-        self.assertEqual(native.call_args[1]['shard'], (1, 2))
-        self.assertEqual(native.call_args[1]['limit'], 1)
+        request = native.call_args[0][1]
+        self.assertEqual((request.idx_of_this_subtask, request.number_of_para_subtasks), (1, 2))
+        self.assertEqual(native.call_args[0][1].read_limit, 1)
         fs._apply_push_down_limit.assert_not_called()
         fs.scan.assert_not_called()
 
@@ -1466,9 +1433,10 @@ class NativePlanTest(unittest.TestCase):
         # Rust receives the predicate and owns refinement before LIMIT.
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan(splits[1:], 3)) as native:
             self.assertEqual(scan.plan().splits(), splits[1:])
-        self.assertEqual(native.call_args[1]['shard'], (1, 2))
-        self.assertEqual(native.call_args[1]['limit'], 1)
-        self.assertIs(native.call_args[1]['predicate'], scan.predicate)
+        request = native.call_args[0][1]
+        self.assertEqual((request.idx_of_this_subtask, request.number_of_para_subtasks), (1, 2))
+        self.assertEqual(native.call_args[0][1].read_limit, 1)
+        self.assertIs(native.call_args[0][1].read_predicate, scan.predicate)
         fs._apply_primary_key_sorted_indexes.assert_not_called()
         fs._apply_push_down_limit.assert_not_called()
         fs.scan.assert_not_called()

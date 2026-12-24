@@ -291,12 +291,10 @@ def file_scan_has_bucket_pruning(scan):
 def plan_files(scanner, *, _file_scanner_base=False):
     """Plan raw file metadata only with unrestricted whole-table permission."""
     scan = scanner._scan
-    if native_plan_requested(scan):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        if _python_scan_selected(scan):
-            unsupported_native('custom Python scanner for file planning')
+    native = _native_scan_execution(scan)
+    if native is not None:
         entries, snapshot_id = require_native(
-            NativeTableScan(scan).plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
+            native.plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
         scanner._scanned_snapshot = None
         scanner._scanned_snapshot_id = snapshot_id
         return entries

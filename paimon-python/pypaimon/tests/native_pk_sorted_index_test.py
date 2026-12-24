@@ -26,6 +26,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import native_plan_rest_test, primary_key_global_index_golden_test
@@ -58,7 +59,7 @@ def indexed_table(rest_catalog, golden_catalog):
 def test_java_scalar_indexes_are_planned_in_rust(indexed_table, column, value, ids):
     table = indexed_table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
     predicate = table.new_read_builder().new_predicate_builder().equal(column, value)
-    plan = native_plan(table, predicate=predicate)
+    plan = native_plan(table, ScanRequest(read_predicate=predicate))
     assert plan.snapshot_id == 6
     # Java's fixture also contains an uncovered APPEND file. Keep it as an
     # ordinary split; only the compacted source can use index positions.
@@ -132,7 +133,7 @@ def test_native_pk_index_positions_are_file_local_with_row_tracking(indexed_tabl
     from copy import deepcopy
     table = indexed_table.copy({'read.native.enabled': 'true'})
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'name-4')
-    plan = native_plan(table, predicate=predicate)
+    plan = native_plan(table, ScanRequest(read_predicate=predicate))
     splits = deepcopy(plan.splits())
     for split in splits:
         for file in split.files:

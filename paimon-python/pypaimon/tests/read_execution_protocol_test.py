@@ -163,7 +163,7 @@ def test_native_bound_scan_uses_live_configuration_without_creating_a_python_sca
             patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = getattr(execution, method)()
     assert (result[0] if method == 'scan_with_stats' else result).snapshot_id == 9
-    assert native.call_args[1]['limit'] == 1
+    assert native.call_args[0][1].read_limit == 1
     assert bool(native.call_args[1].get('all_files')) is (method == 'plan_all')
     assert scan._file_scanner is None
 
