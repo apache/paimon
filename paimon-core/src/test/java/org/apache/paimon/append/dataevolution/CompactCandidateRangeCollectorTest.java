@@ -284,6 +284,34 @@ class CompactCandidateRangeCollectorTest {
         assertThat(finish(unpurged)).containsExactly("0-" + (hugeRowsPerFile * 2L - 1L) + ":3");
     }
 
+    @Test
+    void testAlignedMultiBlobFilesUseGroupRatioInPhaseOneWithoutFalsePositives() {
+        // 5 aligned 20-row blob files covering normal [0..99] with 10 deleted rows (10% group
+        // ratio, 50% of a single blob):
+        // - Threshold 15% > 10% group ratio -> rejected cleanly in Phase 1 (no false positive).
+        CompactCandidateRangeCollector belowGroupRatio = dvCollector(0.15d);
+        belowGroupRatio.add(0, NORMAL_FILE, 0L, 100L, 200L, 10L);
+        for (int i = 0; i < 5; i++) {
+            belowGroupRatio.add(0, 3, i * 20L, 20L, 200L, 0L);
+        }
+        assertThat(finish(belowGroupRatio)).isEmpty();
+
+        // - Threshold 10% <= 10% group ratio -> selected.
+        CompactCandidateRangeCollector meetsGroupRatio = dvCollector(0.10d);
+        meetsGroupRatio.add(0, NORMAL_FILE, 0L, 100L, 200L, 10L);
+        for (int i = 0; i < 5; i++) {
+            meetsGroupRatio.add(0, 3, i * 20L, 20L, 200L, 0L);
+        }
+        assertThat(finish(meetsGroupRatio)).containsExactly("0-99:6");
+
+        // Partial/non-aligned coverage (only [0..19] present on [0..99]) conservatively retains
+        // the minLiveBefore bound (10 / 20 = 50% >= 15%) for Phase 2 fallback DV evaluation.
+        CompactCandidateRangeCollector partialCoverage = dvCollector(0.15d);
+        partialCoverage.add(0, NORMAL_FILE, 0L, 100L, 200L, 10L);
+        partialCoverage.add(0, 3, 0L, 20L, 200L, 0L);
+        assertThat(finish(partialCoverage)).containsExactly("0-99:2");
+    }
+
     private CompactCandidateRangeCollector dvCollector(double deletionRatio) {
         return new CompactCandidateRangeCollector(
                 16, 100L, 100L, 1L, 5L, Long.MAX_VALUE, true, deletionRatio);

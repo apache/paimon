@@ -2903,13 +2903,22 @@ public class CoreOptions implements Serializable {
     public static final ConfigOption<Double> BLOB_COMPACTION_DELETE_RATIO_THRESHOLD =
             key("blob-compaction.delete-ratio-threshold")
                     .doubleType()
-                    .defaultValue(0.3d)
+                    .defaultValue(0.2d)
                     .withDescription(
-                            "Minimum fraction of deleted rows that triggers a single-file rewrite "
-                                    + "when blob-compaction.remove-deleted-payloads is enabled. "
-                                    + "The calculation excludes rows whose payloads were already "
-                                    + "removed. Multi-file merges remove deleted payloads even "
-                                    + "below this threshold. "
+                            "Minimum fraction of deleted rows that triggers blob deletion-vector "
+                                    + "reclamation when blob-compaction.remove-deleted-payloads is "
+                                    + "enabled. The calculation excludes rows whose payloads were "
+                                    + "already removed. When a blob column's files contiguously "
+                                    + "align with a normal data file's row-ID range and "
+                                    + "deletion-vector cardinality metadata is available, planning "
+                                    + "first screens the normal file as a whole against this "
+                                    + "threshold without reading physical deletion-vector bitmaps "
+                                    + "(so standalone reclamation starts once the aligned anchor "
+                                    + "group reaches the threshold), and the worker then "
+                                    + "re-evaluates each individual blob file against this "
+                                    + "threshold using its exact deletion count. Otherwise, "
+                                    + "planning evaluates each blob file directly. Multi-file "
+                                    + "merges remove deleted payloads even below this threshold. "
                                     + "Must be finite and in (0.0, 1.0].");
 
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =

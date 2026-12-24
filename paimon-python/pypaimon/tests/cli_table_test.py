@@ -410,8 +410,6 @@ class CliTableTest(unittest.TestCase):
                         self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
 
     def test_cli_table_read_explain_snapshot_branch_and_selectors(self):
-        from pypaimon.schema.schema_change import SchemaChange
-
         identifier = 'test_db.snapshot_branch_reads'
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
         self._append_table_row(identifier, id=1)
@@ -427,9 +425,10 @@ class CliTableTest(unittest.TestCase):
             plan = json.loads(self._run_table_command_success('explain', name, '--snapshot-id', '2', '-f', 'json'))
             self.assertEqual((name, 2), (plan['table_identifier'], plan['snapshot_id']))
 
+        table = self.catalog.get_table(identifier)
         for key, value, default_id in (('scan.tag-name', 'base', 1), ('incremental-between', '1,2', 2)):
-            with self.subTest(key=key):
-                self.catalog.alter_table(identifier, [SchemaChange.set_option(key, value)])
+            view = table.copy({key: value})
+            with self.subTest(key=key), patch.object(type(self.catalog), 'get_table', return_value=view):
                 self.assertEqual([{'id': default_id}], json.loads(self._run_table_command_success(
                     'read', identifier, '-f', 'json')))
                 rows = json.loads(self._run_table_command_success(
@@ -438,10 +437,8 @@ class CliTableTest(unittest.TestCase):
                 plan = json.loads(self._run_table_command_success(
                     'explain', identifier, '--snapshot-id', '2', '-f', 'json'))
                 self.assertEqual((2, 2), (plan['snapshot_id'], plan['estimated_row_count']))
-                self.catalog.alter_table(identifier, [SchemaChange.remove_option(key)])
 
         # The tag still retains snapshot 1 after its numbered snapshot file expires.
-        table = self.catalog.get_table(identifier)
         os.remove(table.snapshot_manager().get_snapshot_path(1))
         for command in ('read', 'explain'):
             out, err, code = self._run_table_command(command, identifier, '--snapshot-id', '1')
