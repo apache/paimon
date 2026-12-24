@@ -239,10 +239,9 @@ def test_captured_schema_keeps_scan_options_after_snapshot_expiration(catalog, o
 
     # A reader already has this snapshot when the numbered file expires.
     source.file_io.delete(source.snapshot_manager().get_snapshot_path(captured.id))
-    with patch.object(RustTable, 'snapshot', return_value=captured) as lookup:
-        _, view = source.metadata_reader().snapshot_view(captured.id)
-        lookup.assert_called_once_with(captured.id)
-    assert view.table_schema.id == captured.schema_id
+    view = source._copy_with_snapshot(captured)
+    assert view.table_schema.id == current.table_schema.id
+    assert view.fields[0].description == 'new'
     assert view.table_schema.options == source.table_schema.options
     assert 'scan.snapshot-id' not in view.table_schema.options
     assert _read(view) == [1]

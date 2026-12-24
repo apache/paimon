@@ -69,6 +69,23 @@ class TestTimeTravelSchemaEvolution:
         builder = table.new_read_builder()
         return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
 
+    def test_snapshot_pinning_and_explicit_time_travel_after_rename(self):
+        initial = self._create([DataField(0, 'id', AtomicType('INT'))])
+        self._write(initial, {'id': 1})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('id', 'renamed')])
+        current = self.catalog.get_table('test.t')
+
+        snapshot, latest = current.metadata_reader().snapshot_view(None)
+        for view in (current.pin_read_view(), current.copy_with_snapshot(snapshot), latest):
+            assert view.field_names == ['renamed']
+            assert self._read(view) == [{'renamed': 1}]
+
+        window = current.copy({'scan.file-creation-time-millis': '4102444800000'})
+        _, explicit = window.metadata_reader().snapshot_view(1)
+        for view in (current.copy({'scan.snapshot-id': '1'}), explicit):
+            assert view.field_names == ['id']
+            assert self._read(view) == [{'id': 1}]
+
     def test_explicit_snapshot_and_time_travel_keep_the_same_sequence_order(self):
         self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
             pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],
@@ -98,9 +115,13 @@ class TestTimeTravelSchemaEvolution:
         refreshed = old.copy_with_latest_schema()
         assert refreshed.field_names == current.field_names
         assert refreshed.options()['sequence.field'] == 'seq'
-        for view in [current.pin_read_view(), old.pin_read_view()]:
-            assert view.options()['sequence.field'] == 'rev'
-            assert self._read(view) == [{'id': 1, 'rev': 20, 'seq': None}]
+        view = current.pin_read_view()
+        assert view.options()['sequence.field'] == 'rev'
+        assert self._read(view) == [{'id': 1, 'rev': 20, 'seq': None}]
+        pinned = old.pin_read_view()
+        assert pinned.field_names == old.field_names
+        assert pinned.options()['sequence.field'] == 'seq'
+        assert self._read(pinned) == [{'id': 1, 'seq': 20}]
         historical = current.copy({'scan.snapshot-id': '2'}).pin_read_view()
         assert historical.options()['sequence.field'] == 'seq'
         assert self._read(historical) == [{'id': 1, 'seq': 20}]

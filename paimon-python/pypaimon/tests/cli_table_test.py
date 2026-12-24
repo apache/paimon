@@ -1344,11 +1344,11 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([hash_row], limited['indexes'])
 
         self.catalog.alter_table(identifier, [SchemaChange.rename_column('id', 'new_id')])
-        for selector in (('--snapshot-id', '2'), ()):
-            with self.subTest(selector=selector):
-                after_rename = json.loads(self._run_table_command_success('list-indexes', identifier, *selector,
-                                                                          '-f', 'json'))
-                self.assertEqual(result, after_rename)
+        historical = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '2',
+                                                                '-f', 'json'))
+        self.assertEqual(result, historical)
+        current = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
+        self.assertEqual([hash_row, dv_row, dict(global_row, index_field_name='region,new_id')], current['indexes'])
         with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=AssertionError('latest lookup')):
             history = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1',
                                                                  '--format', 'json'))

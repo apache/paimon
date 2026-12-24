@@ -161,9 +161,6 @@ class Table(ABC):
         """Refresh the write schema without changing the branch or effective options."""
         raise self._unsupported("schema refresh")
 
-    def _with_snapshot_schema(self, snapshot):
-        raise self._unsupported("snapshot schemas")
-
     def path_factory(self):
         return self.metadata_reader().path_factory()
 
@@ -197,15 +194,8 @@ class Table(ABC):
         return '_read_snapshot' in vars(self)
 
     def pin_read_view(self) -> "Table":
-        """Capture the selected snapshot while preserving schema-only ALTERs and pinned views."""
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        snapshot = self.resolve_snapshot()
-        view = self
-        if (self.is_file_store_table and snapshot is not None and not self.is_snapshot_pinned()
-                and (any(key in self.table_schema.options for key in SCAN_KEYS)
-                     or snapshot.schema_id is None or snapshot.schema_id > self.table_schema.id)):
-            view = self._with_snapshot_schema(snapshot)
-        return view.copy_with_snapshot(snapshot)
+        """Capture the selected files while retaining this table's read schema."""
+        return self if self.is_snapshot_pinned() else self.copy_with_snapshot(self.resolve_snapshot())
 
     def copy_with_snapshot(self, snapshot: Optional["Snapshot"]) -> "Table":
         """Pin the resolved snapshot while retaining the current read schema."""

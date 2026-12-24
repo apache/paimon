@@ -52,20 +52,6 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     return result
 
 
-def _snapshot_schema_view(table, snapshot):
-    """Read historical field metadata without rewriting the table's scan options."""
-    if snapshot.schema_id is None:
-        raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-    if snapshot.schema_id == table.table_schema.id:
-        return table
-    native = table._native_table()
-    if table._applied_dynamic_options:
-        # A worker may only have the effective schema. Replay explicit field overrides.
-        native = native.copy(native_table._native_option_changes(table._applied_dynamic_options))
-    read = native.new_read_builder().with_snapshot(_native_snapshot(table, snapshot))
-    return table._wrap_native(read.table())
-
-
 def _native_read_builder(table):
     builder = _with_snapshot(table, native_table._native_table(table).new_read_builder())
     if getattr(table, '_read_full_scan', False):
@@ -79,12 +65,9 @@ def _with_snapshot(table, builder, *, search=None):
         return builder.with_snapshot(search._native_snapshot)
     if '_read_snapshot' not in vars(table):
         return builder
-    return builder.with_snapshot(_native_snapshot(table, table._read_snapshot))
-
-
-def _native_snapshot(table, snapshot):
+    snapshot = table._read_snapshot
     if snapshot is None:
-        return None
+        return builder.with_snapshot(None)
 
     from pypaimon_rust.datafusion import Snapshot
     from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
@@ -93,7 +76,7 @@ def _native_snapshot(table, snapshot):
     # Share Rust's metadata verification across stages, never across processes.
     cache = vars(table).setdefault('_native_read_snapshot', _ProcessLocalHandles())
     value = JSON.to_json(snapshot)
-    return cache.get_or_create(value, lambda: Snapshot._from_json(value))
+    return builder.with_snapshot(cache.get_or_create(value, lambda: Snapshot._from_json(value)))
 
 
 def _configure_native_read_builder(builder, predicate, limit, projection,

@@ -371,13 +371,8 @@ class FileStoreTable(Table):
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
-        options = {key: None for key in selectors if key in self.table_schema.options}
-        options[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
-        if snapshot is not None:
-            options[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot.id)
-        table = self.copy_without_time_travel(options)
+        from pypaimon.snapshot.time_travel_util import full_snapshot_options
+        table = self.copy_without_time_travel(full_snapshot_options(self.table_schema.options, snapshot))
         table._read_snapshot = snapshot
         return table
 
@@ -488,18 +483,6 @@ class FileStoreTable(Table):
         if self.is_snapshot_pinned():
             self._copy_read_state(view)
         return view
-
-    def _with_snapshot_schema(self, snapshot) -> Table:
-        if snapshot.schema_id is None:
-            raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-        dynamic = set(getattr(self, '_applied_dynamic_options', ()))
-        if snapshot.schema_id == self.table_schema.id:
-            return self
-        schema = self.metadata_reader().schema(snapshot.schema_id)
-        if schema is None:
-            raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
-        options = self._exclude_current_schema_field_options(schema, self.options.options, dynamic)
-        return self._with_schema(schema.copy(new_options=options))
 
     @staticmethod
     def _exclude_current_schema_field_options(

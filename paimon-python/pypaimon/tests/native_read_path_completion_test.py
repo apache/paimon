@@ -297,7 +297,9 @@ def test_authorized_worker_restores_historical_schema_without_scan_options(guard
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
-    snapshot, view = table.metadata_reader().snapshot_view(1)
+    snapshot = table.snapshot(1)
+    historical = table.copy({'scan.snapshot-id': '1'})
+    view = historical.copy_without_time_travel({'scan.snapshot-id': None}).copy_with_snapshot(snapshot)
     worker = pickle.loads(pickle.dumps(view))
     assert worker.table_schema.id == snapshot.schema_id < table.table_schema.id
     assert 'scan.snapshot-id' not in worker.table_schema.options

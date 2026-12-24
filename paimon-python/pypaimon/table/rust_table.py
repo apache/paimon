@@ -191,9 +191,11 @@ class RustTable(Table):
             return self._read_snapshot
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
-    def _wrap_native(self, native):
+    def copy_with_latest_schema(self):
         from pypaimon.execution.native.table import _native_table
 
+        self._require_file_store("schema refresh")
+        native = self._native_table().copy_with_latest_schema()
         schema = TableSchema.from_json(native.schema_json())
         # REST clients can independently assign a creation time to the same schema.
         if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
@@ -205,14 +207,6 @@ class RustTable(Table):
         view._applied_dynamic_options = {key: schema.options.get(key) for key in self._applied_dynamic_options}
         _native_table(view, resolved=native)
         return view
-
-    def copy_with_latest_schema(self):
-        self._require_file_store("schema refresh")
-        return self._wrap_native(self._native_table().copy_with_latest_schema())
-
-    def _with_snapshot_schema(self, snapshot):
-        from pypaimon.execution.native.read.builder import _snapshot_schema_view
-        return _snapshot_schema_view(self, snapshot)
 
     def copy_with_snapshot(self, snapshot):
         self._require_file_store("snapshot pinning")
