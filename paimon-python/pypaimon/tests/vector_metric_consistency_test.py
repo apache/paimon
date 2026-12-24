@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.tests.vector_search_filter_test import (
     _StubTable, _entry, _field, _install_raw_vector_read_builder)
-from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 
@@ -48,13 +48,13 @@ def _scores(result):
 @pytest.mark.parametrize("category, second_metric, expected, index_opens", [
     ("keep", "cosine", [{"id": 0}], 1),
     ("absent", "cosine", [], 0),
-    ("raw", "cosine", [{"id": 2}], None),
-    pytest.param("raw", "l2", None, None, id="raw-mixed-metrics"),
+    ("raw", "cosine", [{"id": 2}], 2),
+    pytest.param("raw", "l2", None, 2, id="raw-mixed-metrics"),
 ])
 @pytest.mark.python_read
 def test_filtered_ranges_preserve_raw_metric(
         tmp_path, monkeypatch, batch, execution, category, second_metric, expected, index_opens):
-    pytest.importorskip("paimon_vindex")
+    vindex = pytest.importorskip("paimon_vindex")
     opened = []
     opened_in_tasks = []
     if execution == "ray":
@@ -112,7 +112,9 @@ def test_filtered_ranges_preserve_raw_metric(
 
     pre_filter = "category = '%s'" % category
     vector = [1.0, 0.0]
-    with patch.object(LocalFileIO, "new_input_stream", trace_open):
+    monkeypatch.setattr(LocalFileIO, "new_input_stream", trace_open)
+    with patch.object(vindex.VectorIndexReader, "optimize_for_search", autospec=True,
+                      side_effect=vindex.VectorIndexReader.optimize_for_search) as optimize:
         query = (items.search_vectors([vector, vector], pre_filter=pre_filter)
                  if batch else items.search(vector, pre_filter=pre_filter))
         query = query.limit(1).select("id")
@@ -123,8 +125,8 @@ def test_filtered_ranges_preserve_raw_metric(
             result = query.to_list(execution=execution)
             assert result == ([expected, expected] if batch else expected)
 
-    if index_opens is not None:
-        assert len(opened) == index_opens
+    assert optimize.call_count == (1 if category == "keep" else 0)
+    assert len(opened) == index_opens
     if execution == "ray":
         assert opened == opened_in_tasks
 
@@ -372,6 +374,23 @@ class VectorMetricResolutionTest(unittest.TestCase):
                     with self.assertRaises((RuntimeError, ValueError, KeyboardInterrupt)):
                         reader._open_offset_reader([entry.index_file], 0, 1)
                 native.close.assert_called_once_with()
+
+    def test_metric_only_reader_closes_on_query_metric_mismatch(self):
+        entry = _entry(None, field_id=1, index_type='ivf-pq', file_name='vectors.index',
+                       row_range_start=0, row_range_end=1)
+        split = IndexVectorSearchSplit(0, 1, [entry.index_file])
+        self.table.file_io = Mock()
+        sdk = Mock()
+        native = sdk.VectorIndexReader.return_value
+        native.metadata.return_value.metric = 'cosine'
+
+        with patch.dict('sys.modules', {'paimon_vindex': sdk}):
+            with self.assertRaisesRegex(ValueError, 'does not match index metric'):
+                self._reader({'metric': 'l2'})._load_index_metric(split)
+
+        native.optimize_for_search.assert_not_called()
+        native.close.assert_called_once_with()
+        self.table.file_io.new_input_stream.return_value.close.assert_called_once_with()
 
     def test_lumina_open_closes_stream_on_interrupt(self):
         from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
