@@ -49,7 +49,7 @@ sys.meta_path.insert(0, RejectExecution())
 modules = [
     'pypaimon.read.read_dispatch', 'pypaimon.read.read_support',
     'pypaimon.read.read_explain', 'pypaimon.table.source.search_dispatch',
-    'pypaimon.write.backend_dispatch', 'pypaimon.write.write_dispatch',
+    'pypaimon.write.backend_dispatch',
     'pypaimon.write.update_dispatch', 'pypaimon.write.input_adapter',
     'pypaimon.write.merge_condition', 'pypaimon.write.merge_transform',
     'pypaimon.globalindex.index_dispatch', 'pypaimon.globalindex.vindex_input',

@@ -16,10 +16,13 @@
 
 """Optional Rust data writer behind PyPaimon's batch and stream builders."""
 
+from typing import List
+
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import MergeEngine
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.table import sink
+from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
@@ -35,14 +38,8 @@ from pypaimon.write.row_utils import (
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
                         *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
-    """Return a native writer if the table can use the filesystem write path."""
-    # DV tables flush normal level-0 files using the configured merge engine.
-    # Batch visibility is controlled by deletion-vectors.merge-on-read.
-    if (not native_runtime_available()
-            or table.bucket_mode() not in (BucketMode.HASH_FIXED, BucketMode.HASH_DYNAMIC,
-                                           BucketMode.BUCKET_UNAWARE,
-                                           BucketMode.CROSS_PARTITION,
-                                           BucketMode.POSTPONE_MODE)):
+    """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
+    if not native_runtime_available():
         return None
     native_table = create_native_write_table(table)
     if native_table is None:
@@ -63,22 +60,19 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
             builder = builder.with_overwrite(static_partition)
     if restore_snapshot_id is not None:
         builder.with_restore_snapshot(restore_snapshot_id)
-    return NativeTableWrite(table, commit_user, static_partition, stream,
-                            builder.new_write(), restore_snapshot_id)
+    writer = NativeStreamTableWrite if stream else NativeBatchTableWrite
+    return writer(table, commit_user, static_partition, builder.new_write())
 
 
 class NativeTableWrite:
     """Adapt Python inputs and commit messages to one Rust writer."""
 
-    def __init__(self, table, commit_user, static_partition, stream, native_writer,
-                 restore_snapshot_id=None):
+    def __init__(self, table, commit_user, static_partition, native_writer):
         self.table = table
         self.commit_user = commit_user
         self.static_partition = static_partition
-        self.stream = stream
+        self._public_writer = None
         self._native_writer = native_writer
-        self._written = False
-        self._batch_committed = False
         if table.is_format_table:
             from pypaimon.execution.native.file_table import format_arrow_schema
             self._table_schema = format_arrow_schema(table.fields)
@@ -86,9 +80,6 @@ class NativeTableWrite:
             self._table_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
         self._schema = self._table_schema
         self._write_cols = None
-        self._blob_consumer = None
-        self._blob_uri_reader_factory = None
-        self._restore_snapshot_id = restore_snapshot_id
         self._blob_rows = None
         self._defer_blob_input = False
         if any(is_blob_file_field(field) for field in table.table_schema.fields):
@@ -112,7 +103,6 @@ class NativeTableWrite:
     def with_blob_consumer(self, blob_consumer):
         if blob_consumer is None:
             self._configure_native('with_blob_consumer', None)
-            self._blob_consumer = None
             return self
         if not callable(blob_consumer):
             raise TypeError('blob_consumer must be callable')
@@ -123,7 +113,6 @@ class NativeTableWrite:
             return blob_consumer(field_name, descriptor)
 
         self._configure_native('with_blob_consumer', consume)
-        self._blob_consumer = blob_consumer
         return self
 
     def with_blob_uri_reader_factory(self, uri_reader_factory):
@@ -137,7 +126,6 @@ class NativeTableWrite:
             self._blob_rows.fallback = uri_reader_factory
         else:
             self._configure_native('with_blob_uri_reader_factory', uri_reader_factory)
-        self._blob_uri_reader_factory = uri_reader_factory
         return self
 
     def _configure_native(self, method, value):
@@ -153,22 +141,17 @@ class NativeTableWrite:
             raise
 
     def write_arrow(self, data, bucket=None):
-        data = self._prepare_native_arrow_data(data)
+        writer = self._public_writer if self._public_writer is not None else self
         if isinstance(data, pa.RecordBatch):
-            return self.write_arrow_batch(data, bucket)
+            return writer.write_arrow_batch(data, bucket)
+        # Cast a complete format table before writing its first batch.
+        if self.table.is_format_table or not data.num_rows:
+            data = self._prepare_native_arrow_data(data)
         for batch in data.to_batches():
-            self.write_arrow_batch(batch, bucket)
+            writer.write_arrow_batch(batch, bucket)
 
     def write_arrow_batch(self, data, bucket=None):
-        data = self._prepare_native_arrow_data(data)
-        self._write_native_batch(data, bucket)
-
-    def _write_native_batch(self, data, bucket=None):
-        if data.num_rows:
-            # A failed native write may already have produced files. Never
-            # retry that batch through Python after this point.
-            self._written = True
-        self._native_writer.write_arrow(data, bucket)
+        self._native_writer.write_arrow(self._prepare_native_arrow_data(data), bucket)
 
     def _prepare_native_arrow_data(self, data):
         # Core resolves row kinds and filters ignored events before inspecting
@@ -194,7 +177,18 @@ class NativeTableWrite:
 
     def write_pandas(self, dataframe):
         from pypaimon.write.input_adapter import _pandas_write_batch
-        self.write_arrow_batch(_pandas_write_batch(self.table, dataframe, self._schema, self._table_schema))
+        self.write_arrow(_pandas_write_batch(
+            self.table, dataframe, self._schema, self._table_schema))
+
+    def write_ray(self, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
+                  hash_fixed_precluster='auto', static_partition=None):
+        from pypaimon.write.input_adapter import _write_ray
+
+        _write_ray(self, dataset, overwrite, concurrency, ray_remote_args,
+                   hash_fixed_precluster, static_partition)
+
+    def _distributed_write_options(self, *, overwrite=False):
+        return {}
 
     def roll_before_group_if_needed(self, row_count):
         if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count <= 0:
@@ -231,7 +225,7 @@ class NativeTableWrite:
                     if self._blob_rows is not None else
                     self._prepare_native_arrow_data(row_values_to_arrow_table(
                         values, self.table.table_schema.fields, names).to_batches()[0]))
-            self._write_native_batch(with_row_kind(self.table, data, row))
+            self._native_writer.write_arrow(with_row_kind(self.table, data, row), None)
         finally:
             # Core externalizes Blob values during write, before buffering PK
             # records. Their live Python objects need not survive the call.
@@ -239,21 +233,6 @@ class NativeTableWrite:
                 self._blob_rows.release_consumed()
                 if not self._defer_blob_input:
                     self._blob_rows.clear()
-
-    def prepare_commit(self, commit_identifier):
-        commit_identifier = validate_commit_identifier(commit_identifier)
-        if self.stream:
-            messages = self._native_writer.prepare_commit(True, commit_identifier)
-        else:
-            if commit_identifier != BATCH_COMMIT_IDENTIFIER:
-                raise ValueError('Batch writer execution requires the batch commit identifier')
-            self._batch_committed = True
-            try:
-                messages = self._native_writer.prepare_commit()
-            finally:
-                if self._blob_rows is not None and self._defer_blob_input:
-                    self._blob_rows.clear()
-        return from_native_commit_messages(self.table, messages)
 
     def close(self):
         if self._native_writer is not None:
@@ -268,7 +247,28 @@ class NativeTableWrite:
         self.close()
 
 
-class NativePostponeFixedBucketTableWrite(NativeTableWrite):
+class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
+    _batch_committed = False
+
+    def prepare_commit(self) -> List[CommitMessage]:
+        if self._batch_committed:
+            raise RuntimeError('BatchTableWrite only supports one-time committing.')
+        self._batch_committed = True
+        try:
+            messages = self._native_writer.prepare_commit()
+        finally:
+            if self._blob_rows is not None and self._defer_blob_input:
+                self._blob_rows.clear()
+        return from_native_commit_messages(self.table, messages)
+
+
+class NativeStreamTableWrite(NativeTableWrite):
+    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+        messages = self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
+        return from_native_commit_messages(self.table, messages)
+
+
+class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
     """Fixed-bucket batches retain the standard native ownership contract.
 
     A distributed coordinator reads bucket metadata through Rust and groups
@@ -276,8 +276,13 @@ class NativePostponeFixedBucketTableWrite(NativeTableWrite):
     """
 
     def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer):
-        super().__init__(table, commit_user, static_partition, False, native_writer)
+        super().__init__(table, commit_user, static_partition, native_writer)
         self._bucket_plan = bucket_plan
         # Automatic planning stages input until all partition sizes are known.
         self._defer_blob_input = (bucket_plan is None
                                   and table.options.postpone_default_bucket_num() is None)
+
+    def _distributed_write_options(self, *, overwrite=False):
+        from pypaimon.write.input_adapter import postpone_distributed_write_options
+
+        return postpone_distributed_write_options(self.table, self._bucket_plan, overwrite)

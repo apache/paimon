@@ -93,13 +93,11 @@ def _prepare_write(table, commit_user, static_partition, stream,
     from pypaimon.read.merge_engine_support import check_sequence_field_supported
     check_sequence_field_supported(table)
     if table.options.native_write_enabled():
-        def prepare():
-            from pypaimon.execution.native.write.native_write import create_native_write
-            return create_native_write(
-                table, commit_user, static_partition, stream,
-                restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
-        from pypaimon.write.write_dispatch import NativeTableWrite
-        return NativeTableWrite.from_native(require_native(try_prepare_native(prepare), 'table write'))
+        from pypaimon.execution.native.write.native_write import create_native_write
+        return require_native(try_prepare_native(
+            create_native_write, table, commit_user, static_partition, stream,
+            restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan),
+            'table write')
 
 
 def initialize_write(owner, table, commit_user, static_partition=None, stream=False,
@@ -126,27 +124,6 @@ def create_write(table, commit_user, static_partition=None, stream=False,
         return execution
     return create_python_write(
         table, commit_user, static_partition, stream, restore_snapshot_id, fixed_bucket, bucket_plan)
-
-
-def prepare_write_commit(owner, commit_identifier):
-    from pypaimon.write.write_dispatch import NativeTableWrite
-    execution = owner._execution
-    if isinstance(execution, NativeTableWrite):
-        return (execution.prepare_commit(commit_identifier) if execution.stream else
-                execution.prepare_commit())
-    return execution.prepare_commit(commit_identifier)
-
-
-def prepare_batch_write(owner):
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.write_dispatch import NativeTableWrite
-    execution = owner._execution
-    if isinstance(execution, NativeTableWrite):
-        return execution.prepare_commit()
-    if owner._batch_committed:
-        raise RuntimeError('BatchTableWrite only supports one-time committing.')
-    owner._batch_committed = True
-    return owner._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):

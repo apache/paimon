@@ -27,7 +27,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(

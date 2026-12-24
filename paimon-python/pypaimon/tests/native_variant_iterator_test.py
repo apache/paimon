@@ -29,7 +29,7 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = [pytest.mark.execution_defaults,

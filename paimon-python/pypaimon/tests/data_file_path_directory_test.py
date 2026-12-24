@@ -112,22 +112,16 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         table = self._create_with_options(
             "db.t_native_write", {"data-file.path-directory": "data",
                                   "write.native.enabled": "true"})
-        from pypaimon.write.write_dispatch import NativeTableWrite
+        from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
-        adapter = mock.Mock(spec=['table', 'commit_user', 'static_partition',
-                                  'write_arrow_batch', 'prepare_commit', 'close', 'stream', '_batch_committed'])
         builder = table.new_batch_write_builder()
-        adapter.table = table
-        adapter.commit_user = builder.commit_user
-        adapter.static_partition = None
-        adapter.stream = False
-        adapter._batch_committed = False
+        adapter = mock.Mock(spec=NativeBatchTableWrite)
         messages = []
         adapter.prepare_commit.return_value = messages
         with mock.patch("pypaimon.execution.native.write.native_write.create_native_write",
                         return_value=adapter) as prepare:
             writer = builder.new_write()
-        self.assertIsInstance(writer, NativeTableWrite)
+        self.assertIs(writer, adapter)
         prepare.assert_called_once_with(
             table, builder.commit_user, None, False,
             restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None)
@@ -136,10 +130,9 @@ class DataFilePathDirectoryTest(unittest.TestCase):
             [pa.array([1], type=pa.int32()), ['a']], names=['id', 'v'])
         try:
             writer.write_arrow_batch(batch)
-            adapter.write_arrow_batch.assert_called_once_with(batch, None)
+            adapter.write_arrow_batch.assert_called_once_with(batch)
             self.assertIs(writer.prepare_commit(), messages)
-            from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-            adapter.prepare_commit.assert_called_once_with(BATCH_COMMIT_IDENTIFIER)
+            adapter.prepare_commit.assert_called_once_with()
         finally:
             writer.close()
         adapter.close.assert_called_once_with()

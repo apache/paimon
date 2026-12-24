@@ -21,9 +21,8 @@ import pyarrow as pa
 
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
-from pypaimon.write.backend_dispatch import (
-    initialize_write, prepare_batch_write, prepare_write_commit,
-)
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.write.backend_dispatch import initialize_write
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import validate_write_columns
@@ -111,7 +110,9 @@ class TableWrite:
         return {}
 
     def _prepare_commit(self, commit_identifier):
-        return prepare_write_commit(self, commit_identifier)
+        if isinstance(self._execution, sink.BatchTableWrite):
+            return self._execution.prepare_commit()
+        return self._execution.prepare_commit(commit_identifier)
 
 
 class BatchTableWrite(TableWrite, sink.BatchTableWrite):
@@ -121,7 +122,12 @@ class BatchTableWrite(TableWrite, sink.BatchTableWrite):
                          restore_snapshot_id=restore_snapshot_id)
 
     def prepare_commit(self) -> List[CommitMessage]:
-        return prepare_batch_write(self)
+        if isinstance(self._execution, sink.BatchTableWrite):
+            return self._execution.prepare_commit()
+        if self._batch_committed:
+            raise RuntimeError('BatchTableWrite only supports one-time committing.')
+        self._batch_committed = True
+        return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
 class StreamTableWrite(TableWrite):

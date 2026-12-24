@@ -69,7 +69,8 @@ def test_native_write_error_cannot_trigger_python_replay():
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')
         assert caught.value is failure
-        native.write_arrow_batch.assert_called_once_with('batch', None)
+        assert writer is native
+        native.write_arrow_batch.assert_called_once_with('batch')
         python_write.assert_not_called()
 
 
@@ -104,7 +105,7 @@ def test_merge_failure_never_replays_python(phase):
 
 
 def test_native_writer_has_no_backend_switch():
-    from pypaimon.write.write_dispatch import NativeTableWrite
+    from pypaimon.execution.native.write.native_write import NativeTableWrite
     assert not hasattr(NativeTableWrite, '_switch_to_python')
     assert not hasattr(dispatch, 'switch_writer_to_python')
 

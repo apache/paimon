@@ -51,7 +51,6 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     backend_dispatch.py         Preparation, backend selection and commit coordination
-    write_dispatch.py           Writer coordination and lifecycle
     update_dispatch.py          Update/upsert/delete/MERGE coordination
     input_adapter.py            Pandas transport and distributed input conversion
     merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
@@ -116,9 +115,8 @@ Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
 construction also selects one execution backend before loading target files.
 Direct `TableWrite`, batch/stream writers and postpone fixed-bucket writers
 use the same selection boundary as builders while retaining their public class
-and subclass hooks. Writer resources and update executors are created in
-`write/backend_dispatch.py`; the public classes only delegate to the selected
-implementation. Python-only nested writers use explicit Python factories.
+and subclass hooks. Native builders return a single adapter around the Rust writer. Direct
+construction preserves the public batch hooks on that same adapter. Python-only nested writers use explicit Python factories.
 An operation that selected Python keeps its nested update/delete writers and
 writer-owned metadata restoration in Python, including MERGE actions and
 dynamic-bucket HASH validation. A committer that selected Python retains it

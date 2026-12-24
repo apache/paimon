@@ -233,7 +233,7 @@ def test_invalid_commit_configuration_fails_before_allocating_either_backend(
 def test_native_writer_does_not_construct_python_writer_or_file_index(
         tmp_path):
     import pyarrow as pa
-    from pypaimon.write.write_dispatch import NativeTableWrite
+    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
@@ -247,7 +247,7 @@ def test_native_writer_does_not_construct_python_writer_or_file_index(
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
                   side_effect=AssertionError('Python file index was built')):
         writer = table.new_batch_write_builder().new_write()
-        assert isinstance(writer, NativeTableWrite)
+        assert isinstance(writer, NativeBatchTableWrite)
         writer.write_arrow_batch(pa.record_batch([[1], [10]], names=['id', 'value']))
         assert writer.prepare_commit() is expected
         writer.close()
@@ -399,12 +399,13 @@ def test_native_callback_error_keeps_publication_outside_fallback_and_closes_onc
 @pytest.mark.parametrize('written', [False, True])
 def test_native_writer_attribute_queries_never_select_python(tmp_path, stream, written):
     import pyarrow as pa
-    from pypaimon.write.write_dispatch import NativeTableWrite
+    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
     from pypaimon.write.table_write import TableWrite
 
     table = _data_evolution_table(tmp_path)
     core = Mock()
-    writer = NativeTableWrite(table, 'user', None, stream, core, 7)
+    writer_type = NativeStreamTableWrite if stream else NativeBatchTableWrite
+    writer = writer_type(table, 'user', None, core)
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('attribute query constructed Python writer')):
         if written:
@@ -425,40 +426,40 @@ def test_native_writer_attribute_queries_never_select_python(tmp_path, stream, w
 
 
 def test_native_batch_preparation_failure_retains_execution_lifecycle_state_without_python(tmp_path):
-    from pypaimon.write.write_dispatch import NativeTableWrite
+    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
     core = Mock()
     failure = OSError('batch preparation failed')
     core.prepare_commit.side_effect = failure
-    writer = NativeTableWrite(_data_evolution_table(tmp_path), 'user', None, False, core)
+    writer = NativeBatchTableWrite(_data_evolution_table(tmp_path), 'user', None, core)
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('lifecycle query constructed Python writer')):
-        assert writer._execution._batch_committed is False
+        assert writer._batch_committed is False
         with pytest.raises(OSError) as raised:
             writer.prepare_commit()
         assert raised.value is failure
-        assert writer._execution._batch_committed is True
+        assert writer._batch_committed is True
         assert writer._native_writer is not None
     writer.close()
 
 
 @pytest.mark.parametrize('failed', [False, True])
 def test_native_preparation_is_one_attempt_without_exposing_executor_state(tmp_path, failed):
-    from pypaimon.write.write_dispatch import NativeTableWrite
+    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
     core = Mock()
     if failed:
         core.prepare_commit.side_effect = OSError('batch preparation failed')
     else:
         core.prepare_commit.return_value = []
-    writer = NativeTableWrite(_data_evolution_table(tmp_path), 'user', None, False, core)
+    writer = NativeBatchTableWrite(_data_evolution_table(tmp_path), 'user', None, core)
     with patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
         if failed:
             with pytest.raises(OSError, match='batch preparation failed'):
                 writer.prepare_commit()
         else:
             assert writer.prepare_commit() == []
-    assert writer._execution._batch_committed is True
+    assert writer._batch_committed is True
     assert writer._native_writer is not None
 
     for attribute in ('file_store_write', 'row_key_extractor', 'batch_committed'):

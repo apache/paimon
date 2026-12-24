@@ -15,11 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional
+from typing import Optional
 
 import pyarrow as pa
-
-from pypaimon.write.commit_message import CommitMessage
 
 from pypaimon.write.backend_dispatch import create_write, initialize_write
 from pypaimon.table.bucket_mode import BucketMode
@@ -60,20 +58,5 @@ class PostponeFixedBucketBatchTableWrite(BatchTableWrite):
     def write_arrow(self, table: pa.Table, bucket=None):
         return self._execution.write_arrow(table, bucket)
 
-    def write_arrow_batch(self, data: pa.RecordBatch, bucket=None):
-        return self._execution.write_arrow_batch(data, bucket)
-
-    def write_row(self, row):
-        return self._execution.write_row(row)
-
-    def prepare_commit(self) -> List[CommitMessage]:
-        return super().prepare_commit()
-
     def _distributed_write_options(self, *, overwrite=False):
         return self._execution._distributed_write_options(overwrite=overwrite)
-
-    def close(self):
-        return self._execution.close()
-
-    def abort(self):
-        return self._execution.abort()

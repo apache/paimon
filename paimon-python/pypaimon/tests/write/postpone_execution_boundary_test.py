@@ -27,7 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
+from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 

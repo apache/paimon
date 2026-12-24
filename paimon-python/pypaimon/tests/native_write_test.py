@@ -26,7 +26,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 requires_native = pytest.mark.native_plan
@@ -614,8 +614,10 @@ def test_native_write_validates_input_schema_before_writing(tmp_path):
                             names=['id', 'pt'])
     with pytest.raises(ValueError, match="Input schema isn't consistent"):
         writer.write_arrow_batch(wrong)
-    assert not writer._written
-    writer.abort()
+    try:
+        assert writer.prepare_commit() == []
+    finally:
+        writer.close()
 
 
 @pytest.mark.parametrize('engine', ['partial-update', 'aggregation'])

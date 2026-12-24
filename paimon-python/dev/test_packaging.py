@@ -162,7 +162,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/globalindex/index_dispatch.py",
             "pypaimon/table/source/search_dispatch.py",
             "pypaimon/write/update_dispatch.py",
-            "pypaimon/write/write_dispatch.py",
+            "pypaimon/write/table_write.py",
             "pypaimon/globalindex/vindex_input.py",
             "pypaimon/write/input_adapter.py",
             "pypaimon/write/merge_condition.py",

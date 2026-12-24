@@ -31,7 +31,9 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_commit import create_native_write_table
-from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite, NativeTableWrite
+from pypaimon.execution.native.write.native_write import (
+    NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
+)
 from pypaimon.write.postpone_bucket import PostponeBucketPlan
 
 rest_catalog = native_plan_rest_test.rest_catalog
@@ -61,7 +63,7 @@ def _table(tmp_path, mode='append', catalog=None, use_native=False, guarded=Fals
 
 
 def _writer(table, native_writer, partition=None):
-    return NativeTableWrite(table, 'job', partition, False, native_writer)
+    return NativeBatchTableWrite(table, 'job', partition, native_writer)
 
 
 @pytest.mark.parametrize('impl', [None, 'jindo', 'cpp', 'legacy'])
