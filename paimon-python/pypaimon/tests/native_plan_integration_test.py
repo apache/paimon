@@ -1508,13 +1508,13 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self.assertEqual(native.split_count, len(normal.splits()))
         self.assertEqual(native.split_count, 1)
 
-    @pytest.mark.python_write
     def test_partitioned_table_matches_normal_plan(self):
         # Python writes and both planners use Java's escaped partition path.
         schema = pa.schema([('k', pa.int64()), ('p', pa.string())])
         self.cat.create_table('default.pt_t', Schema.from_pyarrow_schema(
             schema, partition_keys=['p']), False)
-        t = self.cat.get_table('default.pt_t')
+        writer_catalog = CatalogFactory.create({**self.cat.context.options.to_map(), 'native.enabled': False})
+        t = writer_catalog.get_table('default.pt_t')
         wb = t.new_batch_write_builder()
         w, c = wb.new_write(), wb.new_commit()
         w.write_arrow(pa.Table.from_pylist(
@@ -1526,10 +1526,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
 
         self._assert_matches('pt_t')
 
-        native_table = t.copy({
-            'scan.native-plan.enabled': 'true',
-            'read.native.enabled': 'true',
-        })
+        native_table = self.cat.get_table('default.pt_t')
         builder = native_table.new_read_builder()
         plan = builder.new_scan().plan()
         with patch('pypaimon.execution.native.read.table_read._prepare_native_read',

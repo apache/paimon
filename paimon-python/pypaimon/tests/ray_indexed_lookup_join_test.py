@@ -17,6 +17,7 @@
 
 from collections import Counter
 from contextlib import closing
+from importlib import import_module
 import json
 import subprocess
 import sys
@@ -217,11 +218,13 @@ def test_string_key_and_nested_payload(lookup, kind):
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
 def test_native_lookup_uses_only_rust_index_execution(lookup, kind):
+    # pypaimon.ray also exports a function named indexed_lookup_join.
+    lookup_module = import_module("pypaimon.ray.indexed_lookup_join")
     table, _ = lookup
     table.create_global_index("col0", kind)
     with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
                side_effect=AssertionError("Python index validation ran")), \
-            patch("pypaimon.ray.indexed_lookup_join._LookupIndex", side_effect=AssertionError("Python index scan")):
+            patch.object(lookup_module, "_LookupIndex", side_effect=AssertionError("Python index scan")):
         with closing(worker(table)) as actor:
             assert records(actor(SOURCE)) == Counter({
                 (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})

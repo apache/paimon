@@ -2086,8 +2086,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
             tc.close()
         reader = table.new_read_builder().with_projection(['_ROW_ID', 'f2'])
         rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
-        self.assertEqual([50], [row['_ROW_ID'] for row in rows.to_pylist()
-                                if row['f2'] == b'blob50-updated'])
+        values = zip(rows.column('_ROW_ID').to_pylist(), rows.column('f2').to_pylist())
+        self.assertEqual([50], [row_id for row_id, value in values if value == b'blob50-updated'])
 
     @parameterized.expand(get_file_format_params())
     def test_read_data_evolution_table(self, file_format):
