@@ -54,24 +54,7 @@ def create_table(file_io: "FileIO", identifier: "Identifier", table_path: str,
     return FileStoreTable(file_io, identifier, table_path, schema, catalog_environment)
 
 
-def create_rust_table(file_io, identifier, table_path, schema, catalog_environment, *, native_location=None):
-    from pypaimon.common.options.core_options import CoreOptions
-    from pypaimon.table.rust_table import RustTable
-    from pypaimon.table.rust_file_table import RustFormatTable, RustObjectTable
-
-    table_type = schema.options.get(CoreOptions.TYPE.key(), "").strip().lower()
-    if table_type == "format-table":
-        from pypaimon.table.format.format_table import Format
-        fmt = Format.parse(schema.options.get(CoreOptions.FILE_FORMAT.key()))
-        return RustFormatTable(file_io, identifier, schema, native_location or table_path, catalog_environment,
-                               format=fmt)
-    if table_type == "object-table":
-        # A filesystem object table can point outside its catalog directory.
-        return RustObjectTable(file_io, identifier, schema, native_location or table_path, catalog_environment)
-    return RustTable(file_io, identifier, table_path, schema, catalog_environment)
-
-
 def is_rust_table(table: Table) -> bool:
-    """Check for the built-in Rust file-store table used by snapshot-based operations."""
+    """Only a built-in RustTable owns a native execution context."""
     from pypaimon.table.rust_table import RustTable
     return type(table) is RustTable

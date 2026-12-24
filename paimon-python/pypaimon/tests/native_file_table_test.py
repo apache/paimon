@@ -25,8 +25,9 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.format import FormatTable
-from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.table.rust_table import RustTable
+from pypaimon.table.table import Table
 from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 
 pytestmark = pytest.mark.native_plan
@@ -59,7 +60,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
             patch('pypaimon.execution.python.read.format_table_read.to_arrow',
                   side_effect=AssertionError('Python reader')):
         table = cat.get_table('default.t')
-        assert isinstance(table, FormatTable)
+        assert type(table) is RustTable
         assert _native_table(table) is _native_table(table, for_write=True)
         batch = table.new_batch_write_builder()
         messages = _prepare(batch, pa.table({'id': [1, 2], 'dt': ['a/b', 'b']}, schema=schema))
@@ -86,6 +87,36 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         assert native.partition() == splits[0].partition
         assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [3], 'dt': ['b']}
         assert requests.call_count == 1
+
+
+def test_native_table_types_share_builders(tmp_path):
+    from pypaimon.read.read_builder import ReadBuilder
+    from pypaimon.write.write_builder import BatchWriteBuilder
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    fields = pa.schema([('id', pa.int64())])
+    assert RustTable.__bases__ == (Table,)
+    for name, schema in [
+            ('plain', Schema.from_pyarrow_schema(fields)),
+            ('fmt', Schema.from_pyarrow_schema(fields, options={'type': 'format-table', 'file.format': 'parquet'})),
+            ('obj', Schema(options={'type': 'object-table'}))]:
+        identifier = 'default.' + name
+        catalog.create_table(identifier, schema, False)
+        table = catalog.get_table(identifier)
+        assert type(table) is RustTable
+        assert type(table.copy({})) is RustTable
+        assert type(table.new_read_builder()) is ReadBuilder
+        if name != 'plain':
+            with pytest.raises(NotImplementedError):
+                table.create_tag('unsupported')
+            with pytest.raises(NotImplementedError):
+                table.copy({'scan.snapshot-id': '1'})
+        if name == 'obj':
+            with pytest.raises(NotImplementedError):
+                table.new_batch_write_builder()
+        else:
+            assert type(table.new_batch_write_builder()) is BatchWriteBuilder
 
 
 def test_filesystem_format_table_uses_native_splits(tmp_path):
@@ -134,7 +165,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     root.mkdir()
     catalog.create_table('default.t', Schema(options={'type': 'object-table', 'path': str(root)}), False)
     table = catalog.get_table('default.t')
-    assert isinstance(table, ObjectTable)
+    assert type(table) is RustTable
     assert table.location() == str(root)
     native = _native_table(table)
     assert _native_table(table.copy({})) is native

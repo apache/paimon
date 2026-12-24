@@ -24,7 +24,7 @@ from typing import List, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,7 @@ class _PinnedReadView:
     branch: str
     full_scan: bool = False
 
-    def restore(self, table: "FileStoreTable") -> "FileStoreTable":
+    def restore(self, table: "Table") -> "Table":
         if table.current_branch() != self.branch:
             table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
@@ -47,7 +47,7 @@ class _PinnedReadView:
 
 
 class TableMetadataReader:
-    def __init__(self, table: "FileStoreTable"):
+    def __init__(self, table: "Table"):
         self._table = table
         self._paths = None
 

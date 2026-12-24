@@ -245,15 +245,11 @@ def _validate_native_fuse_binding(table):
     raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
 
 
-def _has_native_handle(table):
-    from pypaimon.table.rust_file_table import RustFormatTable, RustObjectTable
-    from pypaimon.table.rust_table import RustTable
-    return type(table) in (RustTable, RustFormatTable, RustObjectTable)
-
-
 def _native_table(table, *, for_write=False):
     """Reuse the catalog binding and FileIO for this schema and its options."""
-    if not _has_native_handle(table):
+    from pypaimon.table.table_factory import is_rust_table
+
+    if not is_rust_table(table):
         raise TypeError("Native execution requires a RustTable")
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.common.native_support import unsupported_native
@@ -313,9 +309,10 @@ def _resolved_table_cache_binding(path, options):
 def _table_catalog(table, options):
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.catalog.rust_catalog import RustCatalogLoader
+    from pypaimon.table.table_factory import is_rust_table
 
     environment = table.catalog_environment
-    if not _has_native_handle(table) or type(environment) is not CatalogEnvironment:
+    if not is_rust_table(table) or type(environment) is not CatalogEnvironment:
         return None
     if type(environment.catalog_loader) is not RustCatalogLoader:
         return None
@@ -427,8 +424,7 @@ def _load_native_table(table, identifier, options, *, use_catalog, catalog=None)
 
 
 def _with_native_resolved_schema(table, native_table):
-    from pypaimon.table.rust_file_table import RustObjectTable
-    if isinstance(table, RustObjectTable):
+    if table.options.type() == 'object-table':
         # Rust owns the fixed six-column schema and the captured directory.
         return native_table.copy(_options_to_native(table.options()))
     return native_table.copy_with_resolved_schema(_resolved_schema_json(table), branch=table.current_branch())

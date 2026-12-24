@@ -147,7 +147,7 @@ class _ReadPredicateBuilder(PredicateBuilder):
 
 
 class ReadBuilder(source.ReadBuilder):
-    """Read builder for Paimon file-store tables."""
+    """Read builder for Paimon tables."""
 
     def __init__(self, table: "Table"):
         self.table = table
@@ -166,6 +166,9 @@ class ReadBuilder(source.ReadBuilder):
         :mod:`pypaimon.common.where_parser`. An empty string clears the filter.
         """
         self._predicate = _normalize_filter(predicate, self.table.fields)
+        if self.table.options.type() == 'format-table':
+            from pypaimon.execution.native.file_table import timestamp_literals
+            self._predicate = timestamp_literals(self._predicate, self.table.field_dict)
         return self
 
     def with_partition_filter(self, partition_filter: Optional[Predicate]) -> 'ReadBuilder':
@@ -174,6 +177,9 @@ class ReadBuilder(source.ReadBuilder):
         As with Java's PartitionPredicate, only partition fields are allowed.
         Ordinary row predicates remain independent and are checked by the reader.
         """
+        if isinstance(partition_filter, dict) and self.table.options.type() == 'format-table':
+            from pypaimon.execution.native.file_table import partition_predicate
+            partition_filter = partition_predicate(self.table, partition_filter)
         if partition_filter is not None and (
                 not self.table.partition_keys
                 or not predicate_matches_physical_names(partition_filter)

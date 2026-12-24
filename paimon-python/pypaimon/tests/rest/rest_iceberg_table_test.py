@@ -18,7 +18,9 @@
 import pyarrow as pa
 
 from pypaimon import Schema
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.table.iceberg import IcebergTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -35,7 +37,7 @@ class RESTIcebergTableTest(RESTBaseTest):
         self.rest_catalog.create_table(table_name, schema, False)
 
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, IcebergTable)
+        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else IcebergTable)
         self.assertEqual(table.name(), "iceberg_table_basic")
         self.assertEqual(table.full_name(), table_name)
         self.assertEqual(table.partition_keys, ["dt"])

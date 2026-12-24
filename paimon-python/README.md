@@ -246,13 +246,13 @@ object-store requests.
 
 # Catalog and table execution
 
-`CatalogFactory.create()` selects the backend once. For ordinary Paimon tables
-the native catalog returns a `RustTable`. Tables and their copies share the
-catalog's Rust client and FileIO. To open the same table with Python, create
-a separate catalog with `native.enabled=false`.
+`CatalogFactory.create()` selects the backend once. Native filesystem and REST
+catalogs return a single `RustTable` implementation for ordinary Paimon, Format
+and Object tables. Copies share the Rust catalog client and FileIO. To use
+Python execution, create a separate catalog with `native.enabled=false`.
 
-Format and Object tables from a native catalog use Rust to plan and read
-splits. Pass the splits returned by `new_scan().plan().splits()` to the reader.
+Use the same read builder for all three table types. Pass the splits from
+`new_scan().plan().splits()` to the reader without reconstructing them.
 Object tables are read-only. Format tables stage files until the batch
 committer publishes them. Transfer prepared messages between workers with
 pickle and call `commit()` or `abort()` on the corresponding write builder's

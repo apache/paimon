@@ -23,7 +23,9 @@ from pypaimon.catalog.rust_catalog import validate_tag_retention
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table import table_view
+from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.table.table import Table
 from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag import Tag
 
@@ -36,8 +38,79 @@ def _schema(value):
     return None if value is None else TableSchema.from_json(value.to_json())
 
 
-class RustTable(FileStoreTable):
+class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
+
+    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None):
+        table_view.initialize(self, file_io, identifier, table_path, table_schema, catalog_environment, native=True)
+        if self.options.type() == 'object-table' and not self.fields:
+            # REST can omit the object columns. Rust supplies the fixed metadata schema.
+            table_view.set_schema(self, TableSchema.from_json(self._native_table().schema_json()), native=True)
+
+    @property
+    def is_file_store_table(self):
+        return self.options.type() not in ('format-table', 'object-table', 'iceberg-table')
+
+    def location(self):
+        return self.table_path
+
+    def schema(self):
+        return self.table_schema
+
+    def comment(self):
+        return self.table_schema.comment
+
+    def current_branch(self):
+        return self.identifier.get_branch_name_or_default()
+
+    def validate_write_columns(self, names):
+        if len(names) != len(self.field_names) or set(names) != set(self.field_names):
+            raise ValueError(f"Format table write schema mismatch: expected {self.field_names}, got {names}")
+
+    def format(self):
+        from pypaimon.table.format.format_table import Format
+        return Format.parse(self.options.file_format())
+
+    def copy(self, options=None, *, dynamic_options=None):
+        if options is not None and dynamic_options is not None:
+            raise TypeError("Specify either options or dynamic_options")
+        options = options or dynamic_options or {}
+        if self.is_file_store_table:
+            return table_view.copy_table(self, options)
+        return self.copy_without_time_travel(options)
+
+    def copy_without_time_travel(self, options):
+        if not self.is_file_store_table:
+            from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+            if any(options.get(k) is not None for k in SCAN_KEYS + self.options.INCREMENTAL_SCAN_KEYS):
+                raise self._unsupported("time travel or incremental scans")
+            if options.get('branch') is not None:
+                raise self._unsupported("branches")
+        view = table_view.copy_without_time_travel(self, options)
+        if not options and '_native_handle' in vars(self):
+            view._native_handle = self._native_handle
+        return view
+
+    def path_factory(self):
+        return table_view.path_factory(self)
+
+    def _create_external_paths(self):
+        return table_view.external_paths(self)
+
+    def bucket_mode(self):
+        return BucketMode.from_table(self)
+
+    def new_read_builder(self):
+        from pypaimon.read.read_builder import ReadBuilder
+        if self.options.type() == 'iceberg-table':
+            raise self._unsupported("read")
+        return ReadBuilder(self)
+
+    def new_batch_write_builder(self):
+        from pypaimon.write.write_builder import BatchWriteBuilder
+        if self.options.type() in ('iceberg-table', 'object-table'):
+            raise self._unsupported("batch write")
+        return BatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
@@ -54,7 +127,7 @@ class RustTable(FileStoreTable):
         file_io = FileIO.get(path, Options(file_io_options or {}))
         options = _options_to_native(file_io.properties.to_map())
         native = Table.from_path(path, options=options)
-        table = cls(file_io, cls._path_identifier(path), path, TableSchema.from_json(native.schema_json()))
+        table = cls(file_io, table_view.path_identifier(path), path, TableSchema.from_json(native.schema_json()))
         _retain_path_table(table, options, native)
         return table
 
@@ -67,13 +140,15 @@ class RustTable(FileStoreTable):
             return self.catalog_environment.uuid
         if self.catalog_environment.catalog_loader is None:
             # RC2's Table.from_path assigns the placeholder name default.table.
-            return super().uuid()
+            return f"{self.full_name()}.{self.schema_manager.earliest_creation_time()}"
         return self._native_table().uuid()
 
     def metadata_reader(self):
+        self._require_file_store("physical metadata inspection")
         return _RustMetadataReader(self)
 
     def latest_snapshot(self):
+        self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
     def _travel_to_snapshot(self, options):
@@ -88,6 +163,7 @@ class RustTable(FileStoreTable):
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
     def copy_with_snapshot(self, snapshot):
+        self._require_file_store("snapshot pinning")
         from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
         from pypaimon.execution.native.read.builder import _native_read_builder
         view = self._with_schema(self.table_schema)
@@ -97,7 +173,7 @@ class RustTable(FileStoreTable):
         return view
 
     def _copy_read_state(self, view):
-        super()._copy_read_state(view)
+        view._read_snapshot = self._read_snapshot
         if '_native_read_snapshot' in vars(self):
             view._native_read_snapshot = self._native_read_snapshot
         view._read_full_scan = getattr(self, '_read_full_scan', False)
@@ -109,32 +185,41 @@ class RustTable(FileStoreTable):
         return view
 
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):
+        self._require_file_store("tags")
         validate_tag_retention(time_retained)
         return _table_call(self._native_table().create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
 
     def replace_tag(self, tag_name, snapshot_id=None, time_retained=None):
+        self._require_file_store("tags")
         validate_tag_retention(time_retained)
         return _table_call(self._native_table().replace_tag, tag_name, snapshot_id, time_retained)
 
     def rename_tag(self, old_name, new_name):
+        self._require_file_store("tags")
         return _table_call(self._native_table().rename_tag, old_name, new_name)
 
     def delete_tag(self, tag_name):
+        self._require_file_store("tags")
         return _table_call(self._native_table().delete_tag, tag_name)
 
     def get_tag(self, tag_name):
+        self._require_file_store("tags")
         tag = self._native_table().get_tag_json(tag_name)
         return None if tag is None else JSON.from_json(tag, Tag)
 
     def list_tags(self):
+        self._require_file_store("tags")
         return self._native_table().list_tag_names()
 
     def branch_manager(self):
+        self._require_file_store("branches")
         if self.catalog_environment.supports_version_management and self.catalog_environment.catalog_loader:
-            return super().branch_manager()
+            from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
+            return CatalogBranchManager(self.catalog_environment.catalog_loader, self.identifier)
         return _RustFileSystemBranchManager(self)
 
     def rollback_to(self, target):
+        self._require_file_store("rollback")
         from pypaimon_rust.datafusion import Instant
         if not isinstance(target, (int, str)):
             raise ValueError(f"Unsupported rollback target type: {type(target)}")
@@ -147,6 +232,7 @@ class RustTable(FileStoreTable):
             raise RuntimeError(f"Failed to rollback table {self.identifier}: {exc}") from exc
 
     def rollback_to_timestamp(self, timestamp_millis):
+        self._require_file_store("rollback")
         return _table_call(self._native_table().rollback_to_timestamp, timestamp_millis)
 
 

@@ -21,6 +21,8 @@ from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import IllegalStateError, TableNotExistException
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.format.format_table import FormatTable
+from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.table.rust_table import RustTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -105,7 +107,8 @@ class RESTCreatePartitionsTest(RESTBaseTest):
 
     def test_registers_partitions_of_a_format_table(self):
         table_name = self._create_table("default.create_partitions_format_table")
-        self.assertIsInstance(self.rest_catalog.get_table(table_name), FormatTable)
+        expected = RustTable if isinstance(self.rest_catalog, RustCatalog) else FormatTable
+        self.assertIsInstance(self.rest_catalog.get_table(table_name), expected)
 
         self.rest_catalog.create_partitions(table_name, [{"dt": "20260807", "hh": "01"}])
 

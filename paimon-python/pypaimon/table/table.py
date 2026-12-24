@@ -63,6 +63,7 @@ class Table(ABC):
     options: TableOptions
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
+    is_file_store_table: bool = False
 
     @staticmethod
     def from_path(table_path: str, file_io_options: Optional[dict] = None) -> "Table":
@@ -108,7 +109,13 @@ class Table(ABC):
 
     def copy_with_latest_schema(self) -> "Table":
         """Refresh the write schema without changing the branch or effective options."""
-        raise self._unsupported("schema refresh")
+        self._require_file_store("schema refresh")
+        from pypaimon.table import table_view
+        return table_view.copy_with_latest_schema(self)
+
+    def _require_file_store(self, operation):
+        if not self.is_file_store_table:
+            raise self._unsupported(operation)
 
     def _unsupported(self, operation: str) -> NotImplementedError:
         return NotImplementedError("%s does not support %s." % (type(self).__name__, operation))
@@ -119,7 +126,10 @@ class Table(ABC):
 
     def snapshot(self, snapshot_id: int) -> "Snapshot":
         """Return the requested snapshot or raise ValueError if it does not exist."""
-        raise self._unsupported("snapshots")
+        snapshot = self.metadata_reader().snapshot(snapshot_id)
+        if snapshot is None:
+            raise ValueError(f"Snapshot {snapshot_id} not found for table '{self.full_name()}'.")
+        return snapshot
 
     def resolve_snapshot(self) -> Optional["Snapshot"]:
         """Resolve the configured read view, including an explicitly empty view."""
@@ -127,10 +137,13 @@ class Table(ABC):
 
     def is_snapshot_pinned(self) -> bool:
         """Whether the read snapshot is fixed, including an explicitly empty view."""
-        return False
+        return '_read_snapshot' in vars(self)
 
     def pin_read_view(self) -> "Table":
         """Resolve the snapshot and its read schema once."""
+        if self.is_file_store_table:
+            from pypaimon.table import table_view
+            return table_view.pin_read_view(self)
         return self.copy_with_snapshot(self.resolve_snapshot())
 
     def copy_with_snapshot(self, snapshot: Optional["Snapshot"]) -> "Table":
@@ -142,13 +155,19 @@ class Table(ABC):
         raise self._unsupported("physical metadata inspection")
 
     def manifest_list_reader(self) -> "ManifestListReader":
-        raise self._unsupported("manifest list reads")
+        self._require_file_store("manifest list reads")
+        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        return ManifestListManager(self)
 
     def manifest_file_reader(self) -> "ManifestFileReader":
-        raise self._unsupported("manifest file reads")
+        self._require_file_store("manifest file reads")
+        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        return ManifestFileManager(self)
 
     def index_manifest_file_reader(self) -> "IndexManifestFileReader":
-        raise self._unsupported("index manifest reads")
+        self._require_file_store("index manifest reads")
+        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        return IndexManifestFile(self)
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""
@@ -184,25 +203,28 @@ class Table(ABC):
     def list_tags(self) -> List[str]:
         raise self._unsupported("tags")
 
-    def create_branch(self, branch_name: str, tag_name: Optional[str] = None,
-                      ignore_if_exists: bool = False) -> None:
+    def branch_manager(self):
         raise self._unsupported("branches")
 
+    def create_branch(self, branch_name: str, tag_name: Optional[str] = None,
+                      ignore_if_exists: bool = False) -> None:
+        self.branch_manager().create_branch(branch_name, tag_name, ignore_if_exists)
+
     def delete_branch(self, branch_name: str) -> None:
-        raise self._unsupported("branches")
+        self.branch_manager().drop_branch(branch_name)
 
     def delete_branches(self, branch_names: str) -> None:
         for name in branch_names.split(","):
             self.delete_branch(name.strip())
 
     def rename_branch(self, from_branch: str, to_branch: str) -> None:
-        raise self._unsupported("branches")
+        self.branch_manager().rename_branch(from_branch, to_branch)
 
     def list_branches(self) -> List[str]:
-        raise self._unsupported("branches")
+        return self.branch_manager().branches()
 
     def fast_forward(self, branch_name: str) -> None:
-        raise self._unsupported("fast forward")
+        self.branch_manager().fast_forward(branch_name)
 
     def merge_branch(self, source_branch: str, target_branch: str) -> None:
         raise self._unsupported("branch merge")
@@ -218,22 +240,113 @@ class Table(ABC):
         """Return a builder for batch scans and reads."""
 
     def new_stream_read_builder(self) -> "StreamReadBuilder":
-        raise self._unsupported("stream read")
+        self._require_file_store("stream read")
+        from pypaimon.read.stream_read_builder import StreamReadBuilder
+        return StreamReadBuilder(self)
 
     def new_batch_write_builder(self) -> BatchWriteBuilder:
         raise self._unsupported("batch write")
 
     def new_stream_write_builder(self) -> "StreamWriteBuilder":
-        raise self._unsupported("stream write")
+        self._require_file_store("stream write")
+        from pypaimon.write.write_builder import StreamWriteBuilder
+        return StreamWriteBuilder(self)
 
     def new_full_text_search_builder(self) -> "FullTextSearchBuilder":
-        raise self._unsupported("full-text search")
+        self._require_file_store("full-text search")
+        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        return FullTextSearchBuilderImpl(self)
 
     def new_vector_search_builder(self) -> "VectorSearchBuilder":
-        raise self._unsupported("vector search")
+        self._require_file_store("vector search")
+        from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+        return VectorSearchBuilderImpl(self)
 
     def new_hybrid_search_builder(self) -> "HybridSearchBuilder":
-        raise self._unsupported("hybrid search")
+        self._require_file_store("hybrid search")
+        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+        return HybridSearchBuilderImpl(self)
 
     def new_batch_vector_search_builder(self) -> "BatchVectorSearchBuilder":
-        raise self._unsupported("batch vector search")
+        self._require_file_store("batch vector search")
+        from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
+        return BatchVectorSearchBuilderImpl(self)
+
+    def new_postpone_fixed_bucket_write_builder(self):
+        self._require_file_store("postponed bucket writes")
+        from pypaimon.write.postpone_batch_table_write import (
+            PostponeFixedBucketWriteBuilder,
+        )
+        return PostponeFixedBucketWriteBuilder(self)
+
+    def create_global_index(self, index_column, index_type: str = "btree",
+                            partition_filter=None, partitions=None,
+                            options: Optional[dict] = None, *, extra_fields=None, execution="local",
+                            concurrency=None, ray_remote_args=None) -> int:
+        self._require_file_store("global index creation")
+        from pypaimon.globalindex.create_global_index import create_global_index
+        return create_global_index(
+            self,
+            index_column,
+            index_type=index_type,
+            partition_filter=partition_filter,
+            partitions=partitions,
+            options=options,
+            extra_fields=extra_fields,
+            execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args,
+        )
+
+    def drop_global_index(self, index_column, index_type: str = "btree",
+                          partition_filter=None, partitions=None,
+                          dry_run: bool = False) -> int:
+        self._require_file_store("global index deletion")
+        from pypaimon.globalindex.drop_global_index import drop_global_index
+        return drop_global_index(
+            self,
+            index_column,
+            index_type=index_type,
+            partition_filter=partition_filter,
+            partitions=partitions,
+            dry_run=dry_run,
+        )
+
+    def consumer_manager(self):
+        """Get the consumer manager for this table."""
+        self._require_file_store("consumers")
+        from pypaimon.consumer.consumer_manager import ConsumerManager
+        return ConsumerManager(self.file_io, self.table_path, self.current_branch())
+
+    def snapshot_manager(self):
+        """Get the snapshot manager for this table."""
+        self._require_file_store("snapshots")
+        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        return SnapshotManager(
+            self.file_io,
+            self.table_path,
+            self.current_branch(),
+            self.catalog_environment.snapshot_loader(),
+        )
+
+    def tag_manager(self):
+        """Get the tag manager for this table."""
+        self._require_file_store("tags")
+        from pypaimon import TagManager
+        return TagManager(self.file_io, self.table_path, self.current_branch())
+
+    def changelog_manager(self):
+        """Get the changelog manager for this table."""
+        self._require_file_store("changelogs")
+        from pypaimon.changelog.changelog_manager import ChangelogManager
+        return ChangelogManager(self.file_io, self.table_path, self.current_branch())
+
+    def new_snapshot_commit(self):
+        """Create a new SnapshotCommit instance using the catalog environment."""
+        return self.catalog_environment.snapshot_commit(self.snapshot_manager())
+
+    def _with_schema(self, schema):
+        from pypaimon.table import table_view
+        return table_view.with_schema(self, schema)
+
+    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout):
+        from pypaimon.table import table_view
+        return table_view.with_snapshot_schema(self, snapshot, use_snapshot_layout=use_snapshot_layout)

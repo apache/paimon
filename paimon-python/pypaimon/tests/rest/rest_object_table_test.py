@@ -19,6 +19,8 @@ import pyarrow as pa
 
 from pypaimon import PaimonVirtualFileSystem, Schema
 from pypaimon.table.object import ObjectTable
+from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.table.rust_table import RustTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -73,7 +75,7 @@ class RESTObjectTableTest(RESTBaseTest):
         table_name = "default.object_table_basic"
         table = self._create_object_table(table_name)
 
-        self.assertIsInstance(table, ObjectTable)
+        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else ObjectTable)
         self.assertEqual(table.name(), "object_table_basic")
         self.assertEqual(table.full_name(), table_name)
         self.assertEqual(table.partition_keys, [])
@@ -201,7 +203,7 @@ class RESTObjectTableTest(RESTBaseTest):
 
         # Test copy with dynamic options
         copied = table.copy({"new.key": "new_value"})
-        self.assertIsInstance(copied, ObjectTable)
+        self.assertIsInstance(copied, RustTable if isinstance(self.rest_catalog, RustCatalog) else ObjectTable)
         self.assertEqual(copied.options().get("custom.key"), "custom_value")
         self.assertEqual(copied.options().get("new.key"), "new_value")
 

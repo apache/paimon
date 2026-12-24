@@ -33,6 +33,8 @@ from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.table.rust_table import RustTable
 
 
 class FileSystemCatalogTest(unittest.TestCase):
@@ -112,7 +114,7 @@ class FileSystemCatalogTest(unittest.TestCase):
 
         table = catalog.get_table("test_db.test_table")
         self.assertTrue(table is not None)
-        self.assertTrue(isinstance(table, FileStoreTable))
+        self.assertTrue(isinstance(table, RustTable if isinstance(catalog, RustCatalog) else FileStoreTable))
         self.assertEqual(table.fields[2].name, "f2")
         self.assertTrue(isinstance(table.fields[2].type, AtomicType))
         self.assertEqual(table.fields[2].type.type, "STRING")

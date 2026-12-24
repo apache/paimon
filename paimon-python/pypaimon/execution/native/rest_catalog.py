@@ -41,9 +41,6 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.filesystem.caching_file_io import CachingFileIO
-from pypaimon.table.format.format_table import FormatTable
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
-from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.common.json_util import JSON
 from pypaimon.catalog.rust_catalog import RustCatalog, identifier_pair, json_array, partition_rows, schema_json
 from pypaimon.snapshot.table_snapshot import TableSnapshot
@@ -315,20 +312,21 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
 
     @staticmethod
     def create(file_io, table_path, table_schema, catalog_environment):
-        from pypaimon.table.table_factory import create_rust_table
-        return create_rust_table(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
+        from pypaimon.table.rust_table import RustTable
+        return RustTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
 
-    def _create_format_table(self, identifier, metadata, internal_file_io, external_file_io):
+    def load_table(self, identifier, internal_file_io, external_file_io, metadata_loader):
+        metadata = metadata_loader(identifier)
+        options = metadata.schema.options
+        path = options[CoreOptions.PATH.key()]
         file_io = external_file_io if metadata.is_external else internal_file_io
-        return self._create_file_table(identifier, metadata, file_io)
-
-    def _create_object_table(self, identifier, metadata, file_io):
-        return self._create_file_table(identifier, metadata, file_io)
-
-    def _create_file_table(self, identifier, metadata, file_io):
-        path = metadata.schema.options[CoreOptions.PATH.key()]
+        # External file-store tables bind their own storage. Format and object
+        # tables use the REST response to restore the native table on workers.
+        standalone = metadata.is_external and options.get("type") not in ("format-table", "object-table")
         environment = CatalogEnvironment(
-            identifier, metadata.uuid, self.catalog_loader(), rest_table_response=metadata.rest_table_response)
+            identifier, metadata.uuid, None if standalone else self.catalog_loader(),
+            supports_version_management=True, rest_table_response=metadata.rest_table_response,
+            catalog_context=self.context)
         return self.create(file_io(path), path, metadata.schema, environment)
 
     def file_io_for_data(self, table_path: str, identifier: Identifier):
@@ -366,7 +364,7 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
         table = self.get_table(identifier)
-        if (isinstance(table, FormatTable)
+        if (table.options.type() == "format-table"
                 and table.options().get('metastore.partitioned-table', '').lower() == 'true'):
             try:
                 return self.rest_api.drop_partitions(identifier, partitions)
@@ -376,9 +374,10 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
                 raise TableNoPermissionException(identifier) from e
             except BadRequestException as e:
                 raise IllegalArgumentError(str(e)) from e
-        for table_type in (FormatTable, IcebergTable, ObjectTable):
-            if isinstance(table, table_type):
-                raise ValueError(f"drop_partitions is not supported for table type '{table_type.__name__}'.")
+        if not table.is_file_store_table:
+            name = {"format-table": "FormatTable", "object-table": "ObjectTable",
+                    "iceberg-table": "IcebergTable"}[table.options.type()]
+            raise ValueError(f"drop_partitions is not supported for table type '{name}'.")
         commit = table.new_batch_write_builder().new_commit()
         try:
             commit.truncate_partitions(partitions)

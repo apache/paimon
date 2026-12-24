@@ -152,6 +152,10 @@ def create_native_write_table(table):
             or type(environment) is not CatalogEnvironment):
         return None
 
+    if table.options.type() == 'format-table':
+        from pypaimon.execution.native.table import _native_table
+        return _native_table(table, for_write=True)
+
     from pypaimon_rust.datafusion import Table as NativeTable
     # Preserve the resolved schema and all effective table options, including
     # copy() overrides. Do not inject scan options or reload catalog schemas.
@@ -194,6 +198,9 @@ def create_native_write_table(table):
 
 
 def to_native_commit_messages(table, messages):
+    if table.options.type() == 'format-table':
+        from pypaimon.execution.native.file_table import staged_files
+        return staged_files(messages)
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
     # Convert the whole batch before any native mutation can begin.
     return [NativeCommitMessage.deserialize(
@@ -202,7 +209,10 @@ def to_native_commit_messages(table, messages):
 
 
 def from_native_commit_messages(table, messages):
-    """Decode native v14 messages for PyPaimon's existing commit API."""
+    """Preserve staged files and decode file-store messages with Java v14."""
+    if table.options.type() == 'format-table':
+        from pypaimon.execution.native.file_table import format_messages
+        return format_messages(messages)
     decoded = [deserialize_commit_message(
         message.serialize(), table.partition_keys_fields,
         table.trimmed_primary_keys_fields) for message in messages]

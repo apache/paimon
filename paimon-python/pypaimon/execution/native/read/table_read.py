@@ -103,7 +103,7 @@ class NativeTableRead:
         """Read batches using the selected Rust table."""
         read = self._read
         file_format = read.table.options.file_format()
-        if file_format not in _NATIVE_READ_FILE_FORMATS:
+        if read.table.is_file_store_table and file_format not in _NATIVE_READ_FILE_FORMATS:
             unsupported_native("file format '{}' is not yet supported".format(file_format))
         if not splits:
             return []
@@ -113,6 +113,11 @@ class NativeTableRead:
         from pypaimon.execution.native.read.split_adapter import native_split_from_python
         rust_splits = []
         for split in splits:
+            if not read.table.is_file_store_table:
+                if split._native_split is None:
+                    raise ValueError("Native reads require splits planned by the native table")
+                rust_splits.append(split._native_split)
+                continue
             for data_file in split.files:
                 name = data_file.file_name.lower()
                 if (not name.endswith(_NATIVE_READ_FILE_SUFFIXES)
