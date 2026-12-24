@@ -181,13 +181,13 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
         table_path = self.get_table_path(identifier)
         native_table = filesystem_call(self._native.get_table, identifier=identifier)
         table_schema = TableSchema.from_json(native_table.schema_json())
-        if relative_local_path(native_filesystem_path(self.warehouse)):
-            # Workers may restore this table in a different working directory.
+        # Directory tables may use an external path. Workers also need a
+        # resolved location when the warehouse is relative.
+        if (relative_local_path(native_filesystem_path(self.warehouse))
+                or native_table_type(table_schema.options) in ('format-table', 'object-table')):
             table_path = native_table.location()
 
         environment = CatalogEnvironment(identifier=identifier, catalog_loader=self.catalog_loader())
-        if table_schema.options.get('type') in ('format-table', 'object-table'):
-            table_path = native_table.location()
         table = RustTable(self.file_io, identifier, table_path, table_schema, environment)
         _retain_filesystem_table(table, self._native, native_table)
         return table
@@ -407,6 +407,13 @@ def _options_to_native(options) -> dict:
     """Encode all effective options for Rust; None represents an unset option."""
     return {str(key): _option_value_to_string(value)
             for key, value in options.items() if value is not None}
+
+
+def native_table_type(options):
+    if 'type' not in options:
+        return 'table'
+    from pypaimon_rust import Table
+    return Table.parse_table_type(options['type'])
 
 
 def native_filesystem_supported(path):

@@ -338,7 +338,7 @@ class TableRead(source.TableRead):
     def _output_arrow_schema(self, splits=None, *, schema=None):
         """Apply authorization and projection to the supplied or default read schema."""
         if schema is None:
-            if self.table.options.type() == 'object-table':
+            if self.table.is_object_table:
                 # Directory entries have fixed metadata fields with no schema evolution.
                 from pypaimon.schema.data_types import PyarrowFieldParser
                 schema = PyarrowFieldParser.from_paimon_schema(self.read_type)

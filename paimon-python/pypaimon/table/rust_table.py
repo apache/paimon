@@ -19,7 +19,7 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-from pypaimon.catalog.rust_catalog import validate_tag_retention
+from pypaimon.catalog.rust_catalog import native_table_type, validate_tag_retention
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
@@ -41,14 +41,14 @@ class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
     def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None):
+        self.table_type = native_table_type(table_schema.options)
+        self.is_format_table = self.table_type == 'format-table'
+        self.is_object_table = self.table_type == 'object-table'
+        self.is_file_store_table = self.table_type in ('table', 'materialized-table')
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
-        if self.options.type() == 'object-table' and not self.fields:
+        if self.is_object_table and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(TableSchema.from_json(self._native_table().schema_json()), native=True)
-
-    @property
-    def is_file_store_table(self):
-        return self.options.type() not in ('format-table', 'object-table', 'iceberg-table')
 
     def location(self):
         return self.table_path
@@ -70,18 +70,40 @@ class RustTable(Table):
     def copy(self, options=None, *, dynamic_options=None):
         if options is not None and dynamic_options is not None:
             raise TypeError("Specify either options or dynamic_options")
-        options = options or dynamic_options or {}
-        if self.is_file_store_table:
-            return self.metadata_reader().copy(options)
+        return self._copy(options or dynamic_options or {}, resolve_time_travel=True)
+
+    def copy_without_time_travel(self, options):
+        return self._copy(options, resolve_time_travel=False)
+
+    def _copy(self, options, *, resolve_time_travel):
+        from pypaimon.execution.native.table import copy_native_schema
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.common.options.core_options import CoreOptions
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         from pypaimon.table.simple_table import validate_simple_table_read
-        if options.get("branch") is not None:
+
+        if not self.is_file_store_table and options.get('branch') is not None:
             raise self._unsupported("branches")
-        view = self._with_schema(self.table_schema.copy(new_options=self.options.with_overrides(options)))
-        validate_simple_table_read(view)
+        applied = {**getattr(self, '_applied_dynamic_options', {}), **options}
+        pinned = self.is_snapshot_pinned() and not any(
+            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
+        if self.table_type == 'iceberg-table':
+            schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
+        else:
+            schema = copy_native_schema(self, applied, resolve=resolve_time_travel and not pinned)
+        identifier, env = self.identifier, self.catalog_environment
+        if 'branch' in options:
+            identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
+                                           branch=options['branch'])
+            env = env.copy(identifier)
+        view = RustTable(self.file_io, identifier, self.table_path, schema, env)
+        view._applied_dynamic_options = applied
+        if not self.is_file_store_table:
+            validate_simple_table_read(view)
         if not options and '_native_handle' in vars(self):
             view._native_handle = self._native_handle
-        elif options and self.options.type() in ('format-table', 'object-table'):
-            view._native_table()  # Validate partition source and layout on copy, as in Java.
+        if pinned:
+            self._copy_read_state(view)
         return view
 
     def bucket_mode(self):
@@ -89,13 +111,13 @@ class RustTable(Table):
 
     def new_read_builder(self):
         from pypaimon.read.read_builder import ReadBuilder
-        if self.options.type() == 'iceberg-table':
+        if self.table_type == 'iceberg-table':
             raise self._unsupported("read")
         return ReadBuilder(self)
 
     def new_batch_write_builder(self):
         from pypaimon.write.write_builder import BatchWriteBuilder
-        if self.options.type() in ('iceberg-table', 'object-table'):
+        if not self.is_file_store_table and not self.is_format_table:
             raise self._unsupported("batch write")
         return BatchWriteBuilder(self)
 

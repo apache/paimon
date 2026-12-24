@@ -152,7 +152,7 @@ def create_native_write_table(table):
             or type(environment) is not CatalogEnvironment):
         return None
 
-    if table.options.type() == 'format-table':
+    if table.is_format_table:
         from pypaimon.execution.native.table import _native_table
         return _native_table(table, for_write=True)
 
@@ -198,7 +198,7 @@ def create_native_write_table(table):
 
 
 def to_native_commit_messages(table, messages):
-    if table.options.type() == 'format-table':
+    if table.is_format_table:
         from pypaimon.execution.native.file_table import staged_files
         return staged_files(messages)
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
@@ -210,7 +210,7 @@ def to_native_commit_messages(table, messages):
 
 def from_native_commit_messages(table, messages):
     """Preserve staged files and decode file-store messages with Java v14."""
-    if table.options.type() == 'format-table':
+    if table.is_format_table:
         from pypaimon.execution.native.file_table import format_messages
         return format_messages(messages)
     decoded = [deserialize_commit_message(

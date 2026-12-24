@@ -295,7 +295,50 @@ class FileStoreTable(Table):
         return BatchWriteBuilder(self)
 
     def copy(self, options: dict) -> 'FileStoreTable':
-        return self.metadata_reader().copy(options)
+        table = self._copy(options, resolve_time_travel=True)
+        if table.identifier == self.identifier:
+            return table
+
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        if any(key in table.table_schema.options for key in SCAN_KEYS):
+            return table
+
+        env = table.catalog_environment
+        if env.rest_table_response is not None:
+            from pypaimon.api.api_response import ErrorResponse
+            from pypaimon.catalog.catalog_exception import TableNotExistException
+
+            loader = env.catalog_loader
+            if loader is None:
+                from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+                loader = RESTCatalogLoader(env.catalog_context())
+            try:
+                schema = loader.load().load_table_metadata(table.identifier).schema
+            except TableNotExistException as exc:
+                if getattr(exc.__cause__, 'resource_type', None) != ErrorResponse.RESOURCE_TYPE_BRANCH:
+                    raise
+                # The copy can carry a branch identifier before that branch exists.
+                return table
+            location = schema.options.get(CoreOptions.PATH.key())
+            if location != table.table_path:
+                from pypaimon.common.file_io import _is_local_path
+                from pypaimon.filesystem.local_file_io import LocalFileIO
+
+                if not (location and _is_local_path(location) and _is_local_path(table.table_path)
+                        and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
+                    raise ValueError("REST resolved a different table location. Reopen the table.")
+        else:
+            schema = table.metadata_reader().latest_schema()
+            if schema is None:
+                return table
+
+        # Refresh the schema while retaining the copy's FileIO and catalog binding.
+        target = type(self)(table.file_io, table.identifier, table.table_path, schema, env)
+        return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
+
+    def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
+        """Copy this table while preserving its already resolved schema."""
+        return self._copy(options, resolve_time_travel=False)
 
     def _copy_read_state(self, view):
         view._read_snapshot = self._read_snapshot
@@ -338,9 +381,101 @@ class FileStoreTable(Table):
         table._read_snapshot = snapshot
         return table
 
+    def _copy(self, options: dict, resolve_time_travel: bool) -> 'FileStoreTable':
+        query_auth_key = CoreOptions.QUERY_AUTH_ENABLED.key()
+        if query_auth_key in options and CoreOptions.from_dict(self.table_schema.options).query_auth_enabled:
+            try:
+                enabled = CoreOptions.from_dict(options).query_auth_enabled
+            except ValueError:
+                enabled = False
+            if not enabled:
+                raise ValueError(f"Option '{query_auth_key}' is not allowed to be disabled dynamically")
+        video_key = CoreOptions.VIDEO_FRAME_FIELD.key()
+        if video_key in options and options[video_key] != self.table_schema.options.get(video_key):
+            raise ValueError("Cannot change immutable option " + video_key)
+        directory_key = CoreOptions.DATA_FILE_PATH_DIRECTORY.key()
+        if directory_key in options and options[directory_key] != self.options.data_file_path_directory():
+            raise ValueError('Cannot change immutable option ' + directory_key)
+        if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
+            raise ValueError("Cannot change bucket number")
+        # Every reader and writer must agree on it, otherwise -D records written by one job make
+        # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
+        remove_key = "partial-update.remove-record-on-delete"
+        if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
+                self.table_schema.options.get(remove_key)):
+            raise ValueError(
+                f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
+        new_options = CoreOptions.copy(self.options).options.to_map()
+        for k, v in options.items():
+            if v is None:
+                new_options.pop(k, None)
+            else:
+                new_options[k] = v
+
+        new_table_schema = self.table_schema.copy(new_options=new_options)
+
+        # Cumulative copy() overrides (removals kept as None) vs the on-disk schema.
+        applied_options = {**getattr(self, '_applied_dynamic_options', {}), **options}
+
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
+            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
+                CoreOptions.SCAN_MODE.key(), CoreOptions.BRANCH.key()])
+
+        # Re-encode the branch into the identifier when the option changes, so
+        # current_branch() and any catalog-routed snapshot commit see the
+        # branched object name without an extra side channel.
+        new_identifier = self.identifier
+        catalog_env = self.catalog_environment
+        branch_key = CoreOptions.BRANCH.key()
+        if branch_key in options:
+            new_branch = options[branch_key]
+            new_identifier = Identifier.create(
+                self.identifier.get_database_name(),
+                self.identifier.get_table_name(),
+                branch=new_branch,
+            )
+            catalog_env = self.catalog_environment.copy(new_identifier)
+
+        new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                               new_table_schema, catalog_env)
+        if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
+            # Resolve snapshots, tags and schemas in the target branch.
+            time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
+            if time_travel_schema is not None:
+                new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                                       time_travel_schema, catalog_env)
+
+        new_table._applied_dynamic_options = applied_options
+        if preserve_snapshot:
+            self._copy_read_state(new_table)
+        return new_table
+
     def _travel_to_snapshot(self, options: Options):
         from pypaimon.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
+
+    def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
+        """
+        Try to resolve time travel options and return the corresponding schema.
+
+        Supports the following time travel options:
+        - scan.tag-name: Travel to a specific tag
+        - scan.snapshot-id: Travel to a specific snapshot id
+
+        Returns:
+            The TableSchema at the time travel point, or None if no time travel option is set.
+        """
+
+        try:
+            snapshot = self._travel_to_snapshot(options)
+            if snapshot is None:
+                return None
+            historical_schema = self.metadata_reader().schema(snapshot.schema_id)
+            return historical_schema.copy(new_options=self.metadata_reader()._exclude_current_schema_field_options(
+                historical_schema, options, dynamic_option_keys))
+        except Exception:
+            return None
 
 
 class FileStoreTableMetadata(TableMetadataReader):
@@ -349,6 +484,35 @@ class FileStoreTableMetadata(TableMetadataReader):
     def __init__(self, table: Table):
         super().__init__(table)
         self.options = table.options
+
+    def consumer_manager(self):
+        """Get the consumer manager for this table."""
+        from pypaimon.consumer.consumer_manager import ConsumerManager
+        return ConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+
+    def snapshot_manager(self):
+        """Get the snapshot manager for this table."""
+        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        return SnapshotManager(
+            self._table.file_io,
+            self._table.table_path,
+            self._table.current_branch(),
+            self._table.catalog_environment.snapshot_loader(),
+        )
+
+    def tag_manager(self):
+        """Get the tag manager for this table."""
+        from pypaimon import TagManager
+        return TagManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+
+    def changelog_manager(self):
+        """Get the changelog manager for this table."""
+        from pypaimon.changelog.changelog_manager import ChangelogManager
+        return ChangelogManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+
+    def new_snapshot_commit(self):
+        """Create a new SnapshotCommit instance using the catalog environment."""
+        return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
 
     def path_factory(self) -> 'FileStorePathFactory':
         from pypaimon.utils.file_store_path_factory import FileStorePathFactory
@@ -372,48 +536,6 @@ class FileStoreTableMetadata(TableMetadataReader):
             index_file_in_data_file_dir=self.options.index_file_in_data_file_dir(),
             global_index_external_paths=self.options.global_index_external_paths(),
         )
-
-    def copy(self, options: dict) -> Table:
-        table = self.apply_options(options, resolve_time_travel=True)
-        if table.identifier == self._table.identifier:
-            return table
-
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        if any(key in table.table_schema.options for key in SCAN_KEYS):
-            return table
-
-        env = table.catalog_environment
-        if env.rest_table_response is not None:
-            from pypaimon.api.api_response import ErrorResponse
-            from pypaimon.catalog.catalog_exception import TableNotExistException
-
-            loader = env.catalog_loader
-            if loader is None:
-                from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
-                loader = RESTCatalogLoader(env.catalog_context())
-            try:
-                schema = loader.load().load_table_metadata(table.identifier).schema
-            except TableNotExistException as exc:
-                if getattr(exc.__cause__, 'resource_type', None) != ErrorResponse.RESOURCE_TYPE_BRANCH:
-                    raise
-                # The copy can carry a branch identifier before that branch exists.
-                return table
-            location = schema.options.get(CoreOptions.PATH.key())
-            if location != table.table_path:
-                from pypaimon.common.file_io import _is_local_path
-                from pypaimon.filesystem.local_file_io import LocalFileIO
-
-                if not (location and _is_local_path(location) and _is_local_path(table.table_path)
-                        and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
-                    raise ValueError("REST resolved a different table location. Reopen the table.")
-        else:
-            schema = table.metadata_reader().latest_schema()
-            if schema is None:
-                return table
-
-        # Refresh the schema while retaining the copy's FileIO and catalog binding.
-        target = type(table)(table.file_io, table.identifier, table.table_path, schema, env)
-        return target.metadata_reader().apply_options(table._applied_dynamic_options, resolve_time_travel=True)
 
     def copy_with_latest_schema(self) -> Table:
         table = self._table
@@ -450,78 +572,6 @@ class FileStoreTableMetadata(TableMetadataReader):
                 else:
                     options.pop(key, None)
         return table._with_schema(schema.copy(new_options=options))
-
-    def apply_options(self, options: dict, resolve_time_travel: bool) -> Table:
-        source = self._table
-        query_auth_key = CoreOptions.QUERY_AUTH_ENABLED.key()
-        if query_auth_key in options and CoreOptions.from_dict(source.table_schema.options).query_auth_enabled:
-            try:
-                enabled = CoreOptions.from_dict(options).query_auth_enabled
-            except ValueError:
-                enabled = False
-            if not enabled:
-                raise ValueError(f"Option '{query_auth_key}' is not allowed to be disabled dynamically")
-        video_key = CoreOptions.VIDEO_FRAME_FIELD.key()
-        if video_key in options and options[video_key] != source.table_schema.options.get(video_key):
-            raise ValueError("Cannot change immutable option " + video_key)
-        directory_key = CoreOptions.DATA_FILE_PATH_DIRECTORY.key()
-        if directory_key in options and options[directory_key] != self.options.data_file_path_directory():
-            raise ValueError('Cannot change immutable option ' + directory_key)
-        bucket_key = CoreOptions.BUCKET.key()
-        if bucket_key in options and int(options[bucket_key]) != self.options.bucket():
-            raise ValueError("Cannot change bucket number")
-        # Every reader and writer must agree on it, otherwise -D records written by one job make
-        # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
-        remove_key = "partial-update.remove-record-on-delete"
-        if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
-                source.table_schema.options.get(remove_key)):
-            raise ValueError(
-                f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
-        new_options = self.options.with_overrides(options)
-        new_table_schema = source.table_schema.copy(new_options=new_options)
-
-        # Cumulative copy() overrides (removals kept as None) vs the on-disk schema.
-        applied_options = {**getattr(source, '_applied_dynamic_options', {}), **options}
-
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        preserve_snapshot = hasattr(source, "_read_snapshot") and not any(
-            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-                CoreOptions.SCAN_MODE.key(), CoreOptions.BRANCH.key()])
-
-        new_identifier = source.identifier
-        catalog_env = source.catalog_environment
-        branch_key = CoreOptions.BRANCH.key()
-        if branch_key in options:
-            new_branch = options[branch_key]
-            new_identifier = Identifier.create(
-                source.identifier.get_database_name(),
-                source.identifier.get_table_name(),
-                branch=new_branch,
-            )
-            catalog_env = source.catalog_environment.copy(new_identifier)
-
-        new_table = type(source)(source.file_io, new_identifier, source.table_path, new_table_schema, catalog_env)
-        if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
-            # Resolve snapshots, tags and schemas in the target branch.
-            time_travel_schema = self._try_time_travel(new_table, Options(new_options), set(applied_options))
-            if time_travel_schema is not None:
-                new_table = new_table._with_schema(time_travel_schema)
-
-        new_table._applied_dynamic_options = applied_options
-        if preserve_snapshot:
-            source._copy_read_state(new_table)
-        return new_table
-
-    def _try_time_travel(self, table, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
-        try:
-            snapshot = table._travel_to_snapshot(options)
-            if snapshot is None:
-                return None
-            historical_schema = table.metadata_reader().schema(snapshot.schema_id)
-            return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
-                historical_schema, options, dynamic_option_keys))
-        except Exception:
-            return None
 
     @staticmethod
     def _exclude_current_schema_field_options(

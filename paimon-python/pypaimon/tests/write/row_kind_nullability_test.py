@@ -236,7 +236,8 @@ def test_native_bridge_leaves_nested_value_validation_to_core():
     transport = pa.schema([('items', pa.list_(pa.int32()))])
     declared = pa.schema([('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])
     data = pa.RecordBatch.from_arrays([pa.array([[None]], type=transport.field(0).type)], schema=transport)
-    table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared), options=CoreOptions.from_dict({}))
+    table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
+                            is_format_table=False, options=CoreOptions.from_dict({}))
     writer = NativeTableWrite(table, "user", None, False, Mock())
     with patch('pypaimon.execution.native.write.native_write.normalize_arrow_write_nullability',
                side_effect=AssertionError('bridge inspected values before core filtering'), create=True), \

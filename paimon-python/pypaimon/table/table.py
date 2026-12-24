@@ -70,6 +70,8 @@ class Table(ABC):
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
     is_file_store_table: bool = False
+    is_format_table: bool = False
+    is_object_table: bool = False
 
     def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment, *, native):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
@@ -153,8 +155,6 @@ class Table(ABC):
 
     def copy_without_time_travel(self, options: dict) -> "Table":
         """Apply overrides while keeping an already resolved schema."""
-        if self.is_file_store_table:
-            return self.metadata_reader().apply_options(options, resolve_time_travel=False)
         return self.copy(options)
 
     def copy_with_latest_schema(self) -> "Table":
@@ -360,37 +360,19 @@ class Table(ABC):
                                  partitions=partitions, dry_run=dry_run)
 
     def consumer_manager(self):
-        """Get the consumer manager for this table."""
-        self._require_file_store("consumers")
-        from pypaimon.consumer.consumer_manager import ConsumerManager
-        return ConsumerManager(self.file_io, self.table_path, self.current_branch())
+        return self.metadata_reader().consumer_manager()
 
     def snapshot_manager(self):
-        """Get the snapshot manager for this table."""
-        self._require_file_store("snapshots")
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
-        return SnapshotManager(
-            self.file_io,
-            self.table_path,
-            self.current_branch(),
-            self.catalog_environment.snapshot_loader(),
-        )
+        return self.metadata_reader().snapshot_manager()
 
     def tag_manager(self):
-        """Get the tag manager for this table."""
-        self._require_file_store("tags")
-        from pypaimon import TagManager
-        return TagManager(self.file_io, self.table_path, self.current_branch())
+        return self.metadata_reader().tag_manager()
 
     def changelog_manager(self):
-        """Get the changelog manager for this table."""
-        self._require_file_store("changelogs")
-        from pypaimon.changelog.changelog_manager import ChangelogManager
-        return ChangelogManager(self.file_io, self.table_path, self.current_branch())
+        return self.metadata_reader().changelog_manager()
 
     def new_snapshot_commit(self):
-        """Create a new SnapshotCommit instance using the catalog environment."""
-        return self.catalog_environment.snapshot_commit(self.snapshot_manager())
+        return self.metadata_reader().new_snapshot_commit()
 
     def _with_schema(self, schema: "TableSchema") -> "Table":
         view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)

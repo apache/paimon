@@ -87,6 +87,7 @@ def _scan(native_enabled, file_scanner):
     scan.table.trimmed_primary_keys = ['k']        # non-empty trimmed pk
     scan.table.bucket_mode.return_value = BucketMode.HASH_FIXED
     scan.table._applied_dynamic_options = {}       # no copy() overrides
+    scan.table.is_format_table = scan.table.is_object_table = False
     scan.table.partition_keys = []                 # not partitioned
     scan.table.table_schema.id = 1
     scan.table.schema_manager.latest.return_value.id = 1   # loaded schema is latest
@@ -1249,7 +1250,7 @@ class NativePlanTest(unittest.TestCase):
         # PK tables route through: the trimmed primary keys must reach the
         # deserializer so per-file min/max keys are decoded for merge-on-read.
         kfields = [object()]
-        table = Mock(trimmed_primary_keys_fields=kfields)
+        table = Mock(trimmed_primary_keys_fields=kfields, is_format_table=False, is_object_table=False)
         table.current_branch.return_value = 'main'
         table.table_schema = Mock(fields=[], partition_keys=[])
         table.partition_keys = []

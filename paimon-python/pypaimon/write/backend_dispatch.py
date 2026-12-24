@@ -400,6 +400,14 @@ def python_commit(owner):
     return owner._python_commit
 
 
+def messages_for_commit(table, messages):
+    # Format committers must validate even empty messages before an overwrite
+    # can clear a partition.
+    if table.is_file_store_table:
+        return [msg for msg in messages if not msg.is_empty()]
+    return list(messages)
+
+
 def commit_table_messages(
         owner,
         commit_messages,
@@ -407,7 +415,7 @@ def commit_table_messages(
         snapshot_properties=None):
     """Publish prepared messages while preserving files on any failure."""
     commit_identifier = validate_commit_identifier(commit_identifier)
-    non_empty_messages = [msg for msg in commit_messages if not msg.is_empty()]
+    messages = messages_for_commit(owner.table, commit_messages)
     # Never abort files in response to a commit exception. Preserving
     # possible orphan files is safer than deleting files which another
     # attempt may still commit or which a snapshot may already reference.
@@ -416,20 +424,20 @@ def commit_table_messages(
         # FileStoreCommit.overwrite can handle the empty case properly
         # (e.g. static overwrite with empty data should delete the partition).
         logger.info(
-            "Committing overwrite to table %s, %d non-empty messages",
-            owner.table.identifier, len(non_empty_messages)
+            "Committing overwrite to table %s, %d messages",
+            owner.table.identifier, len(messages)
         )
     else:
-        if (not non_empty_messages
+        if (not messages
                 and owner.table.options.snapshot_ignore_empty_commit()):
             return
         logger.info(
-            "Committing table %s, %d non-empty messages",
-            owner.table.identifier, len(non_empty_messages)
+            "Committing table %s, %d messages",
+            owner.table.identifier, len(messages)
         )
-    prepared = owner._prepare_native_commit(non_empty_messages)
+    prepared = owner._prepare_native_commit(messages)
     if prepared is None:
-        execution, messages = python_commit(owner), non_empty_messages
+        execution = python_commit(owner)
     else:
         execution, messages = prepared
     return execution.commit(messages, commit_identifier, snapshot_properties=snapshot_properties)

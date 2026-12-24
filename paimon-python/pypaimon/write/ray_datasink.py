@@ -152,16 +152,16 @@ class PaimonDatasink(_DatasinkBase):
         table_write = None
 
         try:
-            writer_builder = (
-                self.table.new_postpone_fixed_bucket_write_builder()
-                if self._postpone_bucket_plan is not None
-                else self.table.new_batch_write_builder()
-            )
-            if self._is_overwrite():
-                writer_builder = writer_builder.overwrite(self.static_partition)
-
-            if self._postpone_bucket_plan is not None:
-                writer_builder.with_bucket_plan(self._postpone_bucket_plan)
+            # Two-phase Format writes need the driver's commit_user on every task.
+            writer_builder = self._writer_builder if self.table.is_format_table else None
+            if writer_builder is None:
+                writer_builder = (self.table.new_postpone_fixed_bucket_write_builder()
+                                  if self._postpone_bucket_plan is not None
+                                  else self.table.new_batch_write_builder())
+                if self._is_overwrite():
+                    writer_builder = writer_builder.overwrite(self.static_partition)
+                if self._postpone_bucket_plan is not None:
+                    writer_builder.with_bucket_plan(self._postpone_bucket_plan)
             table_write = writer_builder.new_write()
             table_write.prepare_for_task()
 
@@ -231,17 +231,10 @@ class PaimonDatasink(_DatasinkBase):
         table_commit = None
         try:
             write_returns = self._extract_write_returns(write_result)
-            all_commit_messages = [
-                commit_message
-                for commit_messages in write_returns
-                for commit_message in commit_messages
-            ]
+            from pypaimon.write.backend_dispatch import messages_for_commit
+            messages = messages_for_commit(self.table, (msg for batch in write_returns for msg in batch))
 
-            non_empty_messages = [
-                msg for msg in all_commit_messages if not msg.is_empty()
-            ]
-
-            if not non_empty_messages and not self._is_overwrite():
+            if not messages and not self._is_overwrite():
                 logger.info("No data to commit (all commit messages are empty)")
                 return
 
@@ -250,16 +243,16 @@ class PaimonDatasink(_DatasinkBase):
                 self.on_write_start()
 
             logger.info(
-                f"Committing {len(non_empty_messages)} commit messages "
+                f"Committing {len(messages)} commit messages "
                 f"for table {self._table_name}"
             )
 
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
             # Only snapshot-producing commits report a snapshot ID.
-            if hasattr(table_commit, "add_commit_callback"):
+            if self.table.is_file_store_table and hasattr(table_commit, "add_commit_callback"):
                 table_commit.add_commit_callback(recorder)
-            table_commit.commit(non_empty_messages)
+            table_commit.commit(messages)
             if recorder.snapshot_id is not None:
                 self.commit_result = PaimonWriteResult(
                     row_count=self._extract_row_count(

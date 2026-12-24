@@ -30,6 +30,12 @@ from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read import split_serializer
 
 
+def _with_partition_filter(builder, selection):
+    if isinstance(selection, dict):
+        return builder.with_partition_spec(selection)
+    return builder.with_partition_filter(native_builder._predicate_to_native(selection))
+
+
 def native_plan(
         table,
         predicate: Optional[Predicate] = None,
@@ -57,7 +63,7 @@ def native_plan(
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(table), predicate, limit, projection)
     if partition_predicate is not None:
-        builder = builder.with_partition_filter(native_builder._predicate_to_native(partition_predicate))
+        builder = _with_partition_filter(builder, partition_predicate)
     if row_ranges is not None:
         builder = builder.with_row_ranges(row_ranges)
     from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
@@ -137,11 +143,10 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
 def _from_native_plan(table, rust_plan) -> Plan:
     """Keep one split/metadata bridge for batch and streaming planning."""
     rust_splits = rust_plan.splits()
-    kind = table.options.type()
-    if kind == 'format-table':
+    if table.is_format_table:
         from pypaimon.execution.native.file_table import format_split
         return Plan([format_split(table, split) for split in rust_splits], _native_stats=rust_plan.stats())
-    if kind == 'object-table':
+    if table.is_object_table:
         from pypaimon.table.object.object_split import ObjectSplit
         return Plan([ObjectSplit(table.file_io, table.location(), split) for split in rust_splits],
                     _native_stats=rust_plan.stats())
@@ -187,8 +192,7 @@ class NativeTableScan:
                 native_builder._native_read_builder(self._scan.table),
                 request.predicate, None, None)
             if request.partition_filter is not None:
-                builder = builder.with_partition_filter(native_builder._predicate_to_native(
-                    request.partition_key_predicate))
+                builder = _with_partition_filter(builder, request.partition_key_predicate)
             plan = builder.new_scan().with_file_filters(
                 skip_level0, only_read_real_buckets).plan_files()
             from pypaimon.execution.native.read.file_scan import from_native_file_plan

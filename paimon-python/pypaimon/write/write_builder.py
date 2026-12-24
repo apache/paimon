@@ -79,7 +79,7 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         self.static_partition = None
 
     def validate_input_columns(self, names):
-        if self.table.options.type() == 'format-table':
+        if self.table.is_format_table:
             self.table.validate_write_columns(names)
 
     def overwrite(self, static_partition: Optional[dict] = None):

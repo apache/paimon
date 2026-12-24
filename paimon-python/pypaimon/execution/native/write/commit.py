@@ -76,7 +76,7 @@ def prepare_native_commit(owner, messages, *, batch=False):
         create_native_commit, native_messages_supported,
         to_native_commit_messages,
     )
-    if owner.table.options.type() == 'format-table':
+    if owner.table.is_format_table:
         # The format writer stages files for a two-phase batch commit.
         batch = True
     elif not native_messages_supported(owner.table, messages):

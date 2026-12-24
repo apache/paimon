@@ -168,15 +168,15 @@ class ReadBuilder(source.ReadBuilder):
         self._predicate = _normalize_filter(predicate, self.table.fields)
         return self
 
-    def with_partition_filter(self, partition_filter: Optional[Predicate]) -> 'ReadBuilder':
+    def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.
 
         As with Java's PartitionPredicate, only partition fields are allowed.
         Ordinary row predicates remain independent and are checked by the reader.
         """
-        if isinstance(partition_filter, dict) and self.table.options.type() == 'format-table':
-            from pypaimon.execution.native.file_table import partition_predicate
-            partition_filter = partition_predicate(self.table, partition_filter)
+        if isinstance(partition_filter, dict) and self.table.is_format_table:
+            self._partition_filter = dict(partition_filter) or None
+            return self
         if partition_filter is not None and (
                 not self.table.partition_keys
                 or not predicate_matches_physical_names(partition_filter)

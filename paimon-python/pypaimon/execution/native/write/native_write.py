@@ -79,7 +79,7 @@ class NativeTableWrite:
         self._native_writer = native_writer
         self._written = False
         self._batch_committed = False
-        if table.options.type() == 'format-table':
+        if table.is_format_table:
             from pypaimon.execution.native.file_table import format_arrow_schema
             self._table_schema = format_arrow_schema(table.fields)
         else:
@@ -176,7 +176,7 @@ class NativeTableWrite:
         compatible = dict(check_top_level_nullability=False, allow_binary_compatibility=True,
                           check_nested_nullability=False)
         names = data.schema.names
-        if self.table.options.type() == 'format-table':
+        if self.table.is_format_table:
             if data.schema.equals(self._table_schema, check_metadata=True):
                 return data
             self.table.validate_write_columns(names)

@@ -42,7 +42,8 @@ from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.common.json_util import JSON
-from pypaimon.catalog.rust_catalog import RustCatalog, identifier_pair, json_array, partition_rows, schema_json
+from pypaimon.catalog.rust_catalog import (
+    RustCatalog, identifier_pair, json_array, native_table_type, partition_rows, schema_json)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 
@@ -322,7 +323,7 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
         file_io = external_file_io if metadata.is_external else internal_file_io
         # External file-store tables bind their own storage. Format and object
         # tables use the REST response to restore the native table on workers.
-        standalone = metadata.is_external and options.get("type") not in ("format-table", "object-table")
+        standalone = metadata.is_external and native_table_type(options) not in ("format-table", "object-table")
         environment = CatalogEnvironment(
             identifier, metadata.uuid, None if standalone else self.catalog_loader(),
             supports_version_management=True, rest_table_response=metadata.rest_table_response,
@@ -364,7 +365,7 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
         table = self.get_table(identifier)
-        if (table.options.type() == "format-table"
+        if (table.is_format_table
                 and table.options().get('metastore.partitioned-table', '').lower() == 'true'):
             try:
                 return self.rest_api.drop_partitions(identifier, partitions)
@@ -376,7 +377,7 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
                 raise IllegalArgumentError(str(e)) from e
         if not table.is_file_store_table:
             name = {"format-table": "FormatTable", "object-table": "ObjectTable",
-                    "iceberg-table": "IcebergTable"}[table.options.type()]
+                    "iceberg-table": "IcebergTable"}[table.table_type]
             raise ValueError(f"drop_partitions is not supported for table type '{name}'.")
         commit = table.new_batch_write_builder().new_commit()
         try:

@@ -33,11 +33,12 @@ from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 pytestmark = pytest.mark.native_plan
 
 
-def _format_table(tmp_path, schema, partition_keys=None):
+def _format_table(tmp_path, schema, partition_keys=None, **options):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        schema, partition_keys=partition_keys, options={'type': 'format-table', 'file.format': 'parquet'}), False)
+        schema, partition_keys=partition_keys,
+        options={'type': 'format-table', 'file.format': 'parquet', **options}), False)
     return catalog.get_table('default.t')
 
 
@@ -122,6 +123,7 @@ def test_native_table_types_share_builders(tmp_path):
             table.copy_without_time_travel({'type': 'iceberg-table'})
         assert type(table.new_read_builder()) is ReadBuilder
         if name != 'plain':
+            assert table.uuid() == table.copy({}).uuid() == identifier
             with pytest.raises(NotImplementedError):
                 table.create_tag('unsupported')
             with pytest.raises(NotImplementedError):
@@ -237,6 +239,9 @@ def test_catalog_backend_owns_splits_and_commit_messages(rest_catalog):  # noqa:
     python_batch.new_commit().commit(visible)
     with pytest.raises(ValueError, match='native messages'):
         batch.new_commit().commit(visible)
+    empty = _prepare(python_batch, data.slice(0, 0))
+    with pytest.raises(ValueError, match='native messages'):
+        native.new_batch_write_builder().overwrite().new_commit().commit(empty)
     splits = other.new_read_builder().new_scan().plan().splits()
     assert len(splits) == 1
     with pytest.raises(ValueError, match='native table'):
@@ -274,3 +279,67 @@ def test_partitioned_format_scan_ignores_files_outside_partitions(tmp_path):
         writer.close()
     assert not table.new_read_builder().new_scan().plan().splits()
     assert not list(tmp_path.rglob('_temporary/**/*.parquet'))
+
+
+def test_format_copy_keeps_directory_format_and_message_type(tmp_path):
+    data = pa.table({'id': [1]})
+    root = tmp_path / 'external'
+    root.mkdir()
+    table = _format_table(tmp_path / 'warehouse', data.schema, type='FORMAT-TABLE', path=str(root))
+    assert not table.is_file_store_table
+    copy = table.copy({'path': str(tmp_path / 'other'), 'file.format': 'orc'})
+    assert copy.location() == table.location() == str(root)
+    assert copy.format() == table.format()
+    batch = copy.new_batch_write_builder()
+    batch.new_commit().commit(_prepare(batch, data))
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).equals(data)
+
+
+@pytest.mark.parametrize("value", [False, 7, "x"])
+def test_format_default_partition_filter(tmp_path, value):
+    data = pa.table({'id': [1, 2], 'pt': [value, None]})
+    table = _format_table(tmp_path, data.schema, ['pt'], **{'partition.default-name': 'NA'})
+    batch = table.new_batch_write_builder()
+    batch.new_commit().commit(_prepare(batch, data))
+    for marker in ['NA', None]:
+        reader = table.new_read_builder().with_partition_filter({'pt': marker})
+        split, = reader.new_scan().plan().splits()
+        assert split.partition == {'pt': None}
+        assert reader.new_read().to_arrow([split]).to_pydict() == {'id': [2], 'pt': [None]}
+    if value == 'x':
+        assert not table.new_read_builder().with_filter("pt = 'NA'").new_scan().plan().splits()
+
+
+def test_native_format_ray_tasks_share_commit_identity(tmp_path):
+    pytest.importorskip("ray")
+    from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
+    from pypaimon.write.ray_datasink import PaimonDatasink
+
+    table = _format_table(tmp_path, pa.schema([('id', pa.int64())]))
+    sink = PaimonDatasink(table)
+    sink.on_write_start()
+    tasks = [pickle.loads(pickle.dumps(sink)).write([pa.table({'id': [i]})], None) for i in [1, 2]]
+    sink.on_write_complete(tasks)
+    assert sink.commit_result is None
+
+    with pytest.raises(ValueError, match='native messages'):
+        PaimonDatasink(table, overwrite=True).on_write_complete([[FormatTableCommitMessage([])]])
+    read = table.new_read_builder()
+    assert sorted(read.new_read().to_arrow(read.new_scan().plan().splits())['id'].to_pylist()) == [1, 2]
+
+
+def test_dynamic_options_must_also_match_target_branch(tmp_path):
+    from pypaimon.schema.schema_change import SchemaChange
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.pk', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64())]), primary_keys=['id'], options={'bucket': '2'}), False)
+    main = catalog.get_table('default.pk')
+    main.create_branch('dev')
+    catalog.alter_table('default.pk$branch_dev', [SchemaChange.set_option('bucket', '4')])
+    assert main.copy({'type': 'TABLE'}).copy({'branch': 'dev'}).total_buckets == 4
+    with pytest.raises(ValueError, match='bucket'):
+        main.copy({'bucket': '2'}).copy({'branch': 'dev'})
+    with pytest.raises(ValueError, match='bucket'):
+        main.copy({'branch': 'dev', 'bucket': '2'})

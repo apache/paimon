@@ -21,8 +21,6 @@ import json
 from urllib.parse import quote
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.where_parser import _cast_literal
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.sink import WrittenFile
@@ -36,19 +34,6 @@ def public_path(path):
 def format_arrow_schema(fields):
     from pypaimon_rust.data import read_arrow_schema
     return read_arrow_schema(json.dumps([f.to_dict() for f in fields]))
-
-
-def partition_predicate(table, partition):
-    if not partition:
-        return None
-    pb = PredicateBuilder(table.fields)
-    predicates = []
-    for key, value in partition.items():
-        if key not in table.partition_keys:
-            raise ValueError(f"Unknown partition column: {key}")
-        literal = _cast_literal(value, table.field_dict[key].type.type) if isinstance(value, str) else value
-        predicates.append(pb.is_null(key) if literal is None else pb.equal(key, literal))
-    return pb.and_predicates(predicates)
 
 
 def format_split(table, split):
