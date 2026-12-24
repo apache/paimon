@@ -299,14 +299,15 @@ Notes:
 
 ### Reading audio windows
 
-Read three seconds starting at 10 seconds from a table with `blob-field=audio`.
+For a table with `blob-field=audio`, select a clip by ID and read seconds 10–13.
 
 ```python
 from pypaimon.multimodal import AudioBlobReader
 
 recordings = conn.get_table("recordings").copy({"blob-as-descriptor": "true"})
 reader = AudioBlobReader(recordings)
-blob = recordings.scan().select(["audio"]).limit(1).to_list()[0]["audio"]
+clip = recordings.scan().where("clip_id = 'clip_001'").select(["audio"])
+blob = clip.limit(1).to_list()[0]["audio"]
 samples, rate = reader.read(blob, offset=10, duration=3)
 ```
 
