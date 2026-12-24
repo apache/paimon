@@ -55,6 +55,7 @@ class RustTable(Table):
             self._is_iceberg_table = table_type is TableType.ICEBERG_TABLE
         self._table_type = table_type
         self._native_handle = _ProcessLocalHandles()
+        self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
         if self.is_object_table and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
@@ -92,26 +93,27 @@ class RustTable(Table):
 
     def _copy(self, options, *, resolve_time_travel):
         from pypaimon.execution.native.table import _native_table, copy_native_table
-        from pypaimon.common.identifier import Identifier
+        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         from pypaimon.table.simple_table import validate_simple_table_read
 
         if not self.is_file_store_table and options.get('branch') is not None:
             raise self._unsupported("branches")
-        applied = {**getattr(self, '_applied_dynamic_options', {}), **options}
+        applied = {**self._applied_dynamic_options, **options}
         pinned = self.is_snapshot_pinned() and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
         native = None
         if self._is_iceberg_table:
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         else:
-            schema, native = copy_native_table(self, applied, resolve=resolve_time_travel and not pinned)
+            schema, native = copy_native_table(self, options, applied, resolve=resolve_time_travel and not pinned)
         identifier, env = self.identifier, self.catalog_environment
         if 'branch' in options:
             identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
-                                           branch=options['branch'])
-            env = env.copy(identifier)
+                                           branch=options['branch'] or DEFAULT_MAIN_BRANCH)
+            if env.identifier is not None:
+                env = env.copy(identifier)
         view = RustTable(self.file_io, identifier, self.table_path, schema, env, table_type=self._table_type)
         view._applied_dynamic_options = applied
         if not self.is_file_store_table:
@@ -145,6 +147,7 @@ class RustTable(Table):
         from pypaimon_rust.datafusion import Table
         from pypaimon.catalog.rust_catalog import _options_to_native, native_filesystem_path, relative_local_path
         from pypaimon.common.file_io import FileIO
+        from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
         from pypaimon.execution.native.table import retain_storage_table
 
@@ -154,7 +157,8 @@ class RustTable(Table):
         file_io = FileIO.get(path, Options(file_io_options or {}))
         options = _options_to_native(file_io.properties.to_map())
         native = Table.from_path(path, options=options)
-        table = cls(file_io, cls._path_identifier(path), path, TableSchema.from_json(native.schema_json()),
+        identifier = Identifier(*native.identifier_parts(), branch=native.branch())
+        table = cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
                     table_type=native.table_type())
         retain_storage_table(table, native, options=options)
         return table
@@ -164,12 +168,7 @@ class RustTable(Table):
         return _native_table(self)
 
     def uuid(self):
-        if self.catalog_environment.uuid:
-            return self.catalog_environment.uuid
-        if self.catalog_environment.catalog_loader is None:
-            # RC2's Table.from_path assigns the placeholder name default.table.
-            return f"{self.full_name()}.{self.schema_manager.earliest_creation_time()}"
-        return self._native_table().uuid()
+        return self.catalog_environment.uuid or self._native_table().uuid()
 
     def metadata_reader(self):
         self._require_file_store("physical metadata inspection")
@@ -292,6 +291,11 @@ class _RustFileSystemBranchManager(FileSystemBranchManager):
 
 
 class _RustMetadataReader(FileStoreTableMetadata):
+    def _resolve_schema(self, schema_id=None, *, use_snapshot_layout=False):
+        return _schema(self._table._native_table().resolve_schema(
+            schema_id, dynamic_option_keys=list(self._table._applied_dynamic_options),
+            use_snapshot_layout=use_snapshot_layout))
+
     def schema(self, schema_id):
         return _schema(self._table._native_table().get_schema(schema_id))
 

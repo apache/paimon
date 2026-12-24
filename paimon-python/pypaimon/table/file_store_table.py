@@ -79,7 +79,7 @@ class FileStoreTable(Table):
         return TimeTravelUtil.resolve_snapshot(self)
 
     def metadata_reader(self):
-        return FileStoreTableMetadata(self)
+        return _PythonMetadataReader(self)
 
     def branch_manager(self):
         """Get the branch manager for this table."""
@@ -479,7 +479,7 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
-    """Paths and schema selection shared by native and Python file-store tables."""
+    """Managers, paths and read views shared by both file-store backends."""
 
     def __init__(self, table: Table):
         super().__init__(table)
@@ -539,73 +539,21 @@ class FileStoreTableMetadata(TableMetadataReader):
 
     def copy_with_latest_schema(self) -> Table:
         table = self._table
-        schema = self.latest_schema()
-        if schema is None:
-            raise RuntimeError('Cannot load the current schema for table %s' % table.full_name())
-        if schema.id == table.table_schema.id:
+        schema = self._resolve_schema()
+        if schema is None or schema.id == table.table_schema.id:
             return table
-        options = self._exclude_current_schema_field_options(
-            schema, table.options.options, set(getattr(table, '_applied_dynamic_options', {})))
-        view = table._with_schema(schema.copy(new_options=options))
+        view = table._with_schema(schema)
         if table.is_snapshot_pinned():
             table._copy_read_state(view)
         return view
 
     def with_snapshot_schema(self, snapshot, *, use_snapshot_layout: bool) -> Table:
-        table = self._table
-        dynamic_options = getattr(table, '_applied_dynamic_options', {})
-        layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
-        if (snapshot.schema_id == table.table_schema.id
-                and (not use_snapshot_layout or layout_keys.isdisjoint(dynamic_options))):
-            return table
         if snapshot.schema_id is None:
             raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-
-        schema = self.schema(snapshot.schema_id)
+        schema = self._resolve_schema(snapshot.schema_id, use_snapshot_layout=use_snapshot_layout)
         if schema is None:
             raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
-        options = self._exclude_current_schema_field_options(schema, table.options.options, set(dynamic_options))
-        if use_snapshot_layout:
-            for key in layout_keys:
-                if key in schema.options:
-                    options[key] = schema.options[key]
-                else:
-                    options.pop(key, None)
-        return table._with_schema(schema.copy(new_options=options))
-
-    @staticmethod
-    def _exclude_current_schema_field_options(
-            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
-        # Keep scan and runtime options, but restore column declarations to match historical fields.
-        historical_options = dict(options.to_map())
-        # Bind merge semantics to the same schema as the columns. A renamed
-        # sequence field can otherwise silently refer to a newly added column.
-        merge_keys = {'bucket', 'bucket-key', 'merge-engine', 'sequence.field', 'sequence.field.sort-order',
-                      'ignore-delete', 'changelog-producer', 'deletion-vectors.enabled',
-                      'deletion-vectors.merge-on-read'}
-        prefixes = ('fields.', 'aggregation.', 'partial-update.', 'deduplicate.', 'first-row.')
-        merge_keys.update(key for key in historical_options.keys() | historical_schema.options.keys()
-                          if key.startswith(prefixes))
-        for key in merge_keys - dynamic_option_keys:
-            if key in historical_schema.options:
-                historical_options[key] = historical_schema.options[key]
-            else:
-                historical_options.pop(key, None)
-        for keys in (
-                (CoreOptions.VECTOR_FIELD.key(),),
-                (CoreOptions.BLOB_FIELD.key(),),
-                (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
-                (CoreOptions.BLOB_VIEW_FIELD.key(),),
-                (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
-            if any(key in dynamic_option_keys for key in keys):
-                # Preserve explicit overrides and removals, including those from earlier copies.
-                continue
-            for key in keys:
-                if key in historical_schema.options:
-                    historical_options[key] = historical_schema.options[key]
-                else:
-                    historical_options.pop(key, None)
-        return historical_options
+        return self._table if schema == self._table.table_schema else self._table._with_schema(schema)
 
     def _create_external_paths(self) -> List[str]:
         from urllib.parse import urlparse
@@ -651,6 +599,51 @@ class FileStoreTableMetadata(TableMetadataReader):
             raise ValueError("No valid external paths found after filtering")
 
         return paths
+
+
+class _PythonMetadataReader(FileStoreTableMetadata):
+    def _resolve_schema(self, schema_id=None, *, use_snapshot_layout=False):
+        table = self._table
+        dynamic = set(getattr(table, '_applied_dynamic_options', {}))
+        layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
+        if schema_id == table.table_schema.id and (not use_snapshot_layout or layout_keys.isdisjoint(dynamic)):
+            return table.table_schema
+        schema = self.latest_schema() if schema_id is None else self.schema(schema_id)
+        if schema is None:
+            return None
+        options = self._exclude_current_schema_field_options(
+            schema, table.options.options, dynamic, refresh=schema_id is None)
+        if use_snapshot_layout:
+            for key in layout_keys:
+                if key in schema.options:
+                    options[key] = schema.options[key]
+                else:
+                    options.pop(key, None)
+        return schema.copy(new_options=options)
+
+    @staticmethod
+    def _exclude_current_schema_field_options(
+            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str], *, refresh=False) -> dict:
+        current = options.to_map()
+        historical_options = {}
+        if refresh:
+            historical_options = {k: v for k, v in historical_schema.options.items() if k not in dynamic_option_keys}
+        historical_options.update(current)
+        # Sequence column names follow renames. Runtime options such as sort order stay current.
+        for keys in (
+                (CoreOptions.SEQUENCE_FIELD.key(),),
+                (CoreOptions.VECTOR_FIELD.key(),),
+                (CoreOptions.BLOB_FIELD.key(),),
+                (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
+                (CoreOptions.BLOB_VIEW_FIELD.key(),),
+                (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
+            source = current if dynamic_option_keys.intersection(keys) else historical_schema.options
+            for key in keys:
+                if key in source:
+                    historical_options[key] = source[key]
+                else:
+                    historical_options.pop(key, None)
+        return historical_options
 
 
 def _parse_boolean(value) -> bool:

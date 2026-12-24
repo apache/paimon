@@ -992,7 +992,7 @@ class NativePlanTest(unittest.TestCase):
         fake_module.datafusion = fake_df
         with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
                                       'pypaimon_rust.datafusion': fake_df}), \
-                patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved):
+                patch('pypaimon.execution.native.table._resolved_schema', return_value=json.loads(resolved)):
             for _ in range(3):
                 self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
             builder = native_table.new_read_builder.return_value

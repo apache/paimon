@@ -197,8 +197,33 @@ def test_native_writer_and_reader_share_filesystem_table(tmp_path):
         copied = table.copy({})
         copied.table_schema.options.clear()
         copied.table_schema.options.update(reversed(list(table.table_schema.options.items())))
-        assert create_native_write_table(copied) is handle
+        with patch('pypaimon.execution.native.table.json.dumps', side_effect=AssertionError('re-encoded schema')):
+            assert create_native_write_table(copied) is handle
+            assert _native_table(copied) is handle
+        copied.table_schema.options['read.batch-size'] = '23'
+        assert _native_table(copied).schema().options()['read.batch-size'] == '23'
+        assert handle.schema().options() == table.table_schema.options
     assert _native_table(source).schema().options() == source.table_schema.options
+
+
+def test_path_table_branch_restores_literal_name(tmp_path):
+    from shutil import copytree
+    from pypaimon.table.table import Table
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('default', True)
+    _create(catalog)
+    source = catalog.get_table('default.t')
+    source.create_branch('dev')
+    root = copytree(source.location(), tmp_path / 'events.v2$branch_archive')
+    table = Table.from_path(str(root))
+    dev = table.copy({'branch': 'dev'})
+    for view in (dev, dev.copy({'branch': None})):
+        worker = pickle.loads(pickle.dumps(view))
+        assert _native_table(worker).identifier() == root.name
+        assert _native_table(worker).branch() == view.current_branch()
+        assert worker.uuid() == view.uuid()
+    assert dev.copy({'branch': None}).uuid() == table.uuid()
 
 
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
@@ -210,7 +235,11 @@ def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     source = cat.get_table('default.t')
     table = Table.from_path(source.location())
     assert isinstance(table, RustTable)
-    assert table.uuid() == source.uuid()
+    with patch('pypaimon.schema.schema_manager.SchemaManager.earliest_creation_time',
+               side_effect=AssertionError('Python UUID lookup')):
+        for view in (table, pickle.loads(pickle.dumps(table))):
+            assert view.uuid() == source.uuid()
+            assert _native_table(view).identifier() == view.full_name()
     with patch('pypaimon_rust.datafusion.Table', side_effect=AssertionError('reopened path')) as binding:
         _write(table, [{'id': 1}])
         assert _read(table.copy({'read.batch-size': '2'})) == [1]

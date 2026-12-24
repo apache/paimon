@@ -69,6 +69,21 @@ class TestTimeTravelSchemaEvolution:
         builder = table.new_read_builder()
         return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
 
+    def test_explicit_snapshot_and_time_travel_keep_the_same_sequence_order(self):
+        self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
+            pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],
+            options={'bucket': '1', 'sequence.field': 'seq', 'write-only': 'true'}), False)
+        table = self.catalog.get_table('test.t')
+        self._write(table, {'id': 1, 'seq': 10})
+        self._write(table, {'id': 1, 'seq': 20})
+        key = 'sequence.field.sort-order'
+        self.catalog.alter_table('test.t', [SchemaChange.set_option(key, 'descending')])
+        current = self.catalog.get_table('test.t')
+        _, explicit = current.metadata_reader().snapshot_view(2)
+        for view in [current.copy({'scan.snapshot-id': '2'}), explicit, table.copy_with_latest_schema()]:
+            assert view.options()[key] == 'descending'
+            assert self._read(view) == [{'id': 1, 'seq': 10}]
+
     def test_sequence_field_follows_schema_across_rename_and_reuse(self):
         self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
             pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],

@@ -123,26 +123,30 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     return _catalog_context_options(table)
 
 
-def copy_native_table(table, overrides, *, resolve):
+def copy_native_table(table, overrides, applied, *, resolve):
     """Apply overrides in Rust without reopening storage for a schema-only copy."""
     from pypaimon_rust import TableSchema as NativeSchema
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 
+    # A different branch or snapshot can replace the schema. Replay earlier
+    # overrides and removals only when the new copy can select another schema.
+    selectors = table.table_schema.options.keys() | overrides.keys()
+    select_schema = resolve and ('branch' in overrides or not selectors.isdisjoint(SCAN_KEYS))
+    if select_schema:
+        overrides = applied
     changes = {k: None if v is None else _option_value_to_string(v, k) for k, v in overrides.items()}
     if changes.get('query-auth.enabled') is not None:
         from pypaimon.schema.schema_manager import _option_bool
         changes['query-auth.enabled'] = _option_value_to_string(_option_bool(overrides['query-auth.enabled']))
-    if table.is_file_store_table:
-        selectors = table.table_schema.options.keys() | changes.keys()
-        if not resolve or ('branch' not in changes and selectors.isdisjoint(SCAN_KEYS)):
-            schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
-            return TableSchema.from_json(schema.to_json()), None
+    if table.is_file_store_table and not select_schema:
+        schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
+        return TableSchema.from_json(schema.to_json()), None
     native = _native_table(table).copy(changes)
     return TableSchema.from_json(native.schema_json()), native
 
 
-def _resolved_schema_json(table, *, for_write=False) -> str:
+def _resolved_schema(table, *, for_write=False) -> dict:
     """Preserve all effective table options as strings for Rust."""
     from pypaimon.common.json_util import JSON
     options = _options_to_native(table.table_schema.options)
@@ -158,8 +162,13 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
                     'row-tracking.partition-group-on-commit', 'data-evolution.row-sidecar.enabled'):
             if key in options:
                 options[key] = _option_value_to_string(OptionsUtils.convert_to_boolean(table.table_schema.options[key]))
-    # Rust option maps have no iteration order. Equivalent copies share a handle.
-    return JSON.to_json(table.table_schema.copy(new_options=options), sort_keys=True)
+    schema = JSON.to_dict(table.table_schema)
+    schema['options'] = options
+    return schema
+
+
+def _resolved_schema_json(table, *, for_write=False) -> str:
+    return json.dumps(_resolved_schema(table, for_write=for_write), ensure_ascii=False)
 
 
 def _resolved_rest_table_response(table, identifier=None):
@@ -276,13 +285,14 @@ def _native_table(table, *, for_write=False, resolved=None):
 
     catalog = _table_catalog(table, options)
     storage = _storage_key(table, catalog, options)
-    schema = _resolved_schema_json(table, for_write=for_write)
+    # Compare the effective schema structurally. Only encode JSON when Rust needs it.
+    schema = _resolved_schema(table, for_write=for_write)
 
     def load():
         if resolved is not None:
             return resolved
         if file_io_options is None:
-            return _load_rest_table(table, identifier, catalog, schema)
+            return _load_rest_table(table, identifier, catalog, json.dumps(schema))
         return _load_filesystem_table(table, catalog, options, schema, storage)
 
     if storage is None:
@@ -339,7 +349,7 @@ def retain_storage_table(table, native, *, catalog=None, options=None):
         return
     cache = table.catalog_environment._native_storage = _ProcessLocalHandles()
     # A stored authorization option may need normalization before first use.
-    schema = None if 'query-auth.enabled' in table.table_schema.options else _resolved_schema_json(table)
+    schema = None if 'query-auth.enabled' in table.table_schema.options else _resolved_schema(table)
     cache.get_or_create(storage, lambda: (native, schema))
 
 
@@ -348,10 +358,11 @@ def _load_filesystem_table(table, catalog, options, schema, storage):
     identifier = table.identifier
 
     def create():
+        encoded = json.dumps(schema)
         if catalog is not None:
             return catalog.table_from_resolved_schema(
                 (identifier.get_database_name(), identifier.get_table_name()),
-                native_filesystem_path(table.table_path), schema, branch=table.current_branch())
+                native_filesystem_path(table.table_path), encoded, branch=table.current_branch())
         from pypaimon_rust.datafusion import Table
         # Table.from_path accepts literal directory names, including "$branch_".
         # Only catalog identifiers should be parsed as table and branch names.
@@ -359,7 +370,7 @@ def _load_filesystem_table(table, catalog, options, schema, storage):
         names = {} if identity is None else {
             'database': identity.get_database_name(), 'table': identity.get_table_name()}
         return Table.from_resolved_schema(
-            table.table_path, schema, branch=table.current_branch(), options=options, **names)
+            table.table_path, encoded, branch=table.current_branch(), options=options, **names)
 
     cache = getattr(table.catalog_environment, '_native_storage', None)
     if cache is None or storage is None:
@@ -367,7 +378,7 @@ def _load_filesystem_table(table, catalog, options, schema, storage):
     base, original_schema = cache.get_or_create(storage, lambda: (create(), schema))
     if original_schema == schema:
         return base
-    return base.copy_with_resolved_schema(schema, branch=table.current_branch())
+    return base.copy_with_resolved_schema(json.dumps(schema), branch=table.current_branch())
 
 
 def _load_rest_table(table, identifier, catalog, schema):

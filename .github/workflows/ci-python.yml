@@ -79,19 +79,17 @@ jobs:
             872e018ad32a9fa5e55aefe44402596e2a9a055f  # paimon-rust #1825
             b1b8f759d3c798c2828660d12139f9bddf96542e  # paimon-rust #1826
             d91c6871ecde892746508a5044b39c782eefe070  # paimon-rust #1827
-            2daeb097cca289b190eb27182d25e44f95667011  # paimon-rust #1829
-            4216b7cdf49f488dbf742442f73498b4b2f1b891  # paimon-rust #1830
-            3e1cb2cf3117a3d47f0f97e14ff095aa9bc0516b  # paimon-rust #1831
-            64a1072c9b16924dad4e4bc11da371d770d0c115  # paimon-rust #1832
-            94be324cc1479ef7e20f72572251502c11c3bc3e  # paimon-rust #1833
-            18070b38aff9ddbd1fcbf1ece07fa86716f23e68  # paimon-rust #1833
-            a9ff8fbb47fadf7c704e06b27bed240413538eb0  # paimon-rust #1836
-            beb65de4074bfe944083068a54d30d343d6f7ccd  # paimon-rust #1834
-            49d6379a65d46cd7e290cc5b9b35e8c243955703  # paimon-rust #1835
-            39d99ad5f95b94d8e3c26154ecdba31684d9bf53  # paimon-rust #1835
-            383fbfd76fba8e209ea674f2bb2cb5a3321b5312  # paimon-rust #1837
-            e7ce07fc4e290e7bc98aede9f22e49c89bde6cc1  # paimon-rust #1837
-            eff2e2feae7e1873f966505ba3ec0f3dc130c731  # paimon-rust #1837
+            4fe931864ad81fda2cd307cac70d314381b6e192  # paimon-rust #1829
+            924540cce9f0468dcb6eab00ee25a3103ecc2bf8  # paimon-rust #1830
+            fb3116ecbf8d7c7b231e360c83f480bf897b6a05  # paimon-rust #1831
+            f6a5a1a11f6e5420c900c38c3b4816d1118ec7d4  # paimon-rust #1832
+            2769406f45f2177253b0a0850f2a885295c65562  # paimon-rust #1833
+            35bb29074b9e9d906d611c719dcb5d45d4d1a146  # paimon-rust #1836
+            64b5667423e1a42e2feb45eb283442e9b0b646d1  # paimon-rust #1834
+            43beeeba9fc36d8cb1fa978e10900d61d10f2406  # paimon-rust #1835
+            d8ccdbf6e45028a56ea7ba68dd15f0e41c15b5aa  # paimon-rust #1837
+            af3882c034180eef968ed302a7366b0b004bdba1  # paimon-rust #1838
+            8ad48c2acd57f29f85a806630dd36e31fe2b78bd  # paimon-rust #1839
           )
           # The container runs as a different user from the checkout owner.
           git config --global --add safe.directory "$PWD"
