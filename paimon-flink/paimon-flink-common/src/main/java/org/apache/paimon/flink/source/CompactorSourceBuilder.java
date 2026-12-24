@@ -103,7 +103,7 @@ public class CompactorSourceBuilder {
         if (bucketFilter != null) {
             readBuilder.withBucketFilter(bucketFilter);
         }
-        if (CoreOptions.fromMap(table.options()).manifestDeleteFileDropStats()) {
+        if (!isContinuous && CoreOptions.fromMap(table.options()).manifestDeleteFileDropStats()) {
             readBuilder = readBuilder.dropStats();
         }
         if (isContinuous) {
