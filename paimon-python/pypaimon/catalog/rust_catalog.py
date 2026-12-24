@@ -398,6 +398,13 @@ def _option_value_to_string(value, key='') -> str:
     Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
     case-sensitively, so emit lowercase ``'true'``/``'false'`` instead.
     """
+    if isinstance(value, (bool, float)) and key == CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key():
+        # Encode typed integers before table copies lose their Python type.
+        try:
+            return str(int(value))
+        except (ValueError, OverflowError):
+            # Rust validates the effective value after applying build overrides.
+            pass
     if isinstance(value, bool):
         return 'true' if value else 'false'
     if isinstance(value, list) and key.startswith('full-text.'):

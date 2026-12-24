@@ -17,12 +17,10 @@
 
 """Global-index builds delegated to Rust, retaining Python's commit API."""
 
-from pypaimon.execution.native.table import (_native_table, _options_to_native)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.execution.native.read.builder import _predicate_to_native
+from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.execution.native.table import _native_table, _options_to_native
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
 
 
 def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
@@ -42,16 +40,11 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
         return None
     # Keep build parameters separate from schema defaults: alias precedence is
     # resolved within each source, then explicit build parameters win.
-    options = _build_options_to_native(builder._user_options)
+    options = _options_to_native(builder._user_options)
     table_overrides = {key: None for key, value in builder._user_options.items() if value is None}
-    parallelism = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key()
-    table_values = table.options.options.to_map()
-    if not builder._centroid_sharding and 'extra_fields' in table_values:
+    if not builder._centroid_sharding and table.options.options.contains_key('extra_fields'):
         table_overrides['extra_fields'] = None
-    if parallelism not in builder._user_options and isinstance(table_values.get(parallelism), (bool, float)):
-        table_overrides[parallelism] = _build_options_to_native(
-            {parallelism: table_values[parallelism]})[parallelism]
-    native_table = table.copy_without_time_travel(table_overrides)
+    native_table = table.copy_without_time_travel(table_overrides) if table_overrides else table
     native = _native_table(native_table, for_write=True).new_global_index_build_builder()
     native.with_index_column(builder._index_columns[0]).with_index_type(builder._index_type)
     native.with_options(options)
@@ -66,15 +59,6 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
         messages.extend(from_native_commit_messages(table, plan.replacement_messages()))
         return messages
     return from_native_commit_messages(table, native.build())
-
-
-def _build_options_to_native(options):
-    encoded = _options_to_native(options)
-    key = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key()
-    if isinstance(options.get(key), (bool, float)):
-        # Retain Python's typed integer conversion before the string-only ABI.
-        encoded[key] = str(int(Options(options).get(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM)))
-    return encoded
 
 
 def build_native_index_shard(table, shard):
