@@ -343,6 +343,8 @@ def test_dynamic_options_must_also_match_target_branch(tmp_path):
     catalog.create_table('default.pk', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), primary_keys=['id'], options={'bucket': '2'}), False)
     main = catalog.get_table('default.pk')
+    with pytest.raises(ValueError, match="Branch 'dev' does not exist"):
+        main.copy({'branch': 'dev'})
     main.create_branch('dev')
     catalog.alter_table('default.pk$branch_dev', [SchemaChange.set_option('bucket', '4')])
     assert main.copy({'type': 'TABLE'}).copy({'branch': 'dev'}).total_buckets == 4

@@ -384,6 +384,8 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_with_branch(self):
         """copy() with a branch option re-encodes branch into the identifier."""
         branch_name = "test_branch"
+        self.table.create_branch(branch_name)
+        self.addCleanup(self.table.delete_branches, branch_name)
 
         # Copy table with branch option
         new_options = {"branch": branch_name}

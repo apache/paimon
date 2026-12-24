@@ -145,7 +145,7 @@ def copy_native_schema(table, overrides, *, resolve):
         if not resolve or ('branch' not in changes and selectors.isdisjoint(SCAN_KEYS)):
             schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
             return TableSchema.from_json(schema.to_json())
-    return TableSchema.from_json(_native_table(table).copy(changes, strict=False).schema_json())
+    return TableSchema.from_json(_native_table(table).copy(changes).schema_json())
 
 
 def _resolved_schema_json(table) -> str:

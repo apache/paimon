@@ -351,7 +351,11 @@ class TestTimeTravelSchemaEvolution:
             options['path'] = path
         catalog.create_table(name, Schema(fields=fields, options=options), False)
         main = catalog.get_table(name)
-        assert main.copy({'branch': 'dev'}).current_branch() == 'dev'
+        if isinstance(catalog, RustCatalog):
+            with pytest.raises(ValueError, match='dev.*does not exist'):
+                main.copy({'branch': 'dev'})
+        else:
+            assert main.copy({'branch': 'dev'}).current_branch() == 'dev'
         catalog.create_branch(name, 'dev')
         catalog.alter_table(name + '$branch_dev', [
             SchemaChange.add_column('quality', AtomicType('STRING'))])
