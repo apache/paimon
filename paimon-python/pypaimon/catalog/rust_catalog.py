@@ -127,7 +127,7 @@ class RustCatalog(Catalog):
 
     @staticmethod
     def create(context, config_required=True):
-        from pypaimon.execution import unsupported_native
+        from pypaimon.common.native_support import unsupported_native
         from pypaimon.execution.native.runtime import native_runtime_available
         if context.options.get(CatalogOptions.METASTORE) == 'filesystem':
             warehouse = context.options.get(CatalogOptions.WAREHOUSE)

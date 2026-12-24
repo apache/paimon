@@ -51,6 +51,7 @@ def _scores(result):
     ("raw", "cosine", [{"id": 2}], None),
     pytest.param("raw", "l2", None, None, id="raw-mixed-metrics"),
 ])
+@pytest.mark.python_read
 def test_filtered_ranges_preserve_raw_metric(
         tmp_path, monkeypatch, batch, execution, category, second_metric, expected, index_opens):
     pytest.importorskip("paimon_vindex")
@@ -200,7 +201,7 @@ class NativeVectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         self._build(table)
         for batch in (False, True):
             builder = self._builder(table, batch).with_option('metric', 'l2')
-            with self.assertRaisesRegex(ValueError, "Query vector metric 'l2'.*index metric 'inner_product'"):
+            with self.assertRaisesRegex(ValueError, "(?i)Query vector metric .*l2.*index metric .*inner_?product"):
                 self._execute(builder, batch)
 
     def test_incompatible_shard_metrics_are_rejected(self):

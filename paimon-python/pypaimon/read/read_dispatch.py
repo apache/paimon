@@ -25,7 +25,7 @@ from typing import Iterator, List, Optional, Tuple
 import pyarrow
 
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.execution import require_native, unsupported_native
+from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.read.plan import Plan
 from pypaimon.read.reader.field_indices import blob_field_indices
 from pypaimon.read.split import Split

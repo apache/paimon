@@ -92,8 +92,10 @@ def native_plan(
                      for split in global_index_result.splits])
         elif isinstance(global_index_result, ScoredGlobalIndexResult):
             score = global_index_result.score_getter()
-            result = GlobalIndexResult.from_scored_row_ids({
-                row_id: score(row_id) for row_id in global_index_result.results()})
+            scores = {row_id: score(row_id) for row_id in global_index_result.results()}
+            if None in scores.values():
+                raise ValueError("Missing score for a selected row")
+            result = GlobalIndexResult.from_scored_row_ids(scores)
         else:
             result = GlobalIndexResult.from_row_ranges([
                 (range_.from_, range_.to) for range_ in global_index_result.results().to_range_list()])

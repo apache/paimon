@@ -36,6 +36,7 @@ pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
 @pytest.mark.parametrize('execution', ['python', 'native', ''])
 @pytest.mark.parametrize('python_markers', [False, True])
 def test_execution_lane_preserves_explicit_table_options(monkeypatch, execution, python_markers):
+    from pypaimon.common.options.config import CatalogOptions
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.common.options.options import Options
 
@@ -51,7 +52,7 @@ def test_execution_lane_preserves_explicit_table_options(monkeypatch, execution,
             get_closest_marker=lambda name: True if name == 'mixed_execution' or (
                 python_markers and name.startswith('python_')) else None,
             location=('table_read_test.py', 0, 'test_roundtrip')))
-    fixture = instrumentation.enable_native_backends.__wrapped__(request, monkeypatch)
+    fixture = instrumentation.enable_native_backends.__wrapped__(request, monkeypatch, CatalogOptions.NATIVE_ENABLED)
     next(fixture)
     try:
         for key, accessor in (

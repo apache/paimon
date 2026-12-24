@@ -50,7 +50,7 @@ with patch('pypaimon.write.backend_dispatch.prepare_native_write_operation', ret
     table = SimpleNamespace(options=object(), identifier=object(),
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
     shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 2)
-    prepare.assert_called_once_with('shard_update', table, 'writer', ['value'], ['value'], 0, 2)
+    prepare.assert_called_once_with('shard_update', table, 'writer', ['value'], ['value'], 0, 2, plan=None)
     assert shard.arrow_reader() is core.arrow_reader.return_value
     data = object()
     try:

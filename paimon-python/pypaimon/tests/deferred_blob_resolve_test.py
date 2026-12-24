@@ -138,7 +138,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         cls.inline_blob_read_patch = patch.object(BlobRecordIterator, '_read_inline_blob', counted_inline_read)
         cls.inline_blob_read_patch.start()
         cls.catalog = CatalogFactory.create({
-            "warehouse": os.path.join(cls.tempdir, "warehouse")
+            "native.enabled": False, "warehouse": os.path.join(cls.tempdir, "warehouse")
         })
         cls.catalog.create_database("default", False)
         cls.schema = pa.schema([

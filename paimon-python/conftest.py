@@ -258,6 +258,12 @@ def enable_native_backends(request, monkeypatch, catalog_execution_default):
     python_read = request.node.get_closest_marker("python_read") is not None
     python_write = request.node.get_closest_marker("python_write") is not None
     python_commit = request.node.get_closest_marker("python_commit") is not None
+    if python_plan or python_read or python_write or python_commit:
+        # Python hooks must be selected before the catalog constructs its tables.
+        from pypaimon.common.options.config import CatalogOptions
+        from pypaimon.common.options.config_options import ConfigOptions
+        python_default = ConfigOptions.key("native.enabled").boolean_type().default_value(False)
+        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", python_default)
     # request.path requires pytest 7; Python 3.6 uses pytest 6.
     native_plan_test = os.path.basename(request.node.location[0]) in (
         "native_plan_test.py", "native_plan_integration_test.py",

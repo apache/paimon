@@ -43,7 +43,7 @@ from pypaimon.multimodal.lerobot.dataset import (
 from pypaimon.multimodal.lerobot.loader import _commit_messages, _validate_frame_controls
 from pypaimon.multimodal.lerobot.metadata import (
     _commit_metadata, _companion_identifier, _companion_table_identifiers, _dataset_fps,
-    _COMPANION_OPTION_KEYS, _episode_task_indices,
+    _COMPANION_OPTION_KEYS, _episode_task_indices, _initial_import_table,
     _plan_metadata_tables, _prepare_metadata_tables, _validate_tag_name,
 )
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
@@ -163,8 +163,8 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         for name, definition in companions.items():
             table = _prepare_metadata_tables(connection, {name: definition})[name]
             tables[name] = table
-        frame_builder = frames.raw_table.new_batch_write_builder()
-        episode_builder = tables["episodes"].new_batch_write_builder()
+        frame_builder = _initial_import_table(frames.raw_table).new_batch_write_builder()
+        episode_builder = _initial_import_table(tables["episodes"]).new_batch_write_builder()
         frame_commit = frame_builder.new_commit()
         stack.callback(frame_commit.close)
         episode_commit = episode_builder.new_commit()

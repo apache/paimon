@@ -20,7 +20,7 @@
 from copy import copy, deepcopy
 import json
 
-from pypaimon.execution import require_native
+from pypaimon.common.native_support import require_native
 from pypaimon.common.json_util import JSON
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1

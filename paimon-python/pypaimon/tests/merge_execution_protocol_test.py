@@ -37,7 +37,7 @@ pytestmark = pytest.mark.mixed_execution
 
 
 @pytest.fixture
-def native_protocol(monkeypatch):
+def native_protocol(monkeypatch, request):
     calls = []
     execute = Mock()
 
@@ -68,6 +68,9 @@ def native_protocol(monkeypatch):
     runtime = ModuleType('pypaimon_rust')
     runtime.__path__ = []
     datafusion = merge_sdk_module()
+    if request.node.get_closest_marker('native_plan'):
+        import pypaimon_rust.datafusion as bindings
+        datafusion.__getattr__ = lambda name: getattr(bindings, name)
     datafusion.MergeBatchExecution = MergeBatchExecution
     monkeypatch.setitem(sys.modules, 'pypaimon_rust', runtime)
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', datafusion)
@@ -221,6 +224,7 @@ def test_native_transports_coalesced_and_missing_column_assignments(native_proto
     }
 
 
+@pytest.mark.native_plan
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 def test_native_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, native_protocol, stream):
     from pypaimon import CatalogFactory, Schema
@@ -403,24 +407,24 @@ def test_ray_merge_seals_table_backend_for_every_action(native_enabled, self_mer
         assert builder.call_args.kwargs['native_enabled'] is native_enabled
 
 
-def test_missing_optional_runtime_selects_python_before_consuming_input():
+def test_missing_native_runtime_fails_before_consuming_input():
     with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False) as available, \
             patch('pypaimon.execution.native.write.merge_transform._build_matched_transform') as native:
-        transform = _native_update([_NormalizedClause({'value': LiteralValue(5)})])
-        result = transform(_joined_batch())
-    assert result.to_pylist() == [{'_ROW_ID': 7, 'value': 5}, {'_ROW_ID': 8, 'value': 5}]
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            _native_update([_NormalizedClause({'value': LiteralValue(5)})])
     available.assert_called_once_with()
     native.assert_not_called()
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert', 'self-update', 'self-delete'])
+@pytest.mark.native_plan
 def test_native_ray_preparation_does_not_require_python_datafusion(
         tmp_path, monkeypatch, native_protocol, operation):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
     from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
 
-    catalog_options = {'warehouse': str(tmp_path)}
+    catalog_options = {'warehouse': str(tmp_path), 'native.enabled': True}
     catalog = CatalogFactory.create(catalog_options)
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
@@ -479,7 +483,9 @@ def test_python_conditional_merge_requires_datafusion_before_batch_execution(
         's.value > 0', delete=operation == 'delete',
     )]
     with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False):
-        with pytest.raises(ImportError, match='require DataFusion'):
+        error = NotImplementedError if native_requested else ImportError
+        message = 'native.enabled=false' if native_requested else 'require DataFusion'
+        with pytest.raises(error, match=message):
             if operation == 'update':
                 create_merge_batch_transform(
                     'update', clauses, {}, [], ['value'], '_ROW_ID', _update_schema(),

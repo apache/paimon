@@ -24,7 +24,7 @@ A native preparation or execution failure must reach the caller.
 import logging
 import sys
 
-from pypaimon.execution import require_native, unsupported_native
+from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 logger = logging.getLogger(__name__)

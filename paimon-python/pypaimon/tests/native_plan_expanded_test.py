@@ -32,7 +32,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
 
-@pytest.fixture(params=[False, pytest.param(True, marks=[
+@pytest.fixture(params=[pytest.param(False, marks=pytest.mark.python_plan), pytest.param(True, marks=[
     pytest.mark.native_plan, pytest.mark.skipif(
         not native_runtime_available(), reason='Rust main required')])], ids=['python', 'native'])
 def native(request):

@@ -25,7 +25,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution import unsupported_native
+from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
@@ -102,9 +102,9 @@ class NativeTableRead:
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
-        if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
-            unsupported_native(
-                "the table file format is not supported")
+        file_format = read.table.options.file_format()
+        if file_format not in _NATIVE_READ_FILE_FORMATS:
+            unsupported_native("file format '{}' is not yet supported".format(file_format))
         if not splits:
             return []
         if not self._blob_view_supported():

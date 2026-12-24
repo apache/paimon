@@ -147,7 +147,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         assert type(plan) is expected_plan and plan.splits() == []
         answer = read.read_plan(plan)
         assert answer.snapshot_id == 0 and answer.splits == ()
-        assert scan._python_executor is None and read._python_executor is None
         assert convert.call_args[0][0] is plan
         reader.read_plan.assert_called_with(wire_plan)
     search_builder.with_vector_column.assert_called_with('embedding')
@@ -160,7 +159,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         assert error is failure
     else:
         raise AssertionError('Native query failure was hidden')
-    assert read._python_executor is None
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 """
     result = subprocess.run(

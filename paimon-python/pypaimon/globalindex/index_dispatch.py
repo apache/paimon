@@ -19,7 +19,7 @@
 
 import threading
 
-from pypaimon.execution import require_native, unsupported_native
+from pypaimon.common.native_support import require_native, unsupported_native
 
 
 class _VindexReaderExecution:

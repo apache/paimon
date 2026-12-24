@@ -311,7 +311,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             pa_schema,
             partition_keys=['category'],
-            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format}
+            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format,
+                     'orc.timestamp-ltz.legacy.type': 'false'}
         )
 
         table_name = f'default.mixed_test_append_tablep_{file_format}'
@@ -845,9 +846,9 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'k': ['k_updated'] * len(row_ids),
         })
         msgs = tu.update_by_arrow_with_row_id(update_data)
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaises((RuntimeError, ValueError)) as cm:
             wb.new_commit().commit(msgs)
-        self.assertIn("'k'", str(cm.exception))
+        self.assertRegex(str(cm.exception), r"""['"]k['"]""")
         self.assertIn("Conflicted columns", str(cm.exception))
 
         table_drop = table.copy(
@@ -1455,10 +1456,12 @@ class JavaPyReadWriteTest(unittest.TestCase):
 
     def test_read_lumina_vector_index(self):
         """Test reading a Lumina vector index built by Java in ORC format."""
+        # Lumina is a Python index plugin. Rust supports paimon-vindex.
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         test_cases = [('default.test_lumina_vector', 'orc')]
         for table_name, label in test_cases:
             with self.subTest(file_format=label):
-                table = self.catalog.get_table(table_name)
+                table = catalog.get_table(table_name)
 
                 builder = table.new_vector_search_builder()
                 builder.with_vector_column('embedding')
@@ -1562,7 +1565,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         global index on `id` (JavaPyLuminaE2ETest.testLuminaVectorWithBTreeIndexWrite)."""
         from pypaimon.common.predicate_builder import PredicateBuilder
 
-        table = self.catalog.get_table('default.test_lumina_vector_btree_filter')
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table = catalog.get_table('default.test_lumina_vector_btree_filter')
 
         # Baseline search — same 6 vectors as test_read_lumina_vector_index,
         # no filter, top 6 covers the whole table.

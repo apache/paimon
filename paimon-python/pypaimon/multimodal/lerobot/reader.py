@@ -23,6 +23,10 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 
 
+_MISSING_FRAME_INDEX = (
+    "PaimonLeRobotDataset requires a readable global index on the frame 'index' column.")
+
+
 class _PaimonTableFrameReader:
     """Read logical frame rows from one indexed Paimon table."""
 
@@ -74,8 +78,7 @@ class _PaimonTableFrameReader:
             from pypaimon.globalindex.indexed_split import IndexedSplit
             if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
                    for split in plan.splits()):
-                from pypaimon.execution import unsupported_native
-                unsupported_native('LeRobot lookup without an indexed split')
+                raise RuntimeError(_MISSING_FRAME_INDEX)
         if plan is not None:
             splits = plan.splits()
         else:
@@ -131,9 +134,7 @@ class _FrameLocator:
                 "Failed to open the Paimon global index for LeRobot frame "
                 "lookups.") from error
         if scanner is None:
-            raise RuntimeError(
-                "PaimonLeRobotDataset requires a readable global index on "
-                "the frame 'index' column.")
+            raise RuntimeError(_MISSING_FRAME_INDEX)
         try:
             evaluation = scanner.scan_with_coverage(predicate)
             if evaluation is None:

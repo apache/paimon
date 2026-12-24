@@ -191,6 +191,8 @@ def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, native, act
 
     try:
         writer.with_blob_consumer(consumer)
+        if native:
+            assert writer._native_writer is not None
         if action == 'callback-failure':
             with pytest.raises(RuntimeError, match='after exposing'):
                 writer.write_arrow(_data())
@@ -204,7 +206,6 @@ def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, native, act
         assert list(tmp_path.rglob('*.blob'))
         if native:
             assert not list(tmp_path.rglob('*.parquet'))
-            assert writer._native_writer is not None
     finally:
         writer.close()
 

@@ -252,7 +252,7 @@ def _native_table(table, *, for_write=False):
     if not is_rust_table(table):
         raise TypeError("Native execution requires a RustTable")
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.execution import unsupported_native
+    from pypaimon.common.native_support import unsupported_native
     environment = table.catalog_environment
     if type(environment) is not CatalogEnvironment or 'table_query_auth' in vars(environment):
         unsupported_native('custom Python catalog environment')

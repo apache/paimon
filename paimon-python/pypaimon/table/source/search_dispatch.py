@@ -21,7 +21,7 @@ The selected backend consumes ordinary snapshot-and-split plans, including
 transported plans. An execution error never triggers another search.
 """
 
-from pypaimon.execution import require_native, unsupported_native
+from pypaimon.common.native_support import require_native, unsupported_native
 
 
 def _native_requested(builder):
