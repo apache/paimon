@@ -129,7 +129,7 @@ def copy_native_table(table, overrides, *, resolve):
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 
-    changes = {k: None if v is None else _option_value_to_string(v) for k, v in overrides.items()}
+    changes = {k: None if v is None else _option_value_to_string(v, k) for k, v in overrides.items()}
     if changes.get('query-auth.enabled') is not None:
         from pypaimon.schema.schema_manager import _option_bool
         changes['query-auth.enabled'] = _option_value_to_string(_option_bool(overrides['query-auth.enabled']))

@@ -392,7 +392,7 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
         return filesystem_call(self._native.list_branches, identifier=identifier)
 
 
-def _option_value_to_string(value) -> str:
+def _option_value_to_string(value, key='') -> str:
     """Stringify an option value for the Rust catalog.
 
     Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
@@ -400,6 +400,9 @@ def _option_value_to_string(value) -> str:
     """
     if isinstance(value, bool):
         return 'true' if value else 'false'
+    if isinstance(value, list) and key.startswith('full-text.'):
+        from pypaimon.globalindex.full_text_options import _option_value as full_text_option_value
+        return full_text_option_value(value)
     if isinstance(value, (list, tuple, dict)):
         return json.dumps(value)
     return OptionsUtils.convert_to_string(value)
@@ -407,7 +410,7 @@ def _option_value_to_string(value) -> str:
 
 def _options_to_native(options) -> dict:
     """Encode all effective options for Rust; None represents an unset option."""
-    return {str(key): _option_value_to_string(value)
+    return {str(key): _option_value_to_string(value, str(key))
             for key, value in options.items() if value is not None}
 
 
