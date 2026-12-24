@@ -302,21 +302,19 @@ Notes:
 For a table with `blob-field=audio`, select a clip by ID and read seconds 10–13.
 
 ```python
-from pypaimon.multimodal import AudioBlobReader
-
 recordings = conn.get_table("recordings").copy({"blob-as-descriptor": "true"})
-reader = AudioBlobReader(recordings)
+reader = recordings.audio_reader()
 clip = recordings.scan().where("clip_id = 'clip_001'").select(["audio"])
 blob = clip.limit(1).to_list()[0]["audio"]
+info = reader.info(blob)
 samples, rate = reader.read(blob, offset=10, duration=3)
 ```
 
-Returns a `float32[samples, channels]` array and the original sample rate.
-
-- Use `reader.read(blob)` for the whole recording or `start_sample` and `sample_count` to select frames.
-  Each frame includes all channels.
+- `info` provides `sample_rate`, `channels`, `frame_count` and `duration` (seconds). The last two can be `None`.
+- `read(blob)` returns the whole recording as `float32[frames, channels]` and its sample rate.
+  Use `start_frame` and `frame_count` for exact frame ranges. Each frame includes all channels.
 - Out-of-bounds reads raise by default. Use `pad_mode="zero"` or `"truncate"`.
-- For batch reads, pass `AudioWindowRequest` objects to `reader.read_batch()`.
+- `reader.read_batch(blobs, offset=[0, 10, 20], duration=3)` reads three seconds from each of three recordings.
 
 For FLAC and other libsndfile formats, install `pypaimon[audio]`.
 

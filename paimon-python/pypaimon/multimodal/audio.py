@@ -22,10 +22,9 @@ import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
 from operator import index
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence
 
 import numpy as np
-import pyarrow as pa
 from cachetools import LRUCache
 
 from pypaimon.common.file_io import pread, supports_pread
@@ -35,41 +34,62 @@ from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde, BlobRef
 
 
 @dataclass(frozen=True)
+class AudioInfo:
+    """Recording metadata. Each frame contains one sample per channel."""
+
+    sample_rate: int
+    channels: int
+    frame_count: Optional[int]
+
+    @property
+    def duration(self) -> Optional[float]:
+        """Duration in seconds, or None if the frame count is unknown."""
+        return None if self.frame_count is None else self.frame_count / self.sample_rate
+
+
+@dataclass(frozen=True)
 class _AudioHeader:
     """Decoded stream properties. One sample includes all channels."""
 
     sample_rate: int
     channels: int
-    num_samples: int
+    frame_count: int
     subtype: Optional[str] = None
     data_offset: Optional[int] = None
+
+    def info(self):
+        count = None if self.frame_count == _UNKNOWN_FRAMES else self.frame_count
+        return AudioInfo(self.sample_rate, self.channels, count)
 
     @property
     def sample_width(self):
         return 3 if self.subtype == "PCM_24" else np.dtype(_DTYPES[self.subtype]).itemsize
 
 
-class AudioWindowRequest:
-    """Select a window in seconds or sample frames. Each frame includes all channels."""
+def _broadcast(value, size, name):
+    if isinstance(value, (Sequence, np.ndarray)) and not isinstance(value, str):
+        if len(value) != size:
+            raise ValueError(f"{name} must have one value per blob.")
+        return value
+    return [value] * size
 
-    def __init__(self, blob: Optional[Union[BlobDescriptor, BlobRef, bytes, bytearray, memoryview,
-                                            pa.BinaryScalar, pa.LargeBinaryScalar]], *,
-                 offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
-        if (offset is not None or duration is not None) and (start_sample is not None or sample_count is not None):
-            raise ValueError("Specify samples or seconds, not both.")
+
+class _Window:
+    def __init__(self, offset, duration, start_frame, frame_count, pad_mode):
+        if (offset is not None or duration is not None) and (start_frame is not None or frame_count is not None):
+            raise ValueError("Specify frames or seconds, not both.")
         if pad_mode not in ("raise", "truncate", "zero"):
             raise ValueError("pad_mode must be 'raise', 'truncate' or 'zero'.")
-        if start_sample is not None:
-            start_sample = index(start_sample)
-        if sample_count is not None:
-            sample_count = index(sample_count)
-        if (duration is not None and duration < 0) or (sample_count is not None and sample_count < 0):
+        if start_frame is not None:
+            start_frame = index(start_frame)
+        if frame_count is not None:
+            frame_count = index(frame_count)
+        if (duration is not None and duration < 0) or (frame_count is not None and frame_count < 0):
             raise ValueError("Window length must be non-negative.")
-        self.blob = blob
         self.offset = offset
         self.duration = duration
-        self.start_sample = start_sample
-        self.sample_count = sample_count
+        self.start_frame = start_frame
+        self.frame_count = frame_count
         self.pad_mode = pad_mode
 
     def _bounds(self, info):
@@ -77,13 +97,13 @@ class AudioWindowRequest:
             start = int(round((self.offset or 0) * info.sample_rate))
             count = None if self.duration is None else int(round(self.duration * info.sample_rate))
         else:
-            start = self.start_sample or 0
-            count = self.sample_count
-        end = info.num_samples if count is None else start + count
-        if self.pad_mode == "raise" and (start < 0 or start > info.num_samples or end > info.num_samples):
+            start = self.start_frame or 0
+            count = self.frame_count
+        end = info.frame_count if count is None else start + count
+        if self.pad_mode == "raise" and (start < 0 or start > info.frame_count or end > info.frame_count):
             raise ValueError("Window exceeds audio bounds.")
-        left = max(0, min(start, info.num_samples))
-        right = max(left, min(end, info.num_samples))
+        left = max(0, min(start, info.frame_count))
+        right = max(left, min(end, info.frame_count))
         if self.pad_mode == "zero":
             return left, right, max(0, -start), max(0, end - start)
         return left, right, 0, right - left
@@ -332,33 +352,53 @@ class AudioBlobReader:
                         self._headers[key] = header
                 yield header, decoder, None
 
-    def read(self, blob, *, offset=None, duration=None, start_sample=None, sample_count=None, pad_mode="raise"):
+    def info(self, blob) -> AudioInfo:
+        """Read the cached header without decoding the recording."""
+        key, ref = self._ref(blob)
+        if ref is None:
+            raise TypeError("Expected a non-null audio BLOB.")
+        header = self._headers.get(key)
+        if header is not None:
+            return header.info()
+        with self._open(key, ref) as (header, _, _):
+            return header.info()
+
+    def read(self, blob, *, offset=None, duration=None, start_frame=None, frame_count=None, pad_mode="raise"):
         """Return (samples, sample_rate) for a window or the entire recording by default.
 
-        start_sample and sample_count are in frames. Each frame includes all channels.
+        Specify offset and duration in seconds or start_frame and frame_count in frames.
+        Each frame includes all channels.
         """
-        request = AudioWindowRequest(blob, offset=offset, duration=duration, start_sample=start_sample,
-                                     sample_count=sample_count, pad_mode=pad_mode)
-        result = self.read_batch([request])[0]
+        window = _Window(offset, duration, start_frame, frame_count, pad_mode)
+        result = self._read_windows([blob], [window])[0]
         if result is None:
             raise TypeError("Expected a non-null audio BLOB.")
         return result
 
-    def read_batch(self, requests: Sequence[AudioWindowRequest]):
-        """Merge adjacent and overlapping reads. Return independent arrays in request order."""
+    def read_batch(self, blobs, *, offset=None, duration=None, start_frame=None, frame_count=None, pad_mode="raise"):
+        """Read windows in input order. Each argument can be a scalar or one value per blob."""
+        size = len(blobs)
+        windows = [_Window(*args) for args in zip(
+            _broadcast(offset, size, "offset"),
+            _broadcast(duration, size, "duration"),
+            _broadcast(start_frame, size, "start_frame"),
+            _broadcast(frame_count, size, "frame_count"),
+            _broadcast(pad_mode, size, "pad_mode"),
+        )]
+        return self._read_windows(blobs, windows)
+
+    def _read_windows(self, blobs, windows):
         groups = {}
-        results = [None] * len(requests)
-        for i, request in enumerate(requests):
-            if request is None:
-                continue
-            key, ref = self._ref(request.blob)
+        results = [None] * len(blobs)
+        for i, blob in enumerate(blobs):
+            key, ref = self._ref(blob)
             if ref is None:
                 continue
             _, group = groups.setdefault(key, (ref, []))
-            group.append((i, request))
+            group.append((i, windows[i]))
 
         read_ranges = getattr(self._file_io, "read_ranges_coalesced", None)
-        if read_ranges and len(requests) > 1:
+        if read_ranges and len(blobs) > 1:
             ranges, pending = [], []
             for key, (ref, group) in list(groups.items()):
                 info = self._headers.get(key)
@@ -377,7 +417,7 @@ class AudioBlobReader:
 
         for key, (ref, group) in groups.items():
             with self._open(key, ref) as (info, stream, offset):
-                if info.num_samples == _UNKNOWN_FRAMES:
+                if info.frame_count == _UNKNOWN_FRAMES:
                     _read_unknown_length(stream, info, group, results)
                     continue
                 for start, end, parts in _merged_windows(info, group, results):
