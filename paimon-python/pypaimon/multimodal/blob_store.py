@@ -74,23 +74,7 @@ class BlobObject:
         return _descriptor_for_range(self.descriptor, self.range_header)
 
     def open(self) -> BinaryIO:
-        descriptor = self.to_descriptor()
-        if self.table_root is not None:
-            parsed = urlparse(descriptor.uri)
-            if not (parsed.params or parsed.query or parsed.fragment):
-                try:
-                    relative_path = table_relative_path(
-                        self.table_root, descriptor.uri)
-                except ValueError:
-                    pass
-                else:
-                    # Use the table root's exact spelling for FUSE prefix mapping.
-                    managed_uri = self.table_root.rstrip("/") + "/" + relative_path
-                    return Blob.from_file(
-                        self.file_io, managed_uri, descriptor.offset,
-                        descriptor.length).new_input_stream()
-        uri_reader = self.file_io.uri_reader_factory.create(descriptor.uri)
-        return Blob.from_descriptor(uri_reader, descriptor).new_input_stream()
+        return _resolve_blob_ref(self.file_io, self.table_root, self.to_descriptor()).new_input_stream()
 
     def read(self) -> bytes:
         with self.open() as stream:
@@ -105,6 +89,23 @@ class BlobObject:
             raise ValueError("BlobObject must be bound to a table root for presigning.")
         return self.file_io.create_blob_presigned_url(
             self.table_root, self.to_descriptor(), validity)
+
+
+def _resolve_blob_ref(file_io, table_root, descriptor):
+    if table_root is not None:
+        parsed = urlparse(descriptor.uri)
+        if not (parsed.params or parsed.query or parsed.fragment):
+            try:
+                relative_path = table_relative_path(table_root, descriptor.uri)
+            except ValueError:
+                pass
+            else:
+                # Use the table root's exact spelling for FUSE prefix mapping.
+                managed_uri = table_root.rstrip("/") + "/" + relative_path
+                return Blob.from_file(file_io, managed_uri, descriptor.offset, descriptor.length)
+
+    reader = file_io.uri_reader_factory.create(descriptor.uri)
+    return Blob.from_descriptor(reader, descriptor)
 
 
 class BlobStore:
