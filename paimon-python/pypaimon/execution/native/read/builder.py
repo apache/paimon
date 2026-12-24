@@ -52,6 +52,20 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     return result
 
 
+def _snapshot_schema_view(table, snapshot):
+    """Read historical field metadata without rewriting the table's scan options."""
+    if snapshot.schema_id is None:
+        raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+    if snapshot.schema_id == table.table_schema.id:
+        return table
+    native = table._native_table()
+    if table._applied_dynamic_options:
+        # A worker may only have the effective schema. Replay explicit field overrides.
+        native = native.copy(native_table._native_option_changes(table._applied_dynamic_options))
+    read = native.new_read_builder().with_snapshot(_native_snapshot(table, snapshot))
+    return table._wrap_native(read.table())
+
+
 def _native_read_builder(table):
     builder = _with_snapshot(table, native_table._native_table(table).new_read_builder())
     if getattr(table, '_read_full_scan', False):

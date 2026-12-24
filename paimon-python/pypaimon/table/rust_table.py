@@ -211,13 +211,8 @@ class RustTable(Table):
         return self._wrap_native(self._native_table().copy_with_latest_schema())
 
     def _with_snapshot_schema(self, snapshot):
-        from pypaimon.execution.native.read.builder import _native_snapshot
-        from pypaimon.execution.native.table import _native_option_changes
-
-        if snapshot.schema_id is None:
-            raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-        return self._wrap_native(self._native_table().copy(
-            _native_option_changes(self._applied_dynamic_options), snapshot=_native_snapshot(self, snapshot)))
+        from pypaimon.execution.native.read.builder import _snapshot_schema_view
+        return _snapshot_schema_view(self, snapshot)
 
     def copy_with_snapshot(self, snapshot):
         self._require_file_store("snapshot pinning")

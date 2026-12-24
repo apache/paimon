@@ -222,6 +222,34 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
         assert selected.table_schema.options['read.parallelism'] == '4'
 
 
+@pytest.mark.parametrize('options', [
+    {'incremental-between': '1,2'},
+    {'scan.file-creation-time-millis': '4102444800000'},
+])
+def test_captured_schema_keeps_scan_options_after_snapshot_expiration(catalog, options):
+    _create(catalog)
+    initial = catalog.get_table('default.t')
+    _write(initial, [{'id': 1}])
+    captured = initial.snapshot(1)
+    catalog.alter_table('default.t', [SchemaChange.update_column_comment('id', 'new')])
+    current = catalog.get_table('default.t')
+    _write(current, [{'id': 2}])
+    source = current.copy(options)
+    assert source.table_schema.id != captured.schema_id
+
+    # A reader already has this snapshot when the numbered file expires.
+    source.file_io.delete(source.snapshot_manager().get_snapshot_path(captured.id))
+    with patch.object(RustTable, 'snapshot', return_value=captured) as lookup:
+        _, view = source.metadata_reader().snapshot_view(captured.id)
+        lookup.assert_called_once_with(captured.id)
+    assert view.table_schema.id == captured.schema_id
+    assert view.table_schema.options == source.table_schema.options
+    assert 'scan.snapshot-id' not in view.table_schema.options
+    assert _read(view) == [1]
+    assert _read(pickle.loads(pickle.dumps(view))) == [1]
+    assert _read(current) == [1, 2]
+
+
 def test_native_writer_and_reader_share_filesystem_table(tmp_path):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
     from pypaimon.table.table import Table
