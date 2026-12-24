@@ -67,26 +67,24 @@ class SimpleTable(Table):
         return self._comment
 
     def _validate_read_options(self) -> None:
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        options = self.options()
-        mode = options.get(CoreOptions.SCAN_MODE.key(), "default")
-        if (any(options.get(key) is not None for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
-                or mode not in ("default", "latest-full", "full", "latest")):
-            raise self._unsupported("time travel or incremental scans")
+        validate_simple_table_read(self)
 
     def copy(self: _T, options: Optional[dict] = None, *, dynamic_options: Optional[dict] = None) -> _T:
         # ObjectTable and IcebergTable previously named this argument dynamic_options.
         if options is not None and dynamic_options is not None:
             raise TypeError("Specify either options or dynamic_options")
-        overrides = options or dynamic_options or {}
-        merged = dict(self.options())
-        for key, value in overrides.items():
-            if value is None:
-                merged.pop(key, None)
-            else:
-                merged[key] = value
+        merged = self.options.with_overrides(options or dynamic_options or {})
         result = copy(self)
         result.options = _SimpleTableOptions(Options(merged))
         result.table_schema = self.table_schema.copy(new_options=merged)
         result._validate_read_options()
         return result
+
+
+def validate_simple_table_read(table: Table) -> None:
+    from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+    options = table.options()
+    mode = options.get(CoreOptions.SCAN_MODE.key(), "default")
+    if (any(options.get(key) is not None for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
+            or mode not in ("default", "latest-full", "full", "latest")):
+        raise table._unsupported("time travel or incremental scans")

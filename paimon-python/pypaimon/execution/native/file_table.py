@@ -20,8 +20,6 @@
 import json
 from urllib.parse import quote
 
-import pyarrow as pa
-
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import _cast_literal
@@ -40,22 +38,6 @@ def format_arrow_schema(fields):
     return read_arrow_schema(json.dumps([f.to_dict() for f in fields]))
 
 
-def timestamp_literals(predicate, fields):
-    # SQL keeps timestamp literals as strings. Passing Arrow scalars to Rust
-    # preserves the declared precision even for nanoseconds and projected-out fields.
-    if not predicate or not predicate.literals:
-        return predicate
-    if predicate.method in ('and', 'or'):
-        return predicate.new_literals([timestamp_literals(child, fields) for child in predicate.literals])
-    field = fields.get(predicate.field)
-    if (field and getattr(field.type, 'type', '').startswith('TIMESTAMP')
-            and any(isinstance(v, str) for v in predicate.literals)):
-        target = format_arrow_schema([field]).field(0).type
-        return predicate.new_literals([pa.scalar(v).cast(target) if isinstance(v, str) else v
-                                       for v in predicate.literals])
-    return predicate
-
-
 def partition_predicate(table, partition):
     if not partition:
         return None
@@ -66,7 +48,7 @@ def partition_predicate(table, partition):
             raise ValueError(f"Unknown partition column: {key}")
         literal = _cast_literal(value, table.field_dict[key].type.type) if isinstance(value, str) else value
         predicates.append(pb.is_null(key) if literal is None else pb.equal(key, literal))
-    return timestamp_literals(pb.and_predicates(predicates), table.field_dict)
+    return pb.and_predicates(predicates)
 
 
 def format_split(table, split):

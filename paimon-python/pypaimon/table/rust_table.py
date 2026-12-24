@@ -23,10 +23,9 @@ from pypaimon.catalog.rust_catalog import validate_tag_retention
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.table import table_view
 from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.table.file_store_table import FileStoreTableMetadata
 from pypaimon.table.table import Table
-from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag import Tag
 
 
@@ -42,10 +41,10 @@ class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
     def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None):
-        table_view.initialize(self, file_io, identifier, table_path, table_schema, catalog_environment, native=True)
+        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
         if self.options.type() == 'object-table' and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
-            table_view.set_schema(self, TableSchema.from_json(self._native_table().schema_json()), native=True)
+            self._set_schema(TableSchema.from_json(self._native_table().schema_json()), native=True)
 
     @property
     def is_file_store_table(self):
@@ -60,9 +59,6 @@ class RustTable(Table):
     def comment(self):
         return self.table_schema.comment
 
-    def current_branch(self):
-        return self.identifier.get_branch_name_or_default()
-
     def validate_write_columns(self, names):
         if len(names) != len(self.field_names) or set(names) != set(self.field_names):
             raise ValueError(f"Format table write schema mismatch: expected {self.field_names}, got {names}")
@@ -76,26 +72,17 @@ class RustTable(Table):
             raise TypeError("Specify either options or dynamic_options")
         options = options or dynamic_options or {}
         if self.is_file_store_table:
-            return table_view.copy_table(self, options)
-        return self.copy_without_time_travel(options)
-
-    def copy_without_time_travel(self, options):
-        if not self.is_file_store_table:
-            from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-            if any(options.get(k) is not None for k in SCAN_KEYS + self.options.INCREMENTAL_SCAN_KEYS):
-                raise self._unsupported("time travel or incremental scans")
-            if options.get('branch') is not None:
-                raise self._unsupported("branches")
-        view = table_view.copy_without_time_travel(self, options)
+            return self.metadata_reader().copy(options)
+        from pypaimon.table.simple_table import validate_simple_table_read
+        if options.get("branch") is not None:
+            raise self._unsupported("branches")
+        view = self._with_schema(self.table_schema.copy(new_options=self.options.with_overrides(options)))
+        validate_simple_table_read(view)
         if not options and '_native_handle' in vars(self):
             view._native_handle = self._native_handle
+        elif options and self.options.type() in ('format-table', 'object-table'):
+            view._native_table()  # Validate partition source and layout on copy, as in Java.
         return view
-
-    def path_factory(self):
-        return table_view.path_factory(self)
-
-    def _create_external_paths(self):
-        return table_view.external_paths(self)
 
     def bucket_mode(self):
         return BucketMode.from_table(self)
@@ -127,7 +114,7 @@ class RustTable(Table):
         file_io = FileIO.get(path, Options(file_io_options or {}))
         options = _options_to_native(file_io.properties.to_map())
         native = Table.from_path(path, options=options)
-        table = cls(file_io, table_view.path_identifier(path), path, TableSchema.from_json(native.schema_json()))
+        table = cls(file_io, cls._path_identifier(path), path, TableSchema.from_json(native.schema_json()))
         _retain_path_table(table, options, native)
         return table
 
@@ -264,7 +251,7 @@ class _RustFileSystemBranchManager(FileSystemBranchManager):
         return _table_call(self._table._native_table().fast_forward, branch_name)
 
 
-class _RustMetadataReader(TableMetadataReader):
+class _RustMetadataReader(FileStoreTableMetadata):
     def schema(self, schema_id):
         return _schema(self._table._native_table().get_schema(schema_id))
 

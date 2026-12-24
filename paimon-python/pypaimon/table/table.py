@@ -46,6 +46,12 @@ class TableOptions(CoreOptions):
         # Dynamic changes must go through Table.copy and its validation.
         return dict(self.options.to_map())
 
+    def with_overrides(self, overrides: dict) -> Dict[str, str]:
+        if "type" in overrides and overrides["type"] != self.type():
+            raise ValueError("Cannot change table type dynamically")
+        options = {**self(), **overrides}
+        return {key: value for key, value in options.items() if value is not None}
+
 
 class Table(ABC):
     """Public table API. Use the table's factories to obtain matching readers and writers.
@@ -64,6 +70,48 @@ class Table(ABC):
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
     is_file_store_table: bool = False
+
+    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment, *, native):
+        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.schema.schema_manager import SchemaManager
+        self.file_io = file_io
+        self.identifier = identifier
+        self.table_path = table_path
+        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
+
+        self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
+        self._set_schema(table_schema, native)
+
+    def _set_schema(self, table_schema, native):
+        from pypaimon.common.options.options import Options
+        self.table_schema = table_schema
+        self.fields = table_schema.fields
+        self.field_names = [field.name for field in table_schema.fields]
+        self.field_dict = {field.name: field for field in self.fields}
+        self.primary_keys = table_schema.primary_keys
+        self.primary_keys_fields = [self.field_dict[name] for name in self.primary_keys]
+        self.partition_keys = table_schema.partition_keys
+        self.partition_keys_fields = [self.field_dict[name] for name in self.partition_keys]
+        self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
+        self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
+
+        self.options = TableOptions(Options(table_schema.options), native_execution=native)
+        self.cross_partition_update = self.table_schema.cross_partition_update()
+        self.is_primary_key_table = bool(self.primary_keys)
+        self.total_buckets = self.options.bucket()
+
+    @staticmethod
+    def _path_identifier(table_path: str) -> "Identifier":
+        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
+        parent, _, name = table_path.rpartition("/")
+        directory = parent.rsplit("/", 1)[-1]
+        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
+        # A directory component is a literal table name, even if it contains '$branch_'.
+        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
+
+    def current_branch(self) -> str:
+        """Get the current branch name from the identifier."""
+        return self.identifier.get_branch_name_or_default()
 
     @staticmethod
     def from_path(table_path: str, file_io_options: Optional[dict] = None) -> "Table":
@@ -105,13 +153,22 @@ class Table(ABC):
 
     def copy_without_time_travel(self, options: dict) -> "Table":
         """Apply overrides while keeping an already resolved schema."""
+        if self.is_file_store_table:
+            return self.metadata_reader().apply_options(options, resolve_time_travel=False)
         return self.copy(options)
 
     def copy_with_latest_schema(self) -> "Table":
         """Refresh the write schema without changing the branch or effective options."""
-        self._require_file_store("schema refresh")
-        from pypaimon.table import table_view
-        return table_view.copy_with_latest_schema(self)
+        return self.metadata_reader().copy_with_latest_schema()
+
+    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout):
+        return self.metadata_reader().with_snapshot_schema(snapshot, use_snapshot_layout=use_snapshot_layout)
+
+    def path_factory(self):
+        return self.metadata_reader().path_factory()
+
+    def _create_external_paths(self):
+        return self.metadata_reader()._create_external_paths()
 
     def _require_file_store(self, operation):
         if not self.is_file_store_table:
@@ -140,11 +197,15 @@ class Table(ABC):
         return '_read_snapshot' in vars(self)
 
     def pin_read_view(self) -> "Table":
-        """Resolve the snapshot and its read schema once."""
-        if self.is_file_store_table:
-            from pypaimon.table import table_view
-            return table_view.pin_read_view(self)
-        return self.copy_with_snapshot(self.resolve_snapshot())
+        """Capture the selected snapshot while preserving schema-only ALTERs and pinned views."""
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        snapshot = self.resolve_snapshot()
+        view = self
+        if (self.is_file_store_table and snapshot is not None and not self.is_snapshot_pinned()
+                and (any(key in self.table_schema.options for key in SCAN_KEYS)
+                     or snapshot.schema_id is None or snapshot.schema_id > self.table_schema.id)):
+            view = self._with_snapshot_schema(snapshot, use_snapshot_layout=False)
+        return view.copy_with_snapshot(snapshot)
 
     def copy_with_snapshot(self, snapshot: Optional["Snapshot"]) -> "Table":
         """Pin the resolved snapshot while retaining the current read schema."""
@@ -286,29 +347,17 @@ class Table(ABC):
         self._require_file_store("global index creation")
         from pypaimon.globalindex.create_global_index import create_global_index
         return create_global_index(
-            self,
-            index_column,
-            index_type=index_type,
-            partition_filter=partition_filter,
-            partitions=partitions,
-            options=options,
-            extra_fields=extra_fields,
-            execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args,
-        )
+            self, index_column, index_type=index_type, partition_filter=partition_filter, partitions=partitions,
+            options=options, extra_fields=extra_fields, execution=execution, concurrency=concurrency,
+            ray_remote_args=ray_remote_args)
 
     def drop_global_index(self, index_column, index_type: str = "btree",
                           partition_filter=None, partitions=None,
                           dry_run: bool = False) -> int:
         self._require_file_store("global index deletion")
         from pypaimon.globalindex.drop_global_index import drop_global_index
-        return drop_global_index(
-            self,
-            index_column,
-            index_type=index_type,
-            partition_filter=partition_filter,
-            partitions=partitions,
-            dry_run=dry_run,
-        )
+        return drop_global_index(self, index_column, index_type=index_type, partition_filter=partition_filter,
+                                 partitions=partitions, dry_run=dry_run)
 
     def consumer_manager(self):
         """Get the consumer manager for this table."""
@@ -343,10 +392,7 @@ class Table(ABC):
         """Create a new SnapshotCommit instance using the catalog environment."""
         return self.catalog_environment.snapshot_commit(self.snapshot_manager())
 
-    def _with_schema(self, schema):
-        from pypaimon.table import table_view
-        return table_view.with_schema(self, schema)
-
-    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout):
-        from pypaimon.table import table_view
-        return table_view.with_snapshot_schema(self, snapshot, use_snapshot_layout=use_snapshot_layout)
+    def _with_schema(self, schema: "TableSchema") -> "Table":
+        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
+        view._applied_dynamic_options = dict(getattr(self, '_applied_dynamic_options', {}))
+        return view

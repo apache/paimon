@@ -33,6 +33,14 @@ from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 pytestmark = pytest.mark.native_plan
 
 
+def _format_table(tmp_path, schema, partition_keys=None):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, partition_keys=partition_keys, options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    return catalog.get_table('default.t')
+
+
 def _prepare(builder, data):
     writer = builder.new_write()
     try:
@@ -61,7 +69,11 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
                   side_effect=AssertionError('Python reader')):
         table = cat.get_table('default.t')
         assert type(table) is RustTable
-        assert _native_table(table) is _native_table(table, for_write=True)
+        base = _native_table(table)
+        assert base is _native_table(table, for_write=True)
+        with pytest.raises(ValueError, match='metastore.partitioned-table'):
+            table.copy({'metastore.partitioned-table': None if managed else 'true'})
+        assert _native_table(table) is base
         batch = table.new_batch_write_builder()
         messages = _prepare(batch, pa.table({'id': [1, 2], 'dt': ['a/b', 'b']}, schema=schema))
         paths = messages[0].written_paths
@@ -106,6 +118,8 @@ def test_native_table_types_share_builders(tmp_path):
         table = catalog.get_table(identifier)
         assert type(table) is RustTable
         assert type(table.copy({})) is RustTable
+        with pytest.raises(ValueError, match="table type"):
+            table.copy_without_time_travel({'type': 'iceberg-table'})
         assert type(table.new_read_builder()) is ReadBuilder
         if name != 'plain':
             with pytest.raises(NotImplementedError):
@@ -120,12 +134,8 @@ def test_native_table_types_share_builders(tmp_path):
 
 
 def test_filesystem_format_table_uses_native_splits(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int64())])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        schema, options={'type': 'format-table', 'file.format': 'parquet'}), False)
-    table = catalog.get_table('default.t')
+    table = _format_table(tmp_path, schema)
     batch = table.new_batch_write_builder()
     batch.new_commit().commit(_prepare(batch, pa.table({'id': [4]}, schema=schema)))
     builder = table.new_read_builder()
@@ -169,6 +179,9 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     assert table.location() == str(root)
     native = _native_table(table)
     assert _native_table(table.copy({})) is native
+    view = table.copy({'test.option': 'value'}).copy({'test.option': None})
+    assert 'test.option' not in view.options()
+    assert _native_table(table) is native
     builder = table.new_read_builder().with_filter('length = 3').with_projection(['name']).with_limit(1)
     splits = builder.new_scan().plan().splits()
     worker, splits = pickle.loads(pickle.dumps((builder, splits)))
@@ -183,12 +196,8 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
 
 
 def test_format_filter_projection_and_empty_overwrite(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('value', pa.string())])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        schema, partition_keys=['pt'], options={'type': 'format-table', 'file.format': 'parquet'}), False)
-    table = catalog.get_table('default.t')
+    table = _format_table(tmp_path, schema, ['pt'])
     batch = table.new_batch_write_builder()
     data = pa.table({'value': ['a', 'b', 'c'], 'id': [1, 2, 3], 'pt': [10, 10, None]})
     batch.new_commit().commit(_prepare(batch, data))
@@ -237,12 +246,8 @@ def test_catalog_backend_owns_splits_and_commit_messages(rest_catalog):  # noqa:
 def test_format_timestamp_filter_keeps_nanoseconds_before_projection(tmp_path):
     from pypaimon.common.where_parser import parse_where_clause
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('default', True)
     schema = pa.schema([('ts', pa.timestamp('ns')), ('id', pa.int64())])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        schema, options={'type': 'format-table', 'file.format': 'parquet'}), False)
-    table = catalog.get_table('default.t')
+    table = _format_table(tmp_path, schema)
     batch = table.new_batch_write_builder()
     ticks = 1735689600123456789
     data = pa.table({'ts': [ticks - 1, ticks], 'id': [1, 2]}, schema=schema)
@@ -258,12 +263,8 @@ def test_format_timestamp_filter_keeps_nanoseconds_before_projection(tmp_path):
 def test_partitioned_format_scan_ignores_files_outside_partitions(tmp_path):
     import pyarrow.parquet as pq
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        schema, partition_keys=['pt'], options={'type': 'format-table', 'file.format': 'parquet'}), False)
-    table = catalog.get_table('default.t')
+    table = _format_table(tmp_path, schema, ['pt'])
     pq.write_table(pa.table({'id': [1], 'pt': ['a']}), LocalFileIO._to_file(table.location()) / 'stray.parquet')
     writer = table.new_batch_write_builder().new_write()
     try:

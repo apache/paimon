@@ -199,7 +199,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/format_table_write.py",
             "pypaimon/execution/python/write/format_table_commit.py",
             "pypaimon/execution/python/write/bucket_metadata.py",
-            "pypaimon/table/table_view.py",
             "pypaimon/execution/native/file_table.py",
             "pypaimon/execution/native/read/table_read.py",
             "pypaimon/execution/native/read/plan.py",

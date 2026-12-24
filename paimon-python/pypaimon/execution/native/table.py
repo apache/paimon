@@ -309,10 +309,10 @@ def _resolved_table_cache_binding(path, options):
 def _table_catalog(table, options):
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.catalog.rust_catalog import RustCatalogLoader
-    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.table.rust_table import RustTable
 
     environment = table.catalog_environment
-    if not is_rust_table(table) or type(environment) is not CatalogEnvironment:
+    if type(table) is not RustTable or type(environment) is not CatalogEnvironment:
         return None
     if type(environment.catalog_loader) is not RustCatalogLoader:
         return None
@@ -424,7 +424,4 @@ def _load_native_table(table, identifier, options, *, use_catalog, catalog=None)
 
 
 def _with_native_resolved_schema(table, native_table):
-    if table.options.type() == 'object-table':
-        # Rust owns the fixed six-column schema and the captured directory.
-        return native_table.copy(_options_to_native(table.options()))
     return native_table.copy_with_resolved_schema(_resolved_schema_json(table), branch=table.current_branch())

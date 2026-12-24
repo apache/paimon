@@ -24,8 +24,6 @@ from parameterized import parameterized
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.table.format import FormatTable
-from pypaimon.catalog.rust_catalog import RustCatalog
-from pypaimon.table.rust_table import RustTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -56,7 +54,7 @@ class RESTFormatTableTest(RESTBaseTest):
             pass
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else FormatTable)
+        self.assertTableType(table, FormatTable)
         self.assertEqual(table.format().value, file_format)
         opts = table.options()
         self.assertIsInstance(opts, dict)
@@ -173,7 +171,7 @@ class RESTFormatTableTest(RESTBaseTest):
             pass
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else FormatTable)
+        self.assertTableType(table, FormatTable)
         self.assertEqual(table.format().value, "text")
         opts = table.options()
         self.assertIsInstance(opts, dict)
@@ -243,7 +241,7 @@ class RESTFormatTableTest(RESTBaseTest):
             pass
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else FormatTable)
+        self.assertTableType(table, FormatTable)
         self.assertEqual(table.format().value, "text")
 
         write_builder = table.new_batch_write_builder()
@@ -438,7 +436,7 @@ class RESTFormatTableTest(RESTBaseTest):
         self.rest_catalog.drop_table(table_name, True)
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else FormatTable)
+        self.assertTableType(table, FormatTable)
 
         wb = table.new_batch_write_builder()
         tw = wb.new_write()
@@ -678,7 +676,7 @@ class RESTFormatTableTest(RESTBaseTest):
         self.rest_catalog.create_table(table_name, schema, False)
         self.assertIn(f"format_table_catalog_{file_format}", self.rest_catalog.list_tables("default"))
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else FormatTable)
+        self.assertTableType(table, FormatTable)
 
         self.rest_catalog.drop_table(table_name, False)
         with self.assertRaises(TableNotExistException):

@@ -108,7 +108,7 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
         with mock.patch(
-                "pypaimon.table.table_view._try_time_travel",
+                "pypaimon.table.file_store_table.FileStoreTableMetadata._try_time_travel",
                 side_effect=AssertionError("must not resolve time travel again")):
             copied_table = self.table.copy_without_time_travel({
                 CoreOptions.SCAN_MODE.key(): "from-snapshot",

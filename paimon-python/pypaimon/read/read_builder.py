@@ -166,9 +166,6 @@ class ReadBuilder(source.ReadBuilder):
         :mod:`pypaimon.common.where_parser`. An empty string clears the filter.
         """
         self._predicate = _normalize_filter(predicate, self.table.fields)
-        if self.table.options.type() == 'format-table':
-            from pypaimon.execution.native.file_table import timestamp_literals
-            self._predicate = timestamp_literals(self._predicate, self.table.field_dict)
         return self
 
     def with_partition_filter(self, partition_filter: Optional[Predicate]) -> 'ReadBuilder':
