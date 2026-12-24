@@ -311,6 +311,7 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
                 source_identifier = Identifier.create(source.database, source.table)
                 target_identifier = Identifier.create(target.database, target.table)
                 rest_api.rename_table(source_identifier, target_identifier)
+                self._invalidate_tables(source, target)
                 return None
             elif target.sub_path is not None and source.sub_path is not None and target == source:
                 table_path = self._get_table_store(rest_api, source).path
@@ -354,7 +355,7 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
             table_path = self._get_table_store(rest_api, pvfs_identifier).path
             if pvfs_identifier.sub_path is None:
                 rest_api.drop_table(table_identifier)
-                self._table_cache.pop(table_identifier.name())
+                self._invalidate_tables(pvfs_identifier)
                 return True
             storage_type = self._get_storage_type(table_path)
             storage_location = table_path
@@ -398,7 +399,7 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
                 table_path = self._get_table_store(rest_api, pvfs_identifier).path
                 if pvfs_identifier.sub_path is None:
                     rest_api.drop_table(table_identifier)
-                    self._cache.pop(pvfs_identifier)
+                    self._invalidate_tables(pvfs_identifier)
                     return True
                 storage_type = self._get_storage_type(table_path)
                 storage_location = table_path
@@ -768,6 +769,12 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
                 table=components[2], sub_path=sub_path
             )
         return None
+
+    def _invalidate_tables(self, *tables: PVFSTableIdentifier):
+        if self._cache_enable:
+            with self._table_cache_lock.gen_wlock():
+                for table in tables:
+                    self._table_cache.pop(table.name(), None)
 
     def _get_table_store(self, rest_api: RESTApi, pvfs_identifier: PVFSTableIdentifier) -> Optional['TableStore']:
         if not self._cache_enable:
