@@ -69,7 +69,7 @@ def test_removed_lance_format_cannot_publish_data(tmp_path, format_option):
     table = None
     writer = None
     try:
-        with pytest.raises(ValueError, match='[Uu]nsupported.*lance'):
+        with pytest.raises((ValueError, NotImplementedError), match='[Uu]nsupported.*lance'):
             catalog.create_table('default.removed', Schema.from_pyarrow_schema(schema, options=options), False)
             table = catalog.get_table('default.removed')
             writer = table.new_batch_write_builder().new_write()

@@ -19,6 +19,8 @@
 
 import threading
 
+from pypaimon.common.native_support import require_native, unsupported_native
+
 
 class _VindexReaderExecution:
     """Load one low-level query backend without coupling the two readers."""
@@ -82,6 +84,14 @@ class _VindexReaderExecution:
             reader.close()
 
 
+def _native_index_messages(operation, prepare, request, partition_filter, **kwargs):
+    try:
+        messages = prepare(request, partition_filter, **kwargs)
+    except NotImplementedError as error:
+        unsupported_native(str(error))
+    return require_native(messages, 'global index {} for {}'.format(operation, request._index_type))
+
+
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
     if partition_filter is not None:
         constant = partition_filter.constant_value()
@@ -92,15 +102,13 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
 
     if request._table.options.native_write_enabled():
         from pypaimon.execution.native.write.native_index_build import build_native_global_index
-        messages = build_native_global_index(
-            request, partition_filter, execution=execution, concurrency=concurrency,
-            ray_remote_args=ray_remote_args)
-        if messages is not None:
-            return messages
+        return _native_index_messages(
+            'build', build_native_global_index, request, partition_filter,
+            execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
     if request._centroid_sharding or request._multi_vector:
         feature = 'Centroid-sharded vector indexes' if request._centroid_sharding else 'MultiVector indexes'
         raise NotImplementedError(
-            '%s require write.native.enabled and a supported pypaimon-rust runtime and table.'
+            '%s require native.enabled and a supported pypaimon-rust runtime and table.'
             % feature)
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
     return PythonGlobalIndexBuilder(request).build(
@@ -118,9 +126,7 @@ def build_global_index_drop(request, partition_filter):
 
     if request._table.options.native_write_enabled():
         from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
-        messages = build_native_global_index_drop(request, partition_filter)
-        if messages is not None:
-            return messages
+        return _native_index_messages('drop', build_native_global_index_drop, request, partition_filter)
     from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
     return execute(request, partition_filter)
 

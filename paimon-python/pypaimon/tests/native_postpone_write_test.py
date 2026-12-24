@@ -74,7 +74,7 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
             for start in (0, 2, 4):
                 writer.write_arrow_batch(_batch(data[start:start + 2]))
             messages = writer.prepare_commit(checkpoint) if stream else writer.prepare_commit()
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
             assert {m.bucket for m in messages} == {-2}
             files = [f for m in messages for f in m.new_files]
             assert [f.row_count for f in files] == [4, 1]

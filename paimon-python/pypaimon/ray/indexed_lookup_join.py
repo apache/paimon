@@ -33,6 +33,12 @@ _INDEX_CACHE_BYTES = 32 * 1024 * 1024
 
 
 def _prepare_lookup(table, key):
+    if table.options.native_read_enabled():
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        from pypaimon.table.rust_table import _snapshot
+        lookup = _native_read_builder(table).new_indexed_lookup(key)
+        return table.copy_with_snapshot(_snapshot(lookup.snapshot()))
+
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
         DataEvolutionGlobalIndexScanner,
     )
@@ -95,6 +101,20 @@ def _output_schema(source_schema, table, source_on, lookup_on, projection):
     return pa.schema(list(source_schema) + [lookup_schema.field(name) for name in payload])
 
 
+class _NativeLookupIndex:
+    def __init__(self, table, key):
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        self.table = table
+        self.lookup = _native_read_builder(table).new_indexed_lookup(key)
+
+    def plan(self, builder, predicate):
+        from pypaimon.execution.native.read.plan import _from_native_plan
+        return _from_native_plan(self.table, self.lookup.plan(predicate.literals))
+
+    def close(self):
+        self.lookup = None
+
+
 class _LookupIndex:
     """Cache shard metadata while bounding open readers independently of batch size."""
 
@@ -134,6 +154,12 @@ class _LookupIndex:
                 result = result.or_(matches)
         return result
 
+    def plan(self, builder, predicate):
+        result = self.scan(predicate)
+        if result is None or not result.is_exact():
+            raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")
+        return builder.new_scan().with_global_index_result(result).plan()
+
     def close(self):
         self.files.clear()
 
@@ -152,7 +178,8 @@ class _LookupBatch:
         self.output_batch_size = output_batch_size
         self.output_schema = _output_schema(source_schema, table, source_on, lookup_on, projection)
         self.predicates = table.new_read_builder().new_predicate_builder()
-        self.scanner = _LookupIndex(table, lookup_on)
+        index = _NativeLookupIndex if table.options.native_read_enabled() else _LookupIndex
+        self.scanner = index(table, lookup_on)
 
     def __call__(self, batch):
         if batch.schema != self.source_schema:
@@ -172,14 +199,11 @@ class _LookupBatch:
             yield self.output_schema.empty_table()
             return
         key_filter = self.predicates.is_in(self.lookup_on, keys)
-        result = self.scanner.scan(key_filter)
-        if result is None or not result.is_exact():
-            raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")
         predicate = (key_filter if self.lookup_filter is None else
                      PredicateBuilder.and_predicates([key_filter, self.lookup_filter]))
         builder = self.table.new_read_builder().with_filter(predicate).with_projection(self.projection)
         # Only the proven key index selects candidates; other filters are checked on data.
-        splits = builder.new_scan().with_global_index_result(result).plan().splits()
+        splits = self.scanner.plan(builder, key_filter).splits()
         left = pa.table({"key": batch[self.source_on], "source_row": pa.array(range(batch.num_rows))})
         with closing(builder.new_read().to_arrow_batch_reader(splits)) as reader:
             for record_batch in reader:

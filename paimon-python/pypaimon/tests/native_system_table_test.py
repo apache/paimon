@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -35,27 +35,28 @@ from pypaimon.table.system.system_table_loader import load
 from pypaimon.tests import native_plan_rest_test
 
 rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = pytest.mark.skipif(
-    not native_runtime_available(),
-    reason='Native system-table reader required')
+pytestmark = [pytest.mark.execution_defaults,
+              pytest.mark.skipif(not native_runtime_available(), reason='Native system-table reader required')]
 
 SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.string()), ('pt', pa.string())])
 
 
-@pytest.fixture
-def source(rest_catalog):
-    catalog, server = rest_catalog
+@pytest.fixture(params=['filesystem', 'rest'])
+def source(request, tmp_path):
+    if request.param == 'rest':
+        catalog, server = request.getfixturevalue('rest_catalog')
+    else:
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+        catalog.create_database('default', True)
+        server = None
     catalog.create_table('default.metadata', Schema.from_pyarrow_schema(
-        SCHEMA, partition_keys=['pt'], options={
-            'file.format': 'parquet', 'metadata.stats-mode': 'full',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        }), False)
+        SCHEMA, partition_keys=['pt'], options={'file.format': 'parquet', 'metadata.stats-mode': 'full'}), False)
     table = catalog.get_table('default.metadata')
     return catalog, table, server
 
 
 def _append(table, rows):
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=SCHEMA).select(table.field_names))
@@ -66,7 +67,14 @@ def _append(table, rows):
 
 
 def _system(table, name, native):
-    return load(name, table.copy({'read.native.enabled': str(native).lower()}))
+    if not native:
+        from pypaimon.table.file_store_table import FileStoreTable
+        original = table
+        table = FileStoreTable(original.file_io, original.identifier, original.table_path,
+                               original.table_schema, original.catalog_environment)
+        if '_read_snapshot' in vars(original):
+            table = table._copy_with_snapshot(original._read_snapshot)
+    return load(name, table)
 
 
 def _read(table, projection=None, predicate=None, limit=None):
@@ -91,7 +99,7 @@ def _canonical(table, name):
 
 @pytest.mark.parametrize('name', sorted(_NATIVE_TABLES))
 @pytest.mark.parametrize('empty', [True, False])
-def test_rest_system_table_parity_and_no_python_materialization(source, name, empty):
+def test_system_table_parity_and_no_python_materialization(source, name, empty):
     catalog, table, _ = source
     if not empty:
         _append(table, [{'id': 1, 'value': 'old', 'pt': 'a'},
@@ -100,7 +108,8 @@ def test_rest_system_table_parity_and_no_python_materialization(source, name, em
         catalog.create_branch(table.identifier, 'dev', tag_name='first')
         from pypaimon.consumer.consumer import Consumer
         table.consumer_manager().reset_consumer('reader', Consumer(2))
-    expected = _read(_system(table, name, False))
+    python = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
+    expected = _read(load(name, python.get_table('default.metadata')))
     native = _system(table, name, True)
     with patch.object(type(native), '_build_arrow_table',
                       side_effect=AssertionError('Python metadata materialized')):

@@ -224,6 +224,7 @@ class VectorScoringTest(unittest.TestCase):
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.python_read
 def test_query_conversion_is_shared_across_scoring_blocks(tmp_path: Path, batch: bool) -> None:
     conversions = []
 

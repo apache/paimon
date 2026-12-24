@@ -47,7 +47,7 @@ def arrow_rows(data):
 @pytest.fixture(params=['append', 'primary-key', 'data-evolution',
                         'partitioned-append', 'partitioned-primary-key'])
 def table(request, tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     fields = pa.schema([('id', pa.int32()), ('secret', pa.string()), ('salt', pa.string())])
     options = {'file.format': 'parquet', 'write.native.enabled': 'false',
@@ -411,7 +411,7 @@ def test_chunk_shuffle_keeps_safe_authorized_chunks(table, with_partition_filter
 
 
 def table_from_rows(tmp_path, fields, rows, primary_keys=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     options = {'file.format': 'parquet', 'write.native.enabled': 'false'}
     if primary_keys:

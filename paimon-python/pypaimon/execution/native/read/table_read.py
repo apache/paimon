@@ -17,7 +17,6 @@
 
 """Native reads and adaptation to the public Arrow and row contracts."""
 
-from importlib.util import find_spec
 from typing import List, Optional
 
 import pyarrow
@@ -26,8 +25,8 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
@@ -47,13 +46,11 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
                          projection: Optional[List[str]] = None,
                          blob_parallelism: Optional[int] = None,
                          read_type: Optional[List[DataField]] = None,
-                         include_row_kind: bool = False):
+                         include_row_kind: bool = False, for_merge: bool = False):
     """Create the configured Core reader entrypoint."""
     if not runtime.native_runtime_available():
         raise RuntimeError(
-            "read.native.enabled needs the pypaimon-rust extension")
-    if not native_table._native_query_auth_supported(table):
-        raise RuntimeError('Native reads cannot reconstruct custom query authorization')
+            "native.enabled needs the pypaimon-rust extension")
     if read_type is None:
         from pypaimon.read.read_builder import ReadBuilder
         resolved = ReadBuilder(table)
@@ -66,7 +63,7 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
         include_row_kind=include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
-    reader = builder.new_read()
+    reader = builder._new_merge_read() if for_merge else builder.new_read()
     return reader.read_arrow
 
 
@@ -77,7 +74,7 @@ def native_read(table, splits, predicate: Optional[Predicate] = None,
                 read_type: Optional[List[DataField]] = None,
                 include_row_kind: bool = False,
                 parallelism: int = 1,
-                ordered: bool = False):
+                ordered: bool = False, for_merge: bool = False):
     """Run one Core read; ``ordered`` retains the supplied split order."""
     read_splits = _prepare_native_read(
         table,
@@ -86,7 +83,7 @@ def native_read(table, splits, predicate: Optional[Predicate] = None,
         projection=projection,
         blob_parallelism=blob_parallelism,
         read_type=read_type,
-        include_row_kind=include_row_kind)
+        include_row_kind=include_row_kind, for_merge=for_merge)
     return read_splits(splits, parallelism=parallelism, ordered=ordered)
 
 
@@ -103,51 +100,28 @@ class NativeTableRead:
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
-        """Return Rust-read batches, or ``None`` when this read must fall back."""
+        """Read batches using the selected Rust table."""
         read = self._read
-        if not read.table.options.native_read_enabled():
-            return self._fallback("read.native.enabled is false")
-        if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
-            return self._fallback(
-                "the table file format is not supported")
+        file_format = read.table.options.file_format()
+        if file_format not in _NATIVE_READ_FILE_FORMATS:
+            unsupported_native("file format '{}' is not yet supported".format(file_format))
         if not splits:
             return []
         if not self._blob_view_supported():
-            return self._fallback(
+            unsupported_native(
                 "the table uses an unsupported BLOB view")
-        try:
-            from pypaimon.execution.native.read.split_adapter import native_split_from_python
-        except Exception as e:
-            runtime._raise_if_native_fork_safety_error(e)
-            return self._fallback(str(e), e, log=True)
+        from pypaimon.execution.native.read.split_adapter import native_split_from_python
         rust_splits = []
-        vortex_batch_size = None
-        prefer_python_vortex = False
         for split in splits:
             for data_file in split.files:
                 name = data_file.file_name.lower()
                 if (not name.endswith(_NATIVE_READ_FILE_SUFFIXES)
                         and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                    return self._fallback("a split contains a file unsupported by the native reader")
-                if name.endswith('.vortex'):
-                    if vortex_batch_size is None:
-                        # RC2 materializes the entire file. Prefer vortex-data
-                        # for multi-batch or large files when available.
-                        vortex_batch_size = max(1, read.table.options.read_batch_size())
-                        prefer_python_vortex = find_spec('vortex') is not None
-                    if prefer_python_vortex and (
-                            data_file.row_count > vortex_batch_size or data_file.file_size > 8 * 1024 * 1024):
-                        return self._fallback("the native Vortex reader requires a whole-file read")
+                    unsupported_native("a split contains a file unsupported by the native reader")
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
-                try:
-                    rust_split = native_split_from_python(split, ranges_use_row_ids=(
-                        read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
-                except Exception as e:
-                    return self._fallback(
-                        "native split conversion failed: %s" % e,
-                        e,
-                        log=True)
+                rust_split = native_split_from_python(split, ranges_use_row_ids=(
+                    read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
             rust_splits.append(rust_split)
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
@@ -160,12 +134,8 @@ class NativeTableRead:
                 **self._read_kwargs(blob_parallelism))
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
-            return self._fallback(str(error), error, log=True)
-        return self.convert_batches(batches, schema, vortex_batch_size)
-
-    def _fallback(self, reason, error=None, log=False):
-        from pypaimon.read.read_dispatch import native_read_fallback
-        return native_read_fallback(self._read, reason, error, log)
+            raise
+        return self.convert_batches(batches, schema)
 
     def _read_kwargs(self, blob_parallelism=None):
         read = self._read
@@ -176,11 +146,13 @@ class NativeTableRead:
         if blob_parallelism is not None:
             kwargs['blob_parallelism'] = blob_parallelism
         kwargs['read_type'] = read.read_type
+        if vars(read).get('_for_merge'):
+            kwargs['for_merge'] = True
         if read.include_row_kind:
             kwargs['include_row_kind'] = True
         return kwargs
 
-    def convert_batches(self, batches, schema, batch_size=None):
+    def convert_batches(self, batches, schema):
         read = self._read
         failure = None
         try:
@@ -189,14 +161,7 @@ class NativeTableRead:
                     continue
                 batch = self._prepare_batch(batch)
                 batch = read._project_batch_to_output(batch)
-                batch = read._try_to_pad_batch_by_schema(batch, schema)
-                if batch_size is None or batch.num_rows <= batch_size:
-                    yield batch
-                else:
-                    # Older Vortex readers may return a single batch even
-                    # when the Python Vortex package is unavailable.
-                    for offset in range(0, batch.num_rows, batch_size):
-                        yield batch.slice(offset, batch_size)
+                yield read._try_to_pad_batch_by_schema(batch, schema)
         except BaseException as error:
             failure = error
             raise
@@ -257,8 +222,6 @@ class NativeTableRead:
         schema = read._add_row_kind_to_schema(read._output_arrow_schema(splits), read._row_kind_column)
         fields = output_fields(read.read_type, read.output_projection)
         batches = NativeTableRead(read).read_batches(splits, schema, parallelism=1, ordered=True)
-        if batches is None:
-            return None
 
         def rows():
             failure = None

@@ -34,7 +34,8 @@ from pypaimon.read.table_read import TableRead
 from pypaimon.tests import native_variant_iterator_test
 
 
-pytestmark = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+pytestmark = [pytest.mark.execution_defaults,
+              pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')]
 variant_table = native_variant_iterator_test.variant_table
 variant_builder = native_variant_iterator_test.variant_builder
 
@@ -118,13 +119,14 @@ def test_streaming_variant_strict_cast_errors(variant_builder, row_options):
         list(dataset)
 
 
-@pytest.mark.parametrize('failure', ['disabled', 'missing_runtime', 'setup', 'unsupported_split'])
+@pytest.mark.parametrize('failure', ['setup', 'unsupported_split'])
 def test_streaming_variant_requires_native(variant_builder, row_options, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
     with native_variant_iterator_test.variant_read_failure(builder, splits, failure):
         dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
-        with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
+        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+        with pytest.raises(RuntimeError, match=message):
             list(dataset)
 
 
@@ -307,12 +309,13 @@ def test_map_variant_strict_cast_errors(variant_builder):
         read.to_torch(splits, streaming=False, batch_format='row')
 
 
-@pytest.mark.parametrize('failure', ['disabled', 'missing_runtime', 'setup', 'unsupported_split'])
+@pytest.mark.parametrize('failure', ['setup', 'unsupported_split'])
 def test_map_variant_requires_native(variant_builder, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
     with native_variant_iterator_test.variant_read_failure(builder, splits, failure):
-        with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
+        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+        with pytest.raises(RuntimeError, match=message):
             builder.new_read().to_torch(splits, streaming=False, batch_format='row')
 
 

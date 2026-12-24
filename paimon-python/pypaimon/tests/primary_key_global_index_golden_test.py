@@ -36,13 +36,19 @@ def catalog(tmp_path_factory):
     return _golden_catalog(tmp_path_factory.mktemp("pk_global_index_golden"))
 
 
-def _golden_catalog(warehouse):
+@pytest.fixture(scope="module")
+def python_catalog(tmp_path_factory):
+    # Python scoring tests exercise the scalar and vectorized implementations directly.
+    return _golden_catalog(tmp_path_factory.mktemp("pk_global_index_python"), **{"native.enabled": False})
+
+
+def _golden_catalog(warehouse, **options):
     with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
         if sys.version_info >= (3, 12):
             archive.extractall(warehouse, filter="data")
         else:
             archive.extractall(warehouse)
-    return CatalogFactory.create({"warehouse": str(warehouse)})
+    return CatalogFactory.create({"warehouse": str(warehouse), **options})
 
 
 def _read_search_result(table, result):
@@ -81,8 +87,6 @@ def test_primary_key_indexed_and_raw_rows_share_persisted_metric(tmp_path, refin
     table = _golden_catalog(tmp_path).get_table("default.test_pk_vector_golden").copy({
         "ivf-flat.metric": "inner_product",
         "vector-index.search-mode": "full",
-        "write.native.enabled": "false",
-        "read.native.enabled": "false",
     })
     _append_unindexed_vector(table)
     predicate = table.new_read_builder().new_predicate_builder().is_in("id", [2, 5])
@@ -93,7 +97,9 @@ def test_primary_key_indexed_and_raw_rows_share_persisted_metric(tmp_path, refin
         search.with_vector_column("embedding").with_filter(predicate).with_limit(2)
         if refine:
             search.with_option("ivf.refine_factor", "2")
-    for result in [single.execute_local(), *batch.execute_batch_local()]:
+    plan = batch.new_vector_search_scan().scan()
+    planned = batch.new_batch_vector_search_read().read_batch_plan(plan)
+    for result in [single.execute_local(), *batch.execute_batch_local(), *planned]:
         assert sorted(_read_search_result(table, result).column("id").to_pylist()) == [2, 5]
         assert [p.score for p in result.positions] == pytest.approx([0.09, 0.0])
 
@@ -116,14 +122,17 @@ def _append_unindexed_vector(table):
         commit.commit(messages)
 
 
-def test_java_primary_key_vector_index(catalog):
+@pytest.mark.parametrize("refine", [False, True])
+def test_java_primary_key_vector_index(catalog, refine):
     _require_native("paimon_vindex")
     table = catalog.get_table("default.test_pk_vector_golden")
-    result = (table.new_vector_search_builder()
+    search = (table.new_vector_search_builder()
               .with_vector_column("embedding")
               .with_query_vector([1.0, 0.0, 0.0, 0.0])
-              .with_limit(2)
-              .execute_local())
+              .with_limit(2))
+    if refine:
+        search.with_option("ivf.refine_factor", "2")
+    result = search.execute_local()
     rows = _read_search_result(table, result)
     assert sorted(rows.column("id").to_pylist()) == [1, 2]
 
@@ -148,7 +157,7 @@ def test_java_primary_key_vector_index(catalog):
     ([], 0, None, (Range(0, 2),), 0),
 ])
 def test_primary_key_vector_pre_filter_deletion_reads(
-        catalog, tmp_path, deleted, cardinality, ranges, expected, reads):
+        python_catalog, tmp_path, deleted, cardinality, ranges, expected, reads):
     from dataclasses import replace
     from unittest.mock import patch
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
@@ -157,8 +166,7 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     from pypaimon.read.split import DataSplit
     from pypaimon.table.source.deletion_file import DeletionFile
 
-    table = catalog.get_table("default.test_pk_vector_golden").copy({
-        "scan.native-plan.enabled": "false", "read.batch-size": "2"})
+    table = python_catalog.get_table("default.test_pk_vector_golden").copy({"read.batch-size": "2"})
     builder = table.new_read_builder()
     source, = builder.new_scan().plan().splits()
     file, = source.files
@@ -183,9 +191,9 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     assert split.data_deletion_files == [deletion]
 
 
-def test_java_primary_key_vector_refinement_uses_persisted_metric(catalog):
+def test_java_primary_key_vector_refinement_uses_persisted_metric(python_catalog):
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden")
+    table = python_catalog.get_table("default.test_pk_vector_golden")
 
     def search(read_table):
         return (read_table.new_vector_search_builder()
@@ -236,16 +244,17 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
-    assert result.positions[0].score == _compute_score(
-        _PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
+    expected_score = _compute_score(_PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
+    # The Rust reader returns a single-precision score.
+    assert result.positions[0].score == pytest.approx(expected_score)
 
 
-def test_java_primary_key_vector_refinement_matches_scalar(catalog):
+def test_java_primary_key_vector_refinement_matches_scalar(python_catalog):
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
 
     _require_native("paimon_vindex")
-    table = catalog.get_table("default.test_pk_vector_golden")
+    table = python_catalog.get_table("default.test_pk_vector_golden")
 
     def search():
         return (table.new_vector_search_builder()
@@ -263,13 +272,13 @@ def test_java_primary_key_vector_refinement_matches_scalar(catalog):
     assert fast.call_count > 0
 
 
-def test_java_primary_key_raw_vectors_match_scalar(catalog):
+def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     from dataclasses import replace
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
     from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
-    table = catalog.get_table("default.test_pk_vector_golden")
+    table = python_catalog.get_table("default.test_pk_vector_golden")
     builder = (table.new_vector_search_builder()
                .with_vector_column("embedding")
                .with_query_vector([1.0, 0.0, 0.0, 0.0]).with_limit(2))

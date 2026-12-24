@@ -38,9 +38,13 @@ from pypaimon.utils.range import Range
 
 @pytest.fixture
 def table(tmp_path):
+    return _create_table(tmp_path)
+
+
+def _create_table(tmp_path, **options):
     pytest.importorskip("paimon_vindex")
     schema = pa.schema([("id", pa.int64()), ("name", pa.string()), ("embedding", pa.list_(pa.float32(), 2))])
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), **options}).create_table(
         "vectors", schema=schema, options={"file.format": "parquet", "vector.file.format": "parquet",
                                            "read.batch-size": "1", "deletion-vectors.enabled": "true"})
     table.add(pa.table({"id": [0, 1, 2], "name": ["alpha", "beta zeta", "gamma"],
@@ -72,7 +76,8 @@ def test_btree_string_filters_follow_java_exactness_before_top_k(table, caplog, 
     candidate_only = pattern == "%zeta%"
     expected = [{"id": 1}] if refine or not candidate_only else []
     assert result == ([expected, expected] if batch else expected)
-    assert ("global-index.filter.refine-from-data=true" in caplog.text) == (candidate_only and not refine)
+    if not table.raw_table.options.native_read_enabled():
+        assert ("global-index.filter.refine-from-data=true" in caplog.text) == (candidate_only and not refine)
 
 
 @pytest.mark.parametrize("kind, predicate", [
@@ -122,7 +127,7 @@ def test_mixed_btree_and_bitmap_obey_search_refinement(table, batch, mode, refin
     with patch.object(AbstractVectorSearchReadImpl, "_matching_candidate_rows",
                       autospec=True, side_effect=verify) as read:
         result = query(table, "name LIKE '%zeta%'", batch).to_list()
-        assert read.call_count == (1 if refine else 0)
+        assert read.call_count == int(refine and not table.raw_table.options.native_read_enabled())
     expected = [{"id": 1}] if refine else []
     assert result == ([expected, expected] if batch else expected)
 
@@ -153,7 +158,9 @@ def test_unsupported_leaf_and_same_field_conjunction_can_be_refined(table, predi
     assert query(table, predicate).to_list() == [{"id": 1}]
 
 
-def test_commit_before_candidate_verification_keeps_snapshot(table):
+def test_commit_before_candidate_verification_keeps_snapshot(tmp_path):
+    # Inject the concurrent update inside the Python reader's refinement hook.
+    table = _create_table(tmp_path, **{"native.enabled": False})
     scalar_index(table)
     table.raw_table = table.raw_table.copy({"global-index.filter.refine-from-data": "true",
                                             "global-index.column-update-action": "DROP_PARTITION_INDEX"})

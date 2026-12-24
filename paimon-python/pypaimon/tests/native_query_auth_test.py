@@ -145,7 +145,7 @@ def test_auth_filter_precedes_masks_and_user_filter_precedes_limit(guarded_table
 
 
 @pytest.mark.parametrize('mode', ['disable-native', 'setup-failure', 'wire-roundtrip', 'pickle'])
-def test_native_plan_retains_captured_policy_on_python_read_fallback(guarded_table, mode):
+def test_native_plan_retains_captured_policy(guarded_table, mode):
     table, server = guarded_table
     response = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])],
@@ -161,19 +161,23 @@ def test_native_plan_retains_captured_policy_on_python_read_fallback(guarded_tab
         splits = scan.plan().splits()
     assert all(isinstance(split, QueryAuthSplit) for split in splits)
     assert splits
-    # A policy re-fetch would be observably wrong. Fallback must execute the
+    # A policy re-fetch would be observably wrong. Reads must enforce the
     # response captured by this plan, even if the server now grants all rows.
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     if mode == 'disable-native':
         builder = table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(['id', 'value'])
     elif mode == 'wire-roundtrip':
-        splits = [deserialize_split_v1(serialize_split_v1(split), []) for split in splits]
+        splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
+                  for split in splits]
     elif mode == 'pickle':
         splits = pickle.loads(pickle.dumps(splits))
     with ExitStack() as stack:
         if mode == 'setup-failure':
             stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read',
                                       side_effect=RuntimeError('setup failed')))
+            with pytest.raises(RuntimeError, match='setup failed'):
+                builder.new_read().to_arrow(splits)
+            return
         result = builder.new_read().to_arrow(splits)
     assert result.to_pylist() == [{'id': 2, 'value': 'abc'}]
 
@@ -233,7 +237,7 @@ def test_auth_request_includes_hidden_query_fields(guarded_table, native):
     assert selections and all(set(select) == {'id', 'value'} for select in selections)
 
 
-def test_setup_fallback_applies_masked_hidden_predicate_before_limit(guarded_table):
+def test_setup_failure_propagates_and_new_read_applies_mask_before_limit(guarded_table):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'value': json.dumps({'name': 'SUBSTRING', 'inputs': [_field('source'), 1, 2]})})
@@ -246,7 +250,9 @@ def test_setup_fallback_applies_masked_hidden_predicate_before_limit(guarded_tab
             side_effect=AssertionError('Native plan fell back')):
         splits = scan.plan().splits()
     with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
-        assert builder.new_read().to_arrow(splits).to_pylist() == [{'id': 2}]
+        with pytest.raises(RuntimeError, match='setup failed'):
+            builder.new_read().to_arrow(splits)
+    assert builder.new_read().to_arrow(splits).to_pylist() == [{'id': 2}]
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -265,7 +271,8 @@ def test_explicit_partition_selector_rejects_a_masked_operand(rest_catalog, nati
     server.table_query_auth_store[table.identifier.get_full_name()] = authorize
     builder = (table.new_read_builder().with_projection(['id'])
                .with_partition_filter(PredicateBuilder(table.fields).equal('p', 'raw')))
-    with pytest.raises(ValueError, match='partition filters cannot reference masked columns'):
+    error = NotImplementedError if native else ValueError
+    with pytest.raises(error, match='masked'):
         builder.new_scan().plan()
     assert selections and set(selections[0]) == {'id', 'p'}
 

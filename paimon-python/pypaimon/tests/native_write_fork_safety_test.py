@@ -151,7 +151,7 @@ def test_permission_wrapper_preserves_fork_error_priority(chain):
 
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('missing_runtime', [False, True], ids=['ordinary-error', 'missing-runtime'])
-def test_ordinary_native_preparation_failures_keep_the_safe_python_fallback(tmp_path, operation, missing_runtime):
+def test_native_preparation_failures_never_retry_in_python(tmp_path, operation, missing_runtime):
     error = ImportError('pypaimon-rust not installed') if missing_runtime else RuntimeError('native unavailable')
     module = ModuleType('pypaimon_rust')
     module.ForkSafetyError = _ForkSafetyError
@@ -159,10 +159,11 @@ def test_ordinary_native_preparation_failures_keep_the_safe_python_fallback(tmp_
             sys.modules, {'pypaimon_rust': module}), patch(
             'pypaimon.execution.native.runtime.native_runtime_available', return_value=not missing_runtime), patch(
             factory, side_effect=error) as prepare:
-        with pytest.raises(_PythonFallbackEntered):
+        with pytest.raises(type(error)) as raised:
             invoke()
+        assert raised.value is error
         prepare.assert_called_once()
-        pure.assert_called_once()
+        pure.assert_not_called()
 
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])

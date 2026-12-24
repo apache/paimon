@@ -23,13 +23,13 @@ from datetime import date, datetime, time
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.execution.native.table import _native_query_auth_supported, _native_variant_write_supported
+from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
-from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, VectorType, is_blob_file_field
+from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_commit import (
     create_native_write_table, from_native_commit_messages,
 )
@@ -37,31 +37,18 @@ from pypaimon.write.row_input import RowIdUpdateInputMixin, normalize_row_ids
 from pypaimon.write.row_utils import _contains_blob_value, value_for_arrow
 
 
-def _native_update_formats_supported(table):
-    return (table.options.file_format() == 'parquet'
-            and (not table.options.with_vector_format() or table.options.vector_file_format() == 'parquet'
-                 or not any(isinstance(field.type, VectorType) for field in table.table_schema.fields)))
-
-
 def _native_update_table(table, *, allow_changelog=False):
     """Resolve common native update prerequisites before preparing changes."""
-    if (type(table) is not FileStoreTable
-            or not table.options.native_write_enabled()
-            or not _native_update_formats_supported(table)
+    if (not is_rust_table(table)
             or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
-            or not native_runtime_available()
-            or not _native_query_auth_supported(table)):
+            or not native_runtime_available()):
         return None
-    native_table = create_native_write_table(table)
-    if native_table is not None:
-        from pypaimon.execution.native.table import _with_native_read_snapshot
-        native_table = _with_native_read_snapshot(table, native_table)
-    return native_table
+    return create_native_write_table(table)
 
 
 def _native_row_id_table(table):
     """Row-level operations additionally require a data-evolution table."""
-    if (type(table) is not FileStoreTable
+    if (not is_rust_table(table)
             or not table.options.data_evolution_enabled()
             or not table.options.row_tracking_enabled()
             or table.is_primary_key_table):
@@ -81,7 +68,16 @@ def create_native_update(table, commit_user, columns):
               .new_update())
     if columns is not None:
         writer.with_update_type(columns)
+    _apply_row_id_plan(writer, table)
     return NativeBatchTableUpdate(table, writer)
+
+
+def _apply_row_id_plan(update, table, plan=None):
+    if plan is not None:
+        from pypaimon.execution.native.write.row_id_plan import native_plan
+        update.with_plan(native_plan(plan.table, plan.plan))
+    else:
+        _with_snapshot(table, update)
 
 
 def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None):
@@ -90,24 +86,22 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     # tracks overlaps across Parquet and dedicated Blob updates.
     if not _native_update_columns_supported(table, None):
         return None
-    native_table = _native_row_id_table(
-        table._copy_with_snapshot(plan.table._read_snapshot) if plan is not None else table)
+    native_table = _native_row_id_table(table)
     if native_table is None:
         return None
     if commit_identifier == BATCH_COMMIT_IDENTIFIER:
         update = native_table.new_batch_write_builder().with_commit_user(commit_user).new_update()
     else:
         update = native_table.new_stream_write_builder().with_commit_user(commit_user).new_update()
-    if plan is not None:
-        from pypaimon.execution.native.write.row_id_plan import native_plan
-        update.with_plan(native_plan(plan.table, plan.plan))
+    _apply_row_id_plan(update, table, plan)
     writer = (update.new_update_by_row_id() if commit_identifier == BATCH_COMMIT_IDENTIFIER
               else update.new_update_by_row_id(commit_identifier))
     return NativeTableUpdateByRowId(
         table, commit_user, commit_identifier, writer)
 
 
-def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count, stream=False):
+def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
+                                stream=False, plan=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
     if not _native_update_columns_supported(table, columns):
         return None
@@ -117,6 +111,11 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     builder = (native_table.new_stream_write_builder().with_commit_user(commit_user) if stream else
                native_table.new_batch_write_builder().with_commit_user(commit_user))
     update = builder.new_update()
+    if plan is not None:
+        from pypaimon.execution.native.write.row_id_plan import native_plan
+        update.with_plan(native_plan(table, plan))
+    else:
+        _apply_row_id_plan(update, table)
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
@@ -255,11 +254,10 @@ def _native_upsert_key_compatible(source, target):
 
 def _native_update_columns_supported(table, columns):
     """Core writes Parquet columns and Java-compatible sparse Blob deltas."""
-    if type(table) is not FileStoreTable:
+    if not is_rust_table(table):
         return False
     names = set(table.field_names if columns is None else columns)
-    return (not names.intersection(table.options.video_frame_fields())
-            and _native_variant_write_supported(table, names))
+    return not names.intersection(table.options.video_frame_fields())
 
 
 def _temporal_row_key_supported(value, data_type):
@@ -309,7 +307,11 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
                 pa.types.is_boolean, pa.types.is_string, pa.types.is_large_string,
                 pa.types.is_binary, pa.types.is_large_binary, pa.types.is_fixed_size_binary)):
             continue
-        encoded = pa.array([row[name] for row in rows], type=key_type)
+        try:
+            encoded = pa.array([row[name] for row in rows], type=key_type)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+            # The key must round-trip exactly before any output can be staged.
+            return None
         # Row constructors can change scalar identity before core sees a key.
         # Qualify all keys before encoding any payload: a later unsafe row
         # must not fall back after an earlier Blob input has been consumed.
@@ -342,10 +344,8 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
 
 def create_native_upsert(table, commit_user, data, keys, columns):
     """Prepare one core upsert from Arrow columns or named row values."""
-    if (table.options.video_frame_fields() or not _native_update_columns_supported(table, columns)
-            or not _native_variant_write_supported(table)):
-        # Unmatched inserts write the full schema, including packed video or
-        # shredded VARIANT columns outside the selected update columns.
+    # Unmatched inserts write the full schema, including unselected video columns.
+    if table.options.video_frame_fields() or not _native_update_columns_supported(table, columns):
         return None
     native_table = _native_row_id_table(table)
     if native_table is None:
@@ -392,7 +392,7 @@ def create_native_upsert(table, commit_user, data, keys, columns):
               .with_update_type(columns))
     if blob_rows is not None:
         writer.with_blob_uri_reader_factory(blob_rows)
-    return NativeTableUpsert(table, writer, keys, data, blob_rows)
+    return NativeTableUpsert(table, _with_snapshot(table, writer), keys, data, blob_rows)
 
 
 def create_native_predicate_update(table, commit_user, predicate, columns=None):
@@ -405,18 +405,18 @@ def create_native_predicate_update(table, commit_user, predicate, columns=None):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
     if native_predicate is not None:
-        # Check predicate translation while fallback is still safe. Planning,
+        # Validate predicate translation before reading data. Planning,
         # reading and callback execution belong to the core operation below.
         native_table.new_read_builder().with_filter(native_predicate)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
-    return NativePredicateTableUpdate(table, writer, native_predicate)
+    return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
 
 
 def create_native_predicate_delete(table, commit_user, predicate):
     """Delegate matching and partition metadata deletion to the core updater."""
     from pypaimon.execution.native.read.builder import _predicate_to_native
-    if type(table) is not FileStoreTable:
+    if not is_rust_table(table):
         return None
 
     def canonical_paths(node):
@@ -443,23 +443,18 @@ def create_native_predicate_delete(table, commit_user, predicate):
         native_table.new_read_builder().with_filter(native_predicate)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
-    return NativePredicateTableUpdate(table, writer, native_predicate)
+    return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
 
 
 def create_native_delete(table, commit_user, plan=None):
     """Select Rust's deletion-vector writer for supported batch deletes."""
-    if not table.options.deletion_vectors_enabled(False):
-        return None
-    native_table = _native_row_id_table(
-        table._copy_with_snapshot(plan.table._read_snapshot) if plan is not None else table)
+    native_table = _native_row_id_table(table)
     if native_table is None:
         return None
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user)
               .new_update())
-    if plan is not None:
-        from pypaimon.execution.native.write.row_id_plan import native_plan
-        writer.with_plan(native_plan(plan.table, plan.plan))
+    _apply_row_id_plan(writer, table, plan)
     return NativeBatchTableUpdate(table, writer)
 
 

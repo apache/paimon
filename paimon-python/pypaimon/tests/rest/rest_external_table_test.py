@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import ConfigResponse
 from pypaimon.api.auth import BearTokenAuthProvider
 from pypaimon.catalog.catalog_context import CatalogContext
@@ -41,7 +41,6 @@ from pypaimon.tests.rest.rest_server import RESTCatalogServer
 from pypaimon.write.write_dispatch import NativeTableWrite
 
 
-pytestmark = pytest.mark.python_commit
 _BACKENDS = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
@@ -49,9 +48,7 @@ _BACKENDS = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.ma
 @pytest.fixture(params=['append', 'primary-key', 'data-evolution'])
 def external_table(tmp_path, request):
     path = (tmp_path / 'warehouse' / 'default' / 'external').as_uri()
-    options = {'bucket': '-1', 'write-only': 'true',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-               'write.native.enabled': 'false', 'commit.native.enabled': 'false'}
+    options = {'bucket': '-1', 'write-only': 'true'}
     primary_keys = []
     if request.param == 'primary-key':
         options['bucket'] = '1'
@@ -132,8 +129,9 @@ def test_external_snapshots_use_filesystem(external_table, native, existing_snap
         latest = table.snapshot_manager().get_latest_snapshot()
         assert (latest.id if latest else None) == (1 if existing_snapshot else None)
         if native:
-            table = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-                                'write.native.enabled': 'true', 'commit.native.enabled': 'true'})
+            native_catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
+            table = (native_catalog.get_table_by_id('external-uuid') if by_id
+                     else native_catalog.get_table('default.external'))
 
         _write(filesystem, [1])
         expected.append(1)
@@ -177,8 +175,10 @@ def test_internal_tables_keep_rest_snapshots(external_table):
     assert filesystem.snapshot_manager().get_latest_snapshot().id == 1
 
 
+@pytest.mark.native_plan
 def test_external_native_writer_uses_resolved_filesystem_schema(external_table):
     catalog, filesystem, _ = external_table
+    catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
     table = catalog.get_table('default.external')
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()

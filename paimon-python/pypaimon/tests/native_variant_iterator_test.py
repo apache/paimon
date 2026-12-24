@@ -29,9 +29,11 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.row.row_kind import RowKind
+from pypaimon.write.write_dispatch import NativeTableWrite
 
 
-pytestmark = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+pytestmark = [pytest.mark.execution_defaults,
+              pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 
 @pytest.fixture(params=['append', 'pk', 'de'])
@@ -47,8 +49,6 @@ def variant_table(tmp_path, request):
         'bucket': '1' if mode == 'pk' else '-1',
         'file.format': 'parquet', 'read.batch-size': '2',
         'source.split.target-size': '1b',
-        'read.native.enabled': 'true', 'scan.native-plan.enabled': 'false',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
     }
     if mode == 'de':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
@@ -71,6 +71,7 @@ def variant_table(tmp_path, request):
         builder = table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
+            assert isinstance(writer, NativeTableWrite)
             writer.write_arrow(data.slice(offset, 2))
             commit.commit(writer.prepare_commit())
         finally:
@@ -140,10 +141,6 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
 
 
 def variant_read_failure(builder, splits, failure):
-    if failure == 'disabled':
-        return patch.object(builder, 'table', builder.table.copy({'read.native.enabled': 'false'}))
-    if failure == 'missing_runtime':
-        return patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False)
     if failure == 'setup':
         return patch('pypaimon.execution.native.read.table_read.native_read',
                      side_effect=RuntimeError('Native setup failed'))
@@ -157,7 +154,8 @@ def test_variant_iterator_never_falls_back_to_python(variant_builder, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
     with variant_read_failure(builder, splits, failure):
-        with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
+        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+        with pytest.raises(RuntimeError, match=message):
             _rows(builder.new_read().to_iterator(splits))
 
 

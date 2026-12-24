@@ -173,7 +173,7 @@ class TableRead(source.TableRead):
         can include multiple groups within one split. Native workers buffer
         at most one batch each; batches from different split groups are emitted
         as they become ready because
-        table reads do not guarantee row order. Python fallback reads remain
+        table reads do not guarantee row order. Python reads remain
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
@@ -253,7 +253,7 @@ class TableRead(source.TableRead):
             blob_parallelism: maximum concurrent blob range reads within each
                 split reader. ``None`` uses the native reader default (8) when the
                 extension supports HTTP BLOB retries, otherwise 1. Python reads
-                and native preparation fallback also default to 1. Explicit ``1``
+                also default to 1. Explicit ``1``
                 keeps BLOB reads serial within each split; values must be >= 1.
                 Native execution that materializes BLOB payloads caps combined
                 range reads at 64 per read. Python reduces per-split concurrency

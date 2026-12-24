@@ -24,7 +24,6 @@ from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder
-from pypaimon.schema.data_types import contains_decimal256
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
@@ -51,11 +50,8 @@ class FileStoreTable(Table):
         self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
         self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
 
-        # Native planning, reads and writes currently represent all decimals as Decimal128.
-        # Keep the choice local to this schema, including when copying a historical table.
-        self.options = TableOptions(
-            Options(table_schema.options),
-            native_schema_supported=not any(contains_decimal256(f.type) for f in self.fields))
+        from pypaimon.table.table_factory import is_rust_table
+        self.options = TableOptions(Options(table_schema.options), native_execution=is_rust_table(self))
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
         self.total_buckets = self.options.bucket()
@@ -78,13 +74,15 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
+        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
+
+    @staticmethod
+    def _path_identifier(table_path: str) -> Identifier:
         parent, _, name = table_path.rpartition("/")
         directory = parent.rsplit("/", 1)[-1]
         database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
         # A directory component is a literal table name, even if it contains '$branch_'.
-        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
-
-        return cls(file_io, identifier, table_path, table_schema)
+        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
 
     def location(self) -> str:
         return self.table_path
@@ -532,12 +530,12 @@ class FileStoreTable(Table):
                         and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
                     raise ValueError("REST resolved a different table location. Reopen the table.")
         else:
-            schema = table.schema_manager.latest()
+            schema = table.metadata_reader().latest_schema()
             if schema is None:
                 return table
 
         # Refresh the schema while retaining the copy's FileIO and catalog binding.
-        target = FileStoreTable(table.file_io, table.identifier, table.table_path, schema, env)
+        target = type(self)(table.file_io, table.identifier, table.table_path, schema, env)
         return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
 
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
@@ -546,7 +544,7 @@ class FileStoreTable(Table):
 
     def copy_with_latest_schema(self) -> 'FileStoreTable':
         """Refresh the write schema without changing the branch or effective options."""
-        schema = self.schema_manager.latest()
+        schema = self.metadata_reader().latest_schema()
         if schema is None:
             raise RuntimeError('Cannot load the current schema for table %s' % self.full_name())
         if schema.id == self.table_schema.id:
@@ -555,13 +553,11 @@ class FileStoreTable(Table):
             schema, self.options.options, set(getattr(self, '_applied_dynamic_options', {})))
         view = self._with_schema(schema.copy(new_options=options))
         if self.is_snapshot_pinned():
-            view._read_snapshot = self._read_snapshot
-            if hasattr(self, "_read_incremental_range"):
-                view._read_incremental_range = self._read_incremental_range
+            self._copy_read_state(view)
         return view
 
     def _with_schema(self, schema: TableSchema) -> 'FileStoreTable':
-        view = FileStoreTable(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
+        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
         view._applied_dynamic_options = dict(getattr(self, '_applied_dynamic_options', {}))
         return view
 
@@ -574,7 +570,7 @@ class FileStoreTable(Table):
         if snapshot.schema_id is None:
             raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
 
-        schema = self.schema_manager.get_schema(snapshot.schema_id)
+        schema = self.metadata_reader().schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
         options = self._exclude_current_schema_field_options(schema, self.options.options, set(dynamic_options))
@@ -586,11 +582,14 @@ class FileStoreTable(Table):
                     options.pop(key, None)
         return self._with_schema(schema.copy(new_options=options))
 
+    def _copy_read_state(self, view):
+        view._read_snapshot = self._read_snapshot
+
     def is_snapshot_pinned(self) -> bool:
         return hasattr(self, "_read_snapshot")
 
     def pin_read_view(self) -> 'FileStoreTable':
-        """Follow moving tags and newer commits, preserving schema-only ALTERs and pinned views."""
+        """Capture the selected snapshot while preserving schema-only ALTERs and pinned views."""
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         snapshot = self.resolve_snapshot()
         view = self
@@ -623,13 +622,6 @@ class FileStoreTable(Table):
         if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
             table = self.copy_without_time_travel({})
             table._read_snapshot = snapshot
-            if mode == StartupMode.INCREMENTAL:
-                from pypaimon.read.scan_config import resolve_incremental_snapshot_range
-                bounds = (self._read_incremental_range if self.is_snapshot_pinned()
-                          else resolve_incremental_snapshot_range(self))
-                table._read_incremental_range = None
-                if bounds is not None and bounds[0] < snapshot.id:
-                    table._read_incremental_range = bounds[0], min(snapshot.id, bounds[1])
             return table
         return self._copy_with_snapshot(snapshot)
 
@@ -701,24 +693,23 @@ class FileStoreTable(Table):
             )
             catalog_env = self.catalog_environment.copy(new_identifier)
 
-        new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                   new_table_schema, catalog_env)
+        new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                               new_table_schema, catalog_env)
         if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
-                new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                           time_travel_schema, catalog_env)
+                new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                                       time_travel_schema, catalog_env)
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
-            new_table._read_snapshot = self._read_snapshot
-            if hasattr(self, "_read_incremental_range"):
-                new_table._read_incremental_range = self._read_incremental_range
-            # Copies of one pinned view share lazily allocated backend
-            # resources. Copying a Python table must not initialize a backend.
-            new_table._pinned_read_resources = vars(self).setdefault('_pinned_read_resources', {})
+            self._copy_read_state(new_table)
         return new_table
+
+    def _travel_to_snapshot(self, options: Options):
+        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
 
     def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
         """
@@ -733,13 +724,10 @@ class FileStoreTable(Table):
         """
 
         try:
-            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-            snapshot = TimeTravelUtil.try_travel_to_snapshot(
-                options, self.tag_manager(), self.snapshot_manager()
-            )
+            snapshot = self._travel_to_snapshot(options)
             if snapshot is None:
                 return None
-            historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
+            historical_schema = self.metadata_reader().schema(snapshot.schema_id)
             return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
                 historical_schema, options, dynamic_option_keys))
         except Exception:

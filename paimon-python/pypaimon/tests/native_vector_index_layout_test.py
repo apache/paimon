@@ -51,10 +51,7 @@ CENTROID = {**RANGE, 'ivf-flat.sharding': 'centroid', 'ivf-flat.centroid.nlist':
 
 @pytest.fixture(autouse=True)
 def vector_layout_runtime():
-    sdk = pytest.importorskip('pypaimon_rust.datafusion')
-    if not (hasattr(sdk.VectorSearchBuilder, 'with_multi_vector')
-            and hasattr(sdk.GlobalIndexBuildPlan, 'replacement_messages')):
-        pytest.skip('Requires centroid and MultiVector APIs in pypaimon-rust')
+    pytest.importorskip('pypaimon_rust.datafusion')
 
 
 @pytest.fixture
@@ -81,6 +78,29 @@ def _table(catalog, schema=SCHEMA, partitioned=False, **options):
 
 def _ids(table, result):
     return sorted(_rows(table, result).column('id').to_pylist())
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('execution', ['local', 'ray'])
+def test_authorized_vector_build_uses_native_grant(rest_catalog, monkeypatch, execution):
+    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, server = rest_catalog
+    table = _table(catalog)
+    indexes._append(table, ROWS, SCHEMA)
+    catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
+    table = catalog.get_table(table.identifier)
+    if execution == 'ray':
+        monkeypatch.setitem(sys.modules, 'ray', _Ray())
+    name = table.identifier.get_full_name()
+    server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'status': '{"name":"NULL"}'})
+    with pytest.raises(RuntimeError, match='unrestricted'):
+        table.create_global_index('embedding', 'ivf-flat', options=RANGE, execution=execution)
+    assert not indexes._files(table)
+    server.table_query_auth_store[name] = AuthTableQueryResponse()
+    assert table.create_global_index('embedding', 'ivf-flat', options=RANGE, execution=execution)
+    assert indexes._files(table)
 
 
 def test_centroid_hybrid_string_filter_without_python_text_reader(catalog):
@@ -186,16 +206,22 @@ def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalo
     p = table.new_read_builder().new_predicate_builder()
     builder = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))
                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 1))
+    # Java post-filters the ANN candidates when no scalar index covers the predicate.
+    # One probe only visits the nearest cluster, whose rows all fail id >= 100.
     reader = builder.new_vector_search_read()
     plan = builder.new_vector_search_scan().scan()
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
-    assert _ids(table, reader.read(iter(plan.splits()))) == [100, 101, 102]
-    assert _ids(table, reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot()))) == [100, 101, 102]
+    assert builder.execute_local().is_empty()
+    assert reader.read(iter(plan.splits())).is_empty()
+    assert reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot())).is_empty()
 
     # A centroid build in another partition cannot change the selected range's reader.
     table.create_global_index('embedding', 'ivf-flat', partitions={'pt': 1}, options=CENTROID)
-    assert _ids(table, reader.read_plan(plan)) == [100, 101, 102]
-    assert _ids(table, builder.execute_local()) == [100, 101, 102]
+    assert reader.read_plan(plan).is_empty()
+    assert builder.execute_local().is_empty()
+
+    matching = (_single(table, [100, 0], 3).with_filter(p.greater_or_equal('id', 100))
+                .with_partition_filter(p.equal('pt', 0)).with_option('ivf.nprobe', 1))
+    assert _ids(table, matching.execute_local()) == [100, 101, 102]
 
     # A query over both layouts uses Java's candidate post-filter semantics.
     mixed = (_single(table, [0, 0], 3).with_filter(p.greater_or_equal('id', 100))

@@ -73,6 +73,9 @@ from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 class _FakeFile:
 
     def __init__(self, file_name, first_row_id, row_count, schema_id=0):
@@ -222,6 +225,11 @@ class _FakeSchemaManager:
         )
 
 
+# These tests inspect the Python index writers and their file layouts.
+@pytest.mark.python_write
+@pytest.mark.python_read
+@pytest.mark.python_plan
+@pytest.mark.python_commit
 class GlobalIndexBuildTest(
         BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
 
@@ -396,7 +404,6 @@ class GlobalIndexBuildTest(
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                         patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                        patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                         patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
                     self.assertEqual([], request.build())
@@ -429,9 +436,9 @@ class GlobalIndexBuildTest(
             for value, expected in ((2.0, '2'), (True, '1'), (None, None)):
                 with self.subTest(source=source, value=value):
                     values = dict(self.table_options, **{'write.native.enabled': 'true', key: '3'})
-                    if source == 'table':
-                        values[key] = value
                     table = self._create_table(pa_schema=schema, options=values)
+                    if source == 'table':
+                        table = table.copy({key: value})
                     actual = self._native_build_options(GlobalIndexBuilder(
                         table, 'embedding', 'ivf-flat', options={key: value} if source == 'build' else {}))
                     self.assertEqual(expected, actual.get(key))
@@ -458,7 +465,6 @@ class GlobalIndexBuildTest(
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                 patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
                 patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                 patch.object(native_index_build, 'from_native_commit_messages',
                              side_effect=lambda table, messages: messages):

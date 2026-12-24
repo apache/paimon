@@ -795,7 +795,6 @@ class FileStoreCommit:
             self.conflict_detection.check_row_id_from_snapshot(
                 latest_snapshot,
                 commit_entries,
-                check_compaction=False,
             )
         )
         if non_compaction_conflict is not None:

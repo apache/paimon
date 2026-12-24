@@ -130,7 +130,7 @@ def test_native_logical_check_never_constructs_python_commit_or_replays(refuse):
             assert raised.value is failure
         else:
             check_row_id_conflicts(table, [message], 2, 1)
-    authorize.assert_called_once_with(table)
+    authorize.assert_not_called()
     prepare.assert_called_once_with(table, [message])
     core.check_row_id_conflicts.assert_called_once_with(['wire-message'], 2, 1)
     core.close.assert_called_once_with()
@@ -181,7 +181,7 @@ def test_pure_logical_check_uses_history_without_a_publisher(tmp_path):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('name', pa.string())]), options={
@@ -300,13 +300,14 @@ class Core:
     def close(self):
         self.closed = True
 with TemporaryDirectory() as path:
-    catalog = CatalogFactory.create({'warehouse': path})
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={
-            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-            'commit.native.enabled': 'true'}), False)
-    table = catalog.get_table('default.t')
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}), False)
+    from pypaimon.table.rust_table import RustTable
+    base = catalog.get_table('default.t')
+    table = RustTable(base.file_io, base.identifier, base.table_path, base.table_schema)
     core = Core()
     with patch.object(native_commit, 'create_native_commit', return_value=core), patch.object(
             table, 'new_snapshot_commit', side_effect=AssertionError('publisher requested')):

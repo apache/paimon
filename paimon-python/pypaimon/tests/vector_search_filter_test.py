@@ -30,6 +30,8 @@ import unittest
 from typing import Iterator, List, Optional, Tuple
 from unittest import mock
 
+import pytest
+
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -84,6 +86,10 @@ def boost_query(positive, negative, negative_boost):
 
 
 # ----------------------------- table stubs ---------------------------------
+
+
+# These fixtures use Python index readers and synthetic table metadata.
+pytestmark = pytest.mark.python_read
 
 
 class _StubSchema:
@@ -1441,18 +1447,12 @@ class VectorSearchFilterTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
 
-        class _Options:
-            options = Options({"ivf.refine_factor": "2"})
-
-            def vector_index_search_mode(self_inner):
-                return CoreOptions(self_inner.options).vector_index_search_mode()
-
         entry = _entry(None, field_id=1, index_type="ivf-pq",
                        file_name="vec.index", row_range_start=0,
                        row_range_end=9)
         table = _StubTable(fields=[self.id_field, self.embedding_field],
                            entries=[entry])
-        table.options = _Options()
+        table.options = CoreOptions(Options({"ivf.refine_factor": "2"}))
         _patch_snapshot(self, [entry])
         _install_raw_vector_read_builder(
             table, "embedding", {i: [float(i)] for i in range(10)})
@@ -3187,8 +3187,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         result = reader.read([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(result.results())))
 
     def test_read_batch_does_not_reuse_snapshot_from_previous_plan(self):
@@ -3217,8 +3216,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         results = reader.read_batch([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(results[0].results())))
 
     def test_read_plan_clears_conflicting_time_travel_options(self):

@@ -97,7 +97,7 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pylist() == expected
 
 
-@pytest.mark.parametrize('selection', ['explicit-python', 'preparation-fallback'])
+@pytest.mark.parametrize('selection', ['explicit-python', 'unsupported-table'])
 def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selection):
     from pypaimon.execution.python.write.table_write import PythonTableWrite
     from pypaimon.write import backend_dispatch
@@ -129,13 +129,17 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
     with patch.object(backend_dispatch, 'try_prepare_native',
                       wraps=backend_dispatch.try_prepare_native) as native_preparation, \
             patch('pypaimon.execution.native.write.native_write.create_native_write',
-                  side_effect=RuntimeError('ordinary Native preparation failure')) as native_writer, \
+                  return_value=None) as native_writer, \
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python writer entered Native')) as native_plan:
         if selection == 'explicit-python':
             writer = backend_dispatch.create_python_write(table, 'selected-python')
         else:
-            writer = BatchTableWrite(table, 'selected-python')
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                BatchTableWrite(table, 'selected-python')
+            native_writer.assert_called_once()
+            native_plan.assert_not_called()
+            return
         assert isinstance(writer._execution, PythonTableWrite)
         assert table.options.native_write_enabled()
         try:
@@ -145,9 +149,8 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             messages = writer.prepare_commit()
         finally:
             writer.close()
-        expected_preparations = int(selection == 'preparation-fallback')
-        assert native_preparation.call_count == expected_preparations
-        assert native_writer.call_count == expected_preparations
+        native_preparation.assert_not_called()
+        native_writer.assert_not_called()
         native_plan.assert_not_called()
     commit = table.new_batch_write_builder().new_commit()
     try:

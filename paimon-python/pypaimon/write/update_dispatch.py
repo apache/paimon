@@ -33,7 +33,6 @@ from pypaimon.write.row_utils import row_to_named_values
 from pypaimon.write.row_input import RowIdInput, normalize_row_ids
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
-from pypaimon.write.update_validation import _authorize_update
 
 
 class TableUpdateOperations:
@@ -56,7 +55,6 @@ class TableUpdateOperations:
             raise ValueError('Shard index must be smaller than a positive shard count')
         if context.update_cols == []:
             raise ValueError('Shard update columns must not be empty')
-        _authorize_update(context.table)
         native = prepare_native_write_operation(
             'shard_update',
             context.table,
@@ -78,9 +76,13 @@ class TableUpdateOperations:
         context = self._context
         cols = context.update_cols if context.update_cols is not None else [
             c for c in table.column_names if c != SpecialFields.ROW_ID.name]
-        operation = None
-        if table.num_rows and cols and (SpecialFields.ROW_ID.name in table.column_names):
-            operation = prepare_native_write_operation('update', context.table, context.commit_user, cols)
+        if not cols:
+            raise ValueError("column_names cannot be empty")
+        if SpecialFields.ROW_ID.name not in table.column_names:
+            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
+        if not table.num_rows:
+            return []
+        operation = prepare_native_write_operation('update', context.table, context.commit_user, cols)
         if operation is None:
             operation = create_python_update_operation(context, commit_identifier)
         return operation.update_by_arrow_with_row_id(table)
@@ -227,6 +229,8 @@ class UpsertOperations:
         row_list = context._normalize_rows(rows)
         if not row_list:
             raise ValueError('rows must not be empty.')
+        if update_cols == []:
+            raise ValueError('column_names cannot be empty')
         row_items = [(row, row_to_named_values(row, context.table.fields)) for row in row_list]
         for _, values_by_name in row_items:
             context._validate_row_inputs(values_by_name, upsert_keys, update_cols)
@@ -250,6 +254,11 @@ def merge_into(
         target_table, source, *, on, when_matched=(), when_not_matched=(),
         commit_user, commit_identifier=BATCH_COMMIT_IDENTIFIER):
     """Select MERGE execution before consuming source input or staging files."""
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.write.merge_inputs import _is_table_like
+
+    if _is_table_like(source) and is_rust_table(target_table) != is_rust_table(source):
+        raise ValueError('MERGE source and target tables must use the same execution backend')
     if target_table.options.native_write_enabled():
         from pypaimon.write.backend_dispatch import prepare_native_merge_into
 
@@ -257,8 +266,7 @@ def merge_into(
             target_table, source, on, when_matched, when_not_matched,
             commit_user, commit_identifier,
         )
-        if native is not None:
-            return native.prepare_commit()
+        return native.prepare_commit()
 
     return create_python_merge_into_operation(
         target_table, source, on=on, when_matched=when_matched,

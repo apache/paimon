@@ -31,6 +31,9 @@ from pypaimon.read.plan import Plan
 from pypaimon.utils.range import Range
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture
 def table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -54,6 +57,7 @@ def test_native_scan_does_not_construct_python_executors(table, method, unrestri
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
         stack.enter_context(patch(
             'pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
+        stack.enter_context(patch.object(NativeTableScan, '_native_plan_supported', return_value=True))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
         scan = table.new_read_builder().new_scan()
@@ -68,14 +72,15 @@ def test_native_scan_does_not_construct_python_executors(table, method, unrestri
     assert native.call_args.kwargs['row_position_shard'] == (1, 3)
 
 
-def test_python_scanner_is_constructed_only_after_native_preparation_fails(table):
+def test_native_preparation_failure_does_not_construct_python_scanner(table):
     with patch('pypaimon.execution.python.read.table_scan.FileScanner', wraps=FileScanner) as create, \
             patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \
             patch('pypaimon.execution.native.read.plan.native_plan', side_effect=RuntimeError('prepare')):
         scan = table.new_read_builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 4)])
         create.assert_not_called()
-        assert scan.plan().splits() == []
-        create.assert_called_once()
+        with pytest.raises(RuntimeError, match='prepare'):
+            scan.plan()
+        create.assert_not_called()
         assert scan.file_scanner.idx_of_this_subtask == 1
         assert scan.file_scanner.number_of_para_subtasks == 3
         assert [(r.from_, r.to) for r in scan.file_scanner._row_ranges] == [(1, 4)]
@@ -92,8 +97,6 @@ def test_native_timestamp_scan_delegates_snapshot_selection_and_authorization(ta
             table.catalog_environment, 'table_query_auth', return_value=object()))
         stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.table._native_query_auth_supported', return_value=True))
         stack.enter_context(patch(
             'pypaimon.read.table_scan.authorize', side_effect=AssertionError('Python authorization ran')))
         native = stack.enter_context(patch(
@@ -148,12 +151,7 @@ def test_native_read_never_initializes_or_replays_python_read(table, end):
     assert events == ['closed']
 
 
-@pytest.mark.parametrize('native_plan,native_read', [(True, False), (None, True), (True, True)])
-def test_native_stream_scan_does_not_construct_python_executors(table, native_plan, native_read):
-    table = table.copy({
-        'scan.native-plan.enabled': None if native_plan is None else str(native_plan).lower(),
-        'read.native.enabled': str(native_read).lower(),
-    })
+def test_native_stream_scan_does_not_construct_python_executors(table):
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.streaming_table_scan.FileScanner',
@@ -172,25 +170,15 @@ def test_native_stream_scan_does_not_construct_python_executors(table, native_pl
         core.plan.assert_called_once()
 
 
-@pytest.mark.python_plan
-@pytest.mark.parametrize('runtime_available', [False, True])
-def test_native_read_stream_falls_back_before_planning(table, runtime_available):
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-
-    table = table.copy({'scan.native-plan.enabled': None, 'read.native.enabled': 'true'})
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=runtime_available), \
-            patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
-                  side_effect=RuntimeError('prepare')) as native:
-        scan = table.new_stream_read_builder().new_streaming_scan()
-        try:
-            assert isinstance(scan._execution, AsyncStreamingTableScan)
-            assert scan.plan() is None
-        finally:
-            scan.close()
-        assert native.call_count == int(runtime_available)
+def test_native_stream_propagates_setup_failure(table):
+    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
+               side_effect=RuntimeError('prepare')) as native:
+        with pytest.raises(RuntimeError, match='prepare'):
+            table.new_stream_read_builder().new_streaming_scan()
+        native.assert_called_once()
 
 
-def test_python_read_resources_are_created_after_native_setup_failure(table):
+def test_native_setup_failure_does_not_allocate_python_resources(table):
     from pypaimon.execution.python.read.merge_engine_support import check_supported
     from pypaimon.execution.python.read.split_read import RawFileSplitRead
 
@@ -216,9 +204,10 @@ def test_python_read_resources_are_created_after_native_setup_failure(table):
         read = read_builder.new_read()
         check.assert_not_called()
         create.assert_not_called()
-        assert read.to_arrow(splits, parallelism=1).to_pydict() == {'id': [1, 2]}
-        check.assert_called_once_with(table)
-        create.assert_called_once()
+        with pytest.raises(RuntimeError, match='prepare'):
+            read.to_arrow(splits, parallelism=1)
+        check.assert_not_called()
+        create.assert_not_called()
 
 
 @pytest.mark.parametrize('configure', [

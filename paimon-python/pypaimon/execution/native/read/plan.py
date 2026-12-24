@@ -17,7 +17,6 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-import logging
 from typing import List, Optional, Tuple
 
 from pypaimon.common.identifier import UNKNOWN_DATABASE
@@ -29,8 +28,6 @@ from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read import split_serializer
-
-logger = logging.getLogger(__name__)
 
 
 def native_plan(
@@ -49,18 +46,14 @@ def native_plan(
         global_index_result=None,
         file_filters: Optional[Tuple[bool, bool]] = None,
         all_files: bool = False) -> Plan:
-    """Plan with pypaimon_rust, preserving snapshot metadata.
-
-    Native conversion or planning failures are handled by TableScan, which
-    falls back to the Python planner.
-    """
+    """Plan with pypaimon_rust, preserving snapshot metadata."""
     if all_files and incremental_range is not None:
         raise ValueError('planning all files does not accept incremental ranges')
     if incremental_range is None and incremental_mode != 'delta':
         raise ValueError('incremental_mode requires incremental_range')
     if not runtime.native_runtime_available():
         raise RuntimeError(
-            "scan.native-plan.enabled needs the pypaimon-rust extension")
+            "native.enabled needs the pypaimon-rust extension")
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(table), predicate, limit, projection)
     if partition_predicate is not None:
@@ -99,8 +92,10 @@ def native_plan(
                      for split in global_index_result.splits])
         elif isinstance(global_index_result, ScoredGlobalIndexResult):
             score = global_index_result.score_getter()
-            result = GlobalIndexResult.from_scored_row_ids({
-                row_id: score(row_id) for row_id in global_index_result.results()})
+            scores = {row_id: score(row_id) for row_id in global_index_result.results()}
+            if None in scores.values():
+                raise ValueError("Missing score for a selected row")
+            result = GlobalIndexResult.from_scored_row_ids(scores)
         else:
             result = GlobalIndexResult.from_row_ranges([
                 (range_.from_, range_.to) for range_ in global_index_result.results().to_range_list()])
@@ -116,6 +111,15 @@ def native_plan(
         scan = scan.with_shard(*shard)
     rust_plan = scan.plan_all() if all_files else scan.plan()
     return _from_native_plan(table, rust_plan)
+
+
+def plan_for_merge(builder):
+    """Use the mutation scan for the distributed MERGE inputs."""
+    scan = builder.new_scan()
+    native = native_builder._configure_native_read_builder(
+        native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
+        read_type=builder.read_type())
+    return _from_native_plan(builder.table, native.new_scan()._plan_for_merge())
 
 
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
@@ -140,14 +144,10 @@ def _from_native_plan(table, rust_plan) -> Plan:
         split_serializer.deserialize_split_v1(split.serialize(), pfields, kfields)
         for split in rust_splits
     ]
-    if table.options.native_read_enabled():
-        # Retain the opaque Rust split next to the Python metadata view so an
-        # unchanged native plan can be read without reserializing each split.
-        # A caller that needs different metadata (such as an endpoint DV)
-        # passes a new Python split, which the native reader converts at read
-        # time from its current fields.
-        for split, rust_split in zip(splits, rust_splits):
-            split._native_split = rust_split
+    # Preserve the Rust handle for unchanged splits. New or modified splits
+    # are converted from their current public metadata by the reader.
+    for split, rust_split in zip(splits, rust_splits):
+        split._native_split = rust_split
     snapshot_id = rust_plan.snapshot_id()
     return Plan(splits, snapshot_id=snapshot_id, _native_stats=rust_plan.stats())
 
@@ -187,8 +187,7 @@ class NativeTableScan:
             return from_native_file_plan(self._scan.table, plan)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
-            logger.warning("Native file planning failed, falling back to Python: %s", error)
-            return None
+            raise
 
     def scan_with_stats(self, auth_result=None):
         # Core records counters in the same planning pass.
@@ -196,20 +195,7 @@ class NativeTableScan:
         return None if plan is None else (plan, plan.stats())
 
     def _native_plan_supported(self) -> bool:
-        # Any probe failure (e.g. a remote schema/metadata read) must fall back, not fail the scan.
-        try:
-            return self._native_plan_supported_impl()
-        except Exception as e:
-            logger.warning("Native-plan capability probe failed, falling back: %s", e)
-            return False
-
-    def _native_plan_supported_impl(self) -> bool:
-        """Fall back to the Python scanner for scans native can't carry:
-        a primary-key table whose trimmed PK is empty (PK equals the partition
-        key), incremental-to-auto-tag,
-        custom authorization, a missing pypaimon-rust, or a catalog / identifier Rust
-        cannot reconstruct. Keep this capability gate in sync when adding scan
-        features."""
+        """Check whether Rust can represent this scan and its authorization context."""
         scan = self._scan
         from pypaimon.execution.native.table import _resolved_schema_file_io_options
         if not runtime.native_runtime_available():
@@ -238,28 +224,11 @@ class NativeTableScan:
             database_name = scan.table.identifier.get_database_name()
             if not database_name or database_name == UNKNOWN_DATABASE:
                 return False
-        if scan.table.options.query_auth_enabled:
-            # The filesystem path has no catalog-issued authorization session.
-            loader = getattr(getattr(scan.table, 'catalog_environment', None), 'catalog_loader', None)
-            from pypaimon.execution.native.table import _catalog_metastore
-            if loader is None or _catalog_metastore(loader) != 'rest':
-                return False
-            from pypaimon.execution.native.table import _native_query_auth_supported
-            if not _native_query_auth_supported(scan.table):
-                return False
         # Rust rejects schemas whose primary keys are all partition keys.
         if getattr(scan.table, 'is_primary_key_table', False) \
                 and not scan.table.trimmed_primary_keys:
             return False
         options = scan.table.options.options
-        # RC2 uses the complete snapshot's scalar indexes and drops deletion
-        # vectors attached to files older than a creation-time cutoff.
-        if ((options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
-             or options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS))
-                and scan.table.options.data_evolution_enabled()
-                and (scan.table.options.deletion_vectors_enabled()
-                     or (request.predicate is not None and scan.table.options.global_index_enabled()))):
-            return False
         return not options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG)
 
     def _native_global_index_result_supported(self, request: Optional[ScanRequest] = None) -> bool:
@@ -324,8 +293,13 @@ class NativeTableScan:
                 row_ranges=row_ranges,
                 **extra_options,
             )
+        except ValueError as error:
+            # Keep the public validation message without the Rust DataInvalid wrapper.
+            message = str(error)
+            prefix, suffix = 'Paimon data invalid for ', ': None'
+            if message.startswith(prefix) and message.endswith(suffix):
+                raise ValueError(message[len(prefix):-len(suffix)]) from error
+            raise
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
-            logger.warning(
-                "Native plan failed, falling back to the Python scanner: %s", e)
-            return None
+            raise

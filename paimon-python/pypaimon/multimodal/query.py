@@ -1005,7 +1005,7 @@ class BatchVectorQuery(_PreFilterQuery):
         from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
         projection = self._effective_projection()
-        if len(results) > 1 and self._table.is_primary_key_table:
+        if len(results) > 1 and self._table.is_primary_key_table and not self._table.options.native_read_enabled():
             from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
             shared = read_primary_key_batch(self, results)
             if shared is not None:

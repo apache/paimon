@@ -53,7 +53,30 @@ def _predicate_to_native(predicate: Predicate) -> dict:
 
 
 def _native_read_builder(table):
-    return native_table._native_table(table).new_read_builder()
+    builder = _with_snapshot(table, native_table._native_table(table).new_read_builder())
+    if getattr(table, '_read_full_scan', False):
+        builder.with_full_scan()
+    return builder
+
+
+def _with_snapshot(table, builder, *, search=None):
+    """Attach a captured head to this read only. None captures an empty table."""
+    if search is not None and '_native_snapshot' in vars(search):
+        return builder.with_snapshot(search._native_snapshot)
+    if '_read_snapshot' not in vars(table):
+        return builder
+    snapshot = table._read_snapshot
+    if snapshot is None:
+        return builder.with_snapshot(None)
+
+    from pypaimon_rust.datafusion import Snapshot
+    from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
+    from pypaimon.common.json_util import JSON
+
+    # Share Rust's metadata verification across stages, never across processes.
+    cache = vars(table).setdefault('_native_read_snapshot', _ProcessLocalHandles())
+    value = JSON.to_json(snapshot)
+    return builder.with_snapshot(cache.get_or_create(value, lambda: Snapshot._from_json(value)))
 
 
 def _configure_native_read_builder(builder, predicate, limit, projection,

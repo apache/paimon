@@ -47,7 +47,7 @@ class FileStoreTableTest(unittest.TestCase):
             ('dt', pa.string())
         ])
         schema = Schema.from_pyarrow_schema(cls.pa_schema, partition_keys=['dt'],
-                                            options={CoreOptions.BUCKET.key(): "2"})
+                                            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"})
         cls.catalog.create_table('default.test_copy_with_new_options', schema, False)
         cls.table = cls.catalog.get_table('default.test_copy_with_new_options')
 
@@ -126,12 +126,11 @@ class FileStoreTableTest(unittest.TestCase):
                 CoreOptions.SCAN_SNAPSHOT_ID.key()],
         )
 
-    def test_snapshot_pin_clears_incremental_selectors(self):
-        for selector in ('incremental-between', 'incremental-between-timestamp', 'incremental-to-auto-tag'):
+    def test_full_snapshot_read_ignores_incremental_selectors(self):
+        for selector in ('incremental-between', 'incremental-between-timestamp'):
             with self.subTest(selector=selector):
                 selected = self.table.copy({selector: '1,2'})
                 pinned = selected._copy_with_snapshot(None)
-                self.assertNotIn(selector, pinned.table_schema.options)
                 self.assertIsNone(pinned._read_snapshot)
                 self.assertEqual([], pinned.new_read_builder().new_scan().plan().splits())
                 self.assertIn(selector, selected.table_schema.options)
@@ -178,7 +177,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
         )
         self.catalog.create_table('default.test_branch_table', schema, True)
         self.catalog.create_branch('default.test_branch_table', branch_name)
@@ -326,7 +325,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
         )
         self.catalog.create_table('default.test_changelog_branch_table', schema, False)
         self.catalog.create_branch(
@@ -377,7 +376,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
         )
         self.catalog.create_table('default.test_current_branch', schema, False)
         self.catalog.create_branch('default.test_current_branch', branch_name)
@@ -467,7 +466,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
             comment=comment_text
         )
         self.catalog.create_table('default.test_comment_table', schema, False)
@@ -483,7 +482,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
             comment=comment_text
         )
         self.catalog.create_table('default.test_comment_copy_table', schema, False)

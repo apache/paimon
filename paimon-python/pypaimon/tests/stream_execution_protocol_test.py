@@ -33,7 +33,6 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.read.plan import Plan
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _ENGINES = [False, pytest.param(True, marks=[
     pytest.mark.native_plan,
     pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed'),
@@ -58,13 +57,11 @@ for name in ('plan', 'checkpoint', 'restore', 'watermark',
 
 
 def _table(tmp_path, native):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('db', True)
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('value', pa.int32())]), primary_keys=['id'], options={
             'bucket': '1', 'changelog-producer': 'input',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': str(native).lower(),
         }), False)
     return catalog.get_table('db.t')
 
@@ -133,7 +130,8 @@ def test_control_methods_share_checkpoints_watermarks_and_explicit_ack(tmp_path,
 
 @pytest.mark.parametrize('native', _ENGINES)
 def test_large_backlog_keeps_each_physical_changelog_frame(tmp_path, native):
-    table = _table(tmp_path, native)
+    # Keep one snapshot per input batch so all 15 checkpoints are consecutive.
+    table = _table(tmp_path, native).copy({'write-only': 'true'})
     for value in range(15):
         _write(table, value)
     scan = table.new_stream_read_builder().new_streaming_scan()

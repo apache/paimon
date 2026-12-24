@@ -35,15 +35,14 @@ from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.execution_defaults
 _ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed'))]
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 
 
-def _table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, native=False):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(_SCHEMA, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -63,7 +62,7 @@ def _append(table, ids):
 
 @pytest.mark.parametrize('native', _ENGINES)
 def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, native):
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     _append(table, [1, 2])
     worker_table = table.copy({'write.native.enabled': str(native).lower()})
     captured = capture_row_id_plan(worker_table)
@@ -82,7 +81,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
 
 @pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 def test_native_planned_deleted_row_rejected_before_output(tmp_path):
-    table = _table(tmp_path)
+    table = _table(tmp_path, True)
     _append(table, [1, 2])
     table.new_batch_write_builder().new_commit().commit(TableDeleteByRowId(table).delete([0]))
     table = table.copy({'write.native.enabled': 'true'})
@@ -99,9 +98,9 @@ def test_native_planned_deleted_row_rejected_before_output(tmp_path):
 def test_planned_update_keeps_resolved_write_schema_with_older_files(tmp_path, native):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     _append(table, [1, 2])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.alter_table(table.identifier, [SchemaChange.add_column('extra', AtomicType('INT'))])
     table = catalog.get_table(table.identifier).copy({'write.native.enabled': str(native).lower()})
     captured = capture_row_id_plan(table.copy_without_time_travel({'scan.snapshot-id': '1'}))
@@ -171,7 +170,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
     from pypaimon.ray.data_evolution_merge_join import (
         distributed_delete_apply, distributed_read_by_row_id, distributed_update_apply)
 
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     _append(table, [1, 2])
     _append(table, [3, 4])
     table = table.copy({'write.native.enabled': str(native).lower(), 'read.native.enabled': str(native).lower()})
@@ -226,7 +225,7 @@ def test_ray_delete_transports_arrow_ids_and_collects_only_requested_actions(
         tmp_path, native, collect_row_ids, selected_ids, monkeypatch):
     from pypaimon.ray.data_evolution_merge_join import distributed_delete_apply
 
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     _append(table, [1, 2])
     _append(table, [3, 4])
     table = table.copy({'write.native.enabled': str(native).lower()})

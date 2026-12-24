@@ -68,11 +68,17 @@ def test_native_schemas_preserve_index_configuration_verbatim(tmp_path, primary_
     table = _table(tmp_path, primary_key, values)
     original = dict(table.table_schema.options)
     read = json.loads(_resolved_schema_json(table))['options']
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
-    write = json.loads(module.Table.from_resolved_schema.call_args[0][1])['options']
+    from pypaimon.table.rust_table import RustTable
+    if isinstance(table, RustTable):
+        write = json.loads(create_native_write_table(table).schema_json())['options']
+    else:
+        assert create_native_write_table(table) is None
+        table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+        module = ModuleType('pypaimon_rust.datafusion')
+        module.Table = Mock()
+        with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
+            assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
+        write = json.loads(module.Table.from_resolved_schema.call_args[0][1])['options']
     for actual in (read, write):
         for key, value in values.items():
             assert actual[key] == value

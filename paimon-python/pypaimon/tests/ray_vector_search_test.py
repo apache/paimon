@@ -34,7 +34,6 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
-from pypaimon.table.source.search_dispatch import python_search_reader
 
 
 SCHEMA = pa.schema([
@@ -55,7 +54,7 @@ def ray_cluster():
 
 @pytest.fixture
 def table(tmp_path):
-    return pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    return pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "vectors", schema=SCHEMA,
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "deletion-vectors.enabled": "true",
@@ -154,7 +153,7 @@ def test_filters_deletions_and_column_updates(table, ray_cluster):
 
 
 def test_partition_filter(tmp_path, ray_cluster):
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "partitioned", schema=SCHEMA, partitioned=["category"],
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "vector-index.search-mode": "full"})
@@ -333,7 +332,7 @@ def test_refinement_uses_global_candidates(table):
 
     add_rows(table, [[0., 1.], [10., 1.], [20., 1.], [1., 1.]])
     query = table.search([1., 1.], options={"refine_factor": "2"}).limit(1)._for_execution()
-    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
+    reader = query._vector_search_builder(query).new_vector_search_read()
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2, None)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(2, 3, [index_file])]
@@ -361,7 +360,7 @@ def test_duplicate_scores_keep_plan_order(table):
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     query = table.search([1., 1.]).limit(2)._for_execution()
-    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
+    reader = query._vector_search_builder(query).new_vector_search_read()
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(0, 3, [index_file])]
@@ -381,7 +380,7 @@ def test_metric_mismatch_fails_even_when_one_shard_has_no_hits(table):
     from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
 
     query = table.search([1., 1.])
-    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
+    reader = query._vector_search_builder(query).new_vector_search_read()
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     closed = []
 

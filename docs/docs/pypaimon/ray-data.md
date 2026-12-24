@@ -278,7 +278,7 @@ including the default dynamic-bucket primary-key table (`bucket = -1`).
 Ray write tasks create independent Paimon writers, which can assign
 overlapping buckets or sequence numbers for those modes.
 
-With `write.native.enabled=true`, fixed and postpone input bucket routing runs
+With `native.enabled=true` on the catalog, fixed and postpone input bucket routing runs
 in Rust, including POSTPONE per-partition input statistics and bucket-count
 inference. Ray still materializes, groups, and schedules the input; workers
 reconstruct native routing state from the shared plan. The grouping and

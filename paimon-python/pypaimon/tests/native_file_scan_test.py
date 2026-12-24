@@ -37,6 +37,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
+pytestmark = pytest.mark.mixed_execution
 rest_catalog = native_plan_rest_test.rest_catalog
 SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string())])
 
@@ -65,6 +66,8 @@ def _append(table, rows):
 
 @pytest.mark.parametrize('native_plan,native_read', [(True, False), (None, True), (True, True)])
 @pytest.mark.parametrize('method', ['scan', 'scan_with_stats', 'plan_files'])
+@pytest.mark.native_plan
+@pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_public_file_scanner_does_not_initialize_python(table, method, native_plan, native_read):
     table = table.copy({'scan.native-plan.enabled': None if native_plan is None else str(native_plan).lower(),
                         'read.native.enabled': str(native_read).lower()})
@@ -108,6 +111,8 @@ def test_file_scanner_respects_explicit_python_planning_with_native_reads(table,
 
 
 @pytest.mark.parametrize('skip_level0,only_real', [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.native_plan
+@pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_native_raw_file_planning_ignores_query_result_transforms(table, skip_level0, only_real):
     scan = table.new_read_builder().with_projection(['id']).with_limit(1).new_scan()
     scan.with_shard(0, 3)
@@ -164,6 +169,7 @@ def test_changed_file_predicate_is_used_by_native_planning(table, assign_directl
     assert native.call_args[1]['predicate'] is predicate
 
 
+@pytest.mark.python_plan
 def test_changed_file_predicate_is_included_in_query_authorization(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     requested = []
@@ -178,6 +184,7 @@ def test_changed_file_predicate_is_included_in_query_authorization(table):
     assert requested == [{'id', 'pt'}]
 
 
+@pytest.mark.python_plan
 def test_changed_file_partition_selection_is_included_in_query_authorization(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     requested = []
@@ -229,13 +236,15 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
     native.assert_called_once()
     assert native.call_args[1]['predicate'] == predicate
     assert 'partition_predicate' not in native.call_args[1]
-    assert requested == ([] if native_auth else [{'id', 'pt'}])
+    assert requested == []
     assert {split.partition.values[0] for split in plan.splits()} == {'a'}
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 1}]
 
 
 @pytest.mark.parametrize('original_partition_filter', [False, True])
 @pytest.mark.parametrize('selected_partition', [None, 'b'])
+@pytest.mark.native_plan
+@pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_raw_file_partition_selection_overrides_the_derived_filter(
         table, original_partition_filter, selected_partition):
     table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
@@ -321,7 +330,11 @@ def test_incremental_facade_retains_level_zero_after_native_preparation_fails(tm
     assert scan.file_scanner.skip_level0 is False
     with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
             patch('pypaimon.execution.native.read.plan.native_plan', return_value=None):
-        plan = scan.plan()
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            scan.plan()
+    python = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    plan = python.get_table('default.files').copy({
+        'incremental-between-timestamp': '0,9223372036854775807'}).new_read_builder().new_scan().plan()
     assert len(plan.splits()) == 1
     assert all(file.level == 0 for split in plan.splits() for file in split.files)
 
@@ -370,13 +383,17 @@ def test_raw_metadata_never_falls_back_past_restricted_authorization(table, nati
     scan = table.new_read_builder().new_scan()
     scan._query_auth_fn = object()
     with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
-            patch('pypaimon.execution.native.table._native_query_auth_supported', return_value=True), \
             patch.object(NativeTableScan, 'plan_files', return_value=None), \
             patch('pypaimon.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
-        with pytest.raises(TableNoPermissionException):
-            scan.file_scanner.plan_files()
-    assert authorize.call_args[0][2] is None  # permission covers every column
+        if native_failure:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                scan.file_scanner.plan_files()
+            authorize.assert_not_called()
+        else:
+            with pytest.raises(TableNoPermissionException):
+                scan.file_scanner.plan_files()
+            assert authorize.call_args[0][2] is None
 
 
 @pytest.mark.native_plan

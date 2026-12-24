@@ -28,14 +28,12 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.schema.data_types import PyarrowFieldParser
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
 _ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 def _table(tmp_path, native, precomputed=False, unwritten_not_null=False, blob=False, unwritten_blob=False):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     fields = [pa.field('id', pa.int32()), pa.field('value', pa.int32())]
     if unwritten_not_null:
@@ -45,8 +43,7 @@ def _table(tmp_path, native, precomputed=False, unwritten_not_null=False, blob=F
     if unwritten_blob:
         fields.append(pa.field('unused_blob', pa.large_binary()))
     schema = pa.schema(fields + [pa.field('pt', pa.string())])
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+    options = {}
     if precomputed:
         options.update({'bucket': '2', 'bucket-key': 'id'})
     if blob:

@@ -102,7 +102,7 @@ def append_only_table(local_paimon_catalog):
             pa.field("dt", pa.string()),
         ]),
         partition_keys=["dt"],
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.append_table", schema, ignore_if_exists=False)
     return catalog.get_table("test_db.append_table"), tmp_path
@@ -116,7 +116,7 @@ def append_only_table_no_partition(local_paimon_catalog):
             pa.field("id", pa.int64()),
             pa.field("name", pa.string()),
         ]),
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.append_no_part", schema, ignore_if_exists=False)
     return catalog.get_table("test_db.append_no_part"), tmp_path
@@ -359,7 +359,7 @@ def test_write_paimon_aborts_data_files_after_later_micropartition_fails(local_p
             pa.field("name", pa.string()),
         ]),
         options={
-            "bucket": "1",
+            "bucket": "1", "bucket-key": "id",
             "file.format": "parquet",
             "target-file-size": "1kb",
         },

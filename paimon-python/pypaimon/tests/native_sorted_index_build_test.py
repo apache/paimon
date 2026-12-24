@@ -72,8 +72,18 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
     return catalog.get_table('default.indexes')
 
 
+def _python_table(table):
+    from pypaimon import CatalogFactory
+    context = table.catalog_environment.catalog_loader.context()
+    python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
+    return python.get_table(table.identifier)
+
+
 def _append(table, rows, schema=SCHEMA):
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    # Keep the fixture's physical partition order stable for row-ID assertions.
+    source = _python_table(table).copy({
+        'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    builder = source.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
@@ -150,19 +160,16 @@ def test_query_auth_keeps_python_index_build_authorization(rest_catalog, policy)
                     '"function":"GREATER_THAN","literals":[1]}'] if policy == 'filtered' else None,
             column_masking={'name': '{"name":"NULL"}'} if policy == 'masked' else None)
         reply = server._mock_response(response, 200)
-    native_module = 'pypaimon.execution.native.write.native_index_build'
-    with patch.object(server, '_table_query_auth_handle', return_value=reply) as authorize, \
-            patch(native_module + '._native_table', side_effect=AssertionError('Native index build selected')):
-        for native in [False, True]:
-            request = GlobalIndexBuilder(table.copy({'write.native.enabled': str(native).lower()}), 'name')
-            if policy == 'unrestricted':
-                files = _message_files(request.build())
-                assert sum(file.row_count for file in files) == len(ROWS)
-                assert all(table.file_io.exists(_path(table, file)) for file in files)
-            else:
-                with pytest.raises(TableNoPermissionException):
-                    request.build()
-        assert authorize.call_count >= 2
+    with patch.object(server, '_table_query_auth_handle', return_value=reply) as authorize:
+        request = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}), 'name')
+        if policy == 'unrestricted':
+            files = _message_files(request.build())
+            assert sum(file.row_count for file in files) == len(ROWS)
+            assert all(table.file_io.exists(_path(table, file)) for file in files)
+        else:
+            with pytest.raises(TableNoPermissionException):
+                request.build()
+        authorize.assert_called()
     assert _files(table) == []
     assert table.snapshot_manager().get_latest_snapshot().id == 1
 
@@ -544,8 +551,58 @@ def test_partition_set_predicates_follow_java_null_semantics(rest_catalog, kind,
     assert {message.partition for message in messages} == partitions
 
 
+@pytest.mark.execution_defaults
+def test_authorized_index_operations_keep_empty_native_results(rest_catalog):
+    from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
+
+    catalog, _ = rest_catalog
+    table = _create(catalog).copy({'query-auth.enabled': 'true'})
+    with patch('pypaimon.execution.native.write.native_index_build._native_table') as resolve:
+        native = resolve.return_value.new_global_index_build_builder.return_value
+        native.build.return_value = []
+        assert GlobalIndexBuilder(table, 'name').build() == []
+        native.build.assert_called_once_with()
+    with patch('pypaimon.execution.native.table._native_table') as resolve:
+        native = resolve.return_value.new_global_index_drop_builder.return_value
+        native.build.return_value = []
+        assert GlobalIndexDropper(table, 'name').build() == []
+        native.build.assert_called_once_with()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('kind', ['btree', 'bitmap', 'full-text'])
 @pytest.mark.parametrize('restricted', [False, True])
-def test_query_authorization_remains_on_python_build_path(rest_catalog, restricted):
+def test_native_index_maintenance_authorizes_build_and_drop(rest_catalog, kind, restricted):
+    catalog, server = rest_catalog
+    table = _create(catalog)
+    _append(table, ROWS)
+    catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
+    table = catalog.get_table(table.identifier)
+    name = table.identifier.get_full_name()
+    server.table_query_auth_store[name] = AuthTableQueryResponse()
+    with patch.object(PythonGlobalIndexBuilder, '_build_sorted_index',
+                      side_effect=AssertionError('unexpected Python index build')):
+        if restricted:
+            server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'name': '{"name":"NULL"}'})
+            with pytest.raises(RuntimeError, match='unrestricted'):
+                table.create_global_index('name', index_type=kind)
+            assert not _files(table)
+            server.table_query_auth_store[name] = AuthTableQueryResponse()
+        assert table.create_global_index('name', index_type=kind)
+        assert _files(table)
+        if restricted:
+            server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'name': '{"name":"NULL"}'})
+            with pytest.raises(RuntimeError, match='unrestricted'):
+                table.drop_global_index('name', index_type=kind)
+            assert _files(table)
+        else:
+            assert table.drop_global_index('name', index_type=kind)
+            assert not _files(table)
+
+
+@pytest.mark.parametrize('restricted', [False, True])
+@pytest.mark.execution_defaults
+def test_native_build_error_does_not_retry_python_authorization(rest_catalog, restricted):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
@@ -557,8 +614,13 @@ def test_query_authorization_remains_on_python_build_path(rest_catalog, restrict
         column_masking={'name': '{"name":"NULL"}'} if restricted else None)
     original = PythonGlobalIndexBuilder._build_sorted_index
     with patch('pypaimon.execution.native.write.native_index_build._native_table',
-               side_effect=AssertionError('native auth build')), \
+               side_effect=NotImplementedError('unsupported index authorization')) as native, \
             patch.object(PythonGlobalIndexBuilder, '_build_sorted_index', autospec=True, side_effect=original) as build:
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            GlobalIndexBuilder(table, 'name').build()
+        native.assert_called_once()
+        build.assert_not_called()
+        table = _python_table(table).copy({'query-auth.enabled': 'true'})
         if restricted:
             with pytest.raises(TableNoPermissionException):
                 GlobalIndexBuilder(table, 'name').build()

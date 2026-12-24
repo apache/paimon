@@ -339,7 +339,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
         from pypaimon.execution.python.read.scanner.file_scanner import (_GlobalIndexPlanningResult)
 
         with tempfile.TemporaryDirectory() as warehouse:
-            catalog = CatalogFactory.create({'warehouse': warehouse})
+            catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': False})
             catalog.create_database('default', False)
             schema = Schema.from_pyarrow_schema(
                 pa.schema([('key', pa.int64()), ('value', pa.string())]),

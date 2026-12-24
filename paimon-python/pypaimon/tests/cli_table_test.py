@@ -196,6 +196,12 @@ class CliTableTest(unittest.TestCase):
             manager.write(name, files)
         return identifier, table, entry
 
+    def _use_python_metadata(self):
+        # Fault injection into Python storage managers needs a Python catalog.
+        self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
+        with open(self.config_file, 'w') as f:
+            f.write(f"warehouse: {self.warehouse}\nnative.enabled: false\n")
+
     def _run_table_command(self, *argv, config=None):
         """Run a table command and capture stdout, stderr and the exit code."""
         out, err = StringIO(), StringIO()
@@ -410,6 +416,8 @@ class CliTableTest(unittest.TestCase):
                         self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
 
     def test_cli_table_read_explain_snapshot_branch_and_selectors(self):
+        from pypaimon.schema.schema_change import SchemaChange
+
         identifier = 'test_db.snapshot_branch_reads'
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
         self._append_table_row(identifier, id=1)
@@ -425,20 +433,20 @@ class CliTableTest(unittest.TestCase):
             plan = json.loads(self._run_table_command_success('explain', name, '--snapshot-id', '2', '-f', 'json'))
             self.assertEqual((name, 2), (plan['table_identifier'], plan['snapshot_id']))
 
-        table = self.catalog.get_table(identifier)
-        for key, value, default_id in (('scan.tag-name', 'base', 1), ('incremental-between', '1,2', 2)):
-            view = table.copy({key: value})
-            with self.subTest(key=key), patch.object(type(self.catalog), 'get_table', return_value=view):
-                self.assertEqual([{'id': default_id}], json.loads(self._run_table_command_success(
-                    'read', identifier, '-f', 'json')))
-                rows = json.loads(self._run_table_command_success(
-                    'read', identifier, '--snapshot-id', '2', '-f', 'json'))
-                self.assertCountEqual([{'id': 1}, {'id': 2}], rows)
-                plan = json.loads(self._run_table_command_success(
-                    'explain', identifier, '--snapshot-id', '2', '-f', 'json'))
-                self.assertEqual((2, 2), (plan['snapshot_id'], plan['estimated_row_count']))
+        # Only the incremental window can be stored in the schema.
+        self.catalog.alter_table(identifier, [SchemaChange.set_option('incremental-between', '1,2')])
+        self.assertEqual([{'id': 2}], json.loads(self._run_table_command_success(
+            'read', identifier, '-f', 'json')))
+        rows = json.loads(self._run_table_command_success(
+            'read', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertCountEqual([{'id': 1}, {'id': 2}], rows)
+        plan = json.loads(self._run_table_command_success(
+            'explain', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertEqual((2, 2), (plan['snapshot_id'], plan['estimated_row_count']))
+        self.catalog.alter_table(identifier, [SchemaChange.remove_option('incremental-between')])
 
         # The tag still retains snapshot 1 after its numbered snapshot file expires.
+        table = self.catalog.get_table(identifier)
         os.remove(table.snapshot_manager().get_snapshot_path(1))
         for command in ('read', 'explain'):
             out, err, code = self._run_table_command(command, identifier, '--snapshot-id', '1')
@@ -448,6 +456,8 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_explain_snapshot_query_auth(self):
         from pypaimon.schema.schema_change import SchemaChange
 
+        self._use_python_metadata()
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         identifier = 'test_db.snapshot_authorized_reads'
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
         self._append_table_row(identifier, id=1)
@@ -462,6 +472,7 @@ class CliTableTest(unittest.TestCase):
                 auth.assert_called_once()
 
     def test_cli_table_read_explain_snapshot_errors(self):
+        self._use_python_metadata()
         identifier, _ = self._create_snapshot_table([
             self._snapshot(3, schema_id=99), self._snapshot(4, schema_id=None)])
         empty, _ = self._create_snapshot_table([], suffix='empty')
@@ -681,6 +692,7 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([0, 2], [s['id'] for s in schemas])
 
     def test_cli_table_list_schemas_skips_missing(self):
+        self._use_python_metadata()
         identifier, _ = self._create_schema_table()
         original = SchemaManager.get_schema
 
@@ -702,7 +714,7 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_list_schemas_empty(self):
         table = self.catalog.get_table('test_db.users')
         with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table):
-            with patch.object(table.schema_manager, '_list_versioned_files', return_value=[]):
+            with patch.object(type(table.metadata_reader()), 'list_schemas', return_value=[]):
                 self.assertEqual([], json.loads(self._run_table_command_success('list-schemas', 'test_db.users')))
                 self.assertIn('No schemas', self._run_table_command_success(
                     'list-schemas', 'test_db.users', '-f', 'table'))
@@ -777,6 +789,7 @@ class CliTableTest(unittest.TestCase):
                 f.write(original)
 
     def test_cli_table_schemas_permission_error(self):
+        self._use_python_metadata()
         identifier, table = self._create_schema_table()
         file_io = table.file_io
         original = type(file_io).read_file_utf8
@@ -813,9 +826,9 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_snapshot_basic(self):
         """Test basic table snapshot via CLI."""
         # Simulate CLI command: paimon -c <config> table snapshot test_db.users
-        manager = self.catalog.get_table('test_db.users').snapshot_manager()
+        table = self.catalog.get_table('test_db.users')
         # A second lookup could observe a different concurrent commit.
-        with patch.object(SnapshotManager, 'get_latest_snapshot', wraps=manager.get_latest_snapshot) as latest:
+        with patch.object(type(table), 'latest_snapshot', wraps=table.latest_snapshot) as latest:
             output = self._run_table_command_success('snapshot', 'test_db.users')
         latest.assert_called_once_with()
         
@@ -861,6 +874,7 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(['3', '0', '0'], rows[1].split()[-3:])
 
     def test_cli_table_list_snapshots_limit(self):
+        self._use_python_metadata()
         identifier, _ = self._create_snapshot_table()
         original = SnapshotManager.get_snapshot_by_id
         
@@ -874,6 +888,7 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([1, 2], [s['id'] for s in snapshots])
 
     def test_cli_table_list_snapshots_skips_expired(self):
+        self._use_python_metadata()
         identifier, _ = self._create_snapshot_table()
         original = SnapshotManager.get_snapshot_by_id
         
@@ -969,6 +984,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('snapshot', err.lower())
 
     def test_cli_table_snapshot_permission_error(self):
+        self._use_python_metadata()
         with patch.object(SnapshotManager, 'get_snapshot_by_id', side_effect=PermissionError('access denied')):
             for args in (('snapshot', 'test_db.users', '--snapshot-id', '2'),
                          ('list-snapshots', 'test_db.users', '-f', 'json')):

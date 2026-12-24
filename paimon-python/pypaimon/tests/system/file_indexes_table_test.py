@@ -47,7 +47,7 @@ V2 = bytes.fromhex(
 
 @pytest.fixture
 def catalog(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri()})
+    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri(), 'native.enabled': False})
     _create_table(catalog)
     return catalog
 
@@ -56,8 +56,7 @@ def _create_table(catalog):
     catalog.create_database('db', False)
     schema = Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('列🙂', pa.int32()), ('pt', pa.string())]),
-        partition_keys=['pt'], options={'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                                        'read.native.enabled': 'true'})
+        partition_keys=['pt'])
     catalog.create_table('db.t', schema, False)
 
 
@@ -144,7 +143,7 @@ def test_literal_file_names_use_fuse_mount(tmp_path, separator, cached):
     logical = tmp_path / 'logical'
     mount = tmp_path / 'mount'
     warehouse = logical.as_uri().replace('file:///', 'file:/', 1)
-    catalog = CatalogFactory.create({'warehouse': warehouse})
+    catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': 'false'})
     file_io = FuseLocalFileIO(warehouse, str(mount))
     catalog.file_io = CachingFileIO(file_io, LocalMemoryCacheManager(1024 * 1024)) if cached else file_io
     _create_table(catalog)

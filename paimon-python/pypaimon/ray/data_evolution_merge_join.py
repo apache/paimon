@@ -433,7 +433,7 @@ def build_self_merge_delete_ds(
                 GlobalIndexSearchMode.FULL.value,
         }
     target_ds = read_paimon(
-        target_identifier, catalog_options,
+        target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
         _preserve_current_schema=True,
         **read_kwargs,
@@ -500,7 +500,7 @@ def build_matched_update_ds(
     projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
 
     target_ds = read_paimon(
-        target_identifier, catalog_options,
+        target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
     )
     update_schema = build_update_schema(target_pa_schema, update_cols, row_id_name)
@@ -568,7 +568,7 @@ def build_matched_delete_ds(
     projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
 
     target_ds = read_paimon(
-        target_identifier, catalog_options,
+        target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
     )
     delete_schema = build_delete_schema(row_id_name)
@@ -968,7 +968,7 @@ def build_not_matched_insert_ds(
         unmatched = source_renamed.repartition(num_partitions)
     else:
         target_ds = read_paimon(
-            target_identifier, catalog_options,
+            target_identifier, catalog_options, _for_merge=True,
             projection=list(target_on), snapshot_id=snapshot_id,
         )
         target_renamed = target_ds.rename_columns(

@@ -38,6 +38,7 @@ table = fixtures.table
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.python_read
 def test_ray_applies_exact_row_filter_before_worker_top_k(table, ray_cluster, batch, mode, refine):
     scalar_index(table)
     table.raw_table = table.raw_table.copy({

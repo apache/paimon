@@ -20,11 +20,11 @@
 import pyarrow as pa
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.table import _native_variant_write_supported
-from pypaimon.execution.native.write.native_commit import create_native_write_table, from_native_commit_messages
+from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.write.native_update import (
     _dictionary_value_type, _native_row_id_table, _native_update_columns_supported,
-    _native_update_formats_supported, _supported_upsert_key_type,
+    _supported_upsert_key_type,
 )
 from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
@@ -35,7 +35,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
 
     target_keys, source_keys = _normalize_on(on)
     self_merge = _is_self_merge(table, source, target_keys, source_keys)
-    if not_matched and (table.options.video_frame_fields() or not _native_variant_write_supported(table)):
+    if not_matched and table.options.video_frame_fields():
         return None
     native_table = _native_row_id_table(table)
     if native_table is None:
@@ -45,43 +45,18 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     if _is_table_like(source) and not self_merge:
         # The source can be an append or PK table; only the target requires DE.
         from pypaimon.execution.native.table import (_native_blob_view_supported)
-        from pypaimon.table.file_store_table import FileStoreTable
-        if (type(source) is not FileStoreTable
-                or not _native_update_formats_supported(source)
+        from pypaimon.table.table_factory import is_rust_table
+        if (not is_rust_table(source)
                 or source.options.video_frame_fields()
                 or (source.is_primary_key_table and not source.trimmed_primary_keys)):
             return None
-        from pypaimon.read.scan_config import _validate_scan_mode
-        _validate_scan_mode(source)
         if not _native_blob_view_supported(source, source.field_names):
-            return None
-        # Core resolves a full snapshot or PyPaimon's existing timestamp window.
-        # Use the resolved startup mode so companion options that imply a mode
-        # (such as scan.file-creation-time-millis) also fall back to Python.
-        if (source.options.startup_mode() not in (
-                'default', 'latest', 'latest-full', 'from-snapshot',
-                'from-snapshot-full', 'from-timestamp', 'incremental')
-                or any(str(key).startswith('incremental-') and key != 'incremental-between-timestamp'
-                       for key in source.table_schema.options)):
             return None
         from pypaimon.schema.data_types import PyarrowFieldParser
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
         source_fields = source.new_read_builder().with_projection(projection).read_type()
         source_schema = PyarrowFieldParser.from_paimon_schema(source_fields)
-        if source.options.query_auth_enabled:
-            from pypaimon.execution.native.table import (_native_query_auth_supported, _native_table)
-            from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-            if not _rest_catalog_supported(source) or not _native_query_auth_supported(source):
-                return None
-            # A source is a read, not a write. Core obtains a fresh REST grant
-            # and requires it to be unrestricted, as Python plan_all does.
-            native_source = _native_table(source)
-        else:
-            native_source = create_native_write_table(source)
-            if native_source is None:
-                return None
-            from pypaimon.execution.native.table import (_with_native_read_snapshot)
-            native_source = _with_native_read_snapshot(source, native_source)
+        native_source = _native_read_builder(source)
     source, matched, not_matched, context = _prepare(
         table, source, list(matched), list(not_matched), on, source_schema=source_schema)
     if not _native_update_columns_supported(table, _union_update_cols(matched)):
@@ -100,7 +75,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     builder = (native_table.new_batch_write_builder().with_commit_user(commit_user)
                if commit_identifier == BATCH_COMMIT_IDENTIFIER else
                native_table.new_stream_write_builder().with_commit_user(commit_user))
-    writer = builder.new_update()
+    writer = _with_snapshot(table, builder.new_update())
     return NativeTableMergeInto(table, writer, native_source if native_source is not None else source,
                                 list(zip(target_keys, source_keys)),
                                 encoded_matched, encoded_not_matched, commit_identifier)

@@ -50,7 +50,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
             ('value', pa.string()),
         ])
         schema = Schema.from_pyarrow_schema(pa_schema, options={
-            'row-tracking.enabled': 'true',
+            'write-only': 'true', 'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
         })
         cls.catalog.create_table('default.test_row_range_perf', schema, False)

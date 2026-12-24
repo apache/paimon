@@ -19,7 +19,7 @@
 """Access to versioned and physical metadata without exposing storage managers."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, TYPE_CHECKING
+from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
@@ -33,15 +33,16 @@ class _PinnedReadView:
 
     schema: "TableSchema"
     snapshot: Optional["Snapshot"]
-    incremental_range: Optional[Tuple[int, int]]
     branch: str
+    full_scan: bool = False
 
     def restore(self, table: "FileStoreTable") -> "FileStoreTable":
         if table.current_branch() != self.branch:
             table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
         view._read_snapshot = self.snapshot
-        view._read_incremental_range = self.incremental_range
+        if self.full_scan:
+            view._read_full_scan = True
         return view
 
 
@@ -71,9 +72,8 @@ class TableMetadataReader:
         table = self._table
         if not table.is_snapshot_pinned():
             raise ValueError("The table has no pinned read view")
-        return _PinnedReadView(
-            table.schema(), table.resolve_snapshot(), getattr(table, "_read_incremental_range", None),
-            table.current_branch())
+        return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch(),
+                               getattr(table, '_read_full_scan', False))
 
     def consumers(self):
         return self._table.consumer_manager().consumers()

@@ -39,7 +39,9 @@ def rest_catalog(tmp_path):
                                ConfigResponse(defaults={'prefix': 'native-test'}), 'warehouse')
     server.start()
     try:
+        from pypaimon.execution.native.runtime import native_runtime_available
         catalog = CatalogFactory.create({
+            'native.enabled': native_runtime_available(),
             'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
             'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
         catalog.create_database('default', True)
@@ -189,7 +191,10 @@ def test_native_rest_reuses_python_data_token(
     with patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}):
         with patch.object(server, '_table_token_handle',
                           wraps=server._table_token_handle) as load:
-            token_file_io(table).valid_token()
+            with patch('pypaimon.catalog.rest.rest_token_file_io.RESTApi.load_table_token',
+                       side_effect=AssertionError('unexpected Python token request')):
+                token_file_io(table).valid_token()
+            assert token_file_io(table).api_instance is None
             baseline = NativeTable.from_rest_response(
                 _resolved_rest_table_response(table), database='default', table='t',
                 rest_options=_catalog_options(table))
@@ -303,7 +308,7 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path, recorded_
 
     from pypaimon.catalog.catalog_context import CatalogContext
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+    from pypaimon.catalog.rust_catalog import RustCatalogLoader
     from pypaimon.common.options.options import Options
     from pypaimon.execution.native.read.plan import (native_plan)
 
@@ -362,7 +367,8 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path, recorded_
         table.table_path = response['path']
         table.catalog_environment = CatalogEnvironment(
             identifier=table.identifier, uuid=response['id'], supports_version_management=True,
-            catalog_loader=RESTCatalogLoader(CatalogContext.create_from_options(Options(options))),
+            catalog_loader=RustCatalogLoader(
+                CatalogContext.create_from_options(Options(options)), config_required=False),
             rest_table_response=json.dumps(response))
         with patch.object(catalog_server, '_table_snapshot_handle',
                           return_value=catalog_server._mock_response(reply, 200)):

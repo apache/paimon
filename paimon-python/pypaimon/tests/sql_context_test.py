@@ -100,7 +100,7 @@ class SQLContextTest(unittest.TestCase):
 
 def _create_sequence_field_table(tmp_path, sequence_fields, other_column="other_ts", *, legacy_empty_name=False):
     options = {"warehouse": str(tmp_path)}
-    catalog = CatalogFactory.create(options)
+    catalog = CatalogFactory.create({**options, "native.enabled": not legacy_empty_name})
     catalog.create_database("db", False)
     ctx = SQLContext()
     ctx.register_catalog("paimon", options)
@@ -160,14 +160,16 @@ def test_rename_ignores_trailing_sequence_separator(tmp_path):
     assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0"
 
 
-def test_rename_sequence_field_to_trailing_empty_name(tmp_path):
+def test_rename_sequence_field_rejects_empty_name(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
-    catalog.alter_table("db.t", [
-        SchemaChange.rename_column("ts", " ts"),
-        SchemaChange.rename_column(" ts", ""),
-    ])
-    assert _read_sequence_field_table(options, '""') == [{"": 10, "amount": 100}]
-    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0, "
+    before = _read_sequence_field_table(options, "ts")
+    with pytest.raises(RuntimeError, match="non-whitespace character"):
+        catalog.alter_table("db.t", [
+            SchemaChange.rename_column("ts", " ts"),
+            SchemaChange.rename_column(" ts", ""),
+        ])
+    assert _read_sequence_field_table(options, "ts") == before
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0, ts"
 
 
 def test_rename_sequence_fields_reuses_temporary_name(tmp_path):

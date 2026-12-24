@@ -196,6 +196,8 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
 
     base_type = type_name.split('(')[0].strip()
 
+    if base_type in ('BLOB', 'BINARY', 'VARBINARY'):
+        return value_str.encode('utf-8')
     if base_type in integer_types:
         return int(value_str)
     if base_type in float_types:

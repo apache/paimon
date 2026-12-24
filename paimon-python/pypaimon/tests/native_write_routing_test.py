@@ -69,18 +69,23 @@ def _writer(table, native_writer, partition=None):
 def test_native_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl, catalogless):
     from pypaimon.execution.native.table import _resolved_schema_file_io_options
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.rust_table import RustTable
+    from pypaimon.catalog.rust_catalog import RustCatalogLoader
 
     table = _table(tmp_path, use_native=True)
     options = table.catalog_environment.catalog_loader.context().options
     if impl is not None:
         options.data['fs.oss.impl'] = impl
     options.data['fs.oss.securityToken'] = 'test-token'
-    table = FileStoreTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
-                           table.table_schema, None if catalogless else table.catalog_environment)
+    if not catalogless:
+        context = table.catalog_environment.catalog_loader.context()
+        table.catalog_environment.catalog_loader = RustCatalogLoader(context, config_required=False)
+    table = RustTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
+                      table.table_schema, None if catalogless else table.catalog_environment)
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
+            patch('pypaimon.execution.native.table._table_catalog', return_value=None), \
             patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True):
         assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
         write_options = module.Table.from_resolved_schema.call_args[1]['options']
@@ -171,14 +176,14 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     module.write_paimon_dataset = Mock()
     dataset = object()
     with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}), \
-            patch.object(writer, '_new_python_writer', side_effect=AssertionError('Python writer')):
+            patch('pypaimon.write.backend_dispatch.create_python_write', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
                                 static_partition=partition) is None
     module.write_paimon_dataset.assert_called_once_with(
         dataset, table, overwrite=True, concurrency=3, ray_remote_args={'num_cpus': 2},
         hash_fixed_precluster='map_groups', static_partition={'pt': 'builder'} if partition is None else partition)
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
     underlying.close.assert_not_called()
 
 
@@ -195,7 +200,7 @@ def test_native_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, over
     planner = options['postpone_bucket_planner']
     assert planner.current_plan().as_dict() == ({} if plan is None else {('a',): 4})
     assert options['static_partition'] == ({} if overwrite else None)
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
 
 
 @pytest.mark.parametrize('native_writer', [False, True])
@@ -236,7 +241,7 @@ def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
         for count in (True, False, 0, -1, 1.0, '1', None):
             with pytest.raises(ValueError, match='positive integer'):
                 writer.roll_before_group_if_needed(count)
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
     underlying.close.assert_not_called()
 
 
@@ -249,7 +254,7 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
     assert underlying.write_arrow.call_args[0][0].schema.names == SCHEMA.names
     underlying.with_write_type.assert_not_called()
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
 
 
 @pytest.mark.parametrize('full_input', [False, True])
@@ -264,7 +269,7 @@ def test_append_write_type_preserves_input_routing_columns_for_core(tmp_path, fu
     assert actual.schema.names == data.schema.names
     assert actual.to_pylist() == data.to_pylist()
     assert bucket is None
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
 
 
 @pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
@@ -324,11 +329,9 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     table = _table(None, catalog=catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    module.PaimonCatalog = Mock()
+    native_catalog = Mock()
     resolved = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    module.PaimonCatalog.return_value.get_table.return_value = resolved
+    native_catalog.get_table.return_value = resolved
     resolved.location.return_value = table.table_path
     resolved.uuid.return_value = (
         'replacement-uuid' if invalid == 'fresh-uuid' else table.catalog_environment.uuid)
@@ -340,9 +343,10 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
         'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
     captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
     captured.copy_with_resolved_schema.return_value = captured
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
+    with patch('pypaimon.execution.native.table._table_catalog', return_value=native_catalog), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
         result = create_native_write_table(table)
+    native_catalog.get_table.assert_called_once_with(('default', 't'))
     resolved.copy_with_resolved_schema.assert_not_called()
     if invalid is not None:
         assert result is None

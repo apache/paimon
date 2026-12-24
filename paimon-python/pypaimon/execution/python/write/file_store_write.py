@@ -249,8 +249,8 @@ class FileStoreWrite:
             self._check_bucket_count(partition)
 
         def max_seq_number():
-            default = -1 if self.table.is_primary_key_table else 1
-            return self._seq_number_stats(partition).get(bucket, default)
+            # DataFileMeta.getMaxSequenceNumber returns -1 for an empty bucket.
+            return self._seq_number_stats(partition).get(bucket, -1)
 
         # Dedicated Blob files are an append-table layout. PK tables with
         # managed BLOB columns require packs and references attached to their
@@ -272,7 +272,7 @@ class FileStoreWrite:
         elif self._has_managed_blob_columns() and self.table.is_primary_key_table:
             raise NotImplementedError(
                 'Primary-key Blob writes require the native writer; '
-                'enable write.native.enabled and write Arrow batches')
+                'enable native.enabled and write Arrow batches')
         elif self._has_vector_columns() and options.with_vector_format():
             return DataVectorWriter(
                 table=self.table,

@@ -30,6 +30,9 @@ from pypaimon.table.row.row_kind import RowKind
 from pypaimon.write.write_dispatch import NativeTableWrite
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.fixture(
     params=[
         pytest.param(False, marks=pytest.mark.python_write, id='python'),
@@ -59,7 +62,11 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
         'scan.native-plan.enabled': 'false',
     }
     settings.update(options or {})
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    # The explicit-null fixture exercises Python metadata. Rust options are string pairs.
+    explicit_null = 'rowkind.field' in settings and settings['rowkind.field'] is None
+    if native and explicit_null:
+        settings.pop('rowkind.field')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table(
         'default.events',
@@ -87,7 +94,7 @@ def new_builder(table, fixed=False):
 def assert_backend(writer, native):
     assert isinstance(writer, NativeTableWrite) == native
     if native:
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         from pypaimon_rust import BatchTableWrite, StreamTableWrite
         assert isinstance(writer._native_writer, (BatchTableWrite, StreamTableWrite))
 
@@ -122,7 +129,7 @@ def test_object_delete_across_commits(tmp_path, native, bucket, options):
     table, _ = make_table(
         tmp_path, native, bucket, {'postpone.default-bucket-num': '1', **options}
     )
-    if 'rowkind.field' in options:
+    if 'rowkind.field' in options and not native:
         # Creation retains explicit nulls; table.copy() would remove this key.
         assert 'rowkind.field' in table.options.options.to_map()
         assert table.options.options.to_map()['rowkind.field'] is None

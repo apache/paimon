@@ -57,7 +57,7 @@ from pypaimon.utils.range import Range
 def _search_table(schema):
     return SimpleNamespace(
         fields=schema.fields, primary_keys=schema.primary_keys, partition_keys=schema.partition_keys,
-        options=CoreOptions.from_dict(schema.options), table_schema=schema)
+        options=CoreOptions(Options(schema.options), native_execution=False), table_schema=schema)
 
 
 class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
@@ -451,10 +451,6 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         class _ScanTable:
             table_schema = schema
             fields = schema.fields
-
-            def copy_without_time_travel(self, options):
-                copied_options.append(options)
-                return self
 
             def new_read_builder(self):
                 source_snapshots.append(self._read_snapshot)

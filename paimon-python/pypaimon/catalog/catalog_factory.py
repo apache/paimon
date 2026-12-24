@@ -68,15 +68,40 @@ class CatalogFactory:
     CATALOG_REGISTRY = _CatalogRegistry()
 
     @staticmethod
+    def _rust_catalog(catalog_class, context, config_required):
+        # Only the two built-in registrations opt in. A replacement in the
+        # registry must keep its own construction and routing semantics.
+        if not context.options.get(CatalogOptions.NATIVE_ENABLED):
+            return None
+        metastore = context.options.get(CatalogOptions.METASTORE)
+        if metastore == "rest":
+            from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+            if catalog_class is not RESTCatalog:
+                return None
+        elif metastore != "filesystem" or catalog_class is not FileSystemCatalog:
+            return None
+
+        from pypaimon.catalog.rust_catalog import RustCatalog
+        return RustCatalog.create(context, config_required)
+
+    @staticmethod
     def create(catalog_options: Dict) -> Catalog:
         identifier = catalog_options.get(CatalogOptions.METASTORE.key(), "filesystem")
         catalog_class = CatalogFactory.CATALOG_REGISTRY.get(identifier)
         if catalog_class is None:
             raise ValueError("Unknown catalog identifier: {}. "
                              "Available types: {}".format(identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
-        if identifier in ("jdbc", "rest"):
-            return catalog_class(CatalogContext.create_from_options(Options(catalog_options)))
-        return catalog_class(Options(catalog_options))
+        options = Options(catalog_options)
+        if identifier in ("filesystem", "rest"):
+            context = CatalogContext.create_from_options(options)
+            catalog = CatalogFactory._rust_catalog(catalog_class, context, True)
+            if catalog is not None:
+                return catalog
+            if identifier == "rest":
+                return catalog_class(context)
+        if identifier == "jdbc":
+            return catalog_class(CatalogContext.create_from_options(options))
+        return catalog_class(options)
 
     @staticmethod
     def create_from_context(
@@ -89,6 +114,10 @@ class CatalogFactory:
             raise ValueError(
                 "Unknown catalog identifier: {}. Available types: {}".format(
                     identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
+        if identifier in ("filesystem", "rest"):
+            catalog = CatalogFactory._rust_catalog(catalog_class, context, config_required)
+            if catalog is not None:
+                return catalog
         if identifier == "filesystem":
             return catalog_class(context.options, context)
         if identifier == "rest":

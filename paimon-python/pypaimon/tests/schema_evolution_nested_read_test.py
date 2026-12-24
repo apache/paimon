@@ -484,23 +484,16 @@ class SchemaEvolutionNestedContainerTest(_NestedBase):
         rows = self._read_sorted(table)
         self.assertEqual(rows[0]['m'], [('k', {'a': 1, 'b': 'x', 'c': None})])
 
-    def test_array_wrapper_token_validated(self):
-        # The token consumed when descending through an ARRAY must be
-        # 'element'; an unknown step must not silently mutate the schema.
-        elem = pa.struct([('a', pa.int64())])
-        s0 = pa.schema([('id', pa.int64()), ('arr', pa.list_(elem))])
-        self._create('ntok_arr', s0)
-        with self.assertRaises(RuntimeError) as cm:
-            self.catalog.alter_table(
-                'default.ntok_arr',
-                [SchemaChange.add_column(['arr', 'wrong', 'c'], AtomicType('INT'))],
-                False)
-        self.assertIn('arr.wrong.c', str(cm.exception))
-        # The canonical token still works.
+    def test_array_wrapper_consumes_one_path_component(self):
+        row = pa.struct([('a', pa.int64())])
+        self._create('ntok_arr', pa.schema([('id', pa.int64()), ('arr', pa.list_(row))]))
         self.catalog.alter_table(
             'default.ntok_arr',
-            [SchemaChange.add_column(['arr', 'element', 'c'], AtomicType('INT'))],
+            [SchemaChange.add_column(['arr', 'placeholder', 'b'], AtomicType('INT')),
+             SchemaChange.add_column(['arr', 'element', 'c'], AtomicType('INT'))],
             False)
+        nested = self.catalog.get_table('default.ntok_arr').field_dict['arr'].type.element
+        self.assertEqual([field.name for field in nested.fields], ['a', 'b', 'c'])
 
     def test_array_element_type_update(self):
         # The canonical path for promoting an array's element type descends
@@ -593,21 +586,16 @@ class SchemaEvolutionNestedContainerTest(_NestedBase):
         self.assertEqual(actual.to_pylist(), [
             decimal.Decimal('12345678901234567890123456789012345.68')])
 
-    def test_map_wrapper_token_validated(self):
-        # The token consumed when descending through a MAP must be 'value'.
-        val = pa.struct([('a', pa.int64())])
-        s0 = pa.schema([('id', pa.int64()), ('m', pa.map_(pa.string(), val))])
-        self._create('ntok_map', s0)
-        with self.assertRaises(RuntimeError) as cm:
-            self.catalog.alter_table(
-                'default.ntok_map',
-                [SchemaChange.add_column(['m', 'wrong', 'c'], AtomicType('INT'))],
-                False)
-        self.assertIn('m.wrong.c', str(cm.exception))
+    def test_map_wrapper_consumes_one_path_component(self):
+        row = pa.struct([('a', pa.int64())])
+        self._create('ntok_m', pa.schema([('id', pa.int64()), ('m', pa.map_(pa.string(), row))]))
         self.catalog.alter_table(
-            'default.ntok_map',
-            [SchemaChange.add_column(['m', 'value', 'c'], AtomicType('INT'))],
+            'default.ntok_m',
+            [SchemaChange.add_column(['m', 'placeholder', 'b'], AtomicType('INT')),
+             SchemaChange.add_column(['m', 'value', 'c'], AtomicType('INT'))],
             False)
+        nested = self.catalog.get_table('default.ntok_m').field_dict['m'].type.value
+        self.assertEqual([field.name for field in nested.fields], ['a', 'b', 'c'])
 
 
 class SchemaEvolutionConstructedToStringTest(_NestedBase):

@@ -267,18 +267,10 @@ def _prepare_metadata_tables(connection, schemas):
     return tables
 
 
-def _metadata_write_tables(tables):
-    # Resolve each companion's own location, including on existing REST tables.
-    # OSS may resolve to Jindo, which cannot create data directories or write
-    # commit manifests through the native backend.
-    return {
-        name: table.copy({
-            "write.native.enabled": "false",
-            "commit.native.enabled": "false",
-        })
-        if str(table.location()).startswith("oss://") else table
-        for name, table in tables.items()
-    }
+def _initial_import_table(table):
+    # The initial tags and BTree commits require exactly one APPEND per component.
+    # Keep automatic compaction out of this commit without changing table defaults.
+    return table.copy({"write-only": "true"})
 
 
 def _commit_metadata(
@@ -294,7 +286,7 @@ def _commit_metadata(
     component_snapshots = [
         (tables["episodes"].identifier, episodes_snapshot_id),
     ]
-    snapshot_id = _append_arrow(tables["datasets"], metadata["datasets_table"])
+    snapshot_id = _append_arrow(_initial_import_table(tables["datasets"]), metadata["datasets_table"])
     _require_initial_snapshot("datasets", snapshot_id)
     component_snapshots.append((tables["datasets"].identifier, snapshot_id))
     frames_table = connection.catalog.get_table(frames_identifier)

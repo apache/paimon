@@ -18,10 +18,9 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _native_variant_write_supported
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.table.bucket_mode import BucketMode
@@ -43,20 +42,7 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
             or table.bucket_mode() not in (BucketMode.HASH_FIXED, BucketMode.HASH_DYNAMIC,
                                            BucketMode.BUCKET_UNAWARE,
                                            BucketMode.CROSS_PARTITION,
-                                           BucketMode.POSTPONE_MODE)
-            # The format matters only when this write emits INPUT changelogs.
-            # Batch overwrites suppress them because they cannot be committed.
-            or (table.options.changelog_file_format() not in (None, 'parquet')
-                and table.options.changelog_producer() == ChangelogProducer.INPUT
-                and (stream or static_partition is None))
-            or table.options.file_format() != 'parquet'
-            or table.options.video_frame_fields()):
-        return None
-    # Rust 0.5.0 emits zero sequence bounds for ordinary bucketed append files.
-    # Java compaction needs advancing ranges to preserve their append order.
-    if not table.is_primary_key_table and table.bucket_mode() == BucketMode.HASH_FIXED:
-        return None
-    if not _native_variant_write_supported(table):
+                                           BucketMode.POSTPONE_MODE)):
         return None
     native_table = create_native_write_table(table)
     if native_table is None:
@@ -108,12 +94,12 @@ class NativeTableWrite:
 
     def with_write_type(self, write_cols):
         names = validate_write_columns(write_cols)
-        if self.table.is_primary_key_table:
+        if self.table.is_primary_key_table and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE:
             if len(names) == len(self._table_schema.names) and set(names) == set(self._table_schema.names):
                 # Python treats a complete PK write type as the unchanged table
                 # schema. It does not configure a PK column-subset writer.
                 return self
-            raise ValueError('Column-subset primary-key writes require the Python executor')
+            raise ValueError('Column-subset primary-key writes require the sparse-update merge engine')
         self._configure_native('with_write_type', names)
         self._schema = pa.schema([self._table_schema.field(name) for name in names])
         self._write_cols = names

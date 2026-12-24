@@ -154,6 +154,8 @@ def test_escaped_partition_sidecar_reads_do_not_require_the_primary_file(tmp_pat
     finally:
         writer.close()
     _remove_primaries(messages)
+    if native_read:
+        table = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True}).get_table('default.t')
     assert _read(table, ['id', 'value', '_ROW_ID'], 25, native_read).to_pydict() == {
         'id': [25], 'value': ['v25'], '_ROW_ID': [25]}
 
@@ -257,7 +259,7 @@ def test_sidecars_store_logical_nested_map_and_variant_values(tmp_path, layout):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     assert table.options.native_write_enabled()
-    assert isinstance(writer, NativeTableWrite) == (layout != 'variant')
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()

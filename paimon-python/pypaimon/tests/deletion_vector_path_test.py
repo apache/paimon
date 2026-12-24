@@ -70,7 +70,8 @@ def _table(tmp_path, layout, first_partition='a', partition_type=None, legacy_pa
     table = catalog.get_table('db.t')
     # Seed through Python with deterministic row-id ordering. Updates and
     # reads below exercise the configured backend against Java index paths.
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    seed = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': False})
+    builder = seed.get_table('db.t').new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pydict({
@@ -179,10 +180,11 @@ def test_bucket_dv_requires_java_directory(tmp_path, planner, wrong_directory):
 
 @pytest.mark.parametrize('file_uri', [False, True])
 @pytest.mark.parametrize('escaped_root', [False, True])
+@pytest.mark.python_read
 def test_floating_bucket_dv_does_not_search_python_directory(tmp_path, file_uri, escaped_root):
     if escaped_root:
         tmp_path = tmp_path / 'root%2Fdir'
-    table = _table(tmp_path, 'bucket', 0.1, pa.float32()).copy({'read.native.enabled': 'false'})
+    table = _table(tmp_path, 'bucket', 0.1, pa.float32())
     _delete(table, [0])
     entry = _entries(table, 2)[0]
     factory = table.path_factory()

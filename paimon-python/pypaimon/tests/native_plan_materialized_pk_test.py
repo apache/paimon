@@ -314,6 +314,7 @@ def test_first_row_sorted_materialized_and_l0_merge_natively(tmp_path, batch_siz
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options={
         'bucket': '1', 'merge-engine': 'first-row', 'file.format': 'parquet',
         'deletion-vectors.enabled': 'true', 'deletion-vectors.merge-on-read': 'true',
+        'pk-clustering-override': 'true', 'clustering.columns': 'id',
         'source.split.target-size': target_size, 'source.split.open-file-cost': '1b',
         'read.batch-size': str(batch_size),
     }), False)

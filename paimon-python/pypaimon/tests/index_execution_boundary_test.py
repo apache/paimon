@@ -53,7 +53,7 @@ from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourc
 from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
 
 # These are transport contracts, so retaining their original class identity
@@ -78,7 +78,7 @@ schema = TableSchema(fields=[
     DataField(1, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT'))),
     DataField(2, 'body', AtomicType('STRING')),
 ], primary_keys=['id'], options={
-    'bucket': '1', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
+    'bucket': '1',
     'pk-btree.index.columns': 'id', 'pk-vector.index.columns': 'embedding',
     'fields.embedding.pk-vector.index.type': 'ivf-flat',
     'pk-full-text.index.columns': 'body',
@@ -91,7 +91,7 @@ assert [(value.column, value.field_id, value.family) for value in definitions] =
 ]
 
 with TemporaryDirectory() as directory, ExitStack() as stack:
-    table = FileStoreTable(FileIO.get(directory), Identifier('default', 'indexed'), directory,
+    table = RustTable(FileIO.get(directory), Identifier('default', 'indexed'), directory,
                            schema, CatalogEnvironment(catalog_loader=object()))
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)
@@ -130,10 +130,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         prefix = 'pypaimon.execution.native.read.' + module
         stack.enter_context(patch(prefix + '.native_runtime_available', return_value=True))
         stack.enter_context(patch(prefix + '._native_table', return_value=native_table))
-    stack.enter_context(patch('pypaimon.execution.native.read.native_vector_search._catalog_metastore',
-                              return_value='rest'))
-    stack.enter_context(patch('pypaimon.execution.native.read.native_full_text_search._rest_catalog_supported',
-                              return_value=True))
     wire_plan = object()
     convert = stack.enter_context(patch(
         'pypaimon.execution.native.read.native_search_plan._plan_to_native', return_value=wire_plan))
@@ -151,7 +147,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         assert type(plan) is expected_plan and plan.splits() == []
         answer = read.read_plan(plan)
         assert answer.snapshot_id == 0 and answer.splits == ()
-        assert scan._python_executor is None and read._python_executor is None
         assert convert.call_args[0][0] is plan
         reader.read_plan.assert_called_with(wire_plan)
     search_builder.with_vector_column.assert_called_with('embedding')
@@ -164,7 +159,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         assert error is failure
     else:
         raise AssertionError('Native query failure was hidden')
-    assert read._python_executor is None
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 """
     result = subprocess.run(

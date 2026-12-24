@@ -779,10 +779,9 @@ MP4 videos use timestamp seeks verified against their sample table and returned 
 Decoder replicas share read-only timelines; uniform timing is stored compactly.
 Unsupported timelines or mismatched timestamps fall back to TorchCodec exact mode.
 
-With `pypaimon-rust` installed, LeRobot defaults to Rust frame lookup and table reads
-unless native read/planning options are explicitly configured. Set
-`table = table.copy({"read.native.enabled": "false"})` to use Python.
-Reads stay on the selected snapshot; unavailable or unsupported native paths use Python.
+LeRobot uses the table's execution backend for frame lookup and reads.
+To use Python, open the catalog with `native.enabled=false`. Reads stay on the
+selected snapshot.
 
 Set `table = table.copy({"read.video.max-open-decoders": "8"})` before
 constructing the dataset to limit cached decoders per camera per worker (default: 16).

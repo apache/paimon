@@ -34,9 +34,10 @@ def test_preparation_preserves_empty_results(result):
     assert dispatch.try_prepare_native(lambda: result) is result
 
 
-def test_preparation_failure_allows_fallback():
+def test_preparation_failure_propagates():
     factory = Mock(side_effect=ImportError('optional runtime unavailable'))
-    assert dispatch.try_prepare_native(factory) is None
+    with pytest.raises(ImportError, match='optional runtime unavailable'):
+        dispatch.try_prepare_native(factory)
     factory.assert_called_once_with()
 
 
@@ -102,23 +103,10 @@ def test_merge_failure_never_replays_python(phase):
     python_merge.assert_not_called()
 
 
-def test_writer_fallback_stops_before_the_first_native_mutation():
-    native = Mock()
-    python = object()
-    owner = SimpleNamespace(
-        _python_writer=None, _written=False, _native_writer=native,
-        _new_python_writer=Mock(return_value=python))
-    assert dispatch.switch_writer_to_python(owner) is python
-    assert dispatch.switch_writer_to_python(owner) is python
-    native.close.assert_called_once_with()
-    owner._new_python_writer.assert_called_once_with()
-
-    committed_owner = SimpleNamespace(
-        _python_writer=None, _written=True, _native_writer=Mock(), _new_python_writer=Mock())
-    with pytest.raises(RuntimeError, match='after native data was written'):
-        dispatch.switch_writer_to_python(committed_owner)
-    committed_owner._native_writer.close.assert_not_called()
-    committed_owner._new_python_writer.assert_not_called()
+def test_native_writer_has_no_backend_switch():
+    from pypaimon.write.write_dispatch import NativeTableWrite
+    assert not hasattr(NativeTableWrite, '_switch_to_python')
+    assert not hasattr(dispatch, 'switch_writer_to_python')
 
 
 @pytest.mark.parametrize(('backend', 'forbidden'), [('python', 'native'), ('native', 'python')])

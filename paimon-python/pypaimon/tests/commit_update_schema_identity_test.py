@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
@@ -31,26 +31,25 @@ from pypaimon.tests.global_index_update_action_test import _index_entry
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.python.write.global_index_update_checker import scan_global_index_entries
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.execution_defaults
 _ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
-def _commit(table, messages, native=False):
+def _seed_indexes(catalog, table, entries):
+    # These synthetic index entries contain no source-file metadata. Publish
+    # them with the fixture writer, then test the selected committer separately.
+    fixture = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
+    _commit(fixture.get_table(table.identifier), [CommitMessage((), 0, [], index_adds=entries)], False)
+
+
+def _commit(table, messages, native):
     commit = table.new_batch_write_builder().new_commit()
     try:
-        row_id_update = any(file.first_row_id is not None for message in messages for file in message.new_files)
-        if native and not row_id_update:
-            with patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
-                       side_effect=AssertionError('Python fallback')):
-                commit.commit(messages)
-        else:
-            with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
-                       side_effect=AssertionError('Row-ID publication requires Python validation')):
-                commit.commit(messages)
-            if native:
-                assert commit._native_commit is None
-                assert commit._python_commit is not None
+        other = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit' if native else
+                 'pypaimon.execution.native.write.native_commit.create_native_commit')
+        with patch(other, side_effect=AssertionError('Unexpected commit backend')):
+            commit.commit(messages)
     finally:
         commit.close()
 
@@ -62,19 +61,18 @@ def _commit(table, messages, native=False):
 @pytest.mark.parametrize('action', ['THROW_ERROR', 'DROP_PARTITION_INDEX', 'IGNORE'])
 def test_commit_resolves_updated_index_columns_by_file_schema(
         native_rest_catalog, native, evolution, stale_handle, keep_baseline, action):
-    catalog = native_rest_catalog
+    catalog = native_rest_catalog if native else CatalogFactory.create({
+        **native_rest_catalog.context.options.to_map(), 'native.enabled': False})
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.identity', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         'global-index.column-update-action': action,
     }), False)
     original = catalog.get_table('default.identity')
     writer = original.new_batch_write_builder().new_write()
     try:
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))
-        _commit(original, writer.prepare_commit())
+        _commit(original, writer.prepare_commit(), native)
     finally:
         writer.close()
     if evolution == 'rename':
@@ -84,7 +82,7 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
             SchemaChange.drop_column('value'), SchemaChange.add_column('value', AtomicType('INT'))])
     latest = catalog.get_table('default.identity')
     index_field = latest.fields[1]
-    _commit(latest, [CommitMessage((), 0, [], index_adds=[_index_entry('identity.index', (), index_field.id)])])
+    _seed_indexes(catalog, latest, [_index_entry('identity.index', (), index_field.id)])
     before = latest.snapshot_manager().get_latest_snapshot()
     # Prepare externally with IGNORE so the committer, rather than the updater,
     # has to enforce its current policy against the latest index manifest.
@@ -107,7 +105,7 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
     if not keep_baseline:
         for message in messages:
             message.check_from_snapshot = None
-    target = (original if stale_handle else latest).copy({'commit.native.enabled': str(native).lower()})
+    target = original if stale_handle else latest
     # Reject updates to removed field IDs even when a new field has the same name.
     dropped_update = evolution == 'drop_readd'
     if dropped_update or action == 'THROW_ERROR':
@@ -143,31 +141,30 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
 @pytest.mark.parametrize('action', ['THROW_ERROR', 'DROP_PARTITION_INDEX', 'IGNORE'])
 @pytest.mark.parametrize('deleted', ['affected', 'other', 'both'])
 def test_explicit_index_deletion_does_not_exempt_other_indexes(native_rest_catalog, native, action, deleted):
-    catalog = native_rest_catalog
+    catalog = native_rest_catalog if native else CatalogFactory.create({
+        **native_rest_catalog.context.options.to_map(), 'native.enabled': False})
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.index_deletes', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         'global-index.column-update-action': action,
     }), False)
     table = catalog.get_table('default.index_deletes')
     writer = table.new_batch_write_builder().new_write()
     try:
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))
-        _commit(table, writer.prepare_commit())
+        _commit(table, writer.prepare_commit(), native)
     finally:
         writer.close()
     affected = _index_entry('affected.index', (), table.fields[1].id)
     other = _index_entry('other.index', (), table.fields[0].id)
-    _commit(table, [CommitMessage((), 0, [], index_adds=[affected, other])])
+    _seed_indexes(catalog, table, [affected, other])
     before = table.snapshot_manager().get_latest_snapshot()
     source = table.copy({'global-index.column-update-action': 'IGNORE'})
     messages = source.new_batch_write_builder().new_update().new_update_by_row_id().update_columns(
         pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
     deletions = [affected] if deleted == 'affected' else [other] if deleted == 'other' else [affected, other]
     messages.append(CommitMessage((), 0, [], index_deletes=[replace(entry, kind=1) for entry in deletions]))
-    target = table.copy({'commit.native.enabled': str(native).lower()})
+    target = table
     if action == 'THROW_ERROR' and deleted == 'other':
         with pytest.raises(Exception, match='globally indexed columns'):
             _commit(target, messages, native)

@@ -133,7 +133,17 @@ def test_lossy_temporal_row_key_does_not_overwrite_existing_rows(
     original = PythonTableUpsert._upsert_row_partition
     with patch.object(PythonTableUpsert, '_upsert_row_partition', autospec=True, side_effect=original) as fallback:
         update = builder.new_update().with_update_type(['value'])
-        messages = update.upsert_by_key([row], ['key'], 17) if stream else update.upsert_by_key([row], ['key'])
+
+        def upsert():
+            return update.upsert_by_key([row], ['key'], 17) if stream else update.upsert_by_key([row], ['key'])
+
+        if native:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                upsert()
+            fallback.assert_not_called()
+            assert _rows(latest) == before
+            return
+        messages = upsert()
         fallback.assert_called_once()
     assert messages and all(message.check_from_snapshot is None for message in messages)
     publisher = latest.new_stream_write_builder() if stream else latest.new_batch_write_builder()
@@ -187,8 +197,15 @@ def test_integer_row_keys_are_not_reinterpreted_as_existing_temporal_keys(native
     fields = Schema.from_pyarrow_schema(pa.schema([('key', source_type), ('value', pa.int32())])).fields
     original = PythonTableUpsert._upsert_row_partition
     with patch.object(PythonTableUpsert, '_upsert_row_partition', autospec=True, side_effect=original) as fallback:
-        messages = target.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
-            [GenericRow([value, 99], fields)], ['key'])
+        update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+        rows = [GenericRow([value, 99], fields)]
+        if native:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                update.upsert_by_key(rows, ['key'])
+            fallback.assert_not_called()
+            assert _rows(latest) == [{'key': initial, 'value': 10, '_ROW_ID': 0}]
+            return
+        messages = update.upsert_by_key(rows, ['key'])
         fallback.assert_called_once()
     assert messages and all(message.check_from_snapshot is None for message in messages)
     latest.new_batch_write_builder().new_commit().commit(messages)

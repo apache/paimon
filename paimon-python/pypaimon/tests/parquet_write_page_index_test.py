@@ -240,6 +240,7 @@ def test_vector_parquet_indexes_and_round_trip(tmp_path, file_format, setting):
     assert actual.to_pydict() == data.to_pydict()
 
 
+@pytest.mark.python_write
 def test_vector_parquet_rejects_unsupported_arrow_before_output(tmp_path):
     table, data = _vector_table(tmp_path, 'orc', 'true')
     with patch.object(pa, '__version__', '12.0.1'), \

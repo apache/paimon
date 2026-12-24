@@ -17,15 +17,14 @@
 
 """Select execution implementations before data is read or published.
 
-Only preparation belongs in the fallback boundary. An execution failure must
-reach the caller: a writer or committer may already have produced side effects.
-The independent plan/read/write/commit options keep their existing meaning.
+A selected writer keeps its execution backend throughout its lifetime.
+A native preparation or execution failure must reach the caller.
 """
 
 import logging
 import sys
 
-from pypaimon.catalog.catalog_exception import TableNoPermissionException
+from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 logger = logging.getLogger(__name__)
@@ -46,15 +45,12 @@ def propagate_fork_safety_error(error):
 
 
 def try_prepare_native(factory, *args, **kwargs):
-    """Return a prepared executor, or None when preparation permits fallback."""
+    """Factories may decline an unsupported operation. Never retry an error in Python."""
     try:
         return factory(*args, **kwargs)
     except Exception as error:
         propagate_fork_safety_error(error)
-        if isinstance(error, TableNoPermissionException):
-            raise
-        logger.debug('Native execution preparation failed; using Python: %s', error)
-        return None
+        raise
 
 
 def create_python_write(table, commit_user, static_partition=None, stream=False,
@@ -102,10 +98,8 @@ def _prepare_write(table, commit_user, static_partition, stream,
             return create_native_write(
                 table, commit_user, static_partition, stream,
                 restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
-        native = try_prepare_native(prepare)
-        if native is not None:
-            from pypaimon.write.write_dispatch import NativeTableWrite
-            return NativeTableWrite.from_native(native)
+        from pypaimon.write.write_dispatch import NativeTableWrite
+        return NativeTableWrite.from_native(require_native(try_prepare_native(prepare), 'table write'))
 
 
 def initialize_write(owner, table, commit_user, static_partition=None, stream=False,
@@ -155,27 +149,13 @@ def prepare_batch_write(owner):
     return owner._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
-def switch_writer_to_python(owner):
-    """Switch only before the native writer has accepted its first mutation."""
-    if owner._python_writer is not None:
-        return owner._python_writer
-    if owner._written:
-        raise RuntimeError('Cannot switch to the Python writer after native data was written')
-    owner._native_writer.close()
-    owner._native_writer = None
-    owner._python_writer = owner._new_python_writer()
-    return owner._python_writer
-
-
 def create_postpone_bucket_planner(table, known_num_buckets=None):
     """Resolve metadata before Ray materializes or writes any input."""
     if table.options.native_write_enabled():
         def prepare():
             from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
             return create_native_postpone_bucket_planner(table, known_num_buckets)
-        native = try_prepare_native(prepare)
-        if native is not None:
-            return native
+        return require_native(try_prepare_native(prepare), 'postpone bucket planning')
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
     return PythonPostponeBucketPlanner(table, known_num_buckets=known_num_buckets)
 
@@ -186,9 +166,7 @@ def create_input_router(table, bucket_plan=None):
         def prepare():
             from pypaimon.execution.native.write.input_routing import create_native_input_router
             return create_native_input_router(table, bucket_plan)
-        native = try_prepare_native(prepare)
-        if native is not None:
-            return native
+        return require_native(try_prepare_native(prepare), 'fixed bucket routing')
     if bucket_plan is not None:
         from pypaimon.execution.python.write.input_routing import PostponeFixedBucketInputRouter
         return PostponeFixedBucketInputRouter(table, bucket_plan)
@@ -200,12 +178,8 @@ def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
     """Select routing to dynamic bucket assigners before a task receives rows."""
     if table.options.native_write_enabled():
         from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner_router
-        try:
-            native = create_native_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
-        except NotImplementedError:
-            native = None
-        if native is not None:
-            return native
+        return require_native(create_native_dynamic_bucket_assigner_router(
+            table, num_channels, num_assigners), 'dynamic bucket routing')
     from pypaimon.execution.python.write.input_routing import PythonDynamicBucketAssignerRouter
     return PythonDynamicBucketAssignerRouter(table, num_channels, num_assigners)
 
@@ -215,13 +189,9 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
     """Select restoration before assignment; authorization failures are terminal."""
     if table.options.native_write_enabled():
         from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner
-        # Resolving the writer snapshot can authorize and read HASH metadata.
-        # Only an explicitly unsupported environment returns None; never turn
-        # an authorization/restoration exception into another backend attempt.
         native = create_native_dynamic_bucket_assigner(
             table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
-        if native is not None:
-            return native
+        return require_native(native, 'dynamic bucket assignment')
     from pypaimon.execution.python.write.input_routing import PythonDynamicBucketAssigner
     return PythonDynamicBucketAssigner(
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
@@ -234,27 +204,19 @@ def load_postpone_bucket_metadata(table):
             from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
             planner = create_native_postpone_bucket_planner(table)
             return None if planner is None else planner.current_plan().as_dict()
-        metadata = try_prepare_native(prepare)
-        if metadata is not None:
-            return metadata
+        return require_native(try_prepare_native(prepare), 'postpone bucket metadata')
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
     return PythonPostponeBucketPlanner._load_bucket_metadata(table)
 
 
 def prepare_native_commit(owner, messages, *, batch=False):
-    if owner._python_commit is not None or not owner.table.options.native_commit_enabled():
-        return None
-
-    # Native publication lacks REST leases and duplicate file filtering. Select the backend
-    # before any mutation, independently of the data writer.
-    if (owner.table.options.rest_commit_retry_acquire_lock() is True
-            or owner.table.options.commit_discard_duplicate_files() is True):
+    if not owner.table.options.native_commit_enabled():
         return None
 
     def prepare():
         from pypaimon.execution.native.write.commit import prepare_native_commit as prepare_commit
         return prepare_commit(owner, messages, batch=batch)
-    return try_prepare_native(prepare)
+    return require_native(try_prepare_native(prepare), 'table commit')
 
 
 def prepare_native_write_operation(operation, table, commit_user, *args, **kwargs):
@@ -280,22 +242,20 @@ def prepare_native_write_operation(operation, table, commit_user, *args, **kwarg
             # rewriting implementation in the Native adapter.
             TableUpdateByRowId.register(native_update.NativeTableUpdateByRowId)
         return native
-    return try_prepare_native(prepare)
+    return require_native(try_prepare_native(prepare), operation)
 
 
 def prepare_native_merge_into(*args, **kwargs):
-    # MERGE preparation can consume user input. Preserve its existing boundary:
-    # only an explicit unsupported result selects Python; failures propagate.
     from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    return create_native_merge_into(*args, **kwargs)
+    return require_native(create_native_merge_into(*args, **kwargs), 'MERGE INTO')
 
 
 def create_merge_batch_transform(operation, *args, native_enabled=False, **kwargs):
     """Select the joined-batch executor before a Ray task consumes input."""
     if native_enabled:
         from pypaimon.execution.native.runtime import native_runtime_available
-        native_enabled = native_runtime_available()
-    if native_enabled:
+        if not native_runtime_available():
+            unsupported_native('MERGE INTO requires pypaimon-rust')
         from pypaimon.execution.native.write import merge_transform
     else:
         from pypaimon.execution.python.write import merge_transform
@@ -321,6 +281,8 @@ def create_python_row_id_delete(table, precomputed=None):
 
 def create_python_shard_updator(table, projection, columns, commit_user, shard=0, shard_count=1, *, splits=None):
     """Initialize the Python shard resources only after backend selection."""
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     return ShardTableUpdator(table, projection, columns, commit_user, shard, shard_count, splits=splits)
 
@@ -343,15 +305,24 @@ def create_python_merge_into_operation(
         commit_user=commit_user, commit_identifier=commit_identifier)
 
 
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count):
-    """Select the direct shard constructor's backend before capturing files."""
+def check_update_access(table):
+    """Check access before external work such as ALTER TABLE or a Ray job."""
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.table import _native_table
+        _native_table(table)._authorize_update()
+        return
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
+
+
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
+    """Select the direct shard constructor's backend before capturing files."""
     native = prepare_native_write_operation(
-        'shard_update', table, commit_user, projection, columns, shard, shard_count)
+        'shard_update', table, commit_user, projection, columns, shard, shard_count, plan=plan)
     if native is not None:
         return native
-    return create_python_shard_updator(table, projection, columns, commit_user, shard, shard_count)
+    return create_python_shard_updator(table, projection, columns, commit_user, shard, shard_count,
+                                       splits=None if plan is None else plan.splits())
 
 
 def create_row_id_plan_execution(table, plan):
@@ -359,54 +330,45 @@ def create_row_id_plan_execution(table, plan):
     if table.options.native_write_enabled():
         from pypaimon.execution.native.write.row_id_plan import create_native_row_id_plan, NativeRowIdPlan
         native = create_native_row_id_plan(table, plan)
-        if native is not None:
-            return NativeRowIdPlan(table, plan, native=native)
+        return NativeRowIdPlan(table, plan, native=require_native(native, 'row ID planning'))
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
     return PythonRowIdPlan(plan)
 
 
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
     """Select one incremental updater before capturing target files."""
-    from pypaimon.write.update_validation import _authorize_update
-    _authorize_update(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if isinstance(precomputed, CapturedRowIdPlan):
         _validate_captured_row_id_plan(table, precomputed)
-        if table.options.native_write_enabled():
-            from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
-            native = create_native_update_by_row_id(table, commit_user, commit_identifier, precomputed)
-            if native is not None:
-                return native
-    if precomputed is None:
-        native = prepare_native_write_operation('update_by_row_id', table, commit_user, commit_identifier)
-        if native is not None:
-            return native
+    elif precomputed is not None and table.options.native_write_enabled():
+        unsupported_native('row ID update with Python file metadata')
+    if table.options.native_write_enabled():
+        return prepare_native_write_operation('update_by_row_id', table, commit_user, commit_identifier, precomputed)
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)
 
 
 def create_row_id_delete_execution(table, precomputed=None):
     """Select one deleter, reusing captured metadata when supplied."""
-    from pypaimon.write.update_validation import _authorize_update
-    _authorize_update(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if isinstance(precomputed, CapturedRowIdPlan):
         _validate_captured_row_id_plan(table, precomputed)
-        if table.options.native_write_enabled():
-            from pypaimon.execution.native.write.native_update import create_native_row_id_delete
-            native = create_native_row_id_delete(table, precomputed)
-            if native is not None:
-                return native
-    if precomputed is None and table.options.native_write_enabled():
-        def prepare():
-            from pypaimon.execution.native.write.native_update import create_native_row_id_delete
-            return create_native_row_id_delete(table)
-        native = try_prepare_native(prepare)
-        if native is not None:
-            return native
+    elif precomputed is not None and table.options.native_write_enabled():
+        unsupported_native('row ID delete with Python file metadata')
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.native_update import create_native_row_id_delete
+        native = try_prepare_native(create_native_row_id_delete, table, precomputed)
+        return require_native(native, 'row ID delete')
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     return create_python_row_id_delete(table, precomputed)
 
 
 def _validate_captured_row_id_plan(table, captured):
+    from pypaimon.table.table_factory import is_rust_table
+    if is_rust_table(table) != is_rust_table(captured.table):
+        raise ValueError('Captured row-ID plan and table must use the same execution backend')
     if (table.location() != captured.table.location()
             or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
             or table.schema().id != captured.table.schema().id
@@ -470,8 +432,6 @@ def commit_table_messages(
         execution, messages = python_commit(owner), non_empty_messages
     else:
         execution, messages = prepared
-    # Mutation is deliberately outside the preparation fallback boundary:
-    # an exception can mean the snapshot was already published.
     return execution.commit(messages, commit_identifier, snapshot_properties=snapshot_properties)
 
 
@@ -523,23 +483,22 @@ def close_table_commit(owner):
 def execute_row_id_conflict_check(table, messages, latest_snapshot_id, check_from_snapshot):
     if table.options.native_commit_enabled():
         from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
-        # Unsupported configurations return None explicitly. Permission or
-        # transport failures must never restart the check in another backend.
-        native = prepare_native_row_id_conflict_check(table, messages)
-        if native is not None:
-            commit, native_messages = native
-            failure = None
+        commit, native_messages = require_native(
+            prepare_native_row_id_conflict_check(table, messages), 'row ID conflict check')
+        failure = None
+        try:
+            commit.check_row_id_conflicts(native_messages, latest_snapshot_id, check_from_snapshot)
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
             try:
-                commit.check_row_id_conflicts(native_messages, latest_snapshot_id, check_from_snapshot)
-            except BaseException as error:
-                failure = error
-                raise
-            finally:
-                try:
-                    commit.close()
-                except BaseException:
-                    if failure is None:
-                        raise
-            return
+                commit.close()
+            except BaseException:
+                if failure is None:
+                    raise
+        return
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
     from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts as check
     check(table, messages, latest_snapshot_id, check_from_snapshot)

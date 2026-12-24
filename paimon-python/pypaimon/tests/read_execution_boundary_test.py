@@ -111,10 +111,10 @@ def test_native_read_scan_and_stream_preparation_do_not_import_python_execution(
             catalog = CatalogFactory.create({'warehouse': path})
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
-                pa.schema([('id', pa.int32())]), options={
-                    'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
-                }), False)
-            table = catalog.get_table('default.lazy')
+                pa.schema([('id', pa.int32())])), False)
+            from pypaimon.table.rust_table import RustTable
+            base = catalog.get_table('default.lazy')
+            table = RustTable(base.file_io, base.identifier, base.table_path, base.table_schema)
             builder = table.new_read_builder()
             with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True), \
                     patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
@@ -150,7 +150,7 @@ def test_python_read_entrypoints_do_not_import_native_execution():
         from pypaimon import CatalogFactory, Schema
 
         with tempfile.TemporaryDirectory() as path:
-            catalog = CatalogFactory.create({'warehouse': path})
+            catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())]), options={

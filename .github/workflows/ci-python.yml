@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build pypaimon-rust 0.6.0rc2
+    name: Build pypaimon-rust 0.6.0rc2 with native bindings
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -53,6 +53,35 @@ jobs:
           python3 -m venv /tmp/packaging
           source /tmp/packaging/bin/activate
           python -m pip install 'maturin>=1.9.4,<2'
+          # Apply the upstream fixes to 0.6.0 RC2 until the release includes them.
+          patches=(
+            fa2238f1e31436480225d0a16cedee3594fb6432  # paimon-rust #1800
+            062c1658e358a16a376ab5bfeadc0b146bf4fb43  # paimon-rust #1802
+            6257448887f12ae7f62c9808cd34f656cd7a2a36  # paimon-rust #1775
+            5c3e92d0b89a55d9a5edbe4ad9d626c858d7bc2f  # paimon-rust #1806
+            ac52e7edf38060b11ced47f69e273073db4493e2  # paimon-rust #1809
+            00f026f0711f171c09e429679c72d43fcca3be9f  # paimon-rust #1810
+            d388db6e84b05d1e3c449950a89c1b0ce433ec8f  # paimon-rust #1811
+            9736de78bd3b9311861b9dec0f332877ae1c2b11  # paimon-rust #1812
+            c4ec0d9ea1d85060485953375f7937ec253cbf5b  # paimon-rust #1813
+            e2023e9e6ddba3a764e5d6bcb47f2e4b74c8e144  # paimon-rust #1816
+            54c41b548f168b87747bf06238cd44fd512b7b85  # paimon-rust #1817
+            e802523f5f38d92f811102243f62d275cb74b613  # paimon-rust #1818
+            3b361d8299bc7fe0e6b6beeaec7668b918ff6115  # paimon-rust #1504
+            6f24be313365a1eb9bcbcc91bde952ab2fbdc7ac  # paimon-rust #1798
+            6f166df53c8f8f6ef164707eb7844b50afdda725  # paimon-rust #1801
+            e9d4cf8463b8c46803ee1fe04f28d3d54683aebe  # paimon-rust #1819
+            cbda2cb813621289a3c513b76626a5cc5fbf4468  # paimon-rust #1820
+            7b510559d97a733878d958c45a10ca6e299253a9  # paimon-rust #1821
+            f21b343f17ba6adaba38b118cc700fea38a70d2f  # paimon-rust #1794
+            92e2072cd236c5f128d064b1e97d7da109621913  # paimon-rust #1822
+            bee4b05d418ee24833158bb1a5f5e1e720974f4a  # paimon-rust #1824
+            872e018ad32a9fa5e55aefe44402596e2a9a055f  # paimon-rust #1825
+          )
+          # The container runs as a different user from the checkout owner.
+          git config --global --add safe.directory "$PWD"
+          git fetch --no-tags --depth=2 origin "${patches[@]}"
+          git cherry-pick --no-commit "${patches[@]}"
           python scripts/python_release_version.py --tag v0.6.0-rc2 --pyproject bindings/python/pyproject.toml
           maturin build --locked --strip --compatibility linux -m bindings/python/Cargo.toml -i python --out wheels
           sha256sum wheels/*.whl

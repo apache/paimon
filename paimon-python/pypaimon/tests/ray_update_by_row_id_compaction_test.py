@@ -50,14 +50,13 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     pa_schema = pa.schema([('id', pa.int32()), ('name', pa.string()), ('age', pa.int32())])
     de_options = {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }
 
     @classmethod
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
-        cls.catalog_options = {'warehouse': os.path.join(cls.tempdir, 'warehouse')}
+        # This suite injects retries into the Python FileStoreCommit and conflict rewriter.
+        cls.catalog_options = {'warehouse': os.path.join(cls.tempdir, 'warehouse'), 'native.enabled': False}
         cls.catalog = CatalogFactory.create(cls.catalog_options)
         cls.catalog.create_database('default', True)
         cls.initialized_here = not ray.is_initialized()
@@ -101,6 +100,9 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pydict()
 
     def _compact_all_data_files(self, table, partition_filter=None):
+        from pypaimon.tests.data_evolution_test_helpers import python_compaction_table
+
+        table = python_compaction_table(table)
         read = table.new_read_builder().with_projection(list(table.field_names) + ['_ROW_ID'])
         read.with_partition_filter(partition_filter)
         plan = read.new_scan().plan_all()

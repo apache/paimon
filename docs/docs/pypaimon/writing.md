@@ -90,19 +90,13 @@ the same method. Changing a builder affects only operations created afterward.
 
 ### Native Write and Commit
 
-On Python 3.10+, `pypaimon-rust>=0.5.0` is installed by default.
-`write.native.enabled` and `commit.native.enabled` both default to `true`,
-selecting Rust for supported Parquet/BLOB writes and REST snapshot publication.
-Set either option to `false` to select its Python execution path.
-With the 0.5.0 Native runtime, ordinary fixed-bucket append tables use Python
-writers to retain advancing file sequence ranges for Java compaction.
-Configured shredded VARIANT columns use Python writes and updates to retain the
-nested Parquet field IDs required by Java readers. Direct updates that write only
-ordinary columns can still use Native execution.
-Data Evolution commits containing retained row-ID
-files use Python publication so each snapshot attempt validates the written
-field IDs against its current schema. Native writes and update preparation
-remain available; this selection happens before any snapshot mutation.
+On Python 3.10+, `native.enabled=true` defaults to Rust for supported writes and
+filesystem and REST snapshot publication. This includes fixed-bucket append writes and shredded
+VARIANT writes and updates. Set `native.enabled=false` when creating the catalog
+to use Python for both writing and committing.
+
+For Data Evolution commits that retain row IDs, Rust validates written field
+IDs against the current schema on each snapshot attempt.
 Batch and stream writers retain the same
 prepare-and-commit lifecycle. Native commits also support overwrite,
 `truncate_table()`, `truncate_partitions()` and commit callbacks.
@@ -141,7 +135,10 @@ supported by the Native path.
 The same Native selection applies to direct construction of `TableWrite`,
 `BatchTableWrite`, `StreamTableWrite` and `PostponeFixedBucketBatchTableWrite`.
 Their public classes, constructor signatures and Arrow/Pandas batch overrides
-are preserved. Python execution is initialized only when that backend is selected.
+are preserved. An unsupported operation or a failed native write or commit raises
+an error. Select `native.enabled=false` when opening the catalog or table to use
+Python for the entire operation. A failed commit can already have published its
+snapshot. Check its outcome before retrying.
 
 `write_ray()` uses the shared Python coordinator and lets workers select Native
 writers. For postpone fixed-bucket writes, overwrite plans use the new input
@@ -173,9 +170,9 @@ Batch `prepare_commit()` accepts no arguments and can be called once. Stream
 `prepare_commit(identifier)` requires an integer-like value in the signed
 64-bit range. These call boundaries are the same for Python and Native writers.
 
-Native commit selection requires a standard REST catalog and a reconstructible
-built-in FileIO. Other catalogs and custom Python FileIO implementations retain
-the Python path. Binary partition keys require `partition.legacy-name=false` for
+Native commits support standard filesystem and REST catalogs and tables
+opened with `Table.from_path()`. JDBC catalogs and custom Python FileIO
+implementations use Python. Binary partition keys require `partition.legacy-name=false` for
 portable names across implementations.
 
 To replace data, configure overwrite on the write builder before creating the

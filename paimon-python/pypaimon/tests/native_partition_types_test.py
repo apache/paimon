@@ -38,10 +38,9 @@ _PARTITIONS = [
 
 
 def _table(tmp_path, partition_type, mode='append', native=True, placement='local', extra_options=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': native})
     catalog.create_database('db', True)
-    options = {'partition.legacy-name': 'false', 'write.native.enabled': str(native).lower(),
-               'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'}
+    options = {'partition.legacy-name': 'false'}
     if mode == 'pk':
         options['bucket'] = '1'
     elif mode == 'evolution':
@@ -131,24 +130,21 @@ def test_native_evolution_updates_use_typed_partition_values(tmp_path, partition
 
 
 @pytest.mark.native_plan
-@pytest.mark.python_plan
-@pytest.mark.python_read
 @pytest.mark.parametrize('partition_type', [pa.float32(), pa.float64()])
 @pytest.mark.parametrize('legacy', [False, True])
 def test_native_non_finite_partitions_use_java_names_for_python_reads(tmp_path, partition_type, legacy):
     table, schema = _table(tmp_path, partition_type, extra_options={
-        'partition.legacy-name': str(legacy).lower(),
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+        'partition.legacy-name': str(legacy).lower()})
     rows = [dict(id=i, p=value, value=i) for i, value in enumerate([float('inf'), float('-inf'), 1.5])]
     messages = _write(table, schema, rows)
     paths = [file.file_path for message in messages for file in message.new_files]
     assert paths and all(table.file_io.exists(path) for path in paths)
     for name in ['Infinity', '-Infinity', '1.5']:
         assert any('/p=' + name + '/' in path for path in paths)
-    assert _read(table) == rows
+    reader = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': False})
+    assert _read(reader.get_table('db.t')) == rows
 
 
-@pytest.mark.python_write
 @pytest.mark.native_plan
 @pytest.mark.parametrize('partition_type,values,names', _PARTITIONS[2:])
 @pytest.mark.parametrize('legacy', [False, True])
@@ -160,7 +156,8 @@ def test_python_binary_partitions_use_java_paths_and_native_reads(tmp_path, part
     for message in messages:
         for file in message.new_files:
             assert table.file_io.exists(file.file_path)
-    assert _read(table) == rows
+    reader = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': True})
+    assert _read(reader.get_table('db.t')) == rows
 
 
 @pytest.mark.native_plan

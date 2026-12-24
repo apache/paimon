@@ -274,7 +274,7 @@ class FixedBucketInputRouter(PartitionKeyExtractor):
         # the existing zero result without needing the Hive hash algorithm.
         if self.bucket_function == 'hive' and self.num_buckets > 1:
             raise NotImplementedError(
-                'Hive bucket functions require the native writer; enable write.native.enabled')
+                'Hive bucket functions require the native writer; enable native.enabled')
 
     def _mod_bucket(self, value):
         # Java reads the zeroed fixed-width slot for NULL; Python's modulo

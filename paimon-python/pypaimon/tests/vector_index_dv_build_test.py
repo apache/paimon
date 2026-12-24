@@ -80,6 +80,7 @@ def search(table, batch=False, refine=False, **kwargs):
 
 @pytest.mark.parametrize('index_type', VINDEX_IDENTIFIERS)
 @pytest.mark.parametrize('all_deleted', [False, True])
+@pytest.mark.python_write
 def test_build_preserves_physical_ids_after_deletion(tmp_path, index_type, all_deleted):
     table = create_table(tmp_path, null_vector=True)
     # Overlapping column files must not duplicate IDs or re-add deleted rows.
@@ -119,6 +120,7 @@ def test_native_search_excludes_deletions_before_and_after_build(table, metric, 
 @pytest.mark.python_write
 @pytest.mark.python_commit
 @pytest.mark.parametrize('batch', [False, True])
+@pytest.mark.python_write
 def test_python_ivfpq_search_keeps_live_null_vectors_out_of_results(tmp_path, batch):
     pytest.importorskip('paimon_vindex')
     schema = pa.schema([('id', pa.int64()), ('embedding', pa.list_(pa.float32()))])

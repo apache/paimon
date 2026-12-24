@@ -30,7 +30,21 @@ if TYPE_CHECKING:
 
 
 def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
+    from pypaimon.catalog.rust_catalog import native_filesystem_supported
+    from pypaimon.common.options import Options
+    from pypaimon.common.options.config import CatalogOptions
     from pypaimon.table.file_store_table import FileStoreTable
+
+    options = Options(file_io_options or {})
+    if options.get(CatalogOptions.NATIVE_ENABLED):
+        from pypaimon.common.native_support import unsupported_native
+        from pypaimon.execution.native.runtime import native_runtime_available
+        from pypaimon.table.rust_table import RustTable
+        if not native_filesystem_supported(str(table_path)):
+            unsupported_native('filesystem scheme for table path')
+        if not native_runtime_available():
+            unsupported_native('pypaimon-rust is unavailable')
+        return RustTable.from_path(table_path, file_io_options)
     return FileStoreTable.from_path(table_path, file_io_options)
 
 
@@ -38,3 +52,9 @@ def create_table(file_io: "FileIO", identifier: "Identifier", table_path: str,
                  schema: "TableSchema", catalog_environment: "CatalogEnvironment") -> Table:
     from pypaimon.table.file_store_table import FileStoreTable
     return FileStoreTable(file_io, identifier, table_path, schema, catalog_environment)
+
+
+def is_rust_table(table: Table) -> bool:
+    """Only a built-in RustTable owns a native execution context."""
+    from pypaimon.table.rust_table import RustTable
+    return type(table) is RustTable

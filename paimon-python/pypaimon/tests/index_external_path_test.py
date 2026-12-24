@@ -28,8 +28,8 @@ pytestmark = pytest.mark.execution_defaults
 _OPTION = 'global-index.external-paths'
 
 
-def _table(tmp_path, *, dynamic=False, partitioned=False, options=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+def _table(tmp_path, *, dynamic=False, partitioned=False, options=None, native=True):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': native})
     catalog.create_database('db', True)
     table_options = {
         'bucket': '-1', 'file.format': 'parquet',
@@ -129,7 +129,7 @@ def test_python_external_bucket_index_writes_and_reads(tmp_path, dynamic, use_pa
     if use_path_list:
         options[_OPTION] = _multiple_paths(tmp_path)
         roots = {(tmp_path / name).as_uri() for name in ('index-a', 'index-b')}
-    table = _table(tmp_path, dynamic=dynamic, partitioned=use_path_list, options=options)
+    table = _table(tmp_path, dynamic=dynamic, partitioned=use_path_list, options=options, native=False)
     _append(table)
     if not dynamic:
         builder = table.new_batch_write_builder()

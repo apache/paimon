@@ -172,6 +172,38 @@ class ShardTableUpdatorTest(unittest.TestCase):
         self.assertEqual(actual, expected)
         print("\n✅ Test passed! Column d = c + b - a computed correctly!")
 
+    def _create_many_file_groups(self, table_schema):
+        # Each shard plans independently. Keep the same 1,000 five-row file
+        # groups across commits so that the ten shards cover every row once.
+        schema = Schema.from_pyarrow_schema(table_schema, options={
+            'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+            'write-only': 'true',
+        })
+        name = self._create_unique_table_name()
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        builder = table.new_batch_write_builder()
+        batch = pa.table({
+            'a': [1, 2, 3, 4, 5],
+            'b': [10, 20, 30, 40, 50],
+            'c': [100, 200, 300, 400, 500],
+        }, schema=pa.schema(list(table_schema)[:3]))
+        messages = []
+        for _ in range(1000):
+            writer = builder.new_write().with_write_type(['a', 'b', 'c'])
+            try:
+                writer.write_arrow(batch)
+                messages.extend(writer.prepare_commit())
+            finally:
+                writer.close()
+        self.assertEqual(1000, sum(len(message.new_files) for message in messages))
+        commit = builder.new_commit()
+        try:
+            commit.commit(messages)
+        finally:
+            commit.close()
+        return table
+
     def test_compute_column_d_equals_c_plus_b_minus_a2(self):
         """
         Test: Create a table with columns a, b, c, d.
@@ -185,32 +217,8 @@ class ShardTableUpdatorTest(unittest.TestCase):
             ('c', pa.int32()),
             ('d', pa.int32()),
         ])
-        schema = Schema.from_pyarrow_schema(
-            table_schema,
-            options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
-        )
-        name = self._create_unique_table_name()
-        self.catalog.create_table(name, schema, False)
-        table = self.catalog.get_table(name)
-
-        # Step 2: Write initial data for a, b, c columns only
-        for i in range(1000):
-            write_builder = table.new_batch_write_builder()
-            table_write = write_builder.new_write().with_write_type(['a', 'b', 'c'])
-            table_commit = write_builder.new_commit()
-
-            init_data = pa.Table.from_pydict({
-                'a': [1, 2, 3, 4, 5],
-                'b': [10, 20, 30, 40, 50],
-                'c': [100, 200, 300, 400, 500],
-            }, schema=pa.schema([('a', pa.int32()), ('b', pa.int32()), ('c', pa.int32())]))
-
-            table_write.write_arrow(init_data)
-            table_commit.commit(table_write.prepare_commit())
-            table_write.close()
-            table_commit.close()
-
-        # Step 3: Use ShardTableUpdator to compute d = c + b - a
+        table = self._create_many_file_groups(table_schema)
+        write_builder = table.new_batch_write_builder()
         table_update = write_builder.new_update()
         table_update.with_read_projection(['a', 'b', 'c'])
         table_update.with_update_type(['d'])
@@ -277,32 +285,8 @@ class ShardTableUpdatorTest(unittest.TestCase):
             ('b', pa.int32()),
             ('c', pa.int32()),
         ])
-        schema = Schema.from_pyarrow_schema(
-            table_schema,
-            options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
-        )
-        name = self._create_unique_table_name()
-        self.catalog.create_table(name, schema, False)
-        table = self.catalog.get_table(name)
-
-        # Step 2: Write initial data for a, b, c columns only
-        for i in range(1000):
-            write_builder = table.new_batch_write_builder()
-            table_write = write_builder.new_write().with_write_type(['a', 'b', 'c'])
-            table_commit = write_builder.new_commit()
-
-            init_data = pa.Table.from_pydict({
-                'a': [1, 2, 3, 4, 5],
-                'b': [10, 20, 30, 40, 50],
-                'c': [100, 200, 300, 400, 500],
-            }, schema=pa.schema([('a', pa.int32()), ('b', pa.int32()), ('c', pa.int32())]))
-
-            table_write.write_arrow(init_data)
-            table_commit.commit(table_write.prepare_commit())
-            table_write.close()
-            table_commit.close()
-
-        # Step 3: Use ShardTableUpdator to compute d = c + b - a
+        table = self._create_many_file_groups(table_schema)
+        write_builder = table.new_batch_write_builder()
         table_update = write_builder.new_update()
         table_update.with_read_projection(['a', 'b'])
         table_update.with_update_type(['c'])
@@ -651,23 +635,19 @@ class ShardTableUpdatorTest(unittest.TestCase):
             ))
         commit_messages = shard.prepare_commit()
 
-        from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
-        original_try_commit = FileStoreCommit._try_commit
-        captured_args = {}
-
-        def spy_try_commit(self_inner, **kwargs):
-            captured_args.update(kwargs)
-            return original_try_commit(self_inner, **kwargs)
-
-        with patch.object(FileStoreCommit, '_try_commit', spy_try_commit):
-            tc2 = write_builder.new_commit()
-            tc2.commit(commit_messages)
-            tc2.close()
-
-        self.assertTrue(
-            captured_args.get('detect_conflicts', False),
-            "Row-id-check commits must enable conflict detection."
-        )
+        # A concurrent write to the same column must invalidate the shard.
+        concurrent = table.new_batch_write_builder()
+        messages = concurrent.new_update().with_update_type(['b']).update_by_arrow_with_row_id(
+            pa.table({'_ROW_ID': [0], 'b': pa.array([42], type=pa.int32())}))
+        first = concurrent.new_commit()
+        stale = write_builder.new_commit()
+        try:
+            first.commit(messages)
+            with self.assertRaisesRegex(RuntimeError, "multiple 'MERGE INTO'"):
+                stale.commit(commit_messages)
+        finally:
+            first.close()
+            stale.close()
 
     def test_shard_update_ignores_target_file_row_num(self):
         """Regression: a shard maps to exactly one output file, so

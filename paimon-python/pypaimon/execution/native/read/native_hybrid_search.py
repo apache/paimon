@@ -17,34 +17,27 @@
 
 """Transport hybrid queries, captured routes and weighted results to Rust Core."""
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.read.native_search_plan import _unrefined_string_fields
-from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
+from pypaimon.table.table_factory import is_rust_table
 
 
 def _native_builder(builder, executor=None):
     """Qualify the complete request before executing or capturing any route."""
     table = builder._table
-    if type(table) is not FileStoreTable:
+    if not is_rust_table(table):
         return None
-    reject_search_under_query_auth(table)
-    if (not table.options.native_read_enabled()
-            or not table.options.row_tracking_enabled()
+    if (not table.options.row_tracking_enabled()
             or table.is_primary_key_table
             or table.options.file_format() != 'parquet'
-            or not native_runtime_available()
-            or not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table))):
+            or not native_runtime_available()):
         return None
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
         raise ValueError('Distributed search supports only data-evolution tables')
-    native = _native_table(table).new_hybrid_search_builder()
+    native = _with_snapshot(table, _native_table(table).new_hybrid_search_builder())
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
         options = _options_to_native(route.options)
@@ -69,21 +62,6 @@ def try_native_hybrid_search(builder, executor=None):
     if configured is None:
         return None
     table, native = configured
-    if _unrefined_string_fields(builder):
-        # Capture one snapshot for both routes. Centroid vectors still need Rust.
-        results = []
-        for route in _captured_routes(builder, native):
-            search = route.search_builder
-            if executor is None:
-                result = route.execute_local()
-            elif route.route.is_vector():
-                plan = search.new_vector_search_scan().scan()
-                result = search.new_vector_search_read().read_plan(plan, executor=executor)
-            else:
-                plan = search.new_full_text_scan().scan()
-                result = search.new_full_text_read().read_plan(plan, executor=executor)
-            results.append(builder.to_route_result(route, result))
-        return rank_hybrid_results(builder, results)
     # Propagate execution failures: retrying Python can select a newer snapshot.
     if executor is None:
         result = native.execute()
@@ -107,26 +85,14 @@ def try_native_hybrid_routes(builder):
 
 
 def _captured_routes(builder, native):
-    # Core resolves the read view once. Retain ordinary public per-route
-    # builders so callers can still configure them and create scans and reads.
-    # Reconstructing these configurations must not resolve another snapshot.
-    from copy import copy
-    from pypaimon.common.json_util import JSON
-    from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.source.hybrid_search_builder import HybridSearchRouteBuilder
 
-    captured = native.route_builders()
     routes = []
-    for route, native_route in zip(builder._routes, captured):
-        snapshot = native_route.snapshot()
-        snapshot = None if snapshot is None else JSON.from_json(snapshot._to_json(), Snapshot)
-        execution = copy(builder)
-        execution._table = builder._table._copy_with_snapshot(snapshot)
-        search = (execution._new_vector_search_builder(route) if route.is_vector() else
-                  execution._new_full_text_search_builder(route))
-        # Capture the execution engine for separately executed routes, including
-        # range vector and full-text routes of a filesystem hybrid search.
-        search._native_hybrid_route = True
+    for route, native_route in zip(builder._routes, native.route_builders()):
+        search = (builder._new_vector_search_builder(route) if route.is_vector() else
+                  builder._new_full_text_search_builder(route))
+        # Keep the Rust snapshot on the route, including an explicitly empty read.
+        search._native_snapshot = native_route.snapshot()
         routes.append(HybridSearchRouteBuilder(route, search))
     return routes
 

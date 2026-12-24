@@ -262,7 +262,7 @@ def _merge_table(tmp_path, use_native):
     return table
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 @pytest.mark.parametrize('source_key', ['id', 'source_id'])
 @pytest.mark.parametrize('dictionary_key', [False, True])
 def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, use_native, source_key, dictionary_key):
@@ -301,7 +301,7 @@ def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, use_nat
                                's.' + source_key, 's.delta', 's.label'])
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path, use_native):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
     table = _merge_table(tmp_path, use_native)
@@ -326,7 +326,7 @@ def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path, u
                             {'id': 2, 'value': 20, 'payload': 'keep'}]
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 @pytest.mark.parametrize('result_kind', ['chunked', 'wrong_length', 'not_arrow'])
 def test_merge_callable_validates_complete_clause_result(tmp_path, use_native, result_kind):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
@@ -397,7 +397,7 @@ def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
     assert not rows._consumed
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path, use_native):
     from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
     schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])

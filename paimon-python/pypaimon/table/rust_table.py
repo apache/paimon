@@ -1,0 +1,225 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+"""Python views of a Rust table and its versioned metadata."""
+
+from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+from pypaimon.catalog.rust_catalog import validate_tag_retention
+from pypaimon.common.json_util import JSON
+from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.metadata_reader import TableMetadataReader
+from pypaimon.tag.tag import Tag
+
+
+def _snapshot(value):
+    return None if value is None else JSON.from_json(value._to_json(), Snapshot)
+
+
+def _schema(value):
+    return None if value is None else TableSchema.from_json(value.to_json())
+
+
+class RustTable(FileStoreTable):
+    """Keep PyPaimon's builders and return types over the catalog's native table."""
+
+    @classmethod
+    def from_path(cls, table_path, file_io_options=None):
+        import os
+        from pypaimon_rust.datafusion import Table
+        from pypaimon.catalog.rust_catalog import _options_to_native, native_filesystem_path, relative_local_path
+        from pypaimon.common.file_io import FileIO
+        from pypaimon.common.options import Options
+        from pypaimon.execution.native.table import _retain_path_table
+
+        path = native_filesystem_path(str(table_path).rstrip('/'))
+        if relative_local_path(path):
+            path = os.path.abspath(path)
+        file_io = FileIO.get(path, Options(file_io_options or {}))
+        options = _options_to_native(file_io.properties.to_map())
+        native = Table.from_path(path, options=options)
+        table = cls(file_io, cls._path_identifier(path), path, TableSchema.from_json(native.schema_json()))
+        _retain_path_table(table, options, native)
+        return table
+
+    def _native_table(self):
+        from pypaimon.execution.native.table import _native_table
+        return _native_table(self)
+
+    def uuid(self):
+        if self.catalog_environment.uuid:
+            return self.catalog_environment.uuid
+        if self.catalog_environment.catalog_loader is None:
+            # RC2's Table.from_path assigns the placeholder name default.table.
+            return super().uuid()
+        return self._native_table().uuid()
+
+    def metadata_reader(self):
+        return _RustMetadataReader(self)
+
+    def latest_snapshot(self):
+        return _snapshot(self._native_table().latest_snapshot())
+
+    def _travel_to_snapshot(self, options):
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        selectors = {key: str(value) for key, value in options.to_map().items() if key in SCAN_KEYS}
+        if selectors:
+            return _snapshot(self._native_table().snapshot_for_scan(selectors))
+
+    def resolve_snapshot(self):
+        if self.is_snapshot_pinned():
+            return self._read_snapshot
+        return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
+
+    def copy_with_snapshot(self, snapshot):
+        from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        view = self._with_schema(self.table_schema)
+        view._native_handle = vars(self).setdefault('_native_handle', _ProcessLocalHandles())
+        view._read_snapshot = snapshot
+        _native_read_builder(view)  # Validate the original scan options before distribution.
+        return view
+
+    def _copy_read_state(self, view):
+        super()._copy_read_state(view)
+        if '_native_read_snapshot' in vars(self):
+            view._native_read_snapshot = self._native_read_snapshot
+        view._read_full_scan = getattr(self, '_read_full_scan', False)
+
+    def _copy_with_snapshot(self, snapshot):
+        # Explicit metadata reads select the complete state without rewriting options.
+        view = self.copy_with_snapshot(snapshot)
+        view._read_full_scan = True
+        return view
+
+    def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):
+        validate_tag_retention(time_retained)
+        return _table_call(self._native_table().create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
+
+    def replace_tag(self, tag_name, snapshot_id=None, time_retained=None):
+        validate_tag_retention(time_retained)
+        return _table_call(self._native_table().replace_tag, tag_name, snapshot_id, time_retained)
+
+    def rename_tag(self, old_name, new_name):
+        return _table_call(self._native_table().rename_tag, old_name, new_name)
+
+    def delete_tag(self, tag_name):
+        return _table_call(self._native_table().delete_tag, tag_name)
+
+    def get_tag(self, tag_name):
+        tag = self._native_table().get_tag_json(tag_name)
+        return None if tag is None else JSON.from_json(tag, Tag)
+
+    def list_tags(self):
+        return self._native_table().list_tag_names()
+
+    def branch_manager(self):
+        if self.catalog_environment.supports_version_management and self.catalog_environment.catalog_loader:
+            return super().branch_manager()
+        return _RustFileSystemBranchManager(self)
+
+    def rollback_to(self, target):
+        from pypaimon_rust.datafusion import Instant
+        if not isinstance(target, (int, str)):
+            raise ValueError(f"Unsupported rollback target type: {type(target)}")
+        instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
+        try:
+            return _table_call(self._native_table().rollback_to, instant)
+        except Exception as exc:
+            if not self.catalog_environment.supports_version_management:
+                raise
+            raise RuntimeError(f"Failed to rollback table {self.identifier}: {exc}") from exc
+
+    def rollback_to_timestamp(self, timestamp_millis):
+        return _table_call(self._native_table().rollback_to_timestamp, timestamp_millis)
+
+
+class _RustFileSystemBranchManager(FileSystemBranchManager):
+    def __init__(self, table):
+        super().__init__(table.file_io, table.table_path, table.snapshot_manager(), table.tag_manager(),
+                         table.schema_manager, table.current_branch())
+        self._table = table
+
+    def create_branch(self, branch_name, tag_name=None, ignore_if_exists=False):
+        table = self._table._native_table()
+        if ignore_if_exists and table.branch_exists(branch_name):
+            return
+        return _table_call(table.create_branch, branch_name, tag_name)
+
+    def drop_branch(self, branch_name):
+        return _table_call(self._table._native_table().drop_branch, branch_name)
+
+    def rename_branch(self, from_branch, to_branch):
+        return _table_call(self._table._native_table().rename_branch, from_branch, to_branch)
+
+    def branches(self):
+        return self._table._native_table().list_branches()
+
+    def branch_exists(self, branch_name):
+        return self._table._native_table().branch_exists(branch_name)
+
+    def fast_forward(self, branch_name):
+        return _table_call(self._table._native_table().fast_forward, branch_name)
+
+
+class _RustMetadataReader(TableMetadataReader):
+    def schema(self, schema_id):
+        return _schema(self._table._native_table().get_schema(schema_id))
+
+    def latest_schema(self):
+        return _schema(self._table._native_table().latest_schema())
+
+    def list_schemas(self, limit=None):
+        table = self._table._native_table()
+        if limit is None:
+            return [_schema(schema) for schema in table.list_schemas()]
+        schemas = (table.get_schema(i) for i in table.list_schema_ids()[:max(0, limit)])
+        return [_schema(s) for s in schemas if s is not None]
+
+    def snapshot(self, snapshot_id):
+        return _snapshot(self._table._native_table().snapshots_by_id([snapshot_id])[0])
+
+    def list_snapshots(self, limit=None):
+        table = self._table._native_table()
+        ids = table.list_snapshot_ids()
+        if limit is not None:
+            ids = ids[:max(0, limit)]
+        return [_snapshot(s) for s in table.snapshots_by_id(ids) if s is not None]
+
+
+def _table_call(method, *args, **kwargs):
+    from pypaimon_rust.datafusion import CatalogError
+    try:
+        return method(*args, **kwargs)
+    except CatalogError as err:
+        if err.resource_type == 'TAG':
+            if err.code == 404 and method.__name__ == 'rollback_to':
+                raise ValueError(f"Rollback tag '{err.resource_name}' doesn't exist.") from err
+            reason = "doesn't exist" if err.code == 404 else "already exists"
+            raise ValueError(f"Tag '{err.resource_name}' {reason}.") from err
+        if err.resource_type == 'BRANCH' and err.code in (404, 409):
+            reason = "doesn't exist" if err.code == 404 else "already exists"
+            raise ValueError(f"Branch name '{err.resource_name}' {reason}.") from err
+        if err.resource_type == 'SNAPSHOT':
+            if method.__name__ == 'rollback_to':
+                raise ValueError(f"Rollback snapshot '{err.resource_name}' doesn't exist.") from err
+            raise ValueError(f"Snapshot id '{err.resource_name}' doesn't exist.") from err
+        if err.code == 400:
+            raise ValueError(err.message) from err
+        raise

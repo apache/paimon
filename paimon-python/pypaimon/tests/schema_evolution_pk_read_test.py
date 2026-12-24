@@ -229,7 +229,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
     def test_pk_first_row_add_column(self):
         s0 = pa.schema([self._pk('id', pa.int64(), nullable=False),
                         ('v', pa.string())])
-        table = self._create('pk_first_row', s0, 'first-row')
+        table = self._create('pk_first_row', s0, 'first-row', extra={'write-only': 'true'})
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 'v': ['first']}, schema=s0))
 
@@ -407,13 +407,14 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 't0': [5], 'ts': [9], 'v': ['low']}, schema=schema))
 
-        self.catalog.alter_table('default.pk_rename_empty_sequence', [
-            SchemaChange.rename_column('ts', ' ,'),
-            SchemaChange.rename_column(' ,', ''),
-        ])
+        with self.assertRaisesRegex(RuntimeError, "non-whitespace character"):
+            self.catalog.alter_table('default.pk_rename_empty_sequence', [
+                SchemaChange.rename_column('ts', ' ,'),
+                SchemaChange.rename_column(' ,', ''),
+            ])
         table = self.catalog.get_table('default.pk_rename_empty_sequence')
-        self.assertEqual(self._read_sorted(table), [{'id': 1, 't0': 5, '': 10, 'v': 'high'}])
-        self.assertEqual(table.options.sequence_field(), ['t0', ''])
+        self.assertEqual(self._read_sorted(table), [{'id': 1, 't0': 5, 'ts': 10, 'v': 'high'}])
+        self.assertEqual(table.options.sequence_field(), ['t0', 'ts'])
 
     def test_pk_rename_non_trailing_sequence_field_to_empty(self):
         name = 'non_trailing_empty_sequence'
@@ -433,10 +434,11 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         changes = [SchemaChange.rename_column('ts', ' ts'),
                    SchemaChange.rename_column(' ts', ''),
                    SchemaChange.rename_column('other_ts', 'ts')]
-        self.catalog.alter_table('default.' + name, changes)
+        with self.assertRaisesRegex(RuntimeError, "non-whitespace character"):
+            self.catalog.alter_table('default.' + name, changes)
         table = self.catalog.get_table('default.' + name)
-        self.assertEqual([row[''] for row in self._read_sorted(table)], [10])
-        self.assertEqual(table.options.sequence_field(), ['', 't0'])
+        self.assertEqual([row['ts'] for row in self._read_sorted(table)], [10])
+        self.assertEqual(table.options.sequence_field(), ['ts', 't0'])
 
     # -- B11: drop a value column then re-add the same name --------------
 
