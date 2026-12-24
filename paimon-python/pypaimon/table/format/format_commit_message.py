@@ -31,6 +31,7 @@ class FormatTableCommitMessage(BatchCommitMessage):
     file_stats: List[WrittenFile] = field(default_factory=list)
     overwrite_partition: Optional[dict] = None
     staged: bool = False
+    _native_messages: Optional[list] = field(default=None, repr=False, compare=False)
 
     def written_files(self) -> List[WrittenFile]:
         return self.file_stats

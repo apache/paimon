@@ -33,11 +33,13 @@ from pypaimon.api.rest_exception import (
     ServiceUnavailableException,
 )
 from pypaimon.api.semantic_view import UpsertSemanticViewRequest
+from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, TableNotExistException, TableNoPermissionException
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.table.format.format_table import FormatTable
 from pypaimon.table.iceberg.iceberg_table import IcebergTable
@@ -313,8 +315,21 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
 
     @staticmethod
     def create(file_io, table_path, table_schema, catalog_environment):
-        from pypaimon.table.rust_table import RustTable
-        return RustTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
+        from pypaimon.table.table_factory import create_rust_table
+        return create_rust_table(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
+
+    def _create_format_table(self, identifier, metadata, internal_file_io, external_file_io):
+        file_io = external_file_io if metadata.is_external else internal_file_io
+        return self._create_file_table(identifier, metadata, file_io)
+
+    def _create_object_table(self, identifier, metadata, file_io):
+        return self._create_file_table(identifier, metadata, file_io)
+
+    def _create_file_table(self, identifier, metadata, file_io):
+        path = metadata.schema.options[CoreOptions.PATH.key()]
+        environment = CatalogEnvironment(
+            identifier, metadata.uuid, self.catalog_loader(), rest_table_response=metadata.rest_table_response)
+        return self.create(file_io(path), path, metadata.schema, environment)
 
     def file_io_for_data(self, table_path: str, identifier: Identifier):
         """
@@ -361,8 +376,9 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
                 raise TableNoPermissionException(identifier) from e
             except BadRequestException as e:
                 raise IllegalArgumentError(str(e)) from e
-        if isinstance(table, (FormatTable, IcebergTable, ObjectTable)):
-            raise ValueError(f"drop_partitions is not supported for table type '{type(table).__name__}'.")
+        for table_type in (FormatTable, IcebergTable, ObjectTable):
+            if isinstance(table, table_type):
+                raise ValueError(f"drop_partitions is not supported for table type '{table_type.__name__}'.")
         commit = table.new_batch_write_builder().new_commit()
         try:
             commit.truncate_partitions(partitions)

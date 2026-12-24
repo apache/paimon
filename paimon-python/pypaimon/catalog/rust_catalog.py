@@ -174,7 +174,7 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
 
     def _load_data_table(self, identifier: Identifier):
         from pypaimon.execution.native.table import _retain_filesystem_table
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.table.table_factory import create_rust_table
 
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
@@ -186,7 +186,8 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
             table_path = native_table.location()
 
         environment = CatalogEnvironment(identifier=identifier, catalog_loader=self.catalog_loader())
-        table = RustTable(self.file_io, identifier, table_path, table_schema, environment)
+        table = create_rust_table(self.file_io, identifier, table_path, table_schema, environment,
+                                  native_location=native_table.location())
         _retain_filesystem_table(table, self._native, native_table)
         return table
 

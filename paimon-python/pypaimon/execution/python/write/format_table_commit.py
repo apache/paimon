@@ -60,6 +60,8 @@ class PythonFormatTableCommit:
         return True
 
     def commit(self, commit_messages: List[FormatTableCommitMessage]) -> None:
+        if any(msg._native_messages is not None for msg in commit_messages):
+            raise ValueError("Native format messages require a native committer")
         if self._committed:
             raise RuntimeError("FormatTableCommit supports only one commit.")
         self._committed = True
@@ -237,6 +239,8 @@ class PythonFormatTableCommit:
         raise ValueError(f"Cannot overwrite ambiguous partition.default-name in {path}")
 
     def abort(self, commit_messages: List[FormatTableCommitMessage]) -> None:
+        if any(msg._native_messages is not None for msg in commit_messages):
+            raise ValueError("Native format messages require a native committer")
         for msg in commit_messages:
             for path in msg.written_paths:
                 if msg.staged and not path.rsplit("/", 1)[-1].startswith(".data-"):

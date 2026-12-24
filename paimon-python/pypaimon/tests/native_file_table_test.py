@@ -1,0 +1,244 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import pickle
+from unittest.mock import patch
+
+import pyarrow as pa
+import pytest
+
+from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.table import _native_table
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.table.format import FormatTable
+from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
+
+pytestmark = pytest.mark.native_plan
+
+
+def _prepare(builder, data):
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(data)
+        return pickle.loads(pickle.dumps(writer.prepare_commit()))
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, managed):  # noqa: F811
+    cat, server = rest_catalog
+    schema = pa.schema([('id', pa.int64()), ('dt', pa.string())])
+    cat.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, partition_keys=['dt'],
+        options={'type': 'format-table', 'file.format': 'parquet',
+                 'metastore.partitioned-table': str(managed).lower()}), False)
+    with patch.object(server, '_table_handle', wraps=server._table_handle) as requests, \
+            patch('pypaimon.execution.python.write.format_table_write.PythonFormatTableWrite',
+                  side_effect=AssertionError('Python writer')), \
+            patch('pypaimon.execution.python.write.format_table_commit.PythonFormatTableCommit',
+                  side_effect=AssertionError('Python committer')), \
+            patch('pypaimon.execution.python.read.format_table_scan.plan',
+                  side_effect=AssertionError('Python scan')), \
+            patch('pypaimon.execution.python.read.format_table_read.to_arrow',
+                  side_effect=AssertionError('Python reader')):
+        table = cat.get_table('default.t')
+        assert isinstance(table, FormatTable)
+        assert _native_table(table) is _native_table(table, for_write=True)
+        batch = table.new_batch_write_builder()
+        messages = _prepare(batch, pa.table({'id': [1, 2], 'dt': ['a/b', 'b']}, schema=schema))
+        paths = messages[0].written_paths
+        assert len(paths) == 2
+        assert [f.row_count for f in messages[0].written_files()] == [1, 1]
+        assert all(f.file_size > 0 for f in messages[0].written_files())
+        assert all(not table.file_io.exists(p) for p in paths)
+        batch.new_commit().commit(messages)
+        assert all(table.file_io.exists(p) for p in paths)
+
+        overwrite = table.new_batch_write_builder().overwrite({'dt': 'b'})
+        replacement = pa.table({'id': [3], 'dt': ['b']}, schema=schema)
+        discarded = _prepare(overwrite, replacement)
+        overwrite.new_commit().abort(discarded)
+        assert all(table.file_io.exists(p) for p in paths)
+        overwrite.new_commit().commit(_prepare(overwrite, replacement))
+
+        builder = table.new_read_builder().with_partition_filter({'dt': 'b'})
+        splits = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
+        assert [split.partition for split in splits] == [{'dt': 'b'}]
+        native = splits[0]._native_split
+        assert splits[0].file_size == native.total_size() > 0
+        assert native.partition() == splits[0].partition
+        assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [3], 'dt': ['b']}
+        assert requests.call_count == 1
+
+
+def test_filesystem_format_table_uses_native_splits(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int64())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    table = catalog.get_table('default.t')
+    batch = table.new_batch_write_builder()
+    batch.new_commit().commit(_prepare(batch, pa.table({'id': [4]}, schema=schema)))
+    builder = table.new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    assert split._native_split is not None
+    assert builder.new_read().to_arrow([split]).to_pydict() == {'id': [4]}
+
+
+def test_rest_objects_reuse_metadata_and_limit_across_splits(rest_catalog):  # noqa: F811
+    catalog, server = rest_catalog
+    catalog.create_table('default.t', Schema(options={'type': 'object-table'}), False)
+    with patch.object(server, '_table_handle', wraps=server._table_handle) as requests, \
+            patch('pypaimon.execution.python.read.object_table_read.to_arrow',
+                  side_effect=AssertionError('Python listing')):
+        table = catalog.get_table('default.t')
+        builder = table.new_read_builder()
+        splits = builder.new_scan().plan().splits()
+        root = LocalFileIO._to_file(table.location())
+        root.mkdir(parents=True, exist_ok=True)
+        (root / 'b').write_bytes(b'data')
+        rows = builder.new_read().to_arrow(splits)
+        assert rows.schema == OBJECT_TABLE_ARROW_SCHEMA
+        assert 'b' in rows.column('path').to_pylist()
+        worker, restored = pickle.loads(pickle.dumps((table.copy({}), splits)))
+        reader = worker.new_read_builder().with_projection(['name']).with_limit(1).new_read()
+        result = reader.to_arrow(restored * 2)
+        assert result.num_rows == 1 and result.column_names == ['name']
+        assert requests.call_count == 1
+
+
+def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
+    from pypaimon_rust import ReadBuilder
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('default', True)
+    root = tmp_path / 'objects'
+    root.mkdir()
+    catalog.create_table('default.t', Schema(options={'type': 'object-table', 'path': str(root)}), False)
+    table = catalog.get_table('default.t')
+    assert isinstance(table, ObjectTable)
+    assert table.location() == str(root)
+    native = _native_table(table)
+    assert _native_table(table.copy({})) is native
+    builder = table.new_read_builder().with_filter('length = 3').with_projection(['name']).with_limit(1)
+    splits = builder.new_scan().plan().splits()
+    worker, splits = pickle.loads(pickle.dumps((builder, splits)))
+    assert _native_table(worker.table) is not native
+    # Enumeration is deferred to the worker, even when the catalog entry is gone.
+    catalog.drop_table('default.t')
+    (root / 'a').write_bytes(b'text')
+    (root / 'b').write_bytes(b'abc')
+    with patch.object(ReadBuilder, 'new_scan', side_effect=AssertionError('worker replanned splits')):
+        assert worker.new_read().to_arrow(splits).to_pydict() == {'name': ['b']}
+        assert worker.with_limit(0).new_read().to_arrow(splits).column_names == ['name']
+
+
+def test_format_filter_projection_and_empty_overwrite(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('value', pa.string())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt'], options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    table = catalog.get_table('default.t')
+    batch = table.new_batch_write_builder()
+    data = pa.table({'value': ['a', 'b', 'c'], 'id': [1, 2, 3], 'pt': [10, 10, None]})
+    batch.new_commit().commit(_prepare(batch, data))
+    worker = pickle.loads(pickle.dumps(table))
+    read = (worker.new_read_builder().with_partition_filter({'pt': '10'}).with_filter('id > 1')
+            .with_projection({'result': 'value'}).with_limit(1))
+    splits = read.new_scan().plan().splits()
+    assert len(splits) == 1
+    assert read.new_read().to_arrow(splits).to_pydict() == {'result': ['b']}
+    overwrite = worker.new_batch_write_builder().overwrite({'pt': '10'})
+    overwrite.new_commit().commit(_prepare(overwrite, data.slice(0, 0)))
+    read = table.new_read_builder()
+    split, = read.new_scan().plan().splits()
+    assert split.partition == {'pt': None}
+    assert read.new_read().to_arrow([split]).to_pydict() == {'id': [3], 'pt': [None], 'value': ['c']}
+    assert read.new_read().to_arrow([]).schema == read.arrow_schema()
+
+
+def test_catalog_backend_owns_splits_and_commit_messages(rest_catalog):  # noqa: F811
+    catalog, _ = rest_catalog
+    python = CatalogFactory.create(dict(catalog.context.options.to_map(), **{'native.enabled': False}))
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64())]), options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    native = catalog.get_table('default.t')
+    other = python.get_table('default.t')
+    assert type(other) is FormatTable
+    data = pa.table({'id': [1]})
+    batch = native.new_batch_write_builder()
+    messages = _prepare(batch, data)
+    python_batch = other.new_batch_write_builder()
+    with pytest.raises(ValueError, match='native committer'):
+        python_batch.new_commit().commit(messages)
+    with pytest.raises(ValueError, match='native committer'):
+        python_batch.new_commit().abort(messages)
+    batch.new_commit().abort(messages)
+    visible = _prepare(python_batch, data)
+    python_batch.new_commit().commit(visible)
+    with pytest.raises(ValueError, match='native messages'):
+        batch.new_commit().commit(visible)
+    splits = other.new_read_builder().new_scan().plan().splits()
+    assert len(splits) == 1
+    with pytest.raises(ValueError, match='native table'):
+        native.new_read_builder().new_read().to_arrow(splits)
+
+
+def test_format_timestamp_filter_keeps_nanoseconds_before_projection(tmp_path):
+    from pypaimon.common.where_parser import parse_where_clause
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('ts', pa.timestamp('ns')), ('id', pa.int64())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    table = catalog.get_table('default.t')
+    batch = table.new_batch_write_builder()
+    ticks = 1735689600123456789
+    data = pa.table({'ts': [ticks - 1, ticks], 'id': [1, 2]}, schema=schema)
+    batch.new_commit().commit(_prepare(batch, data))
+    literal = '2025-01-01 00:00:00.123456789'
+    predicate = parse_where_clause(f"ts = '{literal}' AND id > 0", table.fields)
+    read = table.new_read_builder().with_filter(predicate).with_projection(['id']).with_limit(1)
+    splits = read.new_scan().plan().splits()
+    assert read.new_read().to_arrow(splits).to_pydict() == {'id': [2]}
+    assert predicate.literals[0].literals == [literal]
+
+
+def test_partitioned_format_scan_ignores_files_outside_partitions(tmp_path):
+    import pyarrow.parquet as pq
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt'], options={'type': 'format-table', 'file.format': 'parquet'}), False)
+    table = catalog.get_table('default.t')
+    pq.write_table(pa.table({'id': [1], 'pt': ['a']}), LocalFileIO._to_file(table.location()) / 'stray.parquet')
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.table({'id': [2], 'pt': ['a']}))
+        writer.abort()
+    finally:
+        writer.close()
+    assert not table.new_read_builder().new_scan().plan().splits()
+    assert not list(tmp_path.rglob('_temporary/**/*.parquet'))

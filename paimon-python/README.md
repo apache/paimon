@@ -12,7 +12,8 @@ Pypaimon requires Python 3.6+.
 
 Python 3.10+ requires `pypaimon-rust>=0.6.0rc2`. To test the release candidate,
 install its wheel before installing PyPaimon. CI builds the wheel from the
-[0.6.0 RC2 tag](https://github.com/apache/paimon-rust/tree/v0.6.0-rc2).
+[0.6.0 RC2 tag](https://github.com/apache/paimon-rust/tree/v0.6.0-rc2)
+with the [patches used by the Python CI workflow](../.github/workflows/ci-python.yml).
 
 On Python 3.10+, PyPaimon uses Rust by default for supported filesystem and
 REST catalog operations, split planning, reads, writes, updates and commits.
@@ -249,6 +250,13 @@ object-store requests.
 the native catalog returns a `RustTable`. Tables and their copies share the
 catalog's Rust client and FileIO. To open the same table with Python, create
 a separate catalog with `native.enabled=false`.
+
+Format and Object tables from a native catalog use Rust to plan and read
+splits. Pass the splits returned by `new_scan().plan().splits()` to the reader.
+Object tables are read-only. Format tables stage files until the batch
+committer publishes them. Transfer prepared messages between workers with
+pickle and call `commit()` or `abort()` on the corresponding write builder's
+committer. Closing the writer alone does not publish the files.
 
 # Native write and commit
 
