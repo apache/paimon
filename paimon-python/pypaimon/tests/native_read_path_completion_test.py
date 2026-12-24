@@ -289,6 +289,20 @@ def test_authorized_historical_schema_reads_natively(guarded_table, pinned):
 
 
 @completion_api
+def test_authorized_worker_restores_historical_schema_without_scan_options(guarded_table):
+    import pickle
+
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'EQUAL', [2])])
+    snapshot, view = table.metadata_reader().snapshot_view(1)
+    worker = pickle.loads(pickle.dumps(view))
+    assert worker.table_schema.id == snapshot.schema_id < table.table_schema.id
+    assert 'scan.snapshot-id' not in worker.table_schema.options
+    assert _read(worker, True, ['id']).to_pylist() == [{'id': 2}]
+
+
+@completion_api
 @pytest.mark.parametrize('retained', ['tag', 'verified-view'])
 def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded_table, retained):
     table, server = guarded_table
