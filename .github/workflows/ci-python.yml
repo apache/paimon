@@ -77,6 +77,20 @@ jobs:
             92e2072cd236c5f128d064b1e97d7da109621913  # paimon-rust #1822
             bee4b05d418ee24833158bb1a5f5e1e720974f4a  # paimon-rust #1824
             872e018ad32a9fa5e55aefe44402596e2a9a055f  # paimon-rust #1825
+            b1b8f759d3c798c2828660d12139f9bddf96542e  # paimon-rust #1826
+            d91c6871ecde892746508a5044b39c782eefe070  # paimon-rust #1827
+            4fe931864ad81fda2cd307cac70d314381b6e192  # paimon-rust #1829
+            924540cce9f0468dcb6eab00ee25a3103ecc2bf8  # paimon-rust #1830
+            fb3116ecbf8d7c7b231e360c83f480bf897b6a05  # paimon-rust #1831
+            f6a5a1a11f6e5420c900c38c3b4816d1118ec7d4  # paimon-rust #1832
+            2769406f45f2177253b0a0850f2a885295c65562  # paimon-rust #1833
+            35bb29074b9e9d906d611c719dcb5d45d4d1a146  # paimon-rust #1836
+            64b5667423e1a42e2feb45eb283442e9b0b646d1  # paimon-rust #1834
+            43beeeba9fc36d8cb1fa978e10900d61d10f2406  # paimon-rust #1835
+            d8ccdbf6e45028a56ea7ba68dd15f0e41c15b5aa  # paimon-rust #1837
+            c021c6230bf252f14d7d457f2e4c4179a27d1cfd  # paimon-rust #1838
+            d8b76b5d8613e23c2a33796398154d1e9b778411  # paimon-rust #1839
+            b2b67dc5f983f7b5ebaef1ee19716c09f78e85e9  # paimon-rust #1842
           )
           # The container runs as a different user from the checkout owner.
           git config --global --add safe.directory "$PWD"

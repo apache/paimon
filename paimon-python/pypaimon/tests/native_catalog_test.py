@@ -167,6 +167,131 @@ def test_rust_table_metadata_and_copies_use_native_handles(catalog):
         assert table.delete_tag('first')
 
 
+def test_native_copy_keeps_resolved_table_until_serialization(catalog):
+    from pypaimon.execution.native import table as native
+
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    _write(table, [{'id': 1}])
+    _write(table, [{'id': 2}])
+    view = table.copy({'scan.snapshot-id': '1'})
+    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
+            patch.object(native, '_load_rest_table', side_effect=AssertionError('reloaded REST')):
+        assert _read(view) == [1]
+        assert _native_table(view.copy({})) is _native_table(view)
+    assert _read(pickle.loads(pickle.dumps(view))) == [1]
+    assert _read(table) == [1, 2]
+
+
+def test_schema_copies_keep_native_handles_and_read_state(catalog):
+    from pypaimon.execution.native import table as native
+    from pypaimon.schema.data_types import AtomicType
+
+    _create(catalog)
+    original = catalog.get_table('default.t')
+    _write(original, [{'id': 1}])
+    removed = original.copy({'read.parallelism': None})
+    catalog.alter_table('default.t', [
+        SchemaChange.add_column('extra', AtomicType('STRING')),
+        SchemaChange.set_option('read.parallelism', '4'),
+    ])
+    current = catalog.get_table('default.t')
+    _write(current, [{'id': 2, 'extra': 'new'}])
+    _native_table(current)
+    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
+            patch.object(native, '_load_rest_table', side_effect=AssertionError('reloaded REST')), \
+            patch.object(RustTable, '_with_schema', side_effect=AssertionError('rebuilt from Python schema')):
+        _, previous = current.metadata_reader().snapshot_view(1)
+        selected = current.copy({'scan.snapshot-id': '1'})
+        for historical in (previous, selected):
+            assert historical.field_names == ['id']
+            assert _read(historical) == [1]
+            refreshed = historical.copy_with_latest_schema()
+            assert refreshed.field_names == ['id', 'extra']
+            assert _read(refreshed) == [1]
+            assert historical.field_names == ['id']
+        assert _read(current) == [1, 2]
+    captured = removed.copy_with_snapshot(original.snapshot(1)).metadata_reader().pinned_view()
+    worker = pickle.loads(pickle.dumps(captured)).restore(current)
+    for source in (removed, pickle.loads(pickle.dumps(removed)), worker):
+        refreshed = source.copy_with_latest_schema()
+        assert refreshed.field_names == ['id', 'extra']
+        assert 'read.parallelism' not in source.table_schema.options
+        assert refreshed.table_schema.options['read.parallelism'] == '4'
+        selected = refreshed.copy({'scan.snapshot-id': '1'})
+        assert selected.table_schema.options['read.parallelism'] == '4'
+
+
+@pytest.mark.parametrize('options', [
+    {'incremental-between': '1,2'},
+    {'scan.file-creation-time-millis': '4102444800000'},
+])
+def test_captured_schema_keeps_scan_options_after_snapshot_expiration(catalog, options):
+    _create(catalog)
+    initial = catalog.get_table('default.t')
+    _write(initial, [{'id': 1}])
+    captured = initial.snapshot(1)
+    catalog.alter_table('default.t', [SchemaChange.update_column_comment('id', 'new')])
+    current = catalog.get_table('default.t')
+    _write(current, [{'id': 2}])
+    source = current.copy(options)
+    assert source.table_schema.id != captured.schema_id
+
+    # A reader already has this snapshot when the numbered file expires.
+    source.file_io.delete(source.snapshot_manager().get_snapshot_path(captured.id))
+    view = source._copy_with_snapshot(captured)
+    assert view.table_schema.id == current.table_schema.id
+    assert view.fields[0].description == 'new'
+    assert view.table_schema.options == source.table_schema.options
+    assert 'scan.snapshot-id' not in view.table_schema.options
+    assert _read(view) == [1]
+    assert _read(pickle.loads(pickle.dumps(view))) == [1]
+    assert _read(current) == [1, 2]
+
+
+def test_native_writer_and_reader_share_filesystem_table(tmp_path):
+    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.table.table import Table
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    _create(catalog)
+    source = catalog.get_table('default.t')
+    for table in (source, Table.from_path(source.location()), source.copy({'read.batch-size': '2'})):
+        handle = _native_table(table)
+        assert create_native_write_table(table) is handle
+        copied = table.copy({})
+        copied.table_schema.options.clear()
+        copied.table_schema.options.update(reversed(list(table.table_schema.options.items())))
+        with patch('pypaimon.execution.native.table.json.dumps', side_effect=AssertionError('re-encoded schema')):
+            assert create_native_write_table(copied) is handle
+            assert _native_table(copied) is handle
+        copied.table_schema.options['read.batch-size'] = '23'
+        assert _native_table(copied).schema().options()['read.batch-size'] == '23'
+        assert handle.schema().options() == table.table_schema.options
+    assert _native_table(source).schema().options() == source.table_schema.options
+
+
+def test_path_table_branch_restores_literal_name(tmp_path):
+    from shutil import copytree
+    from pypaimon.table.table import Table
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('default', True)
+    _create(catalog)
+    source = catalog.get_table('default.t')
+    source.create_branch('dev')
+    root = copytree(source.location(), tmp_path / 'events.v2$branch_archive')
+    table = Table.from_path(str(root))
+    dev = table.copy({'branch': 'dev'})
+    for view in (dev, dev.copy({'branch': None})):
+        worker = pickle.loads(pickle.dumps(view))
+        assert _native_table(worker).identifier() == root.name
+        assert _native_table(worker).branch() == view.current_branch()
+        assert worker.uuid() == view.uuid()
+    assert dev.copy({'branch': None}).uuid() == table.uuid()
+
+
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
     from pypaimon.table.table import Table
@@ -176,7 +301,11 @@ def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     source = cat.get_table('default.t')
     table = Table.from_path(source.location())
     assert isinstance(table, RustTable)
-    assert table.uuid() == source.uuid()
+    with patch('pypaimon.schema.schema_manager.SchemaManager.earliest_creation_time',
+               side_effect=AssertionError('Python UUID lookup')):
+        for view in (table, pickle.loads(pickle.dumps(table))):
+            assert view.uuid() == source.uuid()
+            assert _native_table(view).identifier() == view.full_name()
     with patch('pypaimon_rust.datafusion.Table', side_effect=AssertionError('reopened path')) as binding:
         _write(table, [{'id': 1}])
         assert _read(table.copy({'read.batch-size': '2'})) == [1]

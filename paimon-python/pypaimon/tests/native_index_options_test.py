@@ -144,9 +144,11 @@ def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, glob
 
 def test_native_options_only_encode_values_and_leave_input_untouched():
     original = {'boolean': True, 'number': 4, 'list': ['paimon', 'lake'],
+                'global-index.build.parallelism': 2.0, 'full-text.stop-words': ['paimon', 'lake'],
                 'object': {'value': False}, 'text': ' COSINE ', 'unset': None}
     actual = _options_to_native(original)
     assert actual == {'boolean': 'true', 'number': '4', 'list': '["paimon", "lake"]',
+                      'global-index.build.parallelism': '2', 'full-text.stop-words': 'paimon;lake',
                       'object': '{"value": false}', 'text': ' COSINE '}
     assert original['unset'] is None
     assert original['list'] == ['paimon', 'lake']

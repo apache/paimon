@@ -32,13 +32,13 @@ from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRowSerializer
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 class ManifestListManager(ManifestListReader):
     """Manager for manifest list files in Avro format using unified FileIO."""
 
-    def __init__(self, table: "FileStoreTable"):
+    def __init__(self, table: "Table"):
         from pypaimon.manifest import avro_codec
 
         self.table = table

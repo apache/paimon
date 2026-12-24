@@ -92,7 +92,7 @@ def cmd_table_read(args):
         table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
-            _, table = _resolve_snapshot_view(table, snapshot_id)
+            _, table = table.metadata_reader().snapshot_view(snapshot_id)
     except Exception as e:
         print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -209,7 +209,7 @@ def cmd_table_explain(args):
         table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
-            _, table = _resolve_snapshot_view(table, snapshot_id)
+            _, table = table.metadata_reader().snapshot_view(snapshot_id)
     except Exception as e:
         print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -607,7 +607,7 @@ def cmd_table_list_files(args):
         if table.options.query_auth_enabled:
             raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
         # Pin the resolved snapshot, including an empty table, before reading its live files.
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id, for_query=False)
+        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
         files = FilesTable(view)._build_arrow_table()
         if args.bucket is not None:
             import pyarrow.compute as pc
@@ -746,7 +746,7 @@ def cmd_table_list_indexes(args):
 
     table = _open_schema_table(args)
     try:
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
         indexes = TableIndexesTable(view)._build_arrow_table()
         if indexes.num_rows == 0 and snapshot is not None and snapshot.index_manifest:
             # The system table also returns no rows when its referenced manifest is missing.
@@ -788,7 +788,7 @@ def cmd_table_list_file_indexes(args):
             raise NotImplementedError(
                 "System table 'file_indexes' is not supported on a query-auth table: it reports "
                 "raw file statistics, which column masking cannot be applied to.")
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
         indexes = FileIndexesTable(view)._build_arrow_table()
         if args.limit is not None and indexes.num_rows > args.limit:
             indexes = indexes.slice(0, args.limit)
@@ -826,7 +826,7 @@ def cmd_table_list_file_key_ranges(args):
             raise NotImplementedError(
                 "System table 'file_key_ranges' is not supported on a query-auth table: it reports "
                 "raw file statistics, which column masking cannot be applied to.")
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
         ranges = FileKeyRangesTable(view)._build_arrow_table()
         if args.limit is not None:
             ranges = ranges.slice(0, args.limit)
@@ -1324,10 +1324,6 @@ def _open_schema_table(args):
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
-
-
-def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
-    return table.metadata_reader().snapshot_view(snapshot_id, for_query=for_query)
 
 
 def _manifest_entry_to_dict(table, entry):

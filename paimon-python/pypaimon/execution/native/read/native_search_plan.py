@@ -24,7 +24,6 @@ from pypaimon.common.native_support import require_native
 from pypaimon.common.json_util import JSON
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
-from pypaimon.execution.native.table import _partition_fields
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
@@ -53,7 +52,7 @@ def _split_from_native(table, split, full_text):
     native_index = sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit
     native_raw = sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit
     if isinstance(split, native_pk):
-        data_split = deserialize_split_v1(bytes(split.data_split().serialize()), _partition_fields(table),
+        data_split = deserialize_split_v1(bytes(split.data_split().serialize()), table.partition_keys_fields,
                                           table.trimmed_primary_keys_fields)
         ranges = {name: tuple(_range(value) for value in values)
                   for name, values in split.row_ranges_by_file().items()}
@@ -183,7 +182,7 @@ def _result(table, value, primary_key):
     result._snapshot_id = value.snapshot_id() or 0
     result._positions = tuple(PrimaryKeySearchPosition(*position) for position in value.positions())
     result._splits = tuple(deserialize_split_v1(
-        split, _partition_fields(table), table.trimmed_primary_keys_fields)
+        split, table.partition_keys_fields, table.trimmed_primary_keys_fields)
         for split in value.splits())
     result._native_result = value
     return result

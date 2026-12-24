@@ -17,6 +17,7 @@
 
 """Exercise the public table contract without constructing a file-store table."""
 
+import pickle
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -161,6 +162,7 @@ def test_from_path_uses_catalog_identity(catalog, tmp_path):
     assert restored.identifier.get_table_name() == literal.name
     assert restored.current_branch() == "main"
     assert _read(restored, ["id"]) == {"id": [7]}
+    assert _read(pickle.loads(pickle.dumps(restored)), ["id"]) == {"id": [7]}
 
 
 @pytest.mark.parametrize("options", [
@@ -198,8 +200,6 @@ def test_pin_resolves_scan_version_before_checking_selectors(catalog, version, k
 
 
 def test_restored_incremental_tag_scan_respects_captured_snapshot(catalog):
-    import pickle
-
     table = catalog.get_table("db.events")
     _write(table)
     table.create_tag("start", 1)

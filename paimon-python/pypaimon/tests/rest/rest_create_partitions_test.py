@@ -105,7 +105,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
 
     def test_registers_partitions_of_a_format_table(self):
         table_name = self._create_table("default.create_partitions_format_table")
-        self.assertIsInstance(self.rest_catalog.get_table(table_name), FormatTable)
+        self.assertTableType(self.rest_catalog.get_table(table_name), FormatTable)
 
         self.rest_catalog.create_partitions(table_name, [{"dt": "20260807", "hh": "01"}])
 

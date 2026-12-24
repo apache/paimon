@@ -173,7 +173,8 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
                       if not name.startswith('.'))
 
     def _load_data_table(self, identifier: Identifier):
-        from pypaimon.execution.native.table import _retain_filesystem_table
+        from pypaimon_rust import TableType
+        from pypaimon.execution.native.table import retain_storage_table
         from pypaimon.table.rust_table import RustTable
 
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
@@ -181,13 +182,16 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
         table_path = self.get_table_path(identifier)
         native_table = filesystem_call(self._native.get_table, identifier=identifier)
         table_schema = TableSchema.from_json(native_table.schema_json())
-        if relative_local_path(native_filesystem_path(self.warehouse)):
-            # Workers may restore this table in a different working directory.
+        table_type = native_table.table_type()
+        # Directory tables may use an external path. Workers also need a
+        # resolved location when the warehouse is relative.
+        if (relative_local_path(native_filesystem_path(self.warehouse))
+                or table_type in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
             table_path = native_table.location()
 
         environment = CatalogEnvironment(identifier=identifier, catalog_loader=self.catalog_loader())
-        table = RustTable(self.file_io, identifier, table_path, table_schema, environment)
-        _retain_filesystem_table(table, self._native, native_table)
+        table = RustTable(self.file_io, identifier, table_path, table_schema, environment, table_type=table_type)
+        retain_storage_table(table, native_table, catalog=self._native)
         return table
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
@@ -388,14 +392,24 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
         return filesystem_call(self._native.list_branches, identifier=identifier)
 
 
-def _option_value_to_string(value) -> str:
+def _option_value_to_string(value, key='') -> str:
     """Stringify an option value for the Rust catalog.
 
     Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
     case-sensitively, so emit lowercase ``'true'``/``'false'`` instead.
     """
+    if isinstance(value, (bool, float)) and key == CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key():
+        # Encode typed integers before table copies lose their Python type.
+        try:
+            return str(int(value))
+        except (ValueError, OverflowError):
+            # Rust validates the effective value after applying build overrides.
+            pass
     if isinstance(value, bool):
         return 'true' if value else 'false'
+    if isinstance(value, list) and key.startswith('full-text.'):
+        from pypaimon.globalindex.full_text_options import _option_value as full_text_option_value
+        return full_text_option_value(value)
     if isinstance(value, (list, tuple, dict)):
         return json.dumps(value)
     return OptionsUtils.convert_to_string(value)
@@ -403,7 +417,7 @@ def _option_value_to_string(value) -> str:
 
 def _options_to_native(options) -> dict:
     """Encode all effective options for Rust; None represents an unset option."""
-    return {str(key): _option_value_to_string(value)
+    return {str(key): _option_value_to_string(value, str(key))
             for key, value in options.items() if value is not None}
 
 

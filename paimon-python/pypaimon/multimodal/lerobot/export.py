@@ -49,7 +49,6 @@ from pypaimon.multimodal.lerobot.metadata import (
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
-from pypaimon.table.object.object_table import ObjectTable
 
 
 _V2_DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
@@ -81,7 +80,7 @@ def export_to_lerobot(connection, table_name, *, output_table,
     if not isinstance(output_table, str) or not output_table:
         raise ValueError("output_table must name an Object Table.")
     table = connection.catalog.get_table(connection._identifier(output_table))
-    if not isinstance(table, ObjectTable):
+    if not table.is_object_table:
         raise ValueError("output_table must name an Object Table.")
     object_location = table.location()
     parsed = urlparse(object_location)

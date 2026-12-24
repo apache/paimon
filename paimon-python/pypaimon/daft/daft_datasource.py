@@ -364,6 +364,7 @@ class _PaimonPKSplitTask(DataSourceTask):
         )
         reader = read_builder.new_read().to_arrow_batch_reader([self._split])
         for batch in iter(reader.read_next_batch, None):
+            batch = _promote_time32_batch_for_daft(batch)
             if self._partition_filter is not None:
                 rb = RecordBatch.from_arrow_record_batches([batch], batch.schema)
                 batch = rb.filter(ExpressionsProjection([self._partition_filter])).to_arrow_record_batch()
@@ -385,7 +386,6 @@ class _PaimonPKSplitTask(DataSourceTask):
                     self._array_blob_column_names,
                     self._map_blob_column_names,
                 )
-            batch = _promote_time32_batch_for_daft(batch)
             rb = RecordBatch.from_arrow_record_batches([batch], batch.schema)
             if has_blob_columns:
                 rb = _cast_blob_columns_to_file(

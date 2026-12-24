@@ -37,6 +37,8 @@ class ObjectTable(SimpleTable):
     This is a read-only table. Write operations are not supported.
     """
 
+    is_object_table = True
+
     def __init__(
         self,
         file_io: FileIO,

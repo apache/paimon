@@ -53,7 +53,7 @@ from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.utils.numeric_utils import java_float_compare
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 _MANIFEST_FIELD_NAMES = (
@@ -147,7 +147,7 @@ class ManifestFileManager(ManifestFileReader):
     _AVRO_SYNC_INTERVAL = 16000
     _CHECK_ROLLING_RECORD_COUNT = 1000
 
-    def __init__(self, table: "FileStoreTable"):
+    def __init__(self, table: "Table"):
 
         self.table = table
         manifest_path = table.table_path.rstrip('/')

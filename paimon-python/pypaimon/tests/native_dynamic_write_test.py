@@ -184,11 +184,14 @@ def test_dynamic_abort_index_ownership(tmp_path, bucket_local, commit_first):
 @pytest.mark.parametrize('native', [False, True])
 def test_hash_index_requires_configured_directory(tmp_path, native):
     # A file in table/index cannot replace a missing bucket-local index.
-    table = _table(tmp_path, {'index-file-in-data-file-dir': 'false'})
+    table = _table(tmp_path, {'index-file-in-data-file-dir': 'true'})
     _write(table, _batch([1]), False)
     old = _indexes(table)[0]
     assert old.index_file.external_path is None
-    table = table.copy({'index-file-in-data-file-dir': 'true'})
+    paths = table.path_factory()
+    src = paths.bucket_index_path(tuple(old.partition.values), old.bucket, old.index_file)
+    table.file_io.mkdirs(paths.index_path())
+    assert table.file_io.rename(src, f'{paths.index_path()}/{old.index_file.file_name}')
     with pytest.raises((FileNotFoundError, ValueError)) as error:
         _write(table, _batch([2]), native)
     assert old.index_file.file_name in str(error.value)

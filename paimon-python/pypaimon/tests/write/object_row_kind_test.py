@@ -24,6 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.projected_row import ProjectedRow
 from pypaimon.table.row.row_kind import RowKind
@@ -79,7 +80,7 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
         False,
     )
     table = catalog.get_table('default.events')
-    assert isinstance(table, FileStoreTable)
+    assert type(table) is (RustTable if native else FileStoreTable)
     return table, schema
 
 

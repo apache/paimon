@@ -24,7 +24,7 @@ from typing import List, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 @dataclass(frozen=True)
@@ -35,11 +35,13 @@ class _PinnedReadView:
     snapshot: Optional["Snapshot"]
     branch: str
     full_scan: bool = False
+    dynamic_option_keys: tuple = ()
 
-    def restore(self, table: "FileStoreTable") -> "FileStoreTable":
+    def restore(self, table: "Table") -> "Table":
         if table.current_branch() != self.branch:
             table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
+        view._applied_dynamic_options = {key: self.schema.options.get(key) for key in self.dynamic_option_keys}
         view._read_snapshot = self.snapshot
         if self.full_scan:
             view._read_full_scan = True
@@ -47,7 +49,7 @@ class _PinnedReadView:
 
 
 class TableMetadataReader:
-    def __init__(self, table: "FileStoreTable"):
+    def __init__(self, table: "Table"):
         self._table = table
         self._paths = None
 
@@ -73,20 +75,23 @@ class TableMetadataReader:
         if not table.is_snapshot_pinned():
             raise ValueError("The table has no pinned read view")
         return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch(),
-                               getattr(table, '_read_full_scan', False))
+                               getattr(table, '_read_full_scan', False),
+                               tuple(getattr(table, '_applied_dynamic_options', ())))
 
     def consumers(self):
         return self._table.consumer_manager().consumers()
 
-    def snapshot_view(self, snapshot_id: Optional[int], *, for_query: bool = True):
-        """Resolve a historical query or metadata view exactly once."""
+    def snapshot_view(self, snapshot_id: Optional[int]):
+        """An explicit version selects historical fields. Pinning alone keeps the table schema."""
         table = self._table
         snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
-        # File listings without an explicit version display the current column statistics.
-        if snapshot is not None and (snapshot_id is not None or for_query):
-            table = table._with_snapshot_schema(snapshot, use_snapshot_layout=for_query)
-        # An explicit metadata version selects the complete snapshot, overriding
-        # incremental and creation-time defaults configured on the catalog table.
+        if snapshot_id is not None and snapshot.schema_id != table.schema().id:
+            if snapshot.schema_id is None:
+                raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+            from pypaimon.snapshot.time_travel_util import full_snapshot_options
+            table = table.copy(full_snapshot_options(table.schema().options, snapshot))
+            if table.schema().id != snapshot.schema_id:
+                raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot_id}.")
         return snapshot, table._copy_with_snapshot(snapshot)
 
     def _path_factory(self):

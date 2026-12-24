@@ -79,7 +79,11 @@ class NativeTableWrite:
         self._native_writer = native_writer
         self._written = False
         self._batch_committed = False
-        self._table_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+        if table.is_format_table:
+            from pypaimon.execution.native.file_table import format_arrow_schema
+            self._table_schema = format_arrow_schema(table.fields)
+        else:
+            self._table_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
         self._schema = self._table_schema
         self._write_cols = None
         self._blob_consumer = None
@@ -172,6 +176,11 @@ class NativeTableWrite:
         compatible = dict(check_top_level_nullability=False, allow_binary_compatibility=True,
                           check_nested_nullability=False)
         names = data.schema.names
+        if self.table.is_format_table:
+            if data.schema.equals(self._table_schema, check_metadata=True):
+                return data
+            self.table.validate_write_columns(names)
+            return data.select(self._table_schema.names).cast(self._table_schema, safe=True)
         if len(set(names)) == len(names) and all(name in self._table_schema.names for name in names):
             expected = pa.schema([self._table_schema.field(name) for name in names])
             if arrow_schemas_compatible(data.schema, expected, **compatible):

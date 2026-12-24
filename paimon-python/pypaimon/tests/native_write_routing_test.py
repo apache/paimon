@@ -358,9 +358,9 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
         return
     assert result is captured
     restore.assert_called_once_with(table, for_write=True)
-    captured.copy_with_resolved_schema.assert_called_once()
-    schema = json.loads(captured.copy_with_resolved_schema.call_args[0][0])
-    assert schema['options']['query-auth.enabled'] == 'true'
+    captured.copy_with_resolved_schema.assert_not_called()
+    from pypaimon.execution.native.table import _native_table
+    assert _native_table(table, for_write=True).schema().options()['query-auth.enabled'] == 'true'
 
 
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):

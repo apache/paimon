@@ -26,8 +26,6 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 
-from pypaimon.table.file_store_table import FileStoreTable
-
 
 class FileStoreTableTest(unittest.TestCase):
 
@@ -64,7 +62,7 @@ class FileStoreTableTest(unittest.TestCase):
 
         # Verify the copied table is a new instance
         self.assertIsNot(copied_table, self.table)
-        self.assertIsInstance(copied_table, FileStoreTable)
+        self.assertIs(type(copied_table), type(self.table))
 
         # Verify the new option is added
         self.assertIn("new.option", copied_table.table_schema.options)
@@ -109,9 +107,8 @@ class FileStoreTableTest(unittest.TestCase):
 
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
-        with mock.patch.object(
-                self.table,
-                "_try_time_travel",
+        with mock.patch(
+                "pypaimon.table.file_store_table.FileStoreTable._try_time_travel",
                 side_effect=AssertionError("must not resolve time travel again")):
             copied_table = self.table.copy_without_time_travel({
                 CoreOptions.SCAN_MODE.key(): "from-snapshot",
@@ -387,6 +384,8 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_with_branch(self):
         """copy() with a branch option re-encodes branch into the identifier."""
         branch_name = "test_branch"
+        self.table.create_branch(branch_name)
+        self.addCleanup(self.table.delete_branches, branch_name)
 
         # Copy table with branch option
         new_options = {"branch": branch_name}

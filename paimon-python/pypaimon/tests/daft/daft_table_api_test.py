@@ -77,7 +77,18 @@ def test_overwrite_null_partition_and_filter(rest):
     assert sorted(_read_table(table, options).to_pydict()["id"]) == [1, 2, 99]
     df = _read_table(table, options)
     assert df.where(daft.col("pt").is_null()).select("id").to_pydict() == {"id": [2]}
-    # Older writers stopped constructing the path at the first null key.
+
+
+@pytest.mark.python_read
+def test_legacy_format_file_without_partition_directory(rest):
+    # Older Python writers stopped constructing the path at the first null key.
+    catalog, options = rest
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([("id", pa.int64()), ("pt", pa.string())]), partition_keys=["pt"],
+        options={"type": "format-table", "file.format": "parquet"})
+    catalog.create_table("default.legacy", schema, False)
+    table = catalog.get_table("default.legacy")
+    _write_table(daft.from_pydict({"id": [1, 2], "pt": ["A", None]}), table)
     import pyarrow.parquet as pq
     with table.file_io.new_output_stream(table.location() + "/legacy.parquet") as out:
         pq.write_table(pa.table({"id": [3, 4], "pt": [None, "B"]}), out)
@@ -111,7 +122,12 @@ def test_format_task_preserves_layout_and_discards_retried_append(rest):
         assert _read_table(table, options).to_pydict()["id"] == [value, value]
 
 
-@pytest.mark.parametrize("precision,unit,ticks", [(6, "us", 3723123456), (9, "ns", 3723123456789)])
+@pytest.mark.parametrize("precision,unit,ticks", [
+    (3, "us", 3723123000),
+    # Java and Rust store Parquet TIME as milliseconds. Python also preserves finer units.
+    pytest.param(6, "us", 3723123456, marks=pytest.mark.python_write),
+    pytest.param(9, "ns", 3723123456789, marks=pytest.mark.python_write),
+])
 def test_format_time_precision_roundtrip(rest, precision, unit, ticks):
     from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -217,7 +233,11 @@ def test_format_worker_restores_removed_option(rest):
     assert source.read().to_pydict() == {"data": ["a", "b"]}
 
 
-@pytest.mark.parametrize("dtype,value", [(pa.binary(), b"abc"), (pa.time64("us"), 123456)])
+@pytest.mark.parametrize("dtype,value", [
+    (pa.binary(), b"abc"),
+    (pa.time64("us"), 123000),
+    pytest.param(pa.time64("us"), 123456, marks=pytest.mark.python_write),
+])
 def test_format_partition_filter_uses_physical_values(rest, dtype, value):
     catalog, options = rest
     name = "default.typed_partition"
@@ -225,9 +245,14 @@ def test_format_partition_filter_uses_physical_values(rest, dtype, value):
         pa.schema([("id", pa.int64()), ("pt", dtype)]), partition_keys=["pt"],
         options={"type": "format-table", "file.format": "parquet"}), False)
     table = catalog.get_table(name)
-    writer = table.new_batch_write_builder().new_write()
-    writer.write_arrow(pa.table({"id": [1, 2], "pt": pa.array([value, None], type=dtype)}))
-    writer.close()
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({"id": [1, 2], "pt": pa.array([value, None], type=dtype)}))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
     df = _read_table(table, options)
     assert df.where(daft.col("pt").is_null()).select("id").to_pydict() == {"id": [2]}
     if pa.types.is_binary(dtype):

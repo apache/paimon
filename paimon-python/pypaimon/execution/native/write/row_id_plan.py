@@ -59,9 +59,8 @@ def create_native_row_id_plan(table, plan):
 
 
 def python_groups(table, plan):
-    from pypaimon.execution.native.table import _partition_fields
     from pypaimon.read.split_serializer import deserialize_split_v1
-    return [(start, end, deserialize_split_v1(split.serialize(), _partition_fields(table),
+    return [(start, end, deserialize_split_v1(split.serialize(), table.partition_keys_fields,
                                               table.trimmed_primary_keys_fields))
             for start, end, split in plan.groups()]
 

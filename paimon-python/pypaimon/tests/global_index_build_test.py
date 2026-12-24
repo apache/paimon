@@ -416,6 +416,7 @@ class GlobalIndexBuildTest(
                     self.assertNotIn('ivf-pq.metric', schema['options'])
                     self.assertNotIn('ivf-pq.metric', actual)
                 else:
+                    self.assertIs(table, captured)
                     self.assertEqual('l2', schema['options']['ivf-pq.metric'])
                     self.assertEqual({'ivf-pq.metric': metric}, actual)
                 self.assertEqual('l2', table.table_schema.options['ivf-pq.metric'])

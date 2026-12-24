@@ -48,7 +48,10 @@ running Flink or Spark cluster.
 On Python 3.10 and newer, installation includes `pypaimon-rust>=0.6.0rc2`.
 The `native.enabled` catalog option defaults to `true`. It selects Rust for supported
 filesystem and REST catalog operations, split planning, reads, writes, updates
-and commits. The native catalog returns a `RustTable` for ordinary Paimon tables.
+and commits. Native filesystem and REST catalogs return a `RustTable` for ordinary
+Paimon tables, Format tables and Object tables. Use the same builder to create
+the writer and committer for a batch. Format tables publish staged files on
+commit. Object tables support reads only.
 
 To use Python for all these operations, choose the backend when opening the catalog
 or table by path.

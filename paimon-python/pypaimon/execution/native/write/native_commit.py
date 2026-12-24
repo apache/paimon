@@ -22,8 +22,7 @@ import json
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import (
-    _catalog_metastore, _catalog_options, _native_write_options, _option_value_to_string, _options_to_native,
-    _resolved_schema_file_io_options)
+    _catalog_metastore, _catalog_options, _native_write_options, _resolved_schema_json)
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message_serializer import (
     deserialize_commit_message, serialize_commit_message,
@@ -107,93 +106,50 @@ def _rest_source_uuid(table):
         return None
 
 
-def _native_rest_table(table, schema_json):
-    from pypaimon_rust.datafusion import PaimonCatalog as NativeCatalog
+def _native_rest_table(table):
     from pypaimon.execution.native.table import _native_table, _table_catalog, _validate_native_fuse_binding
 
     identifier = _validate_native_fuse_binding(table) or table.identifier
     catalog_options = _native_write_options(table, _catalog_options(table))
     catalog = _table_catalog(table, catalog_options)
-    if catalog is None:
-        catalog = NativeCatalog(catalog_options, config_required=False)
     native_table = catalog.get_table((
         identifier.get_database_name(), identifier.get_object_name()))
-    if (native_table.location() != table.table_path
-            or native_table.uuid() != _rest_source_uuid(table)):
+    source_uuid = _rest_source_uuid(table)
+    if native_table.location() != table.table_path or native_table.uuid() != source_uuid:
         return None
     if identifier != table.identifier:
         native_table = native_table.copy({'branch': table.current_branch()})
     if native_table.location() != table.table_path or native_table.branch() != table.current_branch():
         return None
     if table.options.query_auth_enabled:
-        # A catalog-loaded handle can predate ordinary schema evolution without
-        # selecting a historical snapshot. Reuse the read transport's original
-        # REST response and captured view instead of attaching its fields to a
-        # newly loaded schema, which core correctly treats as an assembled table.
-        # The fresh lookup above still refuses a replaced table or FileIO route.
-        native_table = _native_table(table, for_write=True)
-        if (native_table.location() != table.table_path
-                or native_table.uuid() != _rest_source_uuid(table)
-                or native_table.branch() != table.current_branch()):
+        # The captured handle already carries the resolved schema and its
+        # authorization session, even if the catalog schema has evolved.
+        captured = _native_table(table, for_write=True)
+        if (captured.location() != table.table_path or captured.uuid() != source_uuid
+                or captured.branch() != table.current_branch()):
             return None
-    return native_table.copy_with_resolved_schema(schema_json)
+        return captured
+    return native_table.copy_with_resolved_schema(_resolved_schema_json(table, for_write=True))
 
 
 def create_native_write_table(table):
     """Preserve the resolved schema and the catalog's publication route."""
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.filesystem.local_file_io import LocalFileIO
-    from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-    from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+    from pypaimon.execution.native.table import _native_table
     from pypaimon.table.table_factory import is_rust_table
 
     environment = table.catalog_environment
-    if (not is_rust_table(table)
-            or type(environment) is not CatalogEnvironment):
+    if not is_rust_table(table) or type(environment) is not CatalogEnvironment:
         return None
-
-    from pypaimon_rust.datafusion import Table as NativeTable
-    # Preserve the resolved schema and all effective table options, including
-    # copy() overrides. Do not inject scan options or reload catalog schemas.
-    options = _options_to_native(table.table_schema.options)
-    # Python accepts boolean spellings such as "off"; pass the parsed value.
-    options['dynamic-partition-overwrite'] = _option_value_to_string(
-        table.options.dynamic_partition_overwrite())
-    options['snapshot.ignore-empty-commit'] = _option_value_to_string(
-        table.options.snapshot_ignore_empty_commit())
-    options['row-tracking.partition-group-on-commit'] = _option_value_to_string(
-        table.options.row_tracking_partition_group_on_commit())
-    options['data-evolution.row-sidecar.enabled'] = _option_value_to_string(
-        table.options.data_evolution_row_sidecar_enabled())
-    options['query-auth.enabled'] = _option_value_to_string(table.options.query_auth_enabled)
-    schema_json = JSON.to_json(table.table_schema.copy(new_options=options))
-    if environment.catalog_loader is not None and environment.supports_version_management:
-        if not _rest_catalog_supported(table):
-            return None
-        return _native_rest_table(table, schema_json)
-    file_io_options = _resolved_schema_file_io_options(table)
-    if file_io_options is None:
-        return None
-    from pypaimon.execution.native.table import _retain_filesystem_table, _table_catalog
-    write_options = _native_write_options(table, file_io_options)
-    catalog = _table_catalog(table, write_options)
-    if catalog is not None:
-        return _retain_filesystem_table(table, catalog).copy_with_resolved_schema(
-            schema_json, branch=table.current_branch())
-    if '_native_path_table' in vars(environment):
-        from pypaimon.execution.native.table import _retain_path_table
-        return _retain_path_table(table, write_options).copy_with_resolved_schema(
-            schema_json, branch=table.current_branch())
-    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
-        return None
-    return NativeTable.from_resolved_schema(
-        table.table_path, schema_json,
-        database=table.identifier.get_database_name(),
-        table=table.identifier.get_table_name(), branch=table.current_branch(),
-        options=write_options)
+    if table.is_file_store_table and environment.catalog_loader and environment.supports_version_management:
+        return _native_rest_table(table) if _rest_catalog_supported(table) else None
+    return _native_table(table, for_write=True)
 
 
 def to_native_commit_messages(table, messages):
+    if table.is_format_table:
+        from pypaimon.execution.native.file_table import staged_files
+        return staged_files(messages)
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
     # Convert the whole batch before any native mutation can begin.
     return [NativeCommitMessage.deserialize(
@@ -202,7 +158,10 @@ def to_native_commit_messages(table, messages):
 
 
 def from_native_commit_messages(table, messages):
-    """Decode native v14 messages for PyPaimon's existing commit API."""
+    """Preserve staged files and decode file-store messages with Java v14."""
+    if table.is_format_table:
+        from pypaimon.execution.native.file_table import format_messages
+        return format_messages(messages)
     decoded = [deserialize_commit_message(
         message.serialize(), table.partition_keys_fields,
         table.trimmed_primary_keys_fields) for message in messages]

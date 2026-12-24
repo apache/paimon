@@ -229,15 +229,16 @@ def test_internal_row_kinds_check_required_nulls_before_filtering(tmp_path, kind
         writer.close()
 
 
-def test_native_bridge_leaves_nested_value_validation_to_core(tmp_path):
+def test_native_bridge_leaves_nested_value_validation_to_core():
+    from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.execution.native.write.native_write import NativeTableWrite
 
     transport = pa.schema([('items', pa.list_(pa.int32()))])
     declared = pa.schema([('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])
     data = pa.RecordBatch.from_arrays([pa.array([[None]], type=transport.field(0).type)], schema=transport)
-    writer = NativeTableWrite.__new__(NativeTableWrite)
-    writer._table_schema = writer._schema = declared
-    writer._write_cols = None
+    table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
+                            is_format_table=False, options=CoreOptions.from_dict({}))
+    writer = NativeTableWrite(table, "user", None, False, Mock())
     with patch('pypaimon.execution.native.write.native_write.normalize_arrow_write_nullability',
                side_effect=AssertionError('bridge inspected values before core filtering'), create=True), \
             patch('pypaimon.execution.native.write.native_write.normalize_arrow_strings',

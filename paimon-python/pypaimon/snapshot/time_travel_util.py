@@ -32,6 +32,16 @@ SCAN_KEYS = CoreOptions.TIME_TRAVEL_KEYS + [
 ]
 
 
+def full_snapshot_options(options: dict, snapshot: Optional[Snapshot]) -> dict:
+    """Select a complete snapshot in place of any startup window."""
+    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
+    changes = {key: None for key in selectors if key in options}
+    changes[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
+    if snapshot is not None:
+        changes[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot.id)
+    return changes
+
+
 def resolve_creation_timestamp_snapshot(snapshot_manager, creation_time_millis):
     """Resolve the first retained snapshot committed at or after the timestamp.
 

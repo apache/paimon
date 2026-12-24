@@ -87,6 +87,7 @@ def _scan(native_enabled, file_scanner):
     scan.table.trimmed_primary_keys = ['k']        # non-empty trimmed pk
     scan.table.bucket_mode.return_value = BucketMode.HASH_FIXED
     scan.table._applied_dynamic_options = {}       # no copy() overrides
+    scan.table.is_format_table = scan.table.is_object_table = False
     scan.table.partition_keys = []                 # not partitioned
     scan.table.table_schema.id = 1
     scan.table.schema_manager.latest.return_value.id = 1   # loaded schema is latest
@@ -991,7 +992,7 @@ class NativePlanTest(unittest.TestCase):
         fake_module.datafusion = fake_df
         with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
                                       'pypaimon_rust.datafusion': fake_df}), \
-                patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved):
+                patch('pypaimon.execution.native.table._resolved_schema', return_value=json.loads(resolved)):
             for _ in range(3):
                 self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
             builder = native_table.new_read_builder.return_value
@@ -1015,26 +1016,26 @@ class NativePlanTest(unittest.TestCase):
         import pickle
         from pypaimon.execution.native.table import _NativeRestTableCache
 
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
-        fake_df.Table.from_rest_response.side_effect = lambda *args, **kwargs: object()
+        catalog = Mock()
+        catalog.table_from_rest_response.side_effect = lambda *args, **kwargs: object()
         cache = _NativeRestTableCache()
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': fake_df}):
-            original = cache.get('response', 'db', 't', {'token': 'first'})
-            self.assertIs(cache.get('response', 'db', 't', {'token': 'first'}), original)
-            for response, db, table, options in [
-                    ('response', 'db', 't', {'token': 'second'}),
-                    ('new-response', 'db', 't', {'token': 'second'}),
-                    ('new-response', 'db', 't$branch_dev', {'token': 'second'}),
-                    ('new-response', 'other', 't$branch_dev', {'token': 'second'})]:
-                replacement = cache.get(response, db, table, options)
-                self.assertIsNot(replacement, original)
-                original = replacement
-            restored = pickle.loads(pickle.dumps(cache))
-            self.assertEqual(restored._states, {})
-            self.assertIsNot(restored.get(response, db, table, options), original)
-            with patch('pypaimon.catalog.rust_catalog.os.getpid', return_value=-1):
-                self.assertIsNot(cache.get(response, db, table, options), original)
+        original = cache.get('response', 'db', 't', catalog)
+        self.assertIs(cache.get('response', 'db', 't', catalog), original)
+        rotated = Mock()
+        rotated.table_from_rest_response.side_effect = lambda *args, **kwargs: object()
+        for response, db, table, client in [
+                ('response', 'db', 't', rotated),
+                ('new-response', 'db', 't', rotated),
+                ('new-response', 'db', 't$branch_dev', rotated),
+                ('new-response', 'other', 't$branch_dev', rotated)]:
+            replacement = cache.get(response, db, table, client)
+            self.assertIsNot(replacement, original)
+            original = replacement
+        restored = pickle.loads(pickle.dumps(cache))
+        self.assertEqual(restored._states, {})
+        self.assertIsNot(restored.get(response, db, table, client), original)
+        with patch('pypaimon.catalog.rust_catalog.os.getpid', return_value=-1):
+            self.assertIsNot(cache.get(response, db, table, client), original)
 
     def test_native_rest_cache_lifetime_and_concurrent_access(self):
         import gc
@@ -1045,22 +1046,20 @@ class NativePlanTest(unittest.TestCase):
         class NativeTable:
             pass
 
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
-        fake_df.Table.from_rest_response.side_effect = lambda *args, **kwargs: NativeTable()
+        catalog = Mock()
+        catalog.table_from_rest_response.side_effect = lambda *args, **kwargs: NativeTable()
         cache = _NativeRestTableCache()
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': fake_df}):
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                tables = list(pool.map(lambda _: cache.get('response', 'db', 't', {}), range(8)))
-            self.assertTrue(all(table is tables[0] for table in tables))
-            fake_df.Table.from_rest_response.assert_called_once()
-            reference = weakref.ref(tables[0])
-            del tables
-            gc.collect()
-            self.assertIsNotNone(reference())
-            del cache
-            gc.collect()
-            self.assertIsNone(reference())
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tables = list(pool.map(lambda _: cache.get('response', 'db', 't', catalog), range(8)))
+        self.assertTrue(all(table is tables[0] for table in tables))
+        catalog.table_from_rest_response.assert_called_once()
+        reference = weakref.ref(tables[0])
+        del tables
+        gc.collect()
+        self.assertIsNotNone(reference())
+        del cache
+        gc.collect()
+        self.assertIsNone(reference())
 
     def test_native_rest_cache_concurrent_first_access_after_fork(self):
         import multiprocessing
@@ -1071,9 +1070,8 @@ class NativePlanTest(unittest.TestCase):
         if 'fork' not in multiprocessing.get_all_start_methods():
             self.skipTest('fork required')
         context = multiprocessing.get_context('fork')
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
-        fake_df.Table.from_rest_response.side_effect = lambda *args, **kwargs: object()
+        catalog = Mock()
+        catalog.table_from_rest_response.side_effect = lambda *args, **kwargs: object()
         cache = _NativeRestTableCache()
         held, release = Event(), Event()
 
@@ -1085,7 +1083,7 @@ class NativePlanTest(unittest.TestCase):
         def child(connection):
             creating, resume = Event(), Event()
             results = []
-            fake_df.Table.from_rest_response.reset_mock()
+            catalog.table_from_rest_response.reset_mock()
 
             def new_lock():
                 if current_thread().name == 'first':
@@ -1094,7 +1092,7 @@ class NativePlanTest(unittest.TestCase):
                 return Lock()
 
             def access():
-                results.append(cache.get('response', 'db', 't', {}))
+                results.append(cache.get('response', 'db', 't', catalog))
 
             with patch('pypaimon.catalog.rust_catalog.Lock', side_effect=new_lock):
                 first = Thread(target=access, name='first', daemon=True)
@@ -1108,31 +1106,30 @@ class NativePlanTest(unittest.TestCase):
                 first.join(2)
                 connection.send((second_completed, not first.is_alive(),
                                  len(results) == 2 and results[0] is results[1],
-                                 fake_df.Table.from_rest_response.call_count))
+                                 catalog.table_from_rest_response.call_count))
             connection.close()
 
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': fake_df}):
-            cache.get('response', 'db', 't', {})
-            holder = Thread(target=hold_parent_lock, daemon=True)
-            holder.start()
-            self.assertTrue(held.wait(5))
-            receiving, sending = context.Pipe(duplex=False)
-            process = context.Process(target=child, args=(sending,))
-            try:
-                process.start()
-                sending.close()
-                self.assertTrue(receiving.poll(10), 'child deadlocked on inherited lock')
-                self.assertEqual(receiving.recv(), (True, True, True, 1))
+        cache.get('response', 'db', 't', catalog)
+        holder = Thread(target=hold_parent_lock, daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(5))
+        receiving, sending = context.Pipe(duplex=False)
+        process = context.Process(target=child, args=(sending,))
+        try:
+            process.start()
+            sending.close()
+            self.assertTrue(receiving.poll(10), 'child deadlocked on inherited lock')
+            self.assertEqual(receiving.recv(), (True, True, True, 1))
+            process.join(5)
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            if process.is_alive():
+                process.terminate()
                 process.join(5)
-                self.assertEqual(process.exitcode, 0)
-            finally:
-                if process.is_alive():
-                    process.terminate()
-                    process.join(5)
-                receiving.close()
-                sending.close()
-                release.set()
-                holder.join(5)
+            receiving.close()
+            sending.close()
+            release.set()
+            holder.join(5)
 
     def test_native_rest_token_lookup_after_fork_avoids_inherited_lock(self):
         import multiprocessing
@@ -1150,9 +1147,8 @@ class NativePlanTest(unittest.TestCase):
         file_io = RESTTokenFileIO(identifier, path)
         table = SimpleNamespace(file_io=file_io, identifier=identifier,
                                 table_path=path, current_branch=lambda: 'main')
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
-        fake_df.Table.from_rest_response.return_value = object()
+        catalog = Mock()
+        catalog.table_from_rest_response.return_value = object()
         cache = _NativeRestTableCache()
         held, release = Event(), Event()
 
@@ -1164,7 +1160,7 @@ class NativePlanTest(unittest.TestCase):
         def child(connection):
             try:
                 native_table = cache.get(
-                    'response', 'default', 't', {},
+                    'response', 'default', 't', catalog,
                     token_loader=lambda: _rest_data_token(table))
                 connection.send(('ok', native_table is not None))
             except BaseException as exc:
@@ -1172,8 +1168,7 @@ class NativePlanTest(unittest.TestCase):
             finally:
                 connection.close()
 
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': fake_df}), \
-                patch.object(file_io, '_build_cache_key', return_value='token-key'):
+        with patch.object(file_io, '_build_cache_key', return_value='token-key'):
             holder = Thread(target=hold_token_lock, daemon=True)
             holder.start()
             self.assertTrue(held.wait(5))
@@ -1210,49 +1205,42 @@ class NativePlanTest(unittest.TestCase):
         file_io.token = token
         table = SimpleNamespace(file_io=file_io, identifier=identifier,
                                 table_path=path, current_branch=lambda: 'main')
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
-        fake_df.Table.from_rest_response_with_token.return_value = object()
+        catalog = Mock()
+        catalog.table_from_rest_response.return_value = object()
 
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': fake_df}), \
-                patch.object(file_io, 'valid_token',
-                             side_effect=AssertionError('must not refresh')):
+        with patch.object(file_io, 'valid_token', side_effect=AssertionError('must not refresh')):
             cache = _NativeRestTableCache()
-            cache.get('response', 'default', 't', {},
+            cache.get('response', 'default', 't', catalog,
                       token_loader=lambda: _rest_data_token(table))
-            fake_df.Table.from_rest_response_with_token.assert_called_once_with(
-                'response', database='default', table='t', rest_options={},
-                data_token=token.token, expires_at_millis=token.expire_at_millis)
-            fake_df.Table.from_rest_response.assert_not_called()
+            catalog.table_from_rest_response.assert_called_once_with(
+                ('default', 't'), 'response', initial_data_token=(token.token, token.expire_at_millis))
+            catalog.table_from_rest_response.reset_mock()
 
             file_io.token = None
             cache = _NativeRestTableCache()
-            cache.get('response', 'default', 't', {},
+            cache.get('response', 'default', 't', catalog,
                       token_loader=lambda: _rest_data_token(table))
-            fake_df.Table.from_rest_response.assert_called_once_with(
-                'response', database='default', table='t', rest_options={})
+            catalog.table_from_rest_response.assert_called_once_with(
+                ('default', 't'), 'response', initial_data_token=None)
 
     def test_native_rest_cache_retries_failed_construction(self):
         from pypaimon.execution.native.table import _NativeRestTableCache
 
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
+        catalog = Mock()
         native_table = object()
-        fake_df.Table.from_rest_response.side_effect = [RuntimeError('unavailable'), native_table]
+        catalog.table_from_rest_response.side_effect = [RuntimeError('unavailable'), native_table]
         cache = _NativeRestTableCache()
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': fake_df}):
-            with self.assertRaisesRegex(RuntimeError, 'unavailable'):
-                cache.get('response', 'db', 't', {})
-            self.assertIs(cache.get('response', 'db', 't', {}), native_table)
+        with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+            cache.get('response', 'db', 't', catalog)
+        self.assertIs(cache.get('response', 'db', 't', catalog), native_table)
 
     def test_native_plan_threads_trimmed_keys_to_deserializer(self):
         # PK tables route through: the trimmed primary keys must reach the
         # deserializer so per-file min/max keys are decoded for merge-on-read.
         kfields = [object()]
-        table = Mock(trimmed_primary_keys_fields=kfields)
+        table = Mock(trimmed_primary_keys_fields=kfields, is_format_table=False, is_object_table=False)
         table.current_branch.return_value = 'main'
-        table.table_schema = Mock(fields=[], partition_keys=[])
-        table.partition_keys = []
+        table.partition_keys_fields = []
         split = Mock()
         split.serialize.return_value = b'bytes'
         builder = Mock()
@@ -1324,6 +1312,7 @@ class NativePlanTest(unittest.TestCase):
                     location=lambda: table.table_path, new_read_builder=Mock())
                 with patch('pypaimon_rust.datafusion.Table', type('Table', (), {}), create=True), \
                         patch('pypaimon_rust.datafusion.PaimonCatalog') as catalog:
+                    _catalog.return_value = catalog.return_value if metastore == 'rest' else None
                     catalog.return_value.get_table.return_value = incomplete_table
                     with self.assertRaises(AttributeError):
                         _native_read_builder(table)

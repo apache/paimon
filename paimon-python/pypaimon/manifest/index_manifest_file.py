@@ -34,7 +34,7 @@ from pypaimon.table.row.generic_row import (GenericRowDeserializer,
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 # DV and global-index sub-schemas required by INDEX_MANIFEST_ENTRY_SCHEMA for
 # Avro compatibility with Java; values are always null in data-evolution tables.
@@ -94,7 +94,7 @@ class IndexManifestFile(IndexManifestFileReader):
     DELETION_VECTORS_INDEX = "DELETION_VECTORS"
     HASH_INDEX = _HASH_INDEX
 
-    def __init__(self, table: "FileStoreTable"):
+    def __init__(self, table: "Table"):
         from pypaimon.manifest import avro_codec
 
         self.table = table

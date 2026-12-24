@@ -228,7 +228,7 @@ def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection
     server.bodies.clear()
     if rejection == 'identity':
         server.uuid = 'incarnation-B'
-    with patch.object(table, 'rollback_helper', side_effect=AssertionError('local cleanup')):
+    with patch('pypaimon.table.rollback_helper.RollbackHelper', side_effect=AssertionError('local cleanup')):
         if rejection == 'identity':
             with pytest.raises(RuntimeError, match='table UUID mismatch'):
                 table.rollback_to(7)

@@ -30,6 +30,12 @@ from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read import split_serializer
 
 
+def _with_partition_filter(builder, selection):
+    if isinstance(selection, dict):
+        return builder.with_partition_spec(selection)
+    return builder.with_partition_filter(native_builder._predicate_to_native(selection))
+
+
 def native_plan(
         table,
         predicate: Optional[Predicate] = None,
@@ -57,7 +63,7 @@ def native_plan(
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(table), predicate, limit, projection)
     if partition_predicate is not None:
-        builder = builder.with_partition_filter(native_builder._predicate_to_native(partition_predicate))
+        builder = _with_partition_filter(builder, partition_predicate)
     if row_ranges is not None:
         builder = builder.with_row_ranges(row_ranges)
     from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
@@ -137,17 +143,19 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
 def _from_native_plan(table, rust_plan) -> Plan:
     """Keep one split/metadata bridge for batch and streaming planning."""
     rust_splits = rust_plan.splits()
-    pfields = native_table._partition_fields(table)
-    # Trimmed primary keys decode per-file min/max keys (PK merge-on-read).
-    kfields = table.trimmed_primary_keys_fields
-    splits = [
-        split_serializer.deserialize_split_v1(split.serialize(), pfields, kfields)
-        for split in rust_splits
-    ]
-    # Preserve the Rust handle for unchanged splits. New or modified splits
-    # are converted from their current public metadata by the reader.
-    for split, rust_split in zip(splits, rust_splits):
-        split._native_split = rust_split
+    if table.is_format_table:
+        from pypaimon.execution.native.file_table import format_split
+        return Plan([format_split(table, split) for split in rust_splits], _native_stats=rust_plan.stats())
+    if table.is_object_table:
+        from pypaimon.table.object.object_split import ObjectSplit
+        return Plan([ObjectSplit(table.file_io, table.location(), split) for split in rust_splits],
+                    _native_stats=rust_plan.stats())
+    splits = []
+    for native_split in rust_splits:
+        split = split_serializer.deserialize_split_v1(
+            native_split.serialize(), table.partition_keys_fields, table.trimmed_primary_keys_fields)
+        split._native_split = native_split
+        splits.append(split)
     snapshot_id = rust_plan.snapshot_id()
     return Plan(splits, snapshot_id=snapshot_id, _native_stats=rust_plan.stats())
 
@@ -179,8 +187,7 @@ class NativeTableScan:
                 native_builder._native_read_builder(self._scan.table),
                 request.predicate, None, None)
             if request.partition_filter is not None:
-                builder = builder.with_partition_filter(native_builder._predicate_to_native(
-                    request.partition_key_predicate))
+                builder = _with_partition_filter(builder, request.partition_key_predicate)
             plan = builder.new_scan().with_file_filters(
                 skip_level0, only_read_real_buckets).plan_files()
             from pypaimon.execution.native.read.file_scan import from_native_file_plan
@@ -197,7 +204,6 @@ class NativeTableScan:
     def _native_plan_supported(self) -> bool:
         """Check whether Rust can represent this scan and its authorization context."""
         scan = self._scan
-        from pypaimon.execution.native.table import _resolved_schema_file_io_options
         if not runtime.native_runtime_available():
             return False
         request = scan._scan_request()
@@ -205,24 +211,15 @@ class NativeTableScan:
             return False
         if request.chunk_shuffle is not None:
             request.validate_chunk_shuffle_compat()
-        if _resolved_schema_file_io_options(scan.table) is None:
-            loader = getattr(
-                getattr(scan.table, 'catalog_environment', None),
-                'catalog_loader',
-                None,
-            )
-            context_fn = getattr(loader, 'context', None)
-            if not callable(context_fn):
+        loader = scan.table.catalog_environment.catalog_loader
+        if loader is None:
+            if native_table._resolved_schema_file_io_options(scan.table) is None:
                 return False
-            from pypaimon.execution.native.table import _catalog_metastore
-            if _catalog_metastore(loader) is None:
+        else:
+            metastore = native_table._catalog_metastore(loader)
+            if metastore is None or loader.context().options is None:
                 return False
-            context = context_fn()
-            catalog_options = getattr(context, 'options', None)
-            if catalog_options is None:
-                return False
-            database_name = scan.table.identifier.get_database_name()
-            if not database_name or database_name == UNKNOWN_DATABASE:
+            if metastore == 'rest' and scan.table.identifier.get_database_name() in ('', None, UNKNOWN_DATABASE):
                 return False
         # Rust rejects schemas whose primary keys are all partition keys.
         if getattr(scan.table, 'is_primary_key_table', False) \
