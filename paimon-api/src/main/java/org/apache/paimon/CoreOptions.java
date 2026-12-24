@@ -3120,7 +3120,10 @@ public class CoreOptions implements Serializable {
             key("commit.discard-duplicate-files")
                     .booleanType()
                     .defaultValue(false)
-                    .withDescription("Whether discard duplicate files in commit.");
+                    .withDescription(
+                            "Discard duplicate append files. Retain snapshots through recovery. "
+                                    + "On append tables, abort preserves all plain append files when enabled. "
+                                    + "Run remove_orphan_files to clean up uncommitted files.");
 
     public static final ConfigOption<Boolean> POSTPONE_BATCH_WRITE_FIXED_BUCKET =
             key("postpone.batch-write-fixed-bucket")

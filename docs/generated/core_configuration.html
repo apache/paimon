@@ -342,7 +342,7 @@ under the License.
             <td><h5>commit.discard-duplicate-files</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
-            <td>Whether discard duplicate files in commit.</td>
+            <td>Discard duplicate append files. Retain snapshots through recovery. On append tables, abort preserves all plain append files when enabled. Run remove_orphan_files to clean up uncommitted files.</td>
         </tr>
         <tr>
             <td><h5>commit.force-compact</h5></td>

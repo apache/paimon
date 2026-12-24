@@ -203,6 +203,19 @@ public class ManifestsReader {
         return this.rowRangeIndex.intersects(min, max);
     }
 
+    static boolean matchesPartitionFilter(
+            ManifestFileMeta manifest, @Nullable PartitionPredicate partitions) {
+        if (partitions == null) {
+            return true;
+        }
+        SimpleStats stats = manifest.partitionStats();
+        return partitions.test(
+                manifest.numAddedFiles() + manifest.numDeletedFiles(),
+                stats.minValues(),
+                stats.maxValues(),
+                stats.nullCounts());
+    }
+
     /** Note: Keep this thread-safe. */
     private boolean filterManifestFileMeta(
             ManifestFileMeta manifest,
@@ -224,15 +237,8 @@ public class ManifestsReader {
             }
         }
 
-        if (effectivePartitionFilter != null) {
-            SimpleStats stats = manifest.partitionStats();
-            if (!effectivePartitionFilter.test(
-                    manifest.numAddedFiles() + manifest.numDeletedFiles(),
-                    stats.minValues(),
-                    stats.maxValues(),
-                    stats.nullCounts())) {
-                return false;
-            }
+        if (!matchesPartitionFilter(manifest, effectivePartitionFilter)) {
+            return false;
         }
 
         if (!filterManifestByRowRanges(manifest)) {

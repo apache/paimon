@@ -256,6 +256,12 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
 
         List<CommitMessage> result = new ArrayList<>();
         boolean requiresCompactionBaseline = requiresCompactionBaseline();
+        Long appendBase = null;
+        if (!writers.isEmpty() && requiresAppendBaseline()) {
+            // Capture the replay baseline once per batch.
+            Long latest = snapshotManager.latestSnapshotId();
+            appendBase = latest == null ? Snapshot.FIRST_SNAPSHOT_ID - 1 : latest;
+        }
 
         Iterator<Map.Entry<BinaryRow, Map<Integer, WriterContainer<T>>>> partIter =
                 writers.entrySet().iterator();
@@ -295,6 +301,9 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                                 newFilesIncrement,
                                 compactIncrement,
                                 requiresCompactionBaseline ? writerContainer.baseSnapshotId : null);
+                if (appendBase != null && committable.isPlainAppend()) {
+                    committable = committable.withCheckFromSnapshot(appendBase);
+                }
                 result.add(committable);
 
                 if (committable.isEmpty()) {
@@ -340,6 +349,10 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     //
     // For writers with no conflicts, `commitUser` might be some random value.
     protected abstract Function<WriterContainer<T>, Boolean> createWriterCleanChecker();
+
+    protected boolean requiresAppendBaseline() {
+        return false;
+    }
 
     protected boolean requiresCompactionBaseline() {
         return false;

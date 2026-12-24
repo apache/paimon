@@ -436,15 +436,35 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     checkAppendFiles = true;
                 }
 
+                CommitChanges append =
+                        new CommitChanges(
+                                changes.appendTableFiles,
+                                changes.appendChangelog,
+                                changes.appendIndexFiles);
+                CommitChangesProvider provider;
+                if (commitKind == CommitKind.APPEND
+                        && options.commitDiscardDuplicateFiles()
+                        && !(conflictDetection instanceof PrimaryKeyConflictDetection)
+                        && !append.tableFiles.isEmpty()) {
+                    provider =
+                            new AppendChangesProvider(
+                                    append,
+                                    commitMessages,
+                                    options.bucket(),
+                                    partitionType,
+                                    pathFactory,
+                                    snapshotManager,
+                                    manifestList,
+                                    manifestFile,
+                                    tableName);
+                } else {
+                    provider =
+                            dataEvolutionChangesProvider(
+                                    append, commitKind, Collections.emptySet());
+                }
                 attempts +=
                         tryCommit(
-                                dataEvolutionChangesProvider(
-                                        new CommitChanges(
-                                                changes.appendTableFiles,
-                                                changes.appendChangelog,
-                                                changes.appendIndexFiles),
-                                        commitKind,
-                                        Collections.emptySet()),
+                                provider,
                                 emptyMap(),
                                 committable.identifier(),
                                 committable.watermark(),
@@ -804,12 +824,20 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         DataFilePathFactories dataFactories = new DataFilePathFactories(pathFactory);
         IndexFilePathFactories indexFactories = new IndexFilePathFactories(pathFactory);
         List<Path> filesToDelete = new ArrayList<>();
+        boolean appendTable = !(conflictDetection instanceof PrimaryKeyConflictDetection);
+        boolean discardDuplicates = appendTable && options.commitDiscardDuplicateFiles();
         for (CommitMessage message : commitMessages) {
+            CommitMessageImpl commitMessage = (CommitMessageImpl) message;
+            // Even an untagged append may already be live when the committer deduplicates.
+            if (appendTable
+                    && (discardDuplicates || commitMessage.checkFromSnapshot() != null)
+                    && commitMessage.isPlainAppend()) {
+                continue;
+            }
             DataFilePathFactory dataPathFactory =
                     dataFactories.get(message.partition(), message.bucket());
             IndexPathFactory indexPathFactory =
                     indexFactories.get(message.partition(), message.bucket());
-            CommitMessageImpl commitMessage = (CommitMessageImpl) message;
             List<DataFileMeta> dataFilesToDelete = new ArrayList<>();
             dataFilesToDelete.addAll(commitMessage.newFilesIncrement().newFiles());
             dataFilesToDelete.addAll(commitMessage.newFilesIncrement().changelogFiles());
@@ -958,6 +986,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         Long checkFromSnapshot = null;
         for (CommitMessage message : commitMessages) {
             Long snapshotId = message.checkFromSnapshot();
+            // Plain appends may have different replay baselines within one commit.
+            if (rowIdCheck == RowIdCheck.DEFAULT
+                    && ((CommitMessageImpl) message).appendSnapshot() != null) {
+                continue;
+            }
             if (snapshotId == null) {
                 continue;
             }

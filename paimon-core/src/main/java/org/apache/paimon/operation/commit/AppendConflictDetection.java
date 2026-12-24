@@ -22,6 +22,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.RowType;
@@ -54,6 +55,15 @@ public class AppendConflictDetection extends ConflictDetection {
                 deletionVectorsEnabled,
                 indexFileHandler,
                 commitScanner);
+    }
+
+    @Override
+    public boolean canSkipDataFileConflictDetection(
+            Snapshot latestSnapshot,
+            List<ManifestEntry> deltaFiles,
+            List<IndexManifestEntry> indexFiles,
+            CommitKind commitKind) {
+        return commitKind == CommitKind.APPEND && deltaFiles.isEmpty() && indexFiles.isEmpty();
     }
 
     @Override

@@ -136,6 +136,11 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
     }
 
     @Override
+    protected boolean requiresAppendBaseline() {
+        return options.commitDiscardDuplicateFiles();
+    }
+
+    @Override
     public BaseAppendFileStoreWrite withBlobConsumer(BlobConsumer blobConsumer) {
         if (blobContext != null) {
             blobContext = blobContext.withBlobConsumer(blobConsumer);

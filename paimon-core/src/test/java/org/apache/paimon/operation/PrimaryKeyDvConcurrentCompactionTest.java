@@ -741,6 +741,25 @@ class PrimaryKeyDvConcurrentCompactionTest {
     }
 
     @Test
+    void testAbortDeletesNewFileWithCompactionBaseline() throws Exception {
+        AbstractFileStoreWrite<KeyValue> write = newWrite("writer");
+        write.write(BinaryRow.singleColumn(1), 0, kv(1, 1, "new"));
+        List<CommitMessage> messages = write.prepareCommit(false, 0);
+        assertThat(messages).hasSize(1);
+        CommitMessageImpl message = (CommitMessageImpl) messages.get(0);
+        assertThat(message.checkFromSnapshot()).isNotNull();
+        DataFileMeta file = message.newFilesIncrement().newFiles().get(0);
+        Path path =
+                store.pathFactory()
+                        .createDataFilePathFactory(message.partition(), message.bucket())
+                        .toPath(file);
+        assertThat(table.fileIO().exists(path)).isTrue();
+
+        newCommit("writer").abort(messages, 1);
+        assertThat(table.fileIO().exists(path)).isFalse();
+    }
+
+    @Test
     void testWriteOnlyWriterOmitsCompactionBaseline() throws Exception {
         seed(1, 0);
         KeyValueFileStore writeOnlyStore = writeOnlyStore();

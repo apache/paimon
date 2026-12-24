@@ -141,8 +141,8 @@ public interface FileStoreCommit extends AutoCloseable {
     boolean rollbackToAsLatest(Snapshot targetSnapshot);
 
     /**
-     * Abort an unsuccessful commit. The data files will be deleted, with {@code threadNum} bounding
-     * the concurrent deletes as {@code file-operation.thread-num} does.
+     * Abort with at most {@code threadNum} concurrent deletes. Preserve plain appends on append
+     * tables when deduplication is enabled or the message carries a replay snapshot.
      */
     void abort(List<CommitMessage> commitMessages, int threadNum);
 
