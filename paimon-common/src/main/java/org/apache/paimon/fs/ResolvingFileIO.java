@@ -139,6 +139,11 @@ public class ResolvingFileIO implements FileIO {
     }
 
     @Override
+    public boolean tryToWriteSnapshot(Path path, String content) throws IOException {
+        return wrap(() -> fileIO(path).tryToWriteSnapshot(path, content));
+    }
+
+    @Override
     public TwoPhaseOutputStream newTwoPhaseOutputStream(Path path, boolean overwrite)
             throws IOException {
         // Forward to the resolved FileIO so implementations with native multipart

@@ -171,18 +171,21 @@ public class ResolvingFileIOTest {
     }
 
     @Test
-    public void testTryToWriteAtomicReachesResolvedOverride() throws IOException {
+    public void testAtomicWritesReachResolvedOverride() throws IOException {
         FileIO delegate = mock(FileIO.class);
         FileIOLoader loader = mock(FileIOLoader.class);
         when(loader.load(any())).thenReturn(delegate);
         when(loader.getScheme()).thenReturn("oss");
         resolvingFileIO.configure(CatalogContext.create(new Options(), loader, null));
 
-        Path target = new Path("oss://bucket/table/snapshot/LATEST");
+        Path target = new Path("oss://bucket/table/snapshot/snapshot-1");
         when(delegate.tryToWriteAtomic(target, "content")).thenReturn(true);
+        when(delegate.tryToWriteSnapshot(target, "content")).thenReturn(true);
 
         assertTrue(resolvingFileIO.tryToWriteAtomic(target, "content"));
         verify(delegate).tryToWriteAtomic(target, "content");
+        assertTrue(resolvingFileIO.tryToWriteSnapshot(target, "content"));
+        verify(delegate).tryToWriteSnapshot(target, "content");
         // the interface default would have written a temp file and renamed it instead
         verify(delegate, never()).rename(any(), any());
     }
