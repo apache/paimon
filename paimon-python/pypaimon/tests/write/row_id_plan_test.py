@@ -134,6 +134,7 @@ def test_native_captured_plan_does_not_construct_python_index(table):
     assert pickle.loads(pickle.dumps(captured)).snapshot_id == plan.snapshot_id
 
 
+@pytest.mark.execution_defaults
 def test_planned_native_factory_applies_plan_before_creating_writer(table):
     from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     _append(table, [1])

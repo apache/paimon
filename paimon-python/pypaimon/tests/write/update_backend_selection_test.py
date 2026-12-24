@@ -87,13 +87,12 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
     from pypaimon import CatalogFactory, Schema
     from pypaimon.table.row.generic_row import GenericRow
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
+        'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('default.data')
     builder = table.new_batch_write_builder()
@@ -105,11 +104,10 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
         writer.close()
         commit.close()
 
-    table = table.copy({'write.native.enabled': 'true'})
     update = table.new_batch_write_builder().new_update().with_update_type(['value'])
     data = pa.table({'id': [1], 'value': [11]}, schema=schema)
     row_ids = pa.table({'_ROW_ID': [0], 'value': pa.array([11], pa.int32())})
-    # The top-level preparation is unsupported. Nested target-file writing
+    # Nested target-file writing
     # must use the selected Python backend without reopening Native resources.
     prepare = Mock(return_value=None)
     with patch('pypaimon.write.backend_dispatch.prepare_native_write_operation', prepare), \
@@ -139,7 +137,10 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
             finally:
                 shard.close()
     assert messages
-    prepare.assert_called_once()
+    if operation == 'predicate':
+        prepare.assert_not_called()
+    else:
+        prepare.assert_called_once()
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)

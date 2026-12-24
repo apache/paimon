@@ -31,22 +31,19 @@ from pypaimon.write.write_dispatch import NativeTableWrite
 from pypaimon.write.row_kind import skip_write_row
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 _ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, _NATIVE])]
 
 
-def _table(tmp_path, **options):
+def _table(tmp_path, native=False, **options):
     schema = pa.schema([pa.field('id', pa.int32(), nullable=False),
                         pa.field('op', pa.string()),
                         pa.field('seq', pa.int64(), nullable=False),
                         pa.field('value', pa.int32(), nullable=False)])
     config = {'bucket': '1', 'rowkind.field': 'op', 'ignore-delete': 'true',
-              'sequence.field': 'seq', 'write.native.enabled': 'false',
-              'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-              'scan.native-plan.enabled': 'false'}
+              'sequence.field': 'seq'}
     config.update(options)
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options=config), False)
@@ -89,7 +86,7 @@ def test_filtered_events_check_required_nulls_before_routing(tmp_path, input_, s
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 def test_ignored_delete_may_omit_non_key_not_null_values(tmp_path, input_, stream, native):
-    table, schema = _table(tmp_path, **{'write.native.enabled': str(native).lower()})
+    table, schema = _table(tmp_path, native=native)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     expected = dict(id=2, op='+I', seq=2, value=42)
@@ -111,7 +108,7 @@ def test_ignored_delete_may_omit_non_key_not_null_values(tmp_path, input_, strea
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_, stream, native):
-    table, schema = _table(tmp_path, **{'write.native.enabled': str(native).lower()})
+    table, schema = _table(tmp_path, native=native)
     transport = pa.schema([field.with_type(pa.large_string()) if field.name == 'op' else field
                            for field in schema])
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -139,7 +136,7 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('kind,field', [('-D', 'id'), ('-D', 'seq'), ('-U', 'value'), ('+I', 'value')])
 def test_native_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kind, field):
-    table, schema = _table(tmp_path, **{'write.native.enabled': 'true'})
+    table, schema = _table(tmp_path, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
     invalid = dict(id=1, op=kind, seq=1, value=10)
@@ -175,13 +172,13 @@ def test_native_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path
 def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary_key):
     import pandas as pd
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     schema = pa.schema([pa.field('id', pa.int32(), nullable=False),
                         pa.field('value', pa.int32(), nullable=False)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if primary_key else [], options={
-            'bucket': '1', 'write.native.enabled': 'false'}), False)
+            'bucket': '1'}), False)
     table = catalog.get_table('default.t')
     data = pd.DataFrame([dict(id=1, value=None)])
     writer = table.new_batch_write_builder().new_write()

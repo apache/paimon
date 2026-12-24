@@ -166,20 +166,20 @@ class JavaPyReadWriteTest(unittest.TestCase):
         for grouping in ('batch', 'commits')
     ])
     def test_py_write_floating_sequence(self, type_name, order, grouping):
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table_name = 'default.floating_sequence_{}_{}_{}'.format(type_name, order, grouping)
-        self.catalog.drop_table(table_name, True)
+        catalog.drop_table(table_name, True)
         arrow_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             ('seq', pa.float32() if type_name == 'float' else pa.float64()),
             ('val', pa.string()),
         ])
-        self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+        catalog.create_table(table_name, Schema.from_pyarrow_schema(
             arrow_schema, primary_keys=['id'], options={
                 'bucket': '1', 'file.format': 'parquet',
                 'sequence.field': 'seq', 'sequence.field.sort-order': order,
-                'write.native.enabled': 'false', 'commit.native.enabled': 'false',
             }), False)
-        table = self.catalog.get_table(table_name)
+        table = catalog.get_table(table_name)
         # Java verifies both the winning payload and the stored sequence value.
         # The two versions are either folded together or merged by Java on read.
         versions = [
@@ -209,6 +209,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 commit.close()
 
     def test_py_write_renamed_sequence_field(self):
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         nbsp_ts = '\u00a0ts'
         arrow_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
@@ -221,14 +222,13 @@ class JavaPyReadWriteTest(unittest.TestCase):
             ('other', [SchemaChange.rename_column('ts', 'stamp')]),
         ]:
             table_name = 'default.renamed_sequence_field_' + case
-            self.catalog.drop_table(table_name, True)
-            self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+            catalog.drop_table(table_name, True)
+            catalog.create_table(table_name, Schema.from_pyarrow_schema(
                 arrow_schema, primary_keys=['id'], options={
                     'bucket': '1', 'file.format': 'parquet', 'merge-engine': 'partial-update',
                     'sequence.field': 't0,' + nbsp_ts,
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false',
                 }), False)
-            table = self.catalog.get_table(table_name)
+            table = catalog.get_table(table_name)
             # Separate commits leave both versions for Java to merge by the NBSP column.
             for values in [(1, 5, 10, 1, 100), (1, 5, 9, 99, 900)]:
                 builder = table.new_batch_write_builder()
@@ -241,7 +241,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 finally:
                     writer.close()
                     commit.close()
-            self.catalog.alter_table(table_name, changes)
+            catalog.alter_table(table_name, changes)
 
     def test_py_write_column_default_values(self):
         # Java testReadPythonColumnDefaultValues opens a writer on this schema,

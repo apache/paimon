@@ -136,7 +136,7 @@ class RayShuffleTest(unittest.TestCase):
         ])
         table_name = 'test_append_only_fixed_bucket_roundtrip'
         identifier = self._make_table(
-            table_name, pa_schema, options={'bucket': '4'},
+            table_name, pa_schema, options={'bucket': '4', 'bucket-key': 'id'},
         )
 
         rows = pa.Table.from_pydict(

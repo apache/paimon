@@ -446,6 +446,7 @@ class CliTableTest(unittest.TestCase):
         self.catalog.alter_table(identifier, [SchemaChange.remove_option('incremental-between')])
 
         # The tag still retains snapshot 1 after its numbered snapshot file expires.
+        table = self.catalog.get_table(identifier)
         os.remove(table.snapshot_manager().get_snapshot_path(1))
         for command in ('read', 'explain'):
             out, err, code = self._run_table_command(command, identifier, '--snapshot-id', '1')

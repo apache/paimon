@@ -87,6 +87,10 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             pass
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
+    def _use_python_commit_hooks(self):
+        self.catalog_options = {**self.catalog_options, 'native.enabled': False}
+        self.catalog = CatalogFactory.create(self.catalog_options)
+
     def _create_table(self, options=None):
         opts = options if options is not None else self.de_options
         name = f'default.tbl_{uuid.uuid4().hex[:8]}'
@@ -126,7 +130,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def _compact_all_data_files(self, table):
         """Replace all current data files with one COMPACT output file."""
         from pypaimon.table.special_fields import SpecialFields
+        from pypaimon.tests.data_evolution_test_helpers import python_compaction_table
 
+        table = python_compaction_table(table)
         read_builder = table.new_read_builder().with_projection(
             list(table.field_names) + [SpecialFields.ROW_ID.name]
         )
@@ -2452,6 +2458,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(out['name'], ['a', 'b', 'c'])
 
     def test_self_merge_rejects_concurrent_row_id_reassignment(self):
+        self._use_python_commit_hooks()
         from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         schema = pa.schema([
@@ -2849,6 +2856,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(len(set(coordinator_commit_users)), 1)
 
     def test_self_merge_uncertain_commit_then_compaction_is_duplicate(self):
+        self._use_python_commit_hooks()
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
         from pypaimon.write.write_builder import BatchWriteBuilder
 
@@ -3121,6 +3129,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(self._read_sorted(target)['age'][1], 100)
 
     def test_self_merge_missing_logical_snapshot_fails_closed(self):
+        self._use_python_commit_hooks()
         from pypaimon.ray import data_evolution_merge_into as merge_module
         from pypaimon.snapshot.snapshot_manager import SnapshotManager
 

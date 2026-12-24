@@ -43,6 +43,16 @@ import uuid
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
+
+
+def python_compaction_table(table):
+    """Use the Python commit hook to publish a synthetic COMPACT snapshot."""
+    if not is_rust_table(table):
+        return table
+    options = table.catalog_environment.catalog_context().options.to_map()
+    catalog = CatalogFactory.create({**options, 'native.enabled': False})
+    return catalog.get_table(table.identifier)
 
 
 # ======================================================================

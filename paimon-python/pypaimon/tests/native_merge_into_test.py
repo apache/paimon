@@ -475,7 +475,7 @@ def test_native_table_source_keeps_its_selected_branch(tmp_path):
     assert _rows(source) == [dict(id=1, value=11, name='base'), dict(id=3, value=33, name='main')]
 
 
-@pytest.mark.python_write
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('source_mode', ['append', 'pk', 'evolution'])
 @pytest.mark.parametrize('location', ['local', 'file-uri', 'directory', 'external'])
@@ -485,10 +485,11 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
 
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     warehouse = tmp_path / 'source'
-    catalog = CatalogFactory.create({'warehouse': warehouse.as_uri() if location == 'file-uri' else str(warehouse)})
+    path = warehouse.as_uri() if location == 'file-uri' else str(warehouse)
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
     catalog.create_database('db', True)
     schema = pa.schema(list(_SCHEMA) + [pa.field('pa#rt', pa.string())])
-    options = {'write.native.enabled': 'false'}
+    options = {}
     if source_mode == 'pk':
         options.update({'bucket': '1', 'changelog-producer': 'input'})
     if source_mode == 'evolution':
@@ -532,6 +533,8 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
             if not file.external_path:
                 with source.file_io.new_output_stream(wrong_bucket + '/' + file.file_name) as output:
                     output.write(b'wrong partition directory')
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': True})
+    source = catalog.get_table('db.source')
     assert _rows(source) == values
     ranges = catalog.get_table('db.source$file_key_ranges').new_read_builder()
     reported = ranges.new_read().to_arrow(ranges.new_scan().plan().splits())['file_path'].to_pylist()

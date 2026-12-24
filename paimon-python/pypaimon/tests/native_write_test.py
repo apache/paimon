@@ -240,8 +240,7 @@ def test_escaped_partition_file_path_and_abort(tmp_path, native_rest_catalog, di
 
 
 @requires_native
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.execution_defaults
 def test_escaped_partition_native_write_is_readable_by_python(tmp_path):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -252,7 +251,8 @@ def test_escaped_partition_native_write_is_readable_by_python(tmp_path):
         builder.new_commit().commit(messages)
     finally:
         writer.close()
-    assert _rows(table) == [{'id': 1, 'pt': 'a/b'}]
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    assert _rows(catalog.get_table('default.t')) == [{'id': 1, 'pt': 'a/b'}]
 
 
 @requires_native

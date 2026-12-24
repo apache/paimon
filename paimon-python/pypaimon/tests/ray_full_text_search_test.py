@@ -36,6 +36,7 @@ docs = text_fixtures.docs
 
 @pytest.mark.parametrize("predicate", [None, "label = 'target'", "pt = 'b'", "id < 0"])
 @pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.python_read
 def test_index_raw_filters_and_scores(docs, ray_cluster, predicate, concurrency):
     text_fixtures.append_rows(docs)
     docs.delete("id = 1")
@@ -84,6 +85,7 @@ def test_execution_validation(docs, options):
         docs.search("paimon", column="text").to_arrow(**options)
 
 
+@pytest.mark.python_read
 def test_multiple_index_shards_and_worker_failure(docs, ray_cluster):
     text_fixtures.append_rows(docs)
     docs.raw_table.copy({"deletion-vectors.enabled": "false"}).create_global_index("text", "full-text")

@@ -30,7 +30,6 @@ from pypaimon.table.row.row_kind import RowKind
 from pypaimon.write.write_dispatch import NativeTableWrite
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
@@ -41,12 +40,10 @@ def _table(tmp_path, native=False, **options):
                         pa.field('value', pa.string(), nullable=False),
                         pa.field('op', pa.string())])
     config = {'bucket': '1', 'sequence.field': 'seq', 'ignore-delete': 'false',
-              'rowkind.field': 'op',
-              'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-              'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+              'rowkind.field': 'op'}
     config.update(options)
     config = {key: value for key, value in config.items() if value is not None}
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options=config), False)
