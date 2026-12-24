@@ -65,14 +65,15 @@ def native_protocol(monkeypatch, request):
         def execute(self, batch):
             return execute(batch, self.compiled)
 
-    runtime = ModuleType('pypaimon_rust')
-    runtime.__path__ = []
     datafusion = merge_sdk_module()
     if request.node.get_closest_marker('native_plan'):
         import pypaimon_rust.datafusion as bindings
         datafusion.__getattr__ = lambda name: getattr(bindings, name)
+    else:
+        runtime = ModuleType('pypaimon_rust')
+        runtime.__path__ = []
+        monkeypatch.setitem(sys.modules, 'pypaimon_rust', runtime)
     datafusion.MergeBatchExecution = MergeBatchExecution
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust', runtime)
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', datafusion)
     return SimpleNamespace(calls=calls, execute=execute, module=datafusion)
 
