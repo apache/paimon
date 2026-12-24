@@ -45,6 +45,11 @@ def _legacy_polars():
     return parse(polars.__version__) < parse('1.0')
 
 
+def _contains_decimal256(data_type):
+    return pa.types.is_decimal256(data_type) or any(
+        _contains_decimal256(data_type.field(i).type) for i in range(data_type.num_fields))
+
+
 def _polars_arrow_array(array):
     """Represent MAP as LIST<ROW<key, value>> without losing its null mask."""
     data_type = array.type
@@ -152,17 +157,24 @@ class RecordBatchReader(RecordReader):
         # Older Polars drops the row count when converting a zero-column table.
         if batch.num_columns == 0:
             return repeat((), batch.num_rows), 0
+        return cls._table_rows(_polars_arrow_table(batch))
+
+    @classmethod
+    def _table_rows(cls, table: Table) -> Tuple[Iterator[tuple], int]:
         import polars
 
-        table = _polars_arrow_table(batch)
         # Older Polars cannot materialize nested ROW, DECIMAL or binary arrays.
         # Polars 0.18 has iter_rows, but still loses null ROW values.
-        if _legacy_polars() and any(pa.types.is_nested(f.type) for f in table.schema):
+        # Polars cannot import Arrow Int256, including inside lists and structs.
+        legacy = _legacy_polars()
+        arrow_columns = {i for i, field in enumerate(table.schema)
+                         if (legacy and pa.types.is_nested(field.type)) or _contains_decimal256(field.type)}
+        if arrow_columns:
             if table.num_rows == 0:
                 return iter(()), table.num_columns
             columns = []
             for i, field in enumerate(table.schema):
-                if pa.types.is_nested(field.type):
+                if i in arrow_columns:
                     columns.append(table.column(i).to_pylist())
                 else:
                     # Preserve scalar row types and timezone behavior next to nested columns.

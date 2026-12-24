@@ -128,7 +128,7 @@ def _native_rest_table(table, schema_json):
     native_table = NativeCatalog(catalog_options, config_required=False).get_table((
         identifier.get_database_name(), identifier.get_object_name()))
     if (native_table.location() != table.table_path
-            or native_table.rest_table_uuid() != _rest_source_uuid(table)):
+            or native_table.uuid() != _rest_source_uuid(table)):
         return None
     if identifier != table.identifier:
         native_table = native_table.copy({'branch': table.current_branch()})
@@ -142,7 +142,7 @@ def _native_rest_table(table, schema_json):
         # The fresh lookup above still refuses a replaced table or FileIO route.
         native_table = _native_table(table, for_write=True)
         if (native_table.location() != table.table_path
-                or native_table.rest_table_uuid() != _rest_source_uuid(table)
+                or native_table.uuid() != _rest_source_uuid(table)
                 or native_table.branch() != table.current_branch()):
             return None
     return native_table.copy_with_resolved_schema(schema_json)

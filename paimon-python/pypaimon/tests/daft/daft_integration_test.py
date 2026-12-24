@@ -685,6 +685,18 @@ def test_read_paimon_with_timestamp(catalog_options):
     assert at_datetime == {"id": [1], "name": ["first"]}
 
 
+def test_timestamp_scan_option_exact_millis():
+    local = datetime.datetime.fromtimestamp(1).replace(microsecond=1000)
+    assert _timestamp_scan_option(local) == {"scan.timestamp-millis": "1001"}
+    offset = datetime.timezone(datetime.timedelta(hours=8))
+    assert _timestamp_scan_option(
+        datetime.datetime(1970, 1, 1, 8, 0, 1, 1000, tzinfo=offset)
+    ) == {"scan.timestamp-millis": "1001"}
+    assert _timestamp_scan_option(
+        datetime.datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=datetime.timezone.utc)
+    ) == {"scan.timestamp-millis": "-1"}
+
+
 def test_timestamp_scan_option_mapping():
     assert _timestamp_scan_option(1751990400000) == {"scan.timestamp-millis": "1751990400000"}
     assert _timestamp_scan_option("2026-07-09 10:00:00") == {"scan.timestamp": "2026-07-09 10:00:00"}

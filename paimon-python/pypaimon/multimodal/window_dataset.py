@@ -45,7 +45,7 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
@@ -355,17 +355,17 @@ class ContiguousWindowDataset(Dataset):
 
     def _state_identity(self):
         if self._checkpoint_identity is None:
-            snapshot = (TimeTravelUtil.resolve_snapshot(self._table)
+            snapshot = (self._table.resolve_snapshot()
                         if self.snapshot_id is not None else None)
             masks = sorted(set(
                 tuple(sorted((split.auth_result.column_masking or {}).items()))
                 for split in self._splits if isinstance(split, QueryAuthSplit)))
             metadata = (
-                self._table.table_path, self._table.current_branch(),
+                self._table.location(), self._table.identifier.get_branch_name_or_default(),
                 self.snapshot_id,
                 (snapshot.uuid, snapshot.base_manifest_list, snapshot.delta_manifest_list)
                 if snapshot is not None else None,
-                self._table.table_schema.id,
+                self._table.schema().id,
                 self.group_key, self.order_key, self._group_keys,
                 self.columns, tuple((name, self.frame_offsets[name]) for name in self.columns),
                 self.window_size, self.stride, self.boundary,
@@ -848,7 +848,7 @@ def _pin_table(table, snapshot_id):
     """
     if snapshot_id is None:
         return table
-    captured = getattr(table, "_read_snapshot", None)
+    captured = table.resolve_snapshot() if table.is_snapshot_pinned() else None
     if captured is not None and captured.id == snapshot_id:
         # Search already captured the complete read view. Replacing it with
         # a raw ID would lose tag-retained metadata after snapshot expiration.
@@ -872,7 +872,7 @@ def _pin_table(table, snapshot_id):
 
 
 def _require_tag_snapshot(table, tag_name, snapshot_id):
-    tag = table.tag_manager().get(tag_name)
+    tag = table.get_tag(tag_name)
     if tag is None:
         raise RuntimeError(
             "Tag %r used to build the window index no longer exists." % tag_name)

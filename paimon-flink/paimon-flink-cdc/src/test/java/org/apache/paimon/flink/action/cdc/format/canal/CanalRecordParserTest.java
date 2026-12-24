@@ -48,6 +48,18 @@ public class CanalRecordParserTest {
 
     private static final byte[] NON_ASCII_BYTES = {(byte) 0xff, 0x00, (byte) 0x80, 0x41};
 
+    @Test
+    public void testEnumWithTrailingEmptyMember() {
+        ObjectNode root = canalJson("INSERT");
+        ((ObjectNode) root.get("mysqlType")).put("status", "enum('ready','')");
+        root.withArray("data").addObject().put("id", "1").put("status", "1");
+        root.withArray("data").addObject().put("id", "2").put("status", "2");
+
+        assertThat(parse(root, TypeMapping.defaultMapping()))
+                .extracting(record -> record.toRichCdcRecord().toCdcRecord().data().get("status"))
+                .containsExactly("ready", "");
+    }
+
     /**
      * A Canal {@code UPDATE} event may carry two equal row images in one batch (natural for a table
      * without a primary key, or a bulk update that sets several rows to the same values). The old

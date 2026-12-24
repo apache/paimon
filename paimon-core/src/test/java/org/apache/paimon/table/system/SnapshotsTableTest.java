@@ -36,6 +36,7 @@ import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LowerTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaUtils;
@@ -45,6 +46,7 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -112,6 +114,19 @@ public class SnapshotsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testSnapshotExpiresDuringScan() throws Exception {
+        ReadBuilder builder = snapshotsTable.newReadBuilder();
+        List<Long> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan().splits().get(0))) {
+            // Expire the first snapshot after the reader has determined the range.
+            snapshotManager.deleteSnapshot(1L);
+            reader.forEachRemaining(row -> ids.add(row.getLong(0)));
+        }
+        assertThat(ids).containsExactly(2L);
+    }
+
+    @Test
     public void testReadSnapshotProperties() throws Exception {
         ManifestCommittable committable = new ManifestCommittable(0);
         committable.addProperty("source.batch-id", "42");
@@ -167,6 +182,50 @@ public class SnapshotsTableTest extends TableTestBase {
                 .forEachRemaining(row -> result.add(serializer.copy(row)));
 
         assertThat(result).containsExactlyInAnyOrderElementsOf(getExpectedResult(new long[] {1}));
+    }
+
+    @Test
+    public void testExecuteFilter() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int kind = builder.indexOf("commit_kind");
+
+        assertThat(readWithFilter(builder.contains(kind, BinaryString.fromString("ZZZ")), true))
+                .isEmpty();
+        assertThat(readWithFilter(builder.contains(kind, BinaryString.fromString("APP")), true))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult(new long[] {1, 2}));
+        assertThat(readWithFilter(null, true))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult(new long[] {1, 2}));
+    }
+
+    @Test
+    public void testExecuteFilterWithSnapshotId() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+        int kind = builder.indexOf("commit_kind");
+        Predicate noMatch =
+                PredicateBuilder.and(
+                        builder.equal(id, 1L),
+                        builder.contains(kind, BinaryString.fromString("ZZZ")));
+        Predicate match =
+                PredicateBuilder.and(
+                        builder.in(id, Arrays.asList(2L, 3L)),
+                        builder.contains(kind, BinaryString.fromString("APP")));
+
+        assertThat(readWithFilter(noMatch, true)).isEmpty();
+        assertThat(readWithFilter(match, true))
+                .containsExactlyElementsOf(getExpectedResult(new long[] {2}));
+    }
+
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+        int kind = builder.indexOf("commit_kind");
+
+        assertThat(readWithFilter(builder.contains(kind, BinaryString.fromString("ZZZ")), true, id))
+                .isEmpty();
+        assertThat(readWithFilter(builder.contains(kind, BinaryString.fromString("APP")), true, id))
+                .containsExactlyInAnyOrder(GenericRow.of(1L), GenericRow.of(2L));
     }
 
     @Test
@@ -257,12 +316,22 @@ public class SnapshotsTableTest extends TableTestBase {
     }
 
     private List<InternalRow> readWithFilter(Predicate predicate) throws Exception {
+        return readWithFilter(predicate, false);
+    }
+
+    private List<InternalRow> readWithFilter(
+            Predicate predicate, boolean executeFilter, int... projection) throws Exception {
         ReadBuilder readBuilder = snapshotsTable.newReadBuilder().withFilter(predicate);
+        if (projection.length > 0) {
+            readBuilder.withProjection(projection);
+        }
+        TableRead read = readBuilder.newRead();
+        if (executeFilter) {
+            read = read.executeFilter();
+        }
         List<InternalRow> result = new ArrayList<>();
-        InternalRowSerializer serializer = new InternalRowSerializer(snapshotsTable.rowType());
-        readBuilder
-                .newRead()
-                .createReader(readBuilder.newScan().plan())
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
+        read.createReader(readBuilder.newScan().plan())
                 .forEachRemaining(row -> result.add(serializer.copy(row)));
         return result;
     }

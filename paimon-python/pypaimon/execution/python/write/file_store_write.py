@@ -285,13 +285,22 @@ class FileStoreWrite:
         elif self.table.is_primary_key_table:
             writer_type = (PostponeDataWriter if bucket == BucketMode.POSTPONE_BUCKET.value
                            else KeyValueDataWriter)
+            from pypaimon.execution.python.read.reader.aggregation_merge_function import (
+                AggregateMergeFunction)
+            from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+                ReducerMergeFunctionWrapper)
+            merge_function = self._build_pk_merge_function()
+            if writer_type is KeyValueDataWriter and isinstance(merge_function, AggregateMergeFunction):
+                # Like Java SortBufferWriteBuffer. The postpone writer validates
+                # retracts with the unwrapped function, as Java does.
+                merge_function = ReducerMergeFunctionWrapper(merge_function)
             return writer_type(
                 table=self.table,
                 partition=partition,
                 bucket=bucket,
                 max_seq_number=(0 if bucket == BucketMode.POSTPONE_BUCKET.value else max_seq_number()),
                 options=options,
-                merge_function=self._build_pk_merge_function(),
+                merge_function=merge_function,
                 changelog_producer=self.changelog_producer)
         else:
             seq_number = 0 if self.table.bucket_mode() == BucketMode.BUCKET_UNAWARE else max_seq_number()

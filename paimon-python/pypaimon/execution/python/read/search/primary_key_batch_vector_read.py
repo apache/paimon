@@ -24,19 +24,17 @@ import pyarrow as pa
 
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
-    PrimaryKeyVectorRead, _active_file_names, _deleted_positions,
-    _include_row_ids, _localized_candidates, _top_k,
+    PrimaryKeyVectorRead, _indexed_payloads, _localized_candidates, _top_k,
 )
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_batch_scores, _iter_arrow_scores,
 )
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes, _position_key,
 )
 from pypaimon.table.source.search_types import (
-    BatchVectorSearchRead, PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit,
+    BatchVectorSearchRead, PrimaryKeyVectorScanPlan,
 )
 
 
@@ -91,17 +89,10 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
 
     def _search_indexed_candidates(self, plan, indexed_limit):
         candidates = [[] for _ in self._query_vectors]
-        deleted = _deleted_positions(self._table, plan)
         # Keep each payload open across bounded query blocks.
         block_size = max(1, min(64, (1 << 20) // len(self._query_vectors[0])))
         for split in plan.splits():
-            active_files = _active_file_names(split)
-            for payload in split.payloads:
-                source = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-                include = _include_row_ids(
-                    split, source.source_files, deleted, active_files=active_files)
-                if include is not None and include.is_empty():
-                    continue
+            for payload, source, include in _indexed_payloads(self._table, split):
                 count = sum(file.row_count for file in source.source_files)
                 reader, offset = self._open_offset_reader([payload], 0, count - 1)
                 try:
@@ -114,8 +105,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
                             raise ValueError("PK index task returned the wrong query count.")
                         for i, result in enumerate(results, start):
                             candidates[i] = _top_k(chain(candidates[i], _localized_candidates(
-                                result, split, source, deleted,
-                                active_files=active_files)), indexed_limit)
+                                result, split, source, include)), indexed_limit)
                 finally:
                     reader.close()
         return candidates
@@ -140,20 +130,12 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         if any(len(group) != len(positions) for group, positions in zip(selected, candidates)):
             raise ValueError("Duplicate primary-key vector candidate.")
         union = {key: position for group in selected for key, position in group.items()}
-        sources = [split.data_split for split in plan.splits()]
-        result = PrimaryKeyScoredResult(plan.snapshot_id, sources, list(union.values()))
         # Reuse the physical reader on the candidate union; each query scores only
         # its own globally selected ANN candidates, never another query's rows.
-        splits = [PrimaryKeyVectorSearchSplit(
-            split.data_split(), (), (split.files[0].file_name,),
-            {split.files[0].file_name: tuple(split.row_ranges())}) for split in result.splits]
-        candidate_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, splits, plan.snapshot())
         metric = self._search_metric(index_type)
         reranked = [[] for _ in self._query_vectors]
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
-        for split, data_file, positions, vectors in self._raw_batches(candidate_plan):
-            keys = [(_partition_bytes(split.data_split.partition), split.data_split.bucket,
-                     data_file.file_name, position) for position in positions]
+        for keys, vectors in self._rerank_batches(plan, list(union.values())):
             for i, query in enumerate(queries):
                 offsets = [offset for offset, key in enumerate(keys) if key in selected[i]]
                 if not offsets:

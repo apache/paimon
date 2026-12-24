@@ -17,10 +17,12 @@
 
 """Read entry points load only the selected execution backend."""
 
+import ast
 import importlib
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -35,6 +37,50 @@ def _run(script):
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_table_api_does_not_import_file_store_or_execution():
+    _run("""
+        import sys
+        from pypaimon import Table
+        from pypaimon.table import Table as PublicTable
+        from pypaimon.table.source import ReadBuilder, TableRead, TableScan
+        from pypaimon.table.sink import BatchWriteBuilder, BatchTableWrite, BatchTableCommit
+
+        assert Table is PublicTable
+        assert 'pypaimon.table.file_store_table' not in sys.modules
+        assert 'pypaimon.read.read_builder' not in sys.modules
+        assert 'pypaimon.write.write_builder' not in sys.modules
+        assert not any(name.startswith('pypaimon.execution.') for name in sys.modules)
+    """)
+
+
+def test_catalog_creation_defers_file_store_import():
+    _run("""
+        import sys
+        import tempfile
+        from pypaimon import CatalogFactory
+
+        with tempfile.TemporaryDirectory() as path:
+            CatalogFactory.create({'warehouse': path})
+            assert 'pypaimon.table.file_store_table' not in sys.modules
+    """)
+
+
+def test_api_modules_do_not_depend_on_file_store_table():
+    root = Path(__file__).resolve().parents[1]
+    paths = [root / 'table/table.py']
+    for package in ('catalog', 'cli', 'daft', 'index', 'multimodal', 'ray', 'read',
+                    'table/source', 'table/sink', 'table/system', 'write'):
+        paths.extend((root / package).rglob('*.py'))
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if isinstance(node, (ast.ImportFrom, ast.Import)):
+                names = [alias.name for alias in node.names]
+                if isinstance(node, ast.ImportFrom):
+                    names.append(node.module or '')
+                assert not any(name == 'FileStoreTable' or name.endswith('file_store_table')
+                               for name in names), f'{path}:{node.lineno}'
 
 
 def test_native_read_scan_and_stream_preparation_do_not_import_python_execution():
@@ -58,8 +104,9 @@ def test_native_read_scan_and_stream_preparation_do_not_import_python_execution(
         from pypaimon.read.table_scan import TableScan
         from pypaimon.read.stream_read_builder import StreamReadBuilder
 
-        assert TableRead.__bases__ == (object,)
-        assert TableScan.__bases__ == (object,)
+        from pypaimon.table import source
+        assert issubclass(TableRead, source.TableRead)
+        assert issubclass(TableScan, source.TableScan)
         with tempfile.TemporaryDirectory() as path:
             catalog = CatalogFactory.create({'warehouse': path})
             catalog.create_database('default', True)

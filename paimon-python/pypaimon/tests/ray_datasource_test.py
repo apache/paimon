@@ -17,6 +17,8 @@
 
 from contextlib import closing
 from dataclasses import replace
+from datetime import time
+from decimal import Decimal
 from typing import Dict, List, Optional
 from unittest.mock import Mock, patch
 
@@ -37,7 +39,8 @@ def catalog_options(tmp_path):
     catalog = CatalogFactory.create(options)
     catalog.create_database("default", True)
     data = pa.table({"id": list(range(5))})
-    catalog.create_table("default.data", Schema.from_pyarrow_schema(data.schema), False)
+    catalog.create_table("default.data", Schema.from_pyarrow_schema(
+        data.schema, options={"file.format": "parquet"}), False)
     table = catalog.get_table("default.data")
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -70,6 +73,69 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
         rows += task_rows
 
     assert rows == expected
+
+
+def test_catalog_task_uses_the_system_tables_reader(catalog_options):
+    provider = CatalogSplitProvider("default.data$snapshots", catalog_options, projection=["snapshot_id"])
+    task, = RayDatasource(provider).get_read_tasks(1)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+    assert [block.to_pydict() for block in restored()] == [{"snapshot_id": [1]}]
+
+
+def test_system_table_mapping_uses_sources_even_when_alias_is_a_column(catalog_options):
+    def read(projection):
+        provider = CatalogSplitProvider("default.data$options", catalog_options, projection=projection)
+        task, = RayDatasource(provider).get_read_tasks(1)
+        restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+        return pa.concat_tables(list(restored())).to_pydict()
+
+    source = read(["key", "value"])
+    assert source["key"] != source["value"]
+    assert read({"key": "value", "alias": "value", "option": "key"}) == {
+        "key": source["value"], "alias": source["value"], "option": source["key"]}
+    with pytest.raises(ValueError, match="missing"):
+        read({"key": "missing"})
+
+
+def test_format_time_mapping_keeps_precision_on_worker(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    data = pa.table({"id": [1], "clock": [time(1, 2, 3, 123456)]})
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(data.schema))
+    with patch.object(CatalogFactory, "create") as create:
+        create.return_value.get_table.return_value = table
+        projection = {"id": "clock"}
+        empty = CatalogSplitProvider("default.data", {}, projection=projection)
+        assert not empty.splits()
+        expected_schema = empty.arrow_schema()
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+            writer.write_arrow(data)
+            commit.commit(writer.prepare_commit())
+        provider = CatalogSplitProvider("default.data", {}, projection=projection)
+        task, = RayDatasource(provider).get_read_tasks(1)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+    block, = restored()
+    assert block.schema == expected_schema
+    assert block.to_pydict() == {"id": data["clock"].to_pylist()}
+
+
+def test_format_decimal_partition_uses_typed_equality(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.decimal128(9, 2))])
+    table = _table(tmp_path, pa_schema=schema)
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(pa.table({'id': [1, 2], 'pt': [Decimal('1.00'), Decimal('2.00')]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    predicate = table.new_read_builder().new_predicate_builder().equal('pt', Decimal('1'))
+    with patch.object(CatalogFactory, 'create') as create:
+        create.return_value.get_table.return_value = table
+        provider = CatalogSplitProvider('default.data', {}, predicate=predicate, projection=['id'])
+        assert len(provider.splits()) == 1
+        task, = RayDatasource(provider).get_read_tasks(1)
+    assert [block.to_pydict() for block in task()] == [{'id': [1]}]
 
 
 def test_filter_keeps_unknown_row_count_with_limit(catalog_options):

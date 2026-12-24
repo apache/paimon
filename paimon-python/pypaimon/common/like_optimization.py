@@ -35,3 +35,22 @@ def try_optimize_like(literal):
     if pattern.endswith("%") and pattern.count("%") == 1 and pattern[:-1]:
         return "starts_with", pattern[:-1]
     return None
+
+
+def string_match_fields(predicate):
+    """Fields with contains, suffix or LIKE filters left after equality/prefix rewrites."""
+    fields = set()
+    pending = [predicate] if predicate is not None else []
+    while pending:
+        leaf = pending.pop()
+        method = leaf.method
+        if method in ('and', 'or'):
+            pending.extend(leaf.literals)
+            continue
+        if method == 'like':
+            optimized = try_optimize_like(leaf.literals[0])
+            if optimized is not None:
+                method = optimized[0]
+        if method in ('contains', 'endsWith', 'ends_with', 'like'):
+            fields.add(leaf.field)
+    return fields

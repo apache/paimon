@@ -68,6 +68,25 @@ class TestTimeTravelSchemaEvolution:
         builder = table.new_read_builder()
         return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
 
+    def test_sequence_field_follows_schema_across_rename_and_reuse(self):
+        self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
+            pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],
+            options={'bucket': '1', 'sequence.field': 'seq', 'write-only': 'true'}), False)
+        old = self.catalog.get_table('test.t')
+        self._write(old, {'id': 1, 'seq': 20})
+        self._write(old, {'id': 1, 'seq': 10})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('seq', 'rev')])
+        self.catalog.alter_table('test.t', [SchemaChange.add_column('seq', AtomicType('BIGINT'))])
+        current = self.catalog.get_table('test.t')
+        self._write(current, {'id': 1, 'rev': 5, 'seq': 500})
+        for view in [current.pin_read_view(), old.pin_read_view(), old.copy_with_latest_schema()]:
+            assert view.options()['sequence.field'] == 'rev'
+            assert self._read(view) == [{'id': 1, 'rev': 20, 'seq': None}]
+        historical = current.copy({'scan.snapshot-id': '2'}).pin_read_view()
+        assert historical.options()['sequence.field'] == 'seq'
+        assert self._read(historical) == [{'id': 1, 'seq': 20}]
+        assert old.copy({'sequence.field': 'id'}).copy_with_latest_schema().options()['sequence.field'] == 'id'
+
     def _create_branched_table(self, fields, row):
         table = self._create(fields, {
             'row-tracking.enabled': 'false',

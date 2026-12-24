@@ -43,7 +43,7 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class DataEvolutionCompactTaskSerializer
         implements VersionedSerializer<DataEvolutionCompactTask> {
 
-    private static final int CURRENT_VERSION = 5;
+    private static final int CURRENT_VERSION = 6;
 
     private final DataFileMetaSerializer dataFileSerializer;
 
@@ -84,6 +84,16 @@ public class DataEvolutionCompactTaskSerializer
                 view.writeLong(range.to);
             }
             view.writeBoolean(((DataEvolutionNormalCompactTask) task).partialRewrite());
+        } else if (task.type() == DataEvolutionCompactTask.TaskType.BLOB) {
+            List<DataEvolutionBlobCompactTask.AnchorDeletionFile> deletionFiles =
+                    ((DataEvolutionBlobCompactTask) task).deletionFiles();
+            view.writeInt(deletionFiles.size());
+            for (DataEvolutionBlobCompactTask.AnchorDeletionFile anchorDeletion : deletionFiles) {
+                Range range = anchorDeletion.rowIdRange();
+                view.writeLong(range.from);
+                view.writeLong(range.to);
+                DeletionFile.serialize(view, anchorDeletion.deletionFile());
+            }
         } else if (task.type() == DataEvolutionCompactTask.TaskType.MATERIALIZE_DELETION) {
             DeletionFile.serializeList(
                     view, ((DataEvolutionMaterializeDeletionCompactTask) task).deletionFiles());
@@ -136,7 +146,17 @@ public class DataEvolutionCompactTaskSerializer
                 return new DataEvolutionNormalCompactTask(
                         partition, files, ranges, view.readBoolean());
             case BLOB:
-                return new DataEvolutionBlobCompactTask(partition, files);
+                int deletionFileCount = readCount(view, getClass().getSimpleName());
+                List<DataEvolutionBlobCompactTask.AnchorDeletionFile> deletionFiles =
+                        new ArrayList<>(presizedCapacity(deletionFileCount));
+                for (int i = 0; i < deletionFileCount; i++) {
+                    Range range = new Range(view.readLong(), view.readLong());
+                    DeletionFile deletionFile = DeletionFile.deserialize(view);
+                    deletionFiles.add(
+                            new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                    range, deletionFile));
+                }
+                return new DataEvolutionBlobCompactTask(partition, files, deletionFiles);
             case VECTOR:
                 return new DataEvolutionVectorCompactTask(partition, files);
             case MATERIALIZE_DELETION:

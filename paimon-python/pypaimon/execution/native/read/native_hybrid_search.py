@@ -21,7 +21,7 @@ from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options
+from pypaimon.execution.native.read.native_search_plan import _unrefined_string_fields
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.file_store_table import FileStoreTable
@@ -44,17 +44,14 @@ def _native_builder(builder, executor=None):
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
         raise ValueError('Distributed search supports only data-evolution tables')
-    options = _native_prefilter_options(table, {}) if builder._filter is not None else {}
-    search_table = table.copy_without_time_travel(options) if options else table
-    native = _native_table(search_table).new_hybrid_search_builder()
+    native = _native_table(table).new_hybrid_search_builder()
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
+        options = _options_to_native(route.options)
         if route.is_vector():
-            options = _native_prefilter_options(table, route.options)
             native.add_vector_route(route.field_name, route.vector, route.limit, route.weight, options)
         else:
-            native.add_full_text_route(
-                route.field_name, route.full_text_query, route.limit, route.weight, _options_to_native(route.options))
+            native.add_full_text_route(route.field_name, route.full_text_query, route.limit, route.weight, options)
     try:
         if builder._partition_filter is not None:
             native.with_partition_filter(_predicate_to_native(builder._partition_filter))
@@ -72,6 +69,21 @@ def try_native_hybrid_search(builder, executor=None):
     if configured is None:
         return None
     table, native = configured
+    if _unrefined_string_fields(builder):
+        # Capture one snapshot for both routes. Centroid vectors still need Rust.
+        results = []
+        for route in _captured_routes(builder, native):
+            search = route.search_builder
+            if executor is None:
+                result = route.execute_local()
+            elif route.route.is_vector():
+                plan = search.new_vector_search_scan().scan()
+                result = search.new_vector_search_read().read_plan(plan, executor=executor)
+            else:
+                plan = search.new_full_text_scan().scan()
+                result = search.new_full_text_read().read_plan(plan, executor=executor)
+            results.append(builder.to_route_result(route, result))
+        return rank_hybrid_results(builder, results)
     # Propagate execution failures: retrying Python can select a newer snapshot.
     if executor is None:
         result = native.execute()
@@ -91,6 +103,10 @@ def try_native_hybrid_routes(builder):
     if configured is None:
         return None
     _, native = configured
+    return _captured_routes(builder, native)
+
+
+def _captured_routes(builder, native):
     # Core resolves the read view once. Retain ordinary public per-route
     # builders so callers can still configure them and create scans and reads.
     # Reconstructing these configurations must not resolve another snapshot.

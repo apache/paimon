@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+from contextlib import closing
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 from pypaimon.api.api_response import (
@@ -67,7 +68,7 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table import table_factory
 from pypaimon.table.format.format_table import FormatTable, Format
 from pypaimon.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant
@@ -280,7 +281,7 @@ class RESTCatalog(Catalog):
             lambda _: self.to_table_metadata(database, response),
         )
 
-    def _load_data_table(self, identifier: Identifier) -> Union[FormatTable, IcebergTable, ObjectTable, FileStoreTable]:
+    def _load_data_table(self, identifier: Identifier) -> Table:
         return self.load_table(
             identifier,
             lambda path: self.file_io_for_data(path, identifier),
@@ -297,6 +298,10 @@ class RESTCatalog(Catalog):
             branch=identifier.get_branch_name(),
         )
         base_table = self._load_data_table(base_identifier)
+        try:
+            base_table.metadata_reader()
+        except NotImplementedError:
+            raise TableNotExistException(identifier) from None
         sys_table = system_table_loader.load(
             identifier.get_system_table_name(), base_table
         )
@@ -400,17 +405,13 @@ class RESTCatalog(Catalog):
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
         table = self.get_table(identifier)
-        if isinstance(table, (FormatTable, IcebergTable, ObjectTable)):
-            unsupported_type = type(table).__name__
-            raise ValueError(
-                f"drop_partitions is not supported for table type '{unsupported_type}'. "
-                "Only Paimon (FileStore) tables support this operation."
-            )
-        commit = table.new_batch_write_builder().new_commit()
         try:
-            commit.truncate_partitions(partitions)
-        finally:
-            commit.close()
+            with closing(table.new_batch_write_builder().new_commit()) as commit:
+                commit.truncate_partitions(partitions)
+        except NotImplementedError as error:
+            raise ValueError(
+                f"drop_partitions is not supported for table type '{type(table).__name__}'."
+            ) from error
 
     def list_partitions_paged(
             self,
@@ -432,25 +433,16 @@ class RESTCatalog(Catalog):
             raise TableNotExistException(identifier) from e
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
-        except NotImplementedException:
-            # The server does not implement the partition-listing endpoint.
-            # Mirror Java RESTCatalog#listPartitionsPaged and fall back to
-            # computing partitions from the table's own metadata.
-            #
-            # Scope: this Python fallback reads Paimon manifests, so it only
-            # supports data tables (FileStoreTable). Java re-raises solely for
-            # catalog-managed-partition tables (a FormatTable whose
-            # partitionManager is set) and otherwise scans the table's file
-            # system, including an unmanaged format table's directory layout
-            # (CatalogUtils.listPartitionsFromFileSystem). PyPaimon does not
-            # scan format/object tables here yet, so those still surface the
-            # server's NotImplemented error rather than being listed.
-            from pypaimon.catalog.catalog_utils import (
-                list_partitions_from_file_system)
+        except NotImplementedException as unsupported:
+            # The local fallback reads manifests. Preserve the server error for
+            # tables without this metadata and propagate actual storage errors.
+            from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
 
             table = self.get_table(identifier)
-            if not isinstance(table, FileStoreTable):
-                raise
+            try:
+                table.metadata_reader()
+            except NotImplementedError:
+                raise unsupported from None
             return list_partitions_from_file_system(
                 table, max_results, page_token, partition_name_pattern)
 
@@ -795,7 +787,7 @@ class RESTCatalog(Catalog):
     def rename_tag(self, identifier: Union[str, Identifier], tag_name: str,
                    target_tag_name: str) -> None:
         # The REST API has create, get, list, and delete only. Renaming the
-        # tag file through FileStoreTable would leave the server registry
+        # tag file through a local table would leave the server registry
         # pointing at a name whose file is gone.
         raise NotImplementedError(
             "REST catalog does not support rename_tag. "
@@ -914,7 +906,7 @@ class RESTCatalog(Catalog):
                    internal_file_io: Callable[[str], Any],
                    external_file_io: Callable[[str], Any],
                    metadata_loader: Callable[[Identifier], TableMetadata],
-                   ) -> Union[FormatTable, IcebergTable, ObjectTable, FileStoreTable]:
+                   ) -> Table:
         metadata = metadata_loader(identifier)
         schema = metadata.schema
         table_type = schema.options.get(CoreOptions.TYPE.key(), "").strip().lower()
@@ -963,6 +955,7 @@ class RESTCatalog(Catalog):
             format=fmt,
             options=dict(schema.options),
             comment=schema.comment,
+            uuid=metadata.uuid,
         )
 
     def _create_iceberg_table(self,
@@ -998,6 +991,7 @@ class RESTCatalog(Catalog):
             location=location,
             options=dict(schema.options),
             comment=schema.comment,
+            uuid=metadata.uuid,
         )
 
     @staticmethod
@@ -1005,9 +999,10 @@ class RESTCatalog(Catalog):
                table_path: str,
                table_schema: TableSchema,
                catalog_environment: CatalogEnvironment
-               ) -> FileStoreTable:
-        """Create FileStoreTable with dynamic options and catalog environment"""
-        return FileStoreTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
+               ) -> Table:
+        """Create a table with dynamic options and a catalog environment."""
+        return table_factory.create_table(
+            file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
 
     def auth_table_query(self, identifier: Identifier,
                          select: Optional[List[str]] = None) -> TableQueryAuthResult:

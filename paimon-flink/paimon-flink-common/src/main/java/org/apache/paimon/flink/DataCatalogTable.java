@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink;
 
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.DataField;
@@ -31,7 +32,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 
 import static org.apache.flink.util.Preconditions.checkArgument;
 import static org.apache.flink.util.Preconditions.checkNotNull;
@@ -83,10 +83,13 @@ public class DataCatalogTable implements CatalogTable {
     @Override
     public Schema getUnresolvedSchema() {
         // add physical column comments
-        Map<String, String> columnComments =
-                table.rowType().getFields().stream()
-                        .filter(dataField -> dataField.description() != null)
-                        .collect(Collectors.toMap(DataField::name, DataField::description));
+        Map<String, String> columnComments = new HashMap<>();
+        for (DataField field : table.rowType().getFields()) {
+            String columnComment = ColumnDirectiveUtils.columnCommentForSql(field);
+            if (columnComment != null) {
+                columnComments.put(field.name(), columnComment);
+            }
+        }
 
         return toSchema(schema, columnComments);
     }

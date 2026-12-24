@@ -17,6 +17,7 @@
 
 """Native reads and adaptation to the public Arrow and row contracts."""
 
+from importlib.util import find_spec
 from typing import List, Optional
 
 import pyarrow
@@ -28,17 +29,14 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField, MapType
-from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
+from pypaimon.schema.data_types import DataField
 
 _NATIVE_READ_FILE_FORMATS = frozenset({
     CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
     CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
-    CoreOptions.FILE_FORMAT_MOSAIC,
+    CoreOptions.FILE_FORMAT_MOSAIC, CoreOptions.FILE_FORMAT_VORTEX,
 })
 _NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
 _NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
@@ -66,10 +64,6 @@ def _prepare_native_read(table, predicate: Optional[Predicate] = None,
         native_builder._native_read_builder(table), predicate, limit, projection,
         read_type=read_type,
         include_row_kind=include_row_kind)
-    if blob_parallelism is None and not runtime.native_http_blob_retry_supported():
-        # Older runtimes fail immediately on HTTP 429. Preserve their serial
-        # default until the installed extension can retry throttled origins.
-        blob_parallelism = 1
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     reader = builder.new_read()
@@ -122,26 +116,28 @@ class NativeTableRead:
             return self._fallback(
                 "the table uses an unsupported BLOB view")
         try:
-            if not self._orc_shared_shredding_supported(splits):
-                return self._fallback("ORC shared-shredding MAP columns require the Python reader")
             from pypaimon.execution.native.read.split_adapter import native_split_from_python
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
             return self._fallback(str(e), e, log=True)
         rust_splits = []
+        vortex_batch_size = None
+        prefer_python_vortex = False
         for split in splits:
-            # A normal file in a different row range cannot anchor a dedicated update.
-            if read.table.options.data_evolution_enabled() and any(map(is_dedicated, split.files)):
-                if len(split.files) == 1:
-                    needs_merge = (DataFileMeta.is_vector_file(split.files[0].file_name)
-                                   or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read._scan_read_type))
-                else:
-                    needs_merge = any(all(map(is_dedicated, group)) for group in row_id_groups(split.files))
-                if needs_merge:
-                    return self._fallback("unanchored BLOB or vector updates require the Python reader")
-            if not self._split_files_supported(split):
-                return self._fallback(
-                    "a split contains a file unsupported by the native reader")
+            for data_file in split.files:
+                name = data_file.file_name.lower()
+                if (not name.endswith(_NATIVE_READ_FILE_SUFFIXES)
+                        and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
+                    return self._fallback("a split contains a file unsupported by the native reader")
+                if name.endswith('.vortex'):
+                    if vortex_batch_size is None:
+                        # RC2 materializes the entire file. Prefer vortex-data
+                        # for multi-batch or large files when available.
+                        vortex_batch_size = max(1, read.table.options.read_batch_size())
+                        prefer_python_vortex = find_spec('vortex') is not None
+                    if prefer_python_vortex and (
+                            data_file.row_count > vortex_batch_size or data_file.file_size > 8 * 1024 * 1024):
+                        return self._fallback("the native Vortex reader requires a whole-file read")
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
                 try:
@@ -165,7 +161,7 @@ class NativeTableRead:
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             return self._fallback(str(error), error, log=True)
-        return self.convert_batches(batches, schema)
+        return self.convert_batches(batches, schema, vortex_batch_size)
 
     def _fallback(self, reason, error=None, log=False):
         from pypaimon.read.read_dispatch import native_read_fallback
@@ -184,35 +180,7 @@ class NativeTableRead:
             kwargs['include_row_kind'] = True
         return kwargs
 
-    @staticmethod
-    def _split_files_supported(split):
-        for data_file in split.files:
-            file_name = data_file.file_name.lower()
-            if (not file_name.endswith(_NATIVE_READ_FILE_SUFFIXES)
-                    and not file_name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                return False
-        return True
-
-    def _orc_shared_shredding_supported(self, splits):
-        # Rust 0.5.0 cannot restore Java's ORC shared-shredding MAP metadata.
-        # Check retained files and schemas: current write options may have changed.
-        table = self._read.table
-        if not any(isinstance(field.type, MapType) for field in table.fields):
-            return True
-        schema_ids = {file.schema_id for split in splits for file in split.files
-                      if file.file_name.lower().endswith('.orc')}
-        if not schema_ids:
-            return True
-        if any(table.options.map_storage_layout(field.name) == 'shared-shredding' for field in table.fields):
-            return False
-        for schema_id in schema_ids:
-            schema = table.schema_manager.get_schema(schema_id)
-            options = CoreOptions.from_dict(schema.options)
-            if any(options.map_storage_layout(field.name) == 'shared-shredding' for field in schema.fields):
-                return False
-        return True
-
-    def convert_batches(self, batches, schema):
+    def convert_batches(self, batches, schema, batch_size=None):
         read = self._read
         failure = None
         try:
@@ -221,7 +189,14 @@ class NativeTableRead:
                     continue
                 batch = self._prepare_batch(batch)
                 batch = read._project_batch_to_output(batch)
-                yield read._try_to_pad_batch_by_schema(batch, schema)
+                batch = read._try_to_pad_batch_by_schema(batch, schema)
+                if batch_size is None or batch.num_rows <= batch_size:
+                    yield batch
+                else:
+                    # Older Vortex readers may return a single batch even
+                    # when the Python Vortex package is unavailable.
+                    for offset in range(0, batch.num_rows, batch_size):
+                        yield batch.slice(offset, batch_size)
         except BaseException as error:
             failure = error
             raise

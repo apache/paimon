@@ -110,6 +110,12 @@ public class OrcPredicateFunctionVisitor
     }
 
     @Override
+    public Optional<OrcFilters.Predicate> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<OrcFilters.Predicate> visitArrayContains(FieldRef fieldRef, Object literal) {
         return Optional.empty();
     }

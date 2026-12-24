@@ -101,7 +101,7 @@ def merge_into(
     materialize_matched_before_routing = (
         _has_upstream_join_or_shuffle(source_ds)
     )
-    base_snapshot = table.snapshot_manager().get_latest_snapshot()
+    base_snapshot = table.latest_snapshot()
     target_empty = _is_target_empty(base_snapshot)
     estimated_size_bytes = None
     if num_partitions is None:
@@ -297,7 +297,7 @@ def _prepare(
                 source_on_cols,
                 source_table.field_names,
             )
-            source_snapshot = source_table.snapshot_manager().get_latest_snapshot()
+            source_snapshot = source_table.latest_snapshot()
             if source_snapshot is not None:
                 source_snapshot_id = source_snapshot.id
         source_ds = _normalize_source(
@@ -332,7 +332,7 @@ def _prepare(
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(
-        table.table_schema.fields
+        table.fields
     )
     update_pa_schema = pa.schema(
         [full_pa_schema.field(c) for c in settable_field_names]
@@ -346,7 +346,7 @@ def _prepare(
         )
         predicates = [
             try_parse_self_merge_predicate(
-                c.condition, table.table_schema.fields,
+                c.condition, table.fields,
             )
             for c in matched_specs
         ]

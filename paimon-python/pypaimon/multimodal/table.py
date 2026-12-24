@@ -199,6 +199,7 @@ class MultimodalTable:
                 return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
             with ExitStack() as stack:
+                timestamps = None
                 original = source_state()
                 # Reuse the writer's source credentials.
                 reader = self.raw_table.file_io.uri_reader_factory.create(video.uri)
@@ -208,11 +209,9 @@ class MultimodalTable:
                         path = os.path.join(directory, "video.mp4")
                         count = _remux_raw_hevc(stream, path, time_base)
                         video = BlobDescriptor(path, 0, os.path.getsize(path))
-                        timestamps = _inspect_video_frames(path)
-                        if len(timestamps) != count:
-                            raise ValueError("HEVC frame count changed during remux.")
                     else:
                         timestamps = _inspect_video_frames(stream)
+                        count = len(timestamps)
 
                 def check_source():
                     if source_state() != original:
@@ -221,11 +220,13 @@ class MultimodalTable:
                 check_source()
 
                 def batches():
-                    for start in range(0, len(timestamps), 1024):
-                        end = min(start + 1024, len(timestamps))
+                    for start in range(0, count, 1024):
+                        end = min(start + 1024, count)
+                        times = (timestamps[start:end] if time_base is None else
+                                 [float(i * time_base) for i in range(start, end)])
                         values = {
                             "frame_index": pa.array(range(start, end), type=pa.int64()),
-                            "timestamp": pa.array(timestamps[start:end], type=pa.float64()),
+                            "timestamp": pa.array(times, type=pa.float64()),
                         }
                         if constants is not None:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))
@@ -724,6 +725,12 @@ class MultimodalTable:
         from pypaimon.multimodal.video_clip import VideoStore
         return VideoStore(self, column=column, key_column=key_column)
 
+    def audio_reader(self, *, header_cache_size=1024, stream_buffer_bytes=16384, range_parallelism=4):
+        """Read audio windows from BLOB descriptors."""
+        from pypaimon.multimodal.audio import AudioBlobReader
+        return AudioBlobReader(self, header_cache_size=header_cache_size, stream_buffer_bytes=stream_buffer_bytes,
+                               range_parallelism=range_parallelism)
+
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore
         return BlobStore(self, column=column, key_column=key_column)
@@ -1071,12 +1078,12 @@ def _time_travel_table(table, snapshot_id=None, tag_name=None):
 def _validate_row_id_update_schema(owner):
     raw = owner.raw_table
     current = owner.catalog.get_table(raw.identifier)
-    if current.table_schema.id != raw.table_schema.id or current.fields != raw.fields:
+    if current.schema().id != raw.schema().id or current.fields != raw.fields:
         raise ValueError("Table schema has changed. Reopen the table before updating columns by row ID.")
 
 
 def _target_schema(table):
-    return PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    return PyarrowFieldParser.from_paimon_schema(table.fields)
 
 
 def _video_payload(video, first_frame):

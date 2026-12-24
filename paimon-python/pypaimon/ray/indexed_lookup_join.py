@@ -26,7 +26,6 @@ from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 _MAX_OPEN_INDEX_FILES = 16
@@ -51,10 +50,10 @@ def _prepare_lookup(table, key):
         raise ValueError("indexed_lookup_join supports only integer or string keys")
     if not table.options.global_index_enabled():
         raise ValueError("Global indexes are disabled; use an ordinary Ray join")
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
+    snapshot = table.resolve_snapshot()
     if snapshot is None:
         raise ValueError("A complete single-column BTree or Bitmap index is required; use an ordinary Ray join")
-    table = table._copy_with_snapshot(snapshot)
+    table = table.copy_with_snapshot(snapshot)
     # A past writer may have used IGNORE without persisting it in the table options.
     freshness_view = table.copy_without_time_travel({"global-index.column-update-action": "IGNORE"})
     if not key_indexes_are_fresh(freshness_view, snapshot, [key], None):
@@ -109,12 +108,13 @@ class _LookupIndex:
 
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.
-        self.table = table._copy_with_snapshot(table._read_snapshot)
+        self.snapshot = table.resolve_snapshot()
+        self.table = table.copy_with_snapshot(self.snapshot)
         self.table.file_io = CachingFileIO(
             table.file_io, LocalMemoryCacheManager(_INDEX_CACHE_BYTES, 64 * 1024), set(FileType))
         field_id = table.field_dict[key].id
         self.files = [entry.index_file for entry in IndexFileHandler(table).scan(
-            table._read_snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
+            self.snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
             and entry.index_file.global_index_meta.index_field_id == field_id)]
 
     def scan(self, predicate):
@@ -127,7 +127,7 @@ class _LookupIndex:
         for start in range(0, len(self.files), _MAX_OPEN_INDEX_FILES):
             with DataEvolutionGlobalIndexScanner.create(
                     self.table, index_files=self.files[start:start + _MAX_OPEN_INDEX_FILES],
-                    snapshot=self.table._read_snapshot) as scanner:
+                    snapshot=self.snapshot) as scanner:
                 matches = scanner.scan(predicate)
                 if matches is None or not matches.is_exact():
                     raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")

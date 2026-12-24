@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.source;
 
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.types.DataTypes;
@@ -39,6 +40,7 @@ import org.apache.flink.util.SimpleUserCodeClassLoader;
 import org.apache.flink.util.UserCodeClassLoader;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -60,9 +62,10 @@ class StaticRowDataSourceTest {
         SourceReader<RowData, StaticRowDataSource.StaticRowsSplit> reader = createReader();
         reader.addSplits(
                 Arrays.asList(
-                        new StaticRowDataSource.StaticRowsSplit("split-1", rows.subList(0, 35), 0),
                         new StaticRowDataSource.StaticRowsSplit(
-                                "split-2", rows.subList(35, rows.size()), 0)));
+                                "split-1", rows.subList(0, 35), ROW_TYPE, 0),
+                        new StaticRowDataSource.StaticRowsSplit(
+                                "split-2", rows.subList(35, rows.size()), ROW_TYPE, 0)));
 
         int remainingInCycle = 17;
         while (reader.pollNext(out) != InputStatus.END_OF_INPUT) {
@@ -84,13 +87,36 @@ class StaticRowDataSourceTest {
     }
 
     @Test
+    void testWideDecimalAfterSplitRestore() throws Exception {
+        RowType type = RowType.of(DataTypes.DECIMAL(76, 38));
+        BigDecimal value = BigDecimal.ONE.setScale(38);
+        List<InternalRow> rows =
+                Collections.singletonList(GenericRow.of(Decimal.fromBigDecimal(value, 76, 38)));
+        StaticRowDataSource source = new StaticRowDataSource(rows, type);
+        SimpleVersionedSerializer<StaticRowDataSource.StaticRowsSplit> serializer =
+                source.getSplitSerializer();
+        StaticRowDataSource.StaticRowsSplit split =
+                new StaticRowDataSource.StaticRowsSplit("split-1", rows, type, 0);
+        SourceReader<RowData, StaticRowDataSource.StaticRowsSplit> reader =
+                source.createReader(new DummyReaderContext());
+        reader.addSplits(
+                Collections.singletonList(
+                        serializer.deserialize(
+                                serializer.getVersion(), serializer.serialize(split))));
+        TestingReaderOutput<RowData> out = new TestingReaderOutput<>();
+        read(reader, out, 1);
+        assertThat(out.getEmittedRecords().get(0).getString(0).toString())
+                .isEqualTo(value.toPlainString());
+    }
+
+    @Test
     void testSplitSerializer() throws Exception {
         StaticRowDataSource source = new StaticRowDataSource(Collections.emptyList(), ROW_TYPE);
         SimpleVersionedSerializer<StaticRowDataSource.StaticRowsSplit> serializer =
                 source.getSplitSerializer();
 
         StaticRowDataSource.StaticRowsSplit split =
-                new StaticRowDataSource.StaticRowsSplit("split-1", rows(0, 10), 3);
+                new StaticRowDataSource.StaticRowsSplit("split-1", rows(0, 10), ROW_TYPE, 3);
         StaticRowDataSource.StaticRowsSplit restored =
                 serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
 
@@ -105,8 +131,9 @@ class StaticRowDataSourceTest {
 
         Collection<StaticRowDataSource.StaticRowsSplit> checkpoint =
                 Arrays.asList(
-                        new StaticRowDataSource.StaticRowsSplit("split-1", rows(0, 5), 2),
-                        new StaticRowDataSource.StaticRowsSplit("split-2", rows(5, 9), 1));
+                        new StaticRowDataSource.StaticRowsSplit("split-1", rows(0, 5), ROW_TYPE, 2),
+                        new StaticRowDataSource.StaticRowsSplit(
+                                "split-2", rows(5, 9), ROW_TYPE, 1));
         Collection<StaticRowDataSource.StaticRowsSplit> restored =
                 serializer.deserialize(serializer.getVersion(), serializer.serialize(checkpoint));
 

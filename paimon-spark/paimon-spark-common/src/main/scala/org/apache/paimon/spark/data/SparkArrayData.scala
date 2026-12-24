@@ -108,7 +108,7 @@ abstract class AbstractSparkArrayData extends SparkArrayData {
     DataConverter.fromPaimon(paimonArray.getDecimal(ordinal, precision, scale))
 
   override def getUTF8String(ordinal: Int): UTF8String =
-    DataConverter.fromPaimon(paimonArray.getString(ordinal))
+    DataConverter.getUTF8String(paimonArray, ordinal, elementType)
 
   override def getBinary(ordinal: Int): Array[Byte] = elementType match {
     case _: BlobType =>

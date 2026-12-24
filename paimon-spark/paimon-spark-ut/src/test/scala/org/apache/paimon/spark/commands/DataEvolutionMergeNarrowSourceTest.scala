@@ -18,10 +18,8 @@
 
 package org.apache.paimon.spark.commands
 
-import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.manifest.ManifestCommittable
-import org.apache.paimon.schema.FileSystemSchemaManager
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable}
@@ -41,7 +39,7 @@ import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.RDDBlockId
 
 import java.io.FileNotFoundException
-import java.util.{Collections, HashMap => JHashMap}
+import java.util.Collections
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -55,20 +53,6 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
 
   private def fileTable(plan: LogicalPlan): FileStoreTable =
     relation(plan).table.asInstanceOf[SparkTable].getTable.asInstanceOf[FileStoreTable]
-
-  private val legacyTimestampKey = "log.scan.timestamp-millis"
-
-  private def persistLegacyTimestamp(tableName: String, timestampMillis: Long): Unit = {
-    val table = loadTable(tableName)
-    val schemas = new FileSystemSchemaManager(table.fileIO(), table.location())
-    val schema = schemas.latest().get()
-    val options = new JHashMap[String, String](schema.options())
-    options.put(legacyTimestampKey, timestampMillis.toString)
-    table
-      .fileIO()
-      .overwriteFileUtf8(schemas.toSchemaPath(schema.id()), schema.copy(options).toString)
-    paimonCatalog.invalidateTable(Identifier.create(dbName0, tableName))
-  }
 
   private def withTables(dataEvolutionSource: Boolean = false)(body: => Unit): Unit = {
     withSparkSQLConf(
@@ -269,90 +253,58 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
               finally write.close()
             }
         }
-        sql(s"ALTER TABLE source SET TBLPROPERTIES ('scan.mode'='$mode','scan.watermark'='100')")
-        checkAnswer(sql("SELECT * FROM source"), Seq(Row(1, 10, "source1"), Row(2, 20, "source2")))
-        for (narrow <- Seq(false, true)) {
-          sql(
-            s"""ALTER TABLE target SET TBLPROPERTIES (
-               |'data-evolution.merge-into.join-reuse.narrow-source.enabled'='$narrow')""".stripMargin)
-          sql("TRUNCATE TABLE target")
-          sql("INSERT INTO target VALUES (1,1,'target')")
-          withNarrowPlan(expectNarrow = narrow) {
-            sql("""MERGE INTO target t USING source s ON t.id=s.id
-                  |WHEN MATCHED THEN UPDATE SET value=s.value
-                  |WHEN NOT MATCHED THEN INSERT (id,value,payload)
-                  |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
-            checkAnswer(
-              sql("SELECT * FROM target"),
-              Seq(Row(1, 10, "target"), Row(2, 20, "source2")))
+        sql(s"ALTER TABLE source SET TBLPROPERTIES ('scan.mode'='$mode')")
+        withSparkSQLConf("spark.paimon.*.*.source.scan.watermark" -> "100") {
+          checkAnswer(
+            sql("SELECT * FROM source"),
+            Seq(Row(1, 10, "source1"), Row(2, 20, "source2")))
+          for (narrow <- Seq(false, true)) {
+            sql(
+              s"""ALTER TABLE target SET TBLPROPERTIES (
+                 |'data-evolution.merge-into.join-reuse.narrow-source.enabled'='$narrow')""".stripMargin)
+            sql("TRUNCATE TABLE target")
+            sql("INSERT INTO target VALUES (1,1,'target')")
+            withNarrowPlan(expectNarrow = narrow) {
+              sql("""MERGE INTO target t USING source s ON t.id=s.id
+                    |WHEN MATCHED THEN UPDATE SET value=s.value
+                    |WHEN NOT MATCHED THEN INSERT (id,value,payload)
+                    |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
+              checkAnswer(
+                sql("SELECT * FROM target"),
+                Seq(Row(1, 10, "target"), Row(2, 20, "source2")))
+            }
           }
         }
       }
     }
   }
 
-  test("MERGE pins the historical snapshot selected by a persisted legacy timestamp") {
+  test("MERGE pins the historical snapshot selected by a dynamic timestamp") {
     withTables() {
       sql("INSERT INTO target VALUES (1,1,'target')")
       sql("INSERT INTO source VALUES (1,10,'historical'),(2,20,'inserted')")
-      val source = loadTable("source")
-      val historical = source.snapshotManager().latestSnapshot()
+      val historical = loadTable("source").snapshotManager().latestSnapshot()
       sql("INSERT INTO source VALUES (3,30,'latest')")
-      val latest = source.snapshotManager().latestSnapshot()
-      assert(historical.schemaId() == latest.schemaId())
-      assert(historical.timeMillis() < latest.timeMillis())
+      withSparkSQLConf(
+        "spark.paimon.*.*.source.scan.timestamp-millis" -> historical.timeMillis().toString) {
+        val expected = Seq(Row(1, 10, "historical"), Row(2, 20, "inserted"))
+        val query = sql("SELECT * FROM source")
+        checkAnswer(query, expected)
+        val pinned = MergeIntoPaimonDataEvolutionTable
+          .pinNarrowSource(query.queryExecution.analyzed, createRelationV2("target"))
+          .get
+        checkAnswer(createDataset(spark, pinned), expected)
 
-      // Emulate a legacy catalog schema while keeping both snapshots on that schema ID.
-      persistLegacyTimestamp("source", historical.timeMillis())
-
-      val expected = Seq(Row(1, 10, "historical"), Row(2, 20, "inserted"))
-      val query = sql("SELECT * FROM source")
-      val plan = query.queryExecution.analyzed
-      assert(fileTable(plan).options().get(legacyTimestampKey) == historical.timeMillis().toString)
-      assert(!fileTable(plan).options().containsKey("scan.timestamp-millis"))
-      checkAnswer(query, expected)
-
-      val pinned = MergeIntoPaimonDataEvolutionTable
-        .pinNarrowSource(plan, createRelationV2("target"))
-        .get
-      checkAnswer(createDataset(spark, pinned), expected)
-
-      withNarrowPlan() {
-        sql("""MERGE INTO target t USING source s ON t.id=s.id
-              |WHEN MATCHED THEN UPDATE SET value=s.value
-              |WHEN NOT MATCHED THEN INSERT (id,value,payload)
-              |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
-        checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 10, "target"), Row(2, 20, "inserted")))
+        withNarrowPlan() {
+          sql("""MERGE INTO target t USING source s ON t.id=s.id
+                |WHEN MATCHED THEN UPDATE SET value=s.value
+                |WHEN NOT MATCHED THEN INSERT (id,value,payload)
+                |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
+          checkAnswer(
+            sql("SELECT * FROM target"),
+            Seq(Row(1, 10, "target"), Row(2, 20, "inserted")))
+        }
       }
-      assert(
-        loadTable("source").options().get(legacyTimestampKey) == historical.timeMillis().toString)
-    }
-  }
-
-  test(
-    "target pinning rejects a persisted legacy timestamp instead of reading the latest snapshot") {
-    withTables() {
-      sql("ALTER TABLE target SET TBLPROPERTIES ('scan.mode'='default')")
-      sql("INSERT INTO target VALUES (1,10,'historical')")
-      val historical = loadTable("target").snapshotManager().latestSnapshot()
-      sql("INSERT INTO target VALUES (2,20,'latest')")
-      val latest = loadTable("target").snapshotManager().latestSnapshot()
-      assert(historical.schemaId() == latest.schemaId())
-      assert(historical.timeMillis() < latest.timeMillis())
-      persistLegacyTimestamp("target", historical.timeMillis())
-      checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 10, "historical")))
-
-      val original = createRelationV2("target")
-      val result = Try {
-        val (_, pinned) = MergeIntoPaimonDataEvolutionTable.withMatchedUpdateScanOptions(
-          original.table.asInstanceOf[SparkTable],
-          original)
-        createDataset(spark, pinned).collect().toSeq
-      }
-      assert(
-        result.failed.toOption.exists(_.getMessage.contains("[scan.snapshot-id] must be null")),
-        s"Expected the legacy timestamp to conflict with snapshot pinning, got $result"
-      )
     }
   }
 

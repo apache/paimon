@@ -87,10 +87,12 @@ def test_python_postpone_row_kinds_are_filtered_before_writing(tmp_path, row_inp
         writer.close()
 
 
-@pytest.mark.parametrize('engine', ['first-row', 'partial-update', 'aggregation'])
-def test_python_postpone_rejects_unsupported_retract_and_aborts_rolled_files(tmp_path, engine):
+@pytest.mark.parametrize('engine,extra', [
+    ('first-row', {}), ('partial-update', {}),
+    ('aggregation', {'fields.v.aggregate-function': 'min'})])
+def test_python_postpone_rejects_unsupported_retract_and_aborts_rolled_files(tmp_path, engine, extra):
     table, schema = make_table(tmp_path, {
-        'merge-engine': engine, 'rowkind.field': 'op', 'target-file-row-num': '1'})
+        'merge-engine': engine, 'rowkind.field': 'op', 'target-file-row-num': '1', **extra})
     writer = table.new_stream_write_builder().new_write()
     try:
         writer.write_arrow(pa.table({'id': [1], 'v': [1], 'op': ['+I']}, schema=schema))
@@ -100,6 +102,18 @@ def test_python_postpone_rejects_unsupported_retract_and_aborts_rolled_files(tmp
         assert not list(tmp_path.rglob('*.parquet'))
         with pytest.raises(RuntimeError, match='failed'):
             writer.prepare_commit(1)
+    finally:
+        writer.close()
+
+
+def test_python_postpone_accepts_aggregation_retract(tmp_path):
+    table, schema = make_table(tmp_path, {
+        'merge-engine': 'aggregation', 'rowkind.field': 'op', 'fields.v.aggregate-function': 'sum'})
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 1], 'v': [5, 2], 'op': ['+I', '-U']}, schema=schema))
+        rows = stored_rows(table, writer.prepare_commit())
+        assert [(row['id'], row['v'], row['_VALUE_KIND']) for row in rows] == [(1, 5, 0), (1, 2, 1)]
     finally:
         writer.close()
 

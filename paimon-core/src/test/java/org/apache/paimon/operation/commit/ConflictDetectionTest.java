@@ -20,6 +20,7 @@ package org.apache.paimon.operation.commit;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
@@ -33,6 +34,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
@@ -68,6 +70,7 @@ import javax.annotation.Nullable;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FileNotFoundException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.ArrayList;
@@ -77,6 +80,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -2040,6 +2044,218 @@ class ConflictDetectionTest {
                         error -> assertThat(error).hasMessageContaining("source rows changed"));
     }
 
+    @Test
+    void testCentroidIndexAllowsRowPreservingCompaction() throws Exception {
+        byte[] meta = CentroidIndexMeta.router(new ResultEntry("model", 0, null), 2).meta();
+        IndexManifestEntry index = centroidRouter("router", 0, 19, 1, meta);
+        List<SimpleFileEntry> data =
+                Collections.singletonList(createFileEntryWithRowId("merged", ADD, 0L, 20L));
+        List<BinaryRow> partitions = Collections.singletonList(BinaryRow.EMPTY_ROW);
+
+        TableSchema schema =
+                TableSchema.create(
+                        0,
+                        new Schema.Builder()
+                                .column("label", new IntType())
+                                .column("v", new IntType())
+                                .build());
+
+        Snapshot snap1 = snapshot(1, Snapshot.CommitKind.APPEND, 20L, null);
+        Snapshot snap2Compact = snapshot(2, Snapshot.CommitKind.COMPACT, 20L, null);
+        SnapshotManager snapshots = mock(SnapshotManager.class);
+        when(snapshots.tryGetSnapshot(1)).thenReturn(snap1);
+        when(snapshots.snapshot(2)).thenReturn(snap2Compact);
+
+        CommitScanner scanner = mock(CommitScanner.class);
+        when(scanner.schema(0)).thenReturn(schema);
+
+        ManifestEntry deleted1 = compactManifestEntry(DELETE, "f1", 0L, 9L, FileSource.APPEND, 1L);
+        ManifestEntry deleted2 =
+                compactManifestEntry(DELETE, "f2", 10L, 19L, FileSource.APPEND, 1L);
+        ManifestEntry added = compactManifestEntry(ADD, "merged", 0L, 19L, FileSource.COMPACT, 1L);
+        when(scanner.readIncrementalEntries(snap2Compact, partitions))
+                .thenReturn(Arrays.asList(deleted1, deleted2, added));
+
+        ConflictDetection detection =
+                createConflictDetection(scanner, true, false, false, snapshots);
+        assertThat(
+                        detection.checkConflicts(
+                                snap2Compact,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isNotPresent();
+
+        // Non-indexed column update at snapshot 2 followed by row-preserving compaction at snapshot
+        // 3 should also be allowed.
+        Snapshot snap2UpdateLabel = snapshot(2, Snapshot.CommitKind.APPEND, 20L, null);
+        Snapshot snap3Compact = snapshot(3, Snapshot.CommitKind.COMPACT, 20L, null);
+        when(snapshots.snapshot(2)).thenReturn(snap2UpdateLabel);
+        when(snapshots.snapshot(3)).thenReturn(snap3Compact);
+        ManifestEntry labelUpdate = manifestEntry(ADD, "label-upd", 0L, new Range(0, 19));
+        when(labelUpdate.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+        when(labelUpdate.file().writeCols()).thenReturn(Collections.singletonList("label"));
+        when(scanner.readIncrementalEntries(snap2UpdateLabel, partitions))
+                .thenReturn(Collections.singletonList(labelUpdate));
+        ManifestEntry mergedAfterLabel =
+                compactManifestEntry(ADD, "merged-3", 0L, 19L, FileSource.COMPACT, 2L);
+        when(scanner.readIncrementalEntries(snap3Compact, partitions))
+                .thenReturn(Arrays.asList(deleted1, deleted2, mergedAfterLabel));
+
+        assertThat(
+                        detection.checkConflicts(
+                                snap3Compact,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isNotPresent();
+
+        // Indexed column update at snapshot 2 followed by compaction at snapshot 3 must still fail.
+        when(labelUpdate.file().writeCols()).thenReturn(Collections.singletonList("v"));
+        assertThat(
+                        detection.checkConflicts(
+                                snap3Compact,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+    }
+
+    @Test
+    void testCentroidIndexRejectsNonRowPreservingCompaction() throws Exception {
+        byte[] meta = CentroidIndexMeta.router(new ResultEntry("model", 0, null), 2).meta();
+        IndexManifestEntry index = centroidRouter("router", 0, 19, 1, meta);
+        List<SimpleFileEntry> data =
+                Collections.singletonList(createFileEntryWithRowId("merged", ADD, 0L, 20L));
+        List<BinaryRow> partitions = Collections.singletonList(BinaryRow.EMPTY_ROW);
+
+        TableSchema schema =
+                TableSchema.create(
+                        0,
+                        new Schema.Builder()
+                                .column("label", new IntType())
+                                .column("v", new IntType())
+                                .build());
+
+        Snapshot snap1 = snapshot(1, Snapshot.CommitKind.APPEND, 20L, null);
+        ManifestEntry deleted = compactManifestEntry(DELETE, "f1", 0L, 19L, FileSource.APPEND, 1L);
+        ManifestEntry added = compactManifestEntry(ADD, "merged", 0L, 19L, FileSource.COMPACT, 1L);
+
+        // 1. Compaction allocating new row IDs (e.g. range sort or materialized deletion).
+        Snapshot nextRowIdChanged = snapshot(2, Snapshot.CommitKind.COMPACT, 40L, null);
+        assertCentroidCompactConflict(
+                snap1,
+                nextRowIdChanged,
+                schema,
+                data,
+                index,
+                partitions,
+                Arrays.asList(deleted, added));
+
+        // 2. Compaction with a reassignment plan property.
+        Map<String, String> planProperties = new LinkedHashMap<>();
+        planProperties.put(SerializationAssignment.REASSIGN_SNAPSHOT_ID, "2");
+        planProperties.put(SerializationAssignment.PLAN_FILE_PROPERTY, "plan");
+        Snapshot withPlan = snapshot(2, Snapshot.CommitKind.COMPACT, 20L, planProperties);
+        assertCentroidCompactConflict(
+                snap1, withPlan, schema, data, index, partitions, Arrays.asList(deleted, added));
+
+        // 3. Compaction writing files with maxSequenceNumber > previous snapshot id.
+        Snapshot snap2 = snapshot(2, Snapshot.CommitKind.COMPACT, 20L, null);
+        ManifestEntry modifiedSeq =
+                compactManifestEntry(ADD, "merged", 0L, 19L, FileSource.COMPACT, 2L);
+        assertCentroidCompactConflict(
+                snap1, snap2, schema, data, index, partitions, Arrays.asList(deleted, modifiedSeq));
+
+        // 4. Compaction adding non-COMPACT FileSource files.
+        ManifestEntry appendSource =
+                compactManifestEntry(ADD, "merged", 0L, 19L, FileSource.APPEND, 1L);
+        assertCentroidCompactConflict(
+                snap1,
+                snap2,
+                schema,
+                data,
+                index,
+                partitions,
+                Arrays.asList(deleted, appendSource));
+
+        // 5. Compaction deleting a range not replaced by ADD (e.g. fully deleted file).
+        assertCentroidCompactConflict(
+                snap1, snap2, schema, data, index, partitions, Collections.singletonList(deleted));
+
+        // 6. Expired previous snapshot fails safe and rejects.
+        SnapshotManager expiredSnapshots = mock(SnapshotManager.class);
+        when(expiredSnapshots.tryGetSnapshot(1)).thenThrow(new FileNotFoundException("expired"));
+        when(expiredSnapshots.snapshot(2)).thenReturn(snap2);
+        CommitScanner scanner = mock(CommitScanner.class);
+        when(scanner.schema(0)).thenReturn(schema);
+        when(scanner.readIncrementalEntries(snap2, partitions))
+                .thenReturn(Arrays.asList(deleted, added));
+        ConflictDetection detection =
+                createConflictDetection(scanner, true, false, false, expiredSnapshots);
+        assertThat(
+                        detection.checkConflicts(
+                                snap2,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+    }
+
+    private void assertCentroidCompactConflict(
+            Snapshot previous,
+            Snapshot current,
+            TableSchema schema,
+            List<SimpleFileEntry> data,
+            IndexManifestEntry index,
+            List<BinaryRow> partitions,
+            List<ManifestEntry> changes)
+            throws Exception {
+        SnapshotManager snapshots = mock(SnapshotManager.class);
+        when(snapshots.tryGetSnapshot(previous.id())).thenReturn(previous);
+        when(snapshots.snapshot(current.id())).thenReturn(current);
+        CommitScanner scanner = mock(CommitScanner.class);
+        when(scanner.schema(0)).thenReturn(schema);
+        when(scanner.readIncrementalEntries(current, partitions)).thenReturn(changes);
+        ConflictDetection detection =
+                createConflictDetection(scanner, true, false, false, snapshots);
+        assertThat(
+                        detection.checkConflicts(
+                                current,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+    }
+
+    private ManifestEntry compactManifestEntry(
+            FileKind kind,
+            String fileName,
+            long from,
+            long to,
+            FileSource fileSource,
+            long maxSequenceNumber) {
+        ManifestEntry entry = manifestEntry(kind, fileName, from, new Range(from, to));
+        when(entry.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+        when(entry.file().writeCols()).thenReturn(null);
+        when(entry.file().fileSource()).thenReturn(Optional.of(fileSource));
+        when(entry.file().maxSequenceNumber()).thenReturn(maxSequenceNumber);
+        return entry;
+    }
+
     private IndexManifestEntry centroidRouter(
             String name, long from, long to, long snapshot, byte[] meta, int... extraFields) {
         IndexFileMeta file =
@@ -2464,6 +2680,14 @@ class ConflictDetectionTest {
     }
 
     private Snapshot snapshot(long id) {
+        return snapshot(id, Snapshot.CommitKind.APPEND, null, null);
+    }
+
+    private Snapshot snapshot(
+            long id,
+            Snapshot.CommitKind commitKind,
+            @Nullable Long nextRowId,
+            @Nullable Map<String, String> properties) {
         return new Snapshot(
                 id,
                 0,
@@ -2477,15 +2701,15 @@ class ConflictDetectionTest {
                 "commit-user",
                 null,
                 id,
-                Snapshot.CommitKind.APPEND,
+                commitKind,
                 id,
                 0,
                 0,
                 null,
                 null,
                 null,
-                null,
-                null,
+                properties,
+                nextRowId,
                 null,
                 null);
     }

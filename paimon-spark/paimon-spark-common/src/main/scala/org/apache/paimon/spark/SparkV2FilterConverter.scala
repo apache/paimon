@@ -20,11 +20,12 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.data.Timestamp
 import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
-import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
-import org.apache.paimon.types.{ArrayType, DataTypeChecks, DataTypeFamily, RowType}
+import org.apache.paimon.spark.catalyst.optimizer.{PushDownArrayPredicates, PushDownTextMatch}
+import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonArrayTransform, toPaimonLiteral, toPaimonTransform}
+import org.apache.paimon.types.{ArrayType, DataType, DataTypeChecks, DataTypeFamily, MapType, RowType, VariantType}
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.connector.expressions.{Expression, Literal}
+import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.{And, Not, Or, Predicate => SparkPredicate}
 import org.apache.spark.sql.types.{ArrayType => SparkArrayType}
 
@@ -39,6 +40,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
 
   def convert(sparkPredicate: SparkPredicate, ignoreFailure: Boolean = true): Option[Predicate] = {
     try {
+      // Spark compares these fields as strings, but Paimon compares them numerically.
+      if (sparkPredicate.references().exists(referencesWideDecimal)) {
+        throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+      }
       Some(convert(sparkPredicate))
     } catch {
       case _ if ignoreFailure => None
@@ -47,6 +52,12 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
   }
 
   private def convert(sparkPredicate: SparkPredicate): Predicate = {
+    // VARIANT has no literal representation in Paimon predicates. Spark exposes VARIANT as a
+    // string, so keep such comparisons in Spark instead of pushing them down.
+    if (comparesVariant(sparkPredicate)) {
+      throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+    }
+
     sparkPredicate.name() match {
       case EQUAL_TO =>
         sparkPredicate match {
@@ -189,14 +200,19 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
 
-      case STRING_CONTAINS =>
+      case PushDownTextMatch.Symbol => PushDownTextMatch.convert(sparkPredicate, builder)
+
+      case ARRAY_MEMBERSHIP | STRING_CONTAINS =>
         sparkPredicate match {
-          case ArrayLiteralPredicate(transform, literals) =>
+          case ArrayLiteralPredicate(transform, literals)
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arraysOverlap(transform, literals.asJava)
-          case BinaryPredicate(transform, literal)
-              if transform.outputType().isInstanceOf[ArrayType] =>
+          case ArrayElementPredicate(transform, literal)
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arrayContains(transform, literal)
-          case BinaryPredicate(transform, literal) =>
+          case BinaryPredicate(transform, literal)
+              if sparkPredicate.name() == STRING_CONTAINS &&
+                !transform.outputType().isInstanceOf[ArrayType] =>
             builder.contains(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -241,6 +257,20 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
           throw new UnsupportedOperationException(
             s"Cannot align $transform with Spark's microsecond timestamps.")
       }
+    }
+  }
+
+  private def referencesWideDecimal(ref: NamedReference): Boolean = {
+    toPaimonTransform(ref, rowType).exists(t => DataTypeChecks.containsDecimal256(t.outputType()))
+  }
+
+  private def comparesVariant(sparkPredicate: SparkPredicate): Boolean = {
+    val children = sparkPredicate.children()
+    children.exists(_.isInstanceOf[Literal[_]]) && children.exists {
+      // Resolve the full path, a variant can also be nested inside a row or an array.
+      case ref: NamedReference =>
+        toPaimonTransform(ref, rowType).exists(transform => containsVariant(transform.outputType()))
+      case _ => false
     }
   }
 
@@ -289,8 +319,25 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
     def unapply(sparkPredicate: SparkPredicate): Option[(Transform, Seq[Object])] = {
       sparkPredicate.children() match {
         case Array(e: Expression, literal: Literal[_])
-            if literal.dataType().isInstanceOf[SparkArrayType] =>
-          toPaimonTransform(e, rowType).map((_, toPaimonArrayLiteral(literal)))
+            if literal.value() != null && literal.dataType().isInstanceOf[SparkArrayType] =>
+          toPaimonArrayTransform(e, rowType).collect {
+            case transform if transform.outputType().isInstanceOf[ArrayType] =>
+              (transform, toPaimonArrayLiteral(literal))
+          }
+        case _ => None
+      }
+    }
+  }
+
+  private object ArrayElementPredicate {
+    def unapply(sparkPredicate: SparkPredicate): Option[(Transform, Object)] = {
+      sparkPredicate.children() match {
+        case Array(e: Expression, r: Literal[_])
+            if r.value() != null && !r.dataType().isInstanceOf[SparkArrayType] =>
+          toPaimonArrayTransform(e, rowType).collect {
+            case transform if transform.outputType().isInstanceOf[ArrayType] =>
+              (transform, toPaimonLiteral(r))
+          }
         case _ => None
       }
     }
@@ -315,6 +362,7 @@ object SparkV2FilterConverter extends Logging {
   private val STRING_START_WITH = "STARTS_WITH"
   private val STRING_END_WITH = "ENDS_WITH"
   private val STRING_CONTAINS = "CONTAINS"
+  private val ARRAY_MEMBERSHIP = PushDownArrayPredicates.ARRAY_MEMBERSHIP_SYMBOL
   private val ALWAYS_TRUE = "ALWAYS_TRUE"
   private val ALWAYS_FALSE = "ALWAYS_FALSE"
 
@@ -324,11 +372,30 @@ object SparkV2FilterConverter extends Logging {
     DataTypeChecks.getPrecision(outputType) > SPARK_TIMESTAMP_PRECISION
   }
 
+  private def exceedsSparkArrayTimestampPrecision(transform: Transform): Boolean = {
+    transform.outputType() match {
+      case arrayType: ArrayType =>
+        val elementType = arrayType.getElementType
+        elementType != null && elementType.is(DataTypeFamily.TIMESTAMP) &&
+        DataTypeChecks.getPrecision(elementType) > SPARK_TIMESTAMP_PRECISION
+      case _ => false
+    }
+  }
+
   private val SPARK_TIMESTAMP_PRECISION = 6
 
   private def isNaN(value: Object): Boolean = value match {
     case f: java.lang.Float => f.isNaN
     case d: java.lang.Double => d.isNaN
+    case _ => false
+  }
+
+  /** Whether a VARIANT is nested anywhere inside the type, including array elements and maps. */
+  private def containsVariant(dataType: DataType): Boolean = dataType match {
+    case _: VariantType => true
+    case array: ArrayType => containsVariant(array.getElementType())
+    case map: MapType => containsVariant(map.getKeyType()) || containsVariant(map.getValueType())
+    case row: RowType => row.getFields.asScala.exists(field => containsVariant(field.`type`()))
     case _ => false
   }
 

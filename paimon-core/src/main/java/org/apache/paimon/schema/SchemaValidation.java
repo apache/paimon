@@ -48,7 +48,9 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.GeographyType;
 import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
@@ -355,7 +357,19 @@ public class SchemaValidation {
                 fieldsInNormalFile.add(field);
             }
         }
-        fileFormat.validateDataFields(new RowType(fieldsInNormalFile));
+        RowType normalFileType = new RowType(fieldsInNormalFile);
+        fileFormat.validateDataFields(normalFileType);
+        if (DataTypeChecks.containsDecimal256(normalFileType)) {
+            checkArgument(
+                    !"orc".equalsIgnoreCase(options.changelogFileFormat()),
+                    "ORC does not support DECIMAL precision above 38 in %s.",
+                    CoreOptions.CHANGELOG_FILE_FORMAT.key());
+            checkArgument(
+                    options.fileFormatPerLevel().values().stream()
+                            .noneMatch("orc"::equalsIgnoreCase),
+                    "ORC does not support DECIMAL precision above 38 in %s.",
+                    CoreOptions.FILE_FORMAT_PER_LEVEL.key());
+        }
 
         for (Map.Entry<Integer, String> entry : options.fileFormatPerLevel().entrySet()) {
             if (!"avro".equalsIgnoreCase(entry.getValue())) {
@@ -730,6 +744,10 @@ public class SchemaValidation {
                 == IcebergOptions.StorageType.DISABLED) {
             return;
         }
+        checkArgument(
+                !DataTypeChecks.containsDecimal256(dataType),
+                "Iceberg metadata does not support DECIMAL precision above %s, including in schema history.",
+                DecimalType.MAX_DECIMAL128_PRECISION);
         checkArgument(
                 !containsType(dataType, SchemaValidation::isUnpublishableType),
                 "Columns of type %s or %s cannot be published as Iceberg metadata. The schema "

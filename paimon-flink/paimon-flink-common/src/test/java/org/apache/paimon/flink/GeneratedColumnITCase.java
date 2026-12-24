@@ -48,6 +48,22 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
         return isFlinkVersionGreaterThanOrEqualTo("1.18");
     }
 
+    @Test
+    void testGeneratedWideDecimal() throws Exception {
+        createTable(
+                "amounts",
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.DECIMAL(40, 2))
+                        .generatedColumn("copied_amount", DataTypes.DECIMAL(40, 2), "amount")
+                        .build());
+        tEnv.executeSql(
+                        "INSERT INTO amounts (id, amount) VALUES (1, '1.25'), (2, CAST(NULL AS STRING))")
+                .await();
+        assertThat(sql("SELECT id, copied_amount FROM amounts"))
+                .containsExactlyInAnyOrder(Row.of(1, "1.25"), Row.of(2, null));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"append", "primary-key", "data-evolution"})
     void testOmittedGeneratedColumns(String mode) throws Exception {

@@ -18,9 +18,11 @@
 import uuid
 from collections import defaultdict
 from io import BytesIO
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 
 import fastavro
+
+from pypaimon.manifest.reader import IndexManifestFileReader
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
@@ -30,6 +32,9 @@ from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+
+if TYPE_CHECKING:
+    from pypaimon.table.file_store_table import FileStoreTable
 
 # DV and global-index sub-schemas required by INDEX_MANIFEST_ENTRY_SCHEMA for
 # Avro compatibility with Java; values are always null in data-evolution tables.
@@ -84,16 +89,15 @@ _ADD = 0
 _HASH_INDEX = "HASH"
 
 
-class IndexManifestFile:
+class IndexManifestFile(IndexManifestFileReader):
 
     DELETION_VECTORS_INDEX = "DELETION_VECTORS"
     HASH_INDEX = _HASH_INDEX
 
-    def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+    def __init__(self, table: "FileStoreTable"):
         from pypaimon.manifest import avro_codec
 
-        self.table: FileStoreTable = table
+        self.table = table
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"
         self.file_io = table.file_io
@@ -259,7 +263,7 @@ class IndexManifestFile:
         survivors = [e for e in previous
                      if (e.index_file.index_type, e.index_file.file_name) not in delete_files]
         check_centroid_deletes(survivors, deletes)
-        routers = centroid_routers(adds)
+        routers = centroid_routers(adds, survivors)
         if routers:
             ordinary_adds = [entry for entry in adds if not _is_centroid_entry(entry)]
             _validate_retained_global_index_files(routers, ordinary_adds)
@@ -381,7 +385,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if meta.has_centroid_bitmap_fields() else tuple(meta.extra_field_ids or ())
+        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
         groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)

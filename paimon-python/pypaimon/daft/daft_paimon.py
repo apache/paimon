@@ -33,19 +33,20 @@ import datetime
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 from urllib.parse import urlparse
 
+from pypaimon.common.time_utils import local_datetime_to_millis, local_datetime_to_system_zone_millis
+
 if TYPE_CHECKING:
     import daft
 
     from pypaimon.daft.daft_explain import PaimonScanExplain
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 def _enrich_options_with_rest_token(
-    catalog_options: Dict[str, str], table: "FileStoreTable"
+    catalog_options: Dict[str, str], table: Table | None
 ) -> Dict[str, str]:
-    # REST catalogs (DLF) keep OSS STS tokens on table.file_io and the bucket on table.table_path,
-    # not in catalog_options; fold both in so Daft's IOConfig routes to OSS with valid credentials.
-    if catalog_options.get("metastore") != "rest":
+    # Daft needs both the REST catalog's refreshed OSS token and the bucket from the table location.
+    if table is None or catalog_options.get("metastore") != "rest":
         return catalog_options
     file_io = getattr(table, "file_io", None)
     if file_io is None or not hasattr(file_io, "try_to_refresh_token"):
@@ -54,7 +55,7 @@ def _enrich_options_with_rest_token(
     if file_io.token is None:
         return catalog_options
     enriched = {**catalog_options, **file_io.token.token}
-    parsed = urlparse(getattr(table, "table_path", "") or "")
+    parsed = urlparse(table.location())
     if parsed.scheme and parsed.netloc:
         enriched["warehouse"] = f"{parsed.scheme}://{parsed.netloc}"
     return enriched
@@ -96,7 +97,12 @@ def _timestamp_scan_option(timestamp: TimeTravelTimestamp) -> dict[str, str]:
     if isinstance(timestamp, bool):
         raise TypeError("timestamp must be int millis, datetime, or str, not bool")
     if isinstance(timestamp, datetime.datetime):
-        return {"scan.timestamp-millis": str(int(timestamp.timestamp() * 1000))}
+        if timestamp.utcoffset() is None:
+            millis = local_datetime_to_system_zone_millis(timestamp)
+        else:
+            utc = timestamp.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            millis = local_datetime_to_millis(utc)
+        return {"scan.timestamp-millis": str(millis)}
     if isinstance(timestamp, int):
         return {"scan.timestamp-millis": str(timestamp)}
     if isinstance(timestamp, str):
@@ -108,11 +114,11 @@ def _timestamp_scan_option(timestamp: TimeTravelTimestamp) -> dict[str, str]:
 
 
 def _time_travel_table(
-    table: FileStoreTable,
+    table: Table,
     snapshot_id: int | None = None,
     tag_name: str | None = None,
     timestamp: TimeTravelTimestamp | None = None,
-) -> FileStoreTable:
+) -> Table:
     _validate_single_time_travel(snapshot_id, tag_name, timestamp)
 
     travel_options: dict[str, str] = {}
@@ -128,7 +134,7 @@ def _time_travel_table(
 
 
 def _source_for_table(
-    table: FileStoreTable,
+    table: Table,
     catalog_options: Dict[str, str] | None = None,
     io_config=None,
 ):
@@ -164,7 +170,7 @@ def _source_for_table(
 
 
 def _read_table(
-    table: FileStoreTable,
+    table: Table,
     catalog_options: Dict[str, str] | None = None,
     io_config=None,
     snapshot_id: int | None = None,
@@ -194,7 +200,7 @@ def _normalize_explain_filters(filters: Any) -> Any:
 
 
 def _explain_table(
-    table: FileStoreTable,
+    table: Table,
     catalog_options: Dict[str, str] | None = None,
     io_config=None,
     snapshot_id: int | None = None,
@@ -226,7 +232,7 @@ def _explain_table(
 
 def _write_table(
     df: "daft.DataFrame",
-    table: FileStoreTable,
+    table: Table,
     mode: str = "append",
 ) -> "daft.DataFrame":
     """Write a Daft DataFrame to a Paimon table object.
@@ -254,7 +260,7 @@ def _write_table(
         return df.write_sink(PaimonDataSink(table, mode))
 
     _validate_write_column_names(df, table)
-    bucket_mode = table.bucket_mode()
+    bucket_mode = BucketMode.from_table(table)
     if bucket_mode == BucketMode.POSTPONE_MODE:
         return df.write_sink(PaimonDataSink(table, mode))
     if bucket_mode == BucketMode.CROSS_PARTITION:
@@ -296,7 +302,7 @@ def _write_table(
         return prepared.write_sink(commit_sink)
 
     if bucket_mode == BucketMode.HASH_DYNAMIC:
-        latest_snapshot = None if mode == 'overwrite' else table.snapshot_manager().get_latest_snapshot()
+        latest_snapshot = None if mode == 'overwrite' else table.latest_snapshot()
         base_snapshot_id = (
             latest_snapshot.id if latest_snapshot is not None else 0
         )
@@ -387,7 +393,7 @@ def _write_table(
     )
 
 
-def _validate_write_column_names(df: "daft.DataFrame", table: FileStoreTable) -> None:
+def _validate_write_column_names(df: "daft.DataFrame", table: Table) -> None:
     input_names = list(df.column_names)
     target_names = list(table.field_names)
     if len(set(input_names)) != len(input_names):

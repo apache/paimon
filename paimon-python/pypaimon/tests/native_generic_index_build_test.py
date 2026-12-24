@@ -17,7 +17,6 @@
 
 """The common Rust index builder prepares full-text and vector indexes over REST."""
 
-import struct
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -119,8 +118,7 @@ def test_prepare_partition_then_commit_and_query(rest_catalog, kind, native_comm
     assert {message.partition for message in messages} == {(1,)}
     assert {file.index_type for file in files} == {kind}
     assert sum(file.row_count for file in files) == 16
-    assert all(struct.unpack('>iiq', file.global_index_meta.source_meta)
-               == (0x44454958, 1, before) for file in files)
+    index_tests._assert_index_source(files, before, table.table_schema.id)
     index_tests._commit(table, messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1
     assert _build(table, builder) == []

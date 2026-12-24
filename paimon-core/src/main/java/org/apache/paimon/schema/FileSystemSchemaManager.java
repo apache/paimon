@@ -132,6 +132,7 @@ public class FileSystemSchemaManager implements SchemaManager {
     }
 
     public TableSchema createTable(Schema schema, boolean externalTable) throws Exception {
+        schema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         while (true) {
             Optional<TableSchema> latest = latest();
             if (latest.isPresent()) {
@@ -307,6 +308,7 @@ public class FileSystemSchemaManager implements SchemaManager {
 
     @Override
     public void validateSchema(TableSchema newSchema) {
+        newSchema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {
             String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();

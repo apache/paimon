@@ -189,7 +189,8 @@ public class PostponeBucketCompactSplitSource extends AbstractNonCoordinatedSour
                                         table.fullName(), partitionSpec),
                                 InternalTypeInfo.of(
                                         LogicalTypeConversion.toLogicalType(table.rowType())),
-                                new ReadOperator(table::newRead, null, null)),
+                                new ReadOperator(
+                                        table::newRead, null, null, table.rowType(), false)),
                 source.forward()
                         .transform(
                                 "Remove new files",

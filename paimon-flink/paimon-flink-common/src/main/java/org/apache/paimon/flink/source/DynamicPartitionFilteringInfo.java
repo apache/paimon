@@ -40,6 +40,7 @@ public class DynamicPartitionFilteringInfo implements Serializable {
     private static final long serialVersionUID = 1L;
 
     private final RowType partitionRowType;
+    private final RowType projectedType;
     private final List<String> dynamicPartitionFilteringFields;
 
     private transient Projection partitionRowProjection;
@@ -47,6 +48,7 @@ public class DynamicPartitionFilteringInfo implements Serializable {
     public DynamicPartitionFilteringInfo(
             RowType partitionRowType, List<String> dynamicPartitionFilteringFields) {
         this.partitionRowType = partitionRowType;
+        this.projectedType = partitionRowType.project(dynamicPartitionFilteringFields);
         this.dynamicPartitionFilteringFields = dynamicPartitionFilteringFields;
     }
 
@@ -76,6 +78,6 @@ public class DynamicPartitionFilteringInfo implements Serializable {
         }
         BinaryRow partition = ((DataSplit) Splits.underlying(split)).partition();
         return dynamicFilteringData.contains(
-                new FlinkRowData(getPartitionRowProjection().apply(partition)));
+                new FlinkRowData(getPartitionRowProjection().apply(partition), projectedType));
     }
 }

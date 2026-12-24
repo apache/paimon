@@ -18,6 +18,8 @@
 import logging
 import os
 import time
+from bisect import bisect_left
+from copy import copy
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -101,15 +103,15 @@ def _row_ranges_from_predicate(predicate: Optional[Predicate]) -> Optional[List]
         if p.field != SpecialFields.ROW_ID.name:
             return None
         if p.method == 'equal':
-            if not p.literals:
+            if not p.literals or p.literals[0] is None:
                 return []
             return Range.to_ranges([int(p.literals[0])])
         if p.method == 'in':
             if not p.literals:
                 return []
-            return Range.to_ranges([int(x) for x in p.literals])
+            return Range.to_ranges([int(x) for x in p.literals if x is not None])
         if p.method == 'between':
-            if not p.literals or len(p.literals) < 2:
+            if not p.literals or len(p.literals) < 2 or None in p.literals[:2]:
                 return []
             lower, upper = int(p.literals[0]), int(p.literals[1])
             return [Range(lower, upper)] if lower <= upper else []
@@ -339,23 +341,29 @@ class FileScanner:
         if self.chunk_shuffle is not None:
             self._validate_chunk_shuffle_compat()
             seed, chunk_size = self.chunk_shuffle
-            # Both append and DE paths use plan_files() directly: the
-            # predicate is partition-only (enforced by
-            # _validate_chunk_shuffle_compat), so manifest_entry-level
-            # partition pruning in plan_files() is the only filter we
-            # want — no row_id range pushdown, no global index lookup.
-            entries = self.plan_files()
+            # Chunk predicates are partition-only. A file window can still
+            # require row-ID exclusions for hidden deletion vector anchors.
             if self.data_evolution:
+                chunk_ranges = None
+                if self.file_creation_time_millis is not None and self.deletion_vectors_enabled:
+                    entries, window = self._create_data_evolution_split_generator()
+                    deletion_files = window.deletion_files_map
+                    chunk_ranges = window.row_ranges
+                else:
+                    entries = self.plan_files()
+                    deletion_files = self._deletion_files_map(entries)
                 split_generator = DataEvolutionChunkShuffleSplitGenerator(
                     self.table,
                     self.target_split_size,
                     self.open_file_cost,
-                    self._deletion_files_map(entries),
+                    deletion_files,
                     seed=seed,
                     chunk_size=chunk_size,
+                    visible_ranges=chunk_ranges,
                     snapshot_id=self._scanned_snapshot_id,
                 )
             else:
+                entries = self.plan_files()
                 split_generator = AppendChunkShuffleSplitGenerator(
                     self.table,
                     self.target_split_size,
@@ -460,6 +468,42 @@ class FileScanner:
         )
         return list(PrimaryKeySortedIndexResult(evaluated).splits)
 
+    def _filter_data_evolution_window(self, entries, deletion_files, row_ranges):
+        from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+
+        # A DV is keyed by the original normal file even when the window
+        # exposes only a later column update. Translate its local positions
+        # before dropping that file, without reading its column values.
+        kept, anchors = [], []
+        for entry in entries:
+            created = entry.file.creation_time_epoch_millis()
+            if created is None or created >= self.file_creation_time_millis:
+                kept.append(entry)
+                continue
+            bucket = deletion_files.get((tuple(entry.partition.values), entry.bucket), {})
+            deletion = bucket.pop(entry.file.file_name, None)
+            if deletion is not None:
+                anchors.append((entry.file.non_null_row_id_range(), deletion))
+
+        if not kept or not anchors:
+            return kept, row_ranges
+        ranges = Range.sort_and_merge_overlap([entry.file.non_null_row_id_range() for entry in kept])
+        deleted = []
+        ends = [r.to for r in ranges]
+        for anchor, deletion in anchors:
+            i = bisect_left(ends, anchor.from_)
+            if i == len(ranges) or not anchor.overlaps(ranges[i]):
+                continue
+            vector = DeletionVector.read(self.table.file_io, deletion)
+            for r in Range.to_ranges(vector.bit_map()):
+                if r.to >= anchor.count():
+                    raise ValueError("Deletion vector exceeds its data evolution anchor")
+                deleted.append(Range(anchor.from_ + r.from_, anchor.from_ + r.to))
+        if not deleted:
+            return kept, row_ranges
+        visible = Range(ranges[0].from_, ranges[-1].to).exclude(deleted)
+        return kept, visible if row_ranges is None else Range.and_(row_ranges, visible)
+
     def _create_data_evolution_split_generator(self):
         row_ranges = getattr(self, '_row_ranges', None)
         score_getter = None
@@ -512,7 +556,12 @@ class FileScanner:
 
         stats_predicate = getattr(self, 'predicate_for_stats', None)
         group_stats_enabled = stats_predicate is not None and score_getter is None
-        entries = self.read_manifest_entries(
+        defer_creation = self.file_creation_time_millis is not None and self.deletion_vectors_enabled
+        scanner = self
+        if defer_creation:
+            scanner = copy(self)
+            scanner.file_creation_time_millis = None
+        entries = scanner.read_manifest_entries(
             manifest_files,
             row_ranges=early_row_ranges,
             keep_stats=group_stats_enabled,
@@ -530,11 +579,16 @@ class FileScanner:
                 self._schema,
             )
 
+        deletion_files = self._deletion_files_map(entries)
+        if defer_creation:
+            entries, row_ranges = self._filter_data_evolution_window(entries, deletion_files, row_ranges)
+            deletion_files = {key: files for key, files in deletion_files.items() if files}
+
         return entries, DataEvolutionSplitGenerator(
             self.table,
             self.target_split_size,
             self.open_file_cost,
-            self._deletion_files_map(entries),
+            deletion_files,
             row_ranges,
             score_getter,
             group_stats_filter,
@@ -550,9 +604,9 @@ class FileScanner:
         return self.read_manifest_entries(manifest_files)
 
     def _eval_global_index(self, snapshot=None):
-        # Snapshot indexes describe current state, not historical change events.
+        # Snapshot indexes include values from columns omitted by a file window.
         predicate = predicate_for_physical_fields(self.predicate, self.table.fields)
-        if self.is_streaming or predicate is None:
+        if self.is_streaming or self.file_creation_time_millis is not None or predicate is None:
             return None
 
         # Check if global index is enabled

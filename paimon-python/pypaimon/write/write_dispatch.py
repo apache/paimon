@@ -21,6 +21,7 @@ from typing import List
 
 import pyarrow as pa
 
+from pypaimon.table import sink
 from pypaimon.write.row_utils import validate_write_columns
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -182,7 +183,7 @@ class NativeTableWrite:
         return self._execution.abort()
 
 
-class NativeBatchTableWrite(NativeTableWrite):
+class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
     """Batch facade with the same zero-argument prepare boundary as Python."""
 
     def prepare_commit(self) -> List[CommitMessage]:

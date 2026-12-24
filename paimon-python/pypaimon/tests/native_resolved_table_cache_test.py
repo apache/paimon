@@ -38,6 +38,29 @@ pytestmark = pytest.mark.native_plan
 native_required = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust required')
 
 
+@native_required
+@pytest.mark.parametrize('shared', ['true', 'false'])
+def test_native_filesystem_uses_configured_disk_cache(tmp_path, shared):
+    directory = tmp_path / 'cache'
+    catalog = CatalogFactory.create({
+        'warehouse': str(tmp_path / 'warehouse'), 'local-cache.enabled': 'true',
+        'local-cache.dir': str(directory), 'local-cache.shared': shared,
+        'local-cache.max-size': '16 mb', 'local-cache.whitelist': '*'})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = catalog.get_table('default.t')
+    native = _native_table(table)
+    assert native is not None
+    prefix = 'paimon-shared-local-cache-' if shared == 'true' else 'paimon-local-cache-'
+    native_directory, = directory.glob(prefix + '*')
+    marker = native_directory / 'native-block'
+    marker.write_bytes(b'native')
+    from pypaimon.filesystem.caching_file_io import LocalDiskCacheManager
+    cache = LocalDiskCacheManager(str(directory), 1)
+    cache._evict()
+    assert marker.read_bytes() == b'native'
+
+
 def _append(table, sample_id):
     writer_table = table.copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
     builder = writer_table.new_batch_write_builder()

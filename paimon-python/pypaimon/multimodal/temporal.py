@@ -39,7 +39,6 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
 from pypaimon.read.read_support import _ClosableArrowBatchReader, _ParquetRowGroupCacheRequest
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
@@ -1071,10 +1070,7 @@ def _pin_scan_to_snapshot(query):
     # pinned snapshot. Otherwise an invalid or unsupported scan mode can be
     # silently converted into a latest-full scan.
     table.new_read_builder().new_scan()
-    snapshot = TimeTravelUtil.try_travel_to_snapshot(
-        options.options, table.tag_manager(), table.snapshot_manager())
-    if snapshot is None:
-        snapshot = table.snapshot_manager().get_latest_snapshot()
+    snapshot = table.resolve_snapshot()
     empty = snapshot is None
     tag_name = (
         options.scan_tag_name()
@@ -1082,7 +1078,7 @@ def _pin_scan_to_snapshot(query):
         else None
     )
     if snapshot is not None and tag_name is None:
-        table = table._copy_with_snapshot(snapshot)
+        table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
     pinned._projection = query._projection
@@ -1553,7 +1549,7 @@ def _validate_pinned_tag(query):
     tag_name = getattr(query, "_temporal_tag_name", None)
     if tag_name is None:
         return
-    tag = query._table.tag_manager().get(tag_name)
+    tag = query._table.get_tag(tag_name)
     if tag is None or tag.id != query._temporal_snapshot_id:
         raise RuntimeError(
             "Tag %r changed after temporal alignment was created." % tag_name)

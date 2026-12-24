@@ -193,7 +193,7 @@ def create_input_router(table, bucket_plan=None):
         from pypaimon.execution.python.write.input_routing import PostponeFixedBucketInputRouter
         return PostponeFixedBucketInputRouter(table, bucket_plan)
     from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
-    return FixedBucketInputRouter(table.table_schema)
+    return FixedBucketInputRouter(table.schema())
 
 
 def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
@@ -245,9 +245,10 @@ def prepare_native_commit(owner, messages, *, batch=False):
     if owner._python_commit is not None or not owner.table.options.native_commit_enabled():
         return None
 
-    # Native publication does not implement REST leases. Select the backend
+    # Native publication lacks REST leases and duplicate file filtering. Select the backend
     # before any mutation, independently of the data writer.
-    if owner.table.options.rest_commit_retry_acquire_lock() is True:
+    if (owner.table.options.rest_commit_retry_acquire_lock() is True
+            or owner.table.options.commit_discard_duplicate_files() is True):
         return None
 
     def prepare():
@@ -406,8 +407,9 @@ def create_row_id_delete_execution(table, precomputed=None):
 
 
 def _validate_captured_row_id_plan(table, captured):
-    if (table.table_path != captured.table.table_path or table.current_branch() != captured.table.current_branch()
-            or table.table_schema.id != captured.table.table_schema.id
+    if (table.location() != captured.table.location()
+            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
+            or table.schema().id != captured.table.schema().id
             or table.fields != captured.table.fields):
         raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')
 

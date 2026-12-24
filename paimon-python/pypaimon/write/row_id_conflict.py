@@ -48,7 +48,7 @@ def resolve_write_fields(schema, write_cols):
     return result
 
 
-def validate_row_id_update_fields(current_schema, schema_manager, files):
+def validate_row_id_update_fields(current_schema, load_schema, files):
     """Reject staged updates whose written field IDs are absent from this schema."""
     current_ids = set()
     for field in current_schema.fields:
@@ -61,7 +61,7 @@ def validate_row_id_update_fields(current_schema, schema_manager, files):
         key = (file.schema_id, None if file.write_cols is None else tuple(file.write_cols))
         if key in checked:
             continue
-        schema = current_schema if file.schema_id == current_schema.id else schema_manager.get_schema(file.schema_id)
+        schema = current_schema if file.schema_id == current_schema.id else load_schema(file.schema_id)
         if schema is None:
             raise RuntimeError('Schema {} not found'.format(file.schema_id))
         written_ids = set()

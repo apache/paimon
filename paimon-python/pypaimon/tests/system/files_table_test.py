@@ -338,7 +338,9 @@ def test_metadata_file_paths_keep_logical_scheme_and_escaped_partition(root, exp
         format_identifier='parquet', data_file_prefix='data-', changelog_file_prefix='changelog-',
         legacy_partition_name=False, file_suffix_include_compression=False, file_compression='zstd',
         data_file_path_directory=data_directory, partition_types=[AtomicType('STRING')])
-    table = SimpleNamespace(table_path=root, path_factory=lambda: factory)
+    from pypaimon.table.metadata_reader import TableMetadataReader
+    metadata = TableMetadataReader(SimpleNamespace(location=lambda: root, path_factory=lambda: factory))
+    table = SimpleNamespace(metadata_reader=lambda: metadata)
     entry = SimpleNamespace(file=SimpleNamespace(external_path=None, file_name='data.parquet'),
                             partition=GenericRow(['a/b'], [DataField(0, 'pt', AtomicType('STRING'))]), bucket=0)
     assert _metadata_file_path(table, entry) == (

@@ -42,7 +42,11 @@ class FormatAvroReader(RecordBatchReader):
             self._file = file_io.new_input_stream(file_path)
         else:
             file_path_for_io = file_io.to_filesystem_path(file_path)
-            self._file = file_io.filesystem.open_input_file(file_path_for_io)
+            filesystem = getattr(file_io, 'filesystem', None)
+            if filesystem is None:
+                self._file = file_io.new_input_stream(file_path)
+            else:
+                self._file = filesystem.open_input_file(file_path_for_io)
         self._avro_reader = fastavro.reader(self._file)
         self._batch_size = batch_size
         self._push_down_predicate = push_down_predicate

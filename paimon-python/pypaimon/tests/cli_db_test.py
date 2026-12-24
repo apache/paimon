@@ -100,6 +100,45 @@ class CliDbTest(unittest.TestCase):
                 error_output = mock_stderr.getvalue()
                 self.assertIn('Error', error_output)
 
+    def test_cli_db_create_properties_non_dict_json(self):
+        """Test database create rejects non-object JSON values for --properties."""
+        for bad_json in ('[1, 2]', '123', '"abc"', 'true', 'null'):
+            db_name = f'bad_props_db_{bad_json}'
+            with self.subTest(properties=bad_json):
+                with patch('sys.argv',
+                           ['paimon', '-c', self.config_file, 'db', 'create', db_name,
+                            '--properties', bad_json]):
+                    with patch('sys.stderr', new_callable=StringIO) as mock_stderr:
+                        with self.assertRaises(SystemExit) as context:
+                            main()
+
+                        self.assertEqual(context.exception.code, 1)
+                        error_output = mock_stderr.getvalue()
+                        self.assertIn('--properties value must be a JSON object', error_output)
+
+    def test_cli_db_create_properties_stringified(self):
+        """Test database create coerces property values to strings."""
+        from unittest.mock import MagicMock
+
+        mock_catalog = MagicMock()
+        with patch('pypaimon.cli.cli.create_catalog', return_value=mock_catalog):
+            with patch('sys.argv',
+                       ['paimon', '-c', self.config_file, 'db', 'create', 'props_db',
+                        '--properties', '{"owner": "alice", "retention": 7, "enabled": true}']):
+                with patch('sys.stdout', new_callable=StringIO) as mock_stdout:
+                    try:
+                        main()
+                    except SystemExit:
+                        pass
+
+                    self.assertIn('created successfully', mock_stdout.getvalue())
+
+        mock_catalog.create_database.assert_called_once_with(
+            'props_db',
+            False,
+            {'owner': 'alice', 'retention': '7', 'enabled': 'True'},
+        )
+
     def test_cli_db_get_basic(self):
         """Test basic database get via CLI."""
         self.catalog.create_database('get_db', True)

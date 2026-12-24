@@ -45,7 +45,7 @@ class ConsumersTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["consumer_id"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
@@ -53,7 +53,7 @@ class ConsumersTable(SystemTable):
         # output is deterministic. Build with explicit column types so an
         # empty table still carries the declared (string, int64) schema
         # rather than pyarrow's null-type inference.
-        consumers = self.base_table.consumer_manager().consumers()
+        consumers = self.base_table.metadata_reader().consumers()
         consumer_ids = sorted(consumers.keys())
         next_snapshot_ids = [consumers[cid] for cid in consumer_ids]
         return pyarrow.table({

@@ -47,12 +47,12 @@ def get_table(table_id, catalog_options, schema_id=None, join_name="join"):
         table = _TABLE_CACHE.get(key)
         if table is None:
             table = CatalogFactory.create(catalog_options).get_table(table_id)
-            if table.table_schema.id != schema_id:
+            if table.schema().id != schema_id:
                 # get_table loads the latest schema; a mismatch means the schema moved
                 # after the driver planned, so the split plan is stale -- fail fast.
                 raise ValueError(
                     f"{table_id} schema changed during {join_name} (planned {schema_id}, "
-                    f"now {table.table_schema.id}); retry.")
+                    f"now {table.schema().id}); retry.")
             _TABLE_CACHE[key] = table
         return table
 
@@ -75,16 +75,12 @@ def pin_latest_snapshot(table) -> Optional[int]:
     """Pin the table instance to its latest snapshot; returns the snapshot id or None
     when the table is empty. Pinning keeps every manifest read of a plan consistent."""
     from pypaimon.common.options.core_options import CoreOptions
-    snapshot = table.snapshot_manager().get_latest_snapshot()
+    snapshot = table.latest_snapshot()
     if snapshot is None:
         return None
-    # Drop any existing scan.mode / point-in-time options first so snapshot-id
-    # doesn't clash with them.
+    # Planning loads a fresh catalog table. Only persisted scan modes can conflict.
     opts = table.options.options
-    for key in (CoreOptions.SCAN_MODE, CoreOptions.SCAN_SNAPSHOT_ID,
-                CoreOptions.SCAN_TAG_NAME, CoreOptions.SCAN_WATERMARK,
-                CoreOptions.SCAN_TIMESTAMP, CoreOptions.SCAN_TIMESTAMP_MILLIS,
-                CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
+    for key in (CoreOptions.SCAN_MODE, CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
                 CoreOptions.SCAN_CREATION_TIME_MILLIS):
         opts.data.pop(key.key(), None)
     for key in CoreOptions.INCREMENTAL_SCAN_KEYS:

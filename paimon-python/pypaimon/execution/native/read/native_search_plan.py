@@ -21,10 +21,10 @@ from copy import copy, deepcopy
 import json
 
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.like_optimization import string_match_fields
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
-from pypaimon.execution.native.table import _options_to_native, _partition_fields
+from pypaimon.execution.native.table import _partition_fields
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
@@ -37,14 +37,11 @@ from pypaimon.utils.range import Range
 from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
 
 
-def _native_prefilter_options(table, options):
-    """Mirror the explicit prefilter mode for native runtimes with only the legacy key."""
-    native_options = _options_to_native(options)
-    key = CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key()
-    mode = native_options.get(key, table.options.options.to_map().get(key))
-    if mode is not None:
-        native_options[CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()] = mode
-    return native_options
+def _unrefined_string_fields(builder):
+    """RC2 needs the planned scalar shards to decide which string matches are exact."""
+    if builder._filter is None or builder._table.options.global_index_filter_refine_from_data():
+        return set()
+    return string_match_fields(builder._filter)
 
 
 def _range(value):
@@ -97,7 +94,7 @@ def _plan_from_native(table, native, full_text, primary_key):
         split._native_vector_layout = True
     raw_splits = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
     if (raw_splits and hasattr(native, '_from_json')
-            and any(file.global_index_meta is not None and file.global_index_meta.has_centroid_bitmap_fields()
+            and any(file.global_index_meta is not None and file.global_index_meta.has_centroid_scalar_fields()
                     for split in splits if isinstance(split, IndexVectorSearchSplit)
                     for file in split.vector_index_files)):
         # The SDK pickle codec also carries the ranges planned solely for scalar prefiltering.
@@ -107,59 +104,6 @@ def _plan_from_native(table, native, full_text, primary_key):
         for split in raw_splits:
             split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
     return VectorSearchScanPlan(splits, snapshot)
-
-
-def _pk_vector_sources_for_native(split):
-    """Downgrade pruned-source ANN payloads to uncovered files on older native runtimes."""
-    if not split.payloads:
-        return split.payloads, list(split.uncovered_data_files)
-    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
-    if native_pk_vector_pruned_sources_supported():
-        return split.payloads, list(split.uncovered_data_files)
-
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-
-    sources_by_level = {}
-    for data_file in split.data_split.files:
-        # FileSource.COMPACT = 1; keep native translation free of Python execution imports.
-        if data_file.file_source == 1 and data_file.level > 0:
-            sources_by_level.setdefault(data_file.level, []).append(
-                (data_file.file_name, data_file.row_count))
-    for sources in sources_by_level.values():
-        sources.sort(key=lambda source: source[0])
-
-    kept_payloads = []
-    kept_covered = set()
-    pruned_files = []
-    for payload in split.payloads:
-        try:
-            source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-        except (ValueError, OverflowError, TypeError, AttributeError):
-            kept_payloads.append(payload)
-            continue
-        desired = sources_by_level.get(source_meta.data_level)
-        if not desired:
-            kept_payloads.append(payload)
-            continue
-        sources = [(source.file_name, source.row_count) for source in source_meta.source_files]
-        is_ordered = all(sources[i - 1][0] < sources[i][0] for i in range(1, len(sources)))
-        if is_ordered and len(sources) > len(desired) and set(desired).issubset(sources):
-            pruned_files.extend(name for name, _ in desired)
-            continue
-        kept_payloads.append(payload)
-        if sources == desired:
-            kept_covered.update(name for name, _ in desired)
-
-    if not pruned_files:
-        return split.payloads, list(split.uncovered_data_files)
-
-    uncovered = list(split.uncovered_data_files)
-    seen = set(uncovered) | kept_covered
-    for name in pruned_files:
-        if name not in seen:
-            seen.add(name)
-            uncovered.append(name)
-    return tuple(kept_payloads), uncovered
 
 
 def _split_to_native(split, full_text, snapshot=None):
@@ -184,12 +128,8 @@ def _split_to_native(split, full_text, snapshot=None):
         if data_split.snapshot_id is None and snapshot is not None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
-        payloads, uncovered = (
-            (split.payloads, list(split.uncovered_data_files))
-            if full_text else _pk_vector_sources_for_native(split)
-        )
-        return cls(sdk.Split.deserialize(serialize_split_v1(data_split)), files(payloads),
-                   uncovered,
+        return cls(sdk.Split.deserialize(serialize_split_v1(data_split)), files(split.payloads),
+                   list(split.uncovered_data_files),
                    {name: ranges(values) for name, values in split.row_ranges_by_file.items()})
     if isinstance(split, IndexFullTextSearchSplit):
         return sdk.IndexFullTextSearchSplit(split.column_name, split.row_range_start, split.row_range_end,
@@ -292,6 +232,29 @@ class NativeSearchRead:
         self._full_text = full_text
         self._builder = builder
         self._batch = batch
+        self._string_fields = set() if primary_key or builder is None else _unrefined_string_fields(builder)
+
+    def requires_python(self, plan, splits):
+        # Use only the supplied plan. The latest manifest can change after planning.
+        if not self._string_fields:
+            return False
+        if plan is not None:
+            splits = plan.splits()
+        ids = {field.id for field in self._table.fields if field.name in self._string_fields}
+        bitmaps, btrees = set(), set()
+        for split in splits:
+            if isinstance(split, IndexVectorSearchSplit) and any(
+                    f.global_index_meta.is_centroid_index() for f in split.vector_index_files):
+                return False
+            for file in getattr(split, 'scalar_index_files', ()):
+                meta = file.global_index_meta
+                if meta is None or meta.index_field_id not in ids or meta.extra_field_ids:
+                    continue
+                if file.index_type == 'bitmap':
+                    bitmaps.add(meta.index_field_id)
+                elif file.index_type == 'btree':
+                    btrees.add(meta.index_field_id)
+        return bool(bitmaps) if self._full_text else bool(bitmaps & btrees)
 
     def __getstate__(self):
         state = self.__dict__.copy()

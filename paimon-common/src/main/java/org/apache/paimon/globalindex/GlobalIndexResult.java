@@ -60,7 +60,7 @@ public interface GlobalIndexResult {
 
     /** Returns a new {@link GlobalIndexResult} from bitmap. */
     static GlobalIndexResult create(RoaringNavigableMap64 bitmap) {
-        return () -> bitmap;
+        return (BitmapGlobalIndexResult) () -> bitmap;
     }
 
     /** Returns a new {@link GlobalIndexResult} from {@link Range}. */

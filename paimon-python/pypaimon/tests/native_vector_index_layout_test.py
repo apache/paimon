@@ -83,6 +83,21 @@ def _ids(table, result):
     return sorted(_rows(table, result).column('id').to_pylist())
 
 
+def test_centroid_hybrid_string_filter_without_python_text_reader(catalog):
+    from pypaimon.tests.vector_search_filter_test import match_query
+
+    table = _table(catalog, **{'global-index.filter.refine-from-data': 'false'})
+    indexes._append(table, ROWS, SCHEMA)
+    table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
+    table.create_global_index('status', 'full-text')
+    predicate = table.new_read_builder().new_predicate_builder().contains('status', 'eep')
+    search = (table.new_hybrid_search_builder().with_limit(5)
+              .add_vector_route('embedding', [0., 0.], 5, options={'centroid.nprobe': '2'})
+              .add_full_text_route('status', match_query('keep'), 5).with_filter(predicate))
+    with patch.dict('sys.modules', {'paimon_ftindex': None}):
+        assert set(search.execute_local().results()) == {2, 4}
+
+
 def test_centroid_shards_and_bitmap_filter(catalog):
     table = _table(catalog)
     indexes._append(table, ROWS, SCHEMA)
@@ -125,8 +140,10 @@ def test_centroid_shards_and_bitmap_filter(catalog):
 def test_all_null_centroid_range_has_a_zero_byte_router(catalog):
     table = _table(catalog)
     indexes._append(table, [dict(ROWS[-1], id=0)], SCHEMA)
-    assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
-                                     extra_fields={'status': 'bitmap'}) == 1
+    with pytest.raises(ValueError, match='at least one non-null vector'):
+        table.create_global_index('embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
+    assert indexes._files(table) == []
+    assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID) == 1
     router, = indexes._files(table)
     meta = router.global_index_meta
     assert meta.index_meta[:14] == b'PAIMCENT\x01R\x00\x00\x00\x00'
@@ -327,7 +344,7 @@ def test_centroid_bitmap_commit_checks_source_and_retained_index(catalog):
 
     ignore = table.copy({'global-index.column-update-action': 'IGNORE'})
     update(ignore, 'tenant', [3])
-    with pytest.raises(RuntimeError, match='active centroid index with Bitmap fields'):
+    with pytest.raises(RuntimeError, match='active centroid index with scalar fields'):
         update(ignore, 'status', ['drop'])
     predicate = table.new_read_builder().new_predicate_builder().equal('status', 'keep')
     result = _single(table, [0, 0], 1).with_filter(predicate).with_option('centroid.nprobe', 2).execute_local()

@@ -19,7 +19,7 @@
 
 import re
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, IncrementalBetweenScanMode
 
 
 def _validate_scan_mode(table):
@@ -35,24 +35,6 @@ def _validate_scan_mode(table):
     mode = core_options.startup_mode()
     options = core_options.options
 
-    if (mode in (StartupMode.FROM_FILE_CREATION_TIME,
-                 StartupMode.FROM_CREATION_TIMESTAMP,
-                 StartupMode.LATEST_DELTA)
-            and core_options.data_evolution_enabled()):
-        # A Data Evolution row may need column files from earlier snapshots
-        # to reconstruct all its values: creation-time modes can drop files
-        # written before the cutoff, and latest-delta reads only the latest
-        # commit's delta manifest, which has no anchor file for a
-        # partial-column update. Both would silently return NULL columns.
-        raise ValueError(
-            f"scan.mode '{mode.value}' is not supported for Data Evolution tables "
-            "in pypaimon."
-        )
-
-    has_snapshot_id = options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
-    has_tag_name = options.contains(CoreOptions.SCAN_TAG_NAME)
-    has_version = options.contains(CoreOptions.SCAN_VERSION)
-    has_watermark = options.contains(CoreOptions.SCAN_WATERMARK)
     has_timestamp_millis = options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)
     has_timestamp = options.contains(CoreOptions.SCAN_TIMESTAMP)
     incremental_keys = [key for key in CoreOptions.INCREMENTAL_SCAN_KEYS if options.contains_key(key)]
@@ -60,18 +42,11 @@ def _validate_scan_mode(table):
     has_creation_time = options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS)
 
     present_keys = []
-    if has_version:
-        present_keys.append(CoreOptions.SCAN_VERSION.key())
-    if has_snapshot_id:
-        present_keys.append(CoreOptions.SCAN_SNAPSHOT_ID.key())
-    if has_tag_name:
-        present_keys.append(CoreOptions.SCAN_TAG_NAME.key())
-    if has_watermark:
-        present_keys.append(CoreOptions.SCAN_WATERMARK.key())
-    if has_timestamp_millis:
-        present_keys.append(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
-    if has_timestamp:
-        present_keys.append(CoreOptions.SCAN_TIMESTAMP.key())
+    if mode == StartupMode.LATEST_DELTA:
+        for key in (CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE, CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT):
+            if options.contains(key):
+                present_keys.append(key.key())
+    present_keys.extend(key for key in CoreOptions.TIME_TRAVEL_KEYS if options.contains_key(key))
     present_keys.extend(incremental_keys)
     if has_file_creation_time:
         present_keys.append(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
@@ -97,7 +72,7 @@ def _validate_scan_mode(table):
             )
     elif mode == StartupMode.FROM_SNAPSHOT_FULL:
         allowed = {CoreOptions.SCAN_SNAPSHOT_ID.key()}
-        if not has_snapshot_id:
+        if allowed.isdisjoint(present_keys):
             raise ValueError(
                 "scan.mode is 'from-snapshot-full' but scan.snapshot-id is not set."
             )
@@ -108,7 +83,7 @@ def _validate_scan_mode(table):
             CoreOptions.SCAN_WATERMARK.key(),
             CoreOptions.SCAN_VERSION.key(),
         }
-        if not (has_snapshot_id or has_tag_name or has_watermark or has_version):
+        if allowed.isdisjoint(present_keys):
             raise ValueError(
                 "scan.mode is 'from-snapshot' but none of "
                 "scan.version, scan.snapshot-id, scan.tag-name, or scan.watermark is set."
@@ -167,7 +142,7 @@ def _parse_incremental_timestamp_window(value):
 
 def validate_scan_options(table):
     """Validate public scan inputs without opening snapshot metadata."""
-    from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+    from pypaimon.snapshot.time_travel_util import SCAN_KEYS, resolve_time_travel_options
 
     _validate_scan_mode(table)
     options = table.options.options
@@ -175,12 +150,92 @@ def validate_scan_options(table):
         raise NotImplementedError("incremental-to-auto-tag is not supported in pypaimon.")
     if options.contains(CoreOptions.INCREMENTAL_BETWEEN):
         table.options.incremental_between()
-    has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
+    time_travel_keys = [key for key in SCAN_KEYS if options.contains_key(key)]
+    if len(time_travel_keys) > 1:
+        # Only overlapping selectors require resolving scan.version here.
+        resolve_time_travel_options(options, table.tag_manager())
     if not options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP):
         return None
-    if has_time_travel:
+    if time_travel_keys:
         raise ValueError(
             "incremental-between-timestamp cannot be used together with "
             "point-in-time scan options: %s" % SCAN_KEYS)
     return _parse_incremental_timestamp_window(
         options.get(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP))
+
+
+def resolve_incremental_snapshot_range(table):
+    """Resolve inclusive end and exclusive start IDs for a scan or a pinned read view."""
+    window = validate_scan_options(table)
+    if table.options.options.contains(CoreOptions.INCREMENTAL_BETWEEN):
+        return _resolve_incremental_ids(table)
+    if window is None:
+        return None
+    start_timestamp, end_timestamp = window
+    snapshot_manager = table.snapshot_manager()
+    latest_snapshot = snapshot_manager.get_latest_snapshot()
+    earliest_snapshot = snapshot_manager.try_get_earliest_snapshot() if latest_snapshot is not None else None
+    if earliest_snapshot is None or latest_snapshot is None:
+        return None
+    if start_timestamp > end_timestamp:
+        raise ValueError(
+            "Ending timestamp %s should be >= starting timestamp %s."
+            % (end_timestamp, start_timestamp))
+    if (start_timestamp == end_timestamp or start_timestamp > latest_snapshot.time_millis
+            or end_timestamp < earliest_snapshot.time_millis):
+        return None
+
+    starting_snapshot = snapshot_manager.earlier_or_equal_time_mills(start_timestamp)
+    earliest_snapshot = snapshot_manager.try_get_earliest_snapshot()
+    if starting_snapshot is None or (earliest_snapshot and earliest_snapshot.time_millis > start_timestamp):
+        start_id = earliest_snapshot.id - 1 if earliest_snapshot else -1
+    else:
+        start_id = starting_snapshot.id
+    end_snapshot = snapshot_manager.earlier_or_equal_time_mills(end_timestamp)
+    latest_snapshot = snapshot_manager.get_latest_snapshot()
+    end_id = end_snapshot.id if end_snapshot else (latest_snapshot.id if latest_snapshot else -1)
+    return start_id, end_id
+
+
+def _resolve_incremental_ids(table):
+    start, end = table.options.incremental_between()
+    tag_manager = table.tag_manager()
+    start_tag, end_tag = tag_manager.get(start), tag_manager.get(end)
+    if start_tag is not None and end_tag is not None:
+        start_id, end_id = start_tag.id, end_tag.id
+        if not table.options.incremental_between_tag_to_snapshot():
+            if end_id < start_id:
+                raise ValueError(
+                    "Tag end %s with snapshot id %s should be >= tag start %s with snapshot id %s"
+                    % (end, end_id, start, start_id))
+            if start_id == end_id:
+                return None
+            raise NotImplementedError(
+                "Incremental diff between tags is not supported in pypaimon. "
+                "Set incremental-between-tag-to-snapshot=true to scan snapshot deltas or changelogs.")
+        if table.options.incremental_between_scan_mode() == IncrementalBetweenScanMode.DIFF:
+            raise NotImplementedError("Unsupported incremental scan mode DIFF")
+    else:
+        try:
+            if any(re.fullmatch(r'[+-]?[0-9]+', value) is None for value in (start, end)):
+                raise ValueError()
+            start_id, end_id = int(start), int(end)
+            if not all(-(1 << 63) <= value < (1 << 63) for value in (start_id, end_id)):
+                raise ValueError()
+        except ValueError:
+            raise ValueError(
+                "Didn't find two tags for start '%s' and end '%s', and they are not two snapshot Ids. "
+                "Please set two tags or two snapshot Ids." % (start, end))
+        if end_id < start_id:
+            raise ValueError("Ending snapshotId should >= starting snapshotId %s. [%s]" % (end_id, start_id))
+        if table.snapshot_manager().get_latest_snapshot() is None or start_id == end_id:
+            return None
+
+    snapshot_manager = table.snapshot_manager()
+    latest_id = snapshot_manager.get_latest_snapshot().id
+    earliest_id = snapshot_manager.try_get_earliest_snapshot(latest_id).id
+    if start_id < earliest_id - 1 or end_id > latest_id:
+        raise ValueError(
+            "The specified scan snapshotId range [%s, %s] is out of available snapshotId range [%s, %s]."
+            % (start_id, end_id, earliest_id, latest_id))
+    return start_id, end_id

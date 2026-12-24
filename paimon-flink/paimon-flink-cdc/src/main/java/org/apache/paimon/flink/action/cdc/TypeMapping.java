@@ -69,6 +69,8 @@ public class TypeMapping implements Serializable {
      *   <li>BIGINT_UNSIGNED_TO_BIGINT: maps MySQL BIGINT UNSIGNED types to Paimon BIGINT. Notice
      *       that there is potential overflow risk, and users should ensure the overflow won't
      *       occur.
+     *   <li>DATE_TO_STRING: maps DATE types to STRING.
+     *   <li>TIMESTAMP_TO_STRING: maps DATETIME and TIMESTAMP types to STRING.
      * </ul>
      */
     public enum TypeMappingMode {
@@ -79,7 +81,9 @@ public class TypeMapping implements Serializable {
         LONGTEXT_TO_BYTES,
         DECIMAL_NO_CHANGE,
         BIGINT_UNSIGNED_TO_BIGINT,
-        ALLOW_NON_STRING_TO_STRING;
+        ALLOW_NON_STRING_TO_STRING,
+        DATE_TO_STRING,
+        TIMESTAMP_TO_STRING;
 
         private static final Map<String, TypeMappingMode> TYPE_MAPPING_OPTIONS =
                 Arrays.stream(TypeMappingMode.values())

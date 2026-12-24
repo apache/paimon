@@ -19,20 +19,18 @@ import uuid
 from abc import ABC
 from typing import Optional
 
+from pypaimon.table import Table, sink
 from pypaimon.write.backend_dispatch import create_write
 from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
 from pypaimon.write.table_update import (BatchTableUpdate, StreamTableUpdate,
                                          TableUpdate)
-from pypaimon.write.table_write import (BatchTableWrite, StreamTableWrite,
-                                        TableWrite)
+from pypaimon.write.table_write import StreamTableWrite, TableWrite
 
 
 class WriteBuilder(ABC):
-    def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
-
-        self.table: FileStoreTable = table
+    def __init__(self, table: Table):
+        self.table = table
         self.commit_user = self._create_commit_user()
         self.restore_snapshot_id = None
 
@@ -48,7 +46,7 @@ class WriteBuilder(ABC):
     def with_restore_snapshot(self, snapshot_id: int):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
         from pypaimon.table.bucket_mode import BucketMode
-        if self.table.bucket_mode() != BucketMode.HASH_DYNAMIC:
+        if BucketMode.from_table(self.table) != BucketMode.HASH_DYNAMIC:
             raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
@@ -74,9 +72,9 @@ class WriteBuilder(ABC):
             return str(uuid.uuid4())
 
 
-class BatchWriteBuilder(WriteBuilder):
+class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 
-    def __init__(self, table):
+    def __init__(self, table: Table):
         super().__init__(table)
         self.static_partition = None
 
@@ -84,7 +82,7 @@ class BatchWriteBuilder(WriteBuilder):
         self.static_partition = static_partition if static_partition is not None else {}
         return self
 
-    def new_write(self) -> BatchTableWrite:
+    def new_write(self) -> sink.BatchTableWrite:
         return create_write(
             self.table, self.commit_user, self.static_partition,
             restore_snapshot_id=self.restore_snapshot_id)

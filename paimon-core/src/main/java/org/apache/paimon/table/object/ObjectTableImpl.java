@@ -84,6 +84,11 @@ public class ObjectTableImpl implements ReadonlyTable, ObjectTable {
     }
 
     @Override
+    public Identifier identifier() {
+        return identifier;
+    }
+
+    @Override
     public String fullName() {
         return identifier.getFullName();
     }

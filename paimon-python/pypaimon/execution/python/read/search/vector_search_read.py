@@ -210,39 +210,14 @@ class AbstractVectorSearchReadImpl:
 
     def _scalar_index_result(self, splits, snapshot=None):
         """Evaluate scalar indexes without data reads; None means no usable result."""
-        # Collect scalar index files across splits, deduplicated by file name.
-        seen = set()
-        scalar_files = []
-        for split in splits:
-            for index_file in split.scalar_index_files:
-                if index_file.file_name in seen:
-                    continue
-                seen.add(index_file.file_name)
-                scalar_files.append(index_file)
+        from pypaimon.execution.python.read.search.global_index_row_filter import scalar_index_result
 
-        if not scalar_files:
-            return None
-
-        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-            DataEvolutionGlobalIndexScanner,
-        )
-        scanner = DataEvolutionGlobalIndexScanner.create(
-            self._table,
-            index_files=scalar_files,
-            partition_filter=self._partition_filter,
-            snapshot=snapshot,
-        )
-        if scanner is None:
-            return None
-        try:
-            return scanner.scan(self._filter)
-        finally:
-            scanner.close()
+        files = {file.file_name: file for split in splits for file in split.scalar_index_files}
+        return scalar_index_result(self._table, self._filter, list(files.values()), self._partition_filter,
+                                   snapshot, keep_exact_or_matches=True)
 
     def _refine_scalar_result(self, splits, result, snapshot=None):
-        from pypaimon.execution.python.read.search.global_index_row_filter import is_exact
-
-        if is_exact(self._filter, result):
+        if result is not None and result.is_exact():
             return result.results()
         if not self._table.options.global_index_filter_refine_from_data():
             logging.getLogger(__name__).warning(

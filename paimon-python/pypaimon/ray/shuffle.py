@@ -92,7 +92,7 @@ def maybe_apply_repartition(
             )
         )
 
-    bucket_mode = table.bucket_mode()
+    bucket_mode = BucketMode.from_table(table)
     is_primary_key_table = getattr(table, "is_primary_key_table", False)
 
     if bucket_mode != BucketMode.HASH_FIXED:
@@ -132,11 +132,11 @@ def _group_by_partition_bucket(
         table: "Table",
         router=None,
 ):
-    partition_keys = list(table.table_schema.partition_keys or [])
+    partition_keys = list(table.partition_keys or [])
     if router is None:
         from pypaimon.write.backend_dispatch import create_input_router
         router = create_input_router(table)
-    col_names = set(f.name for f in table.table_schema.fields)
+    col_names = set(f.name for f in table.fields)
     bucket_col = _pick_bucket_col_name(col_names)
     bucket_udf = _make_bucket_udf(router, bucket_col)
 

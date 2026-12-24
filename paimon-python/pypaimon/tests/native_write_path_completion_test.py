@@ -165,10 +165,10 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     module.PaimonCatalog = Mock()
-    source = Mock(spec=['location', 'rest_table_uuid', 'copy'])
+    source = Mock(spec=['location', 'uuid', 'copy'])
     target = Mock(spec=['location', 'branch', 'copy_with_resolved_schema'])
     source.location.return_value = original.table_path if invalid != 'source-path' else '/different'
-    source.rest_table_uuid.return_value = (
+    source.uuid.return_value = (
         original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement-uuid')
     source.copy.return_value = target
     target.location.return_value = table.table_path if invalid != 'target-path' else '/different'
@@ -484,7 +484,7 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'pt', AtomicType('STRING')),
               DataField(2, 'payload', AtomicType('BLOB'))]
     table = SimpleNamespace(
-        table_schema=SimpleNamespace(fields=fields, primary_keys=['id', 'pt']), fields=fields,
+        table_schema=SimpleNamespace(fields=fields), fields=fields, primary_keys=['id', 'pt'],
         field_dict={field.name: field for field in fields}, partition_keys=['pt'],
         is_primary_key_table=True, cross_partition_update=False,
         options=CoreOptions(Options({'bucket': '-2', 'postpone.target-row-num-per-bucket': '1'})))

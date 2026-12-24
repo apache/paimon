@@ -110,7 +110,7 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         except ImportError as error:
             raise ImportError(
                 "paimon-vindex is required to read vindex vector indexes. "
-                "Install paimon-vindex==0.5.0 or pypaimon[vindex].") from error
+                "Install paimon-vindex==0.7.0 or pypaimon[vindex].") from error
         self._search_params_type = SearchParams
         return VectorIndexReader(index_input)
 

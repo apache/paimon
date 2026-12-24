@@ -123,7 +123,10 @@ class BucketModeDispatchTest(unittest.TestCase):
 
     def _make_table(self, bucket_mode, is_primary_key_table=False):
         table = MagicMock()
-        table.bucket_mode.return_value = bucket_mode
+        table.options.bucket.return_value = {
+            BucketMode.HASH_FIXED: 2, BucketMode.POSTPONE_MODE: -2,
+        }.get(bucket_mode, -1)
+        table.schema.return_value.cross_partition_update.return_value = bucket_mode == BucketMode.CROSS_PARTITION
         table.is_primary_key_table = is_primary_key_table
         return table
 
@@ -182,18 +185,14 @@ class BucketModeDispatchTest(unittest.TestCase):
 
     def test_hash_fixed_default_returns_dataset_unchanged(self):
         dataset = MagicMock(name="dataset")
-        table = MagicMock()
-        table.bucket_mode.return_value = BucketMode.HASH_FIXED
-        table.is_primary_key_table = False
+        table = self._make_table(BucketMode.HASH_FIXED, is_primary_key_table=False)
 
         self.assertIs(maybe_apply_repartition(dataset, table), dataset)
         dataset.map_batches.assert_not_called()
 
     def test_hash_fixed_off_returns_dataset_unchanged(self):
         dataset = MagicMock(name="dataset")
-        table = MagicMock()
-        table.bucket_mode.return_value = BucketMode.HASH_FIXED
-        table.is_primary_key_table = False
+        table = self._make_table(BucketMode.HASH_FIXED, is_primary_key_table=False)
 
         self.assertIs(
             maybe_apply_repartition(dataset, table, "off"),
@@ -203,9 +202,7 @@ class BucketModeDispatchTest(unittest.TestCase):
 
     def test_hash_fixed_primary_key_default_raises_value_error(self):
         dataset = MagicMock(name="dataset")
-        table = MagicMock()
-        table.bucket_mode.return_value = BucketMode.HASH_FIXED
-        table.is_primary_key_table = True
+        table = self._make_table(BucketMode.HASH_FIXED, is_primary_key_table=True)
 
         with self.assertRaises(ValueError):
             maybe_apply_repartition(dataset, table)
@@ -213,9 +210,7 @@ class BucketModeDispatchTest(unittest.TestCase):
 
     def test_hash_fixed_primary_key_off_raises_value_error(self):
         dataset = MagicMock(name="dataset")
-        table = MagicMock()
-        table.bucket_mode.return_value = BucketMode.HASH_FIXED
-        table.is_primary_key_table = True
+        table = self._make_table(BucketMode.HASH_FIXED, is_primary_key_table=True)
 
         with self.assertRaises(ValueError):
             maybe_apply_repartition(dataset, table, "off")
@@ -225,13 +220,14 @@ class BucketModeDispatchTest(unittest.TestCase):
         dataset = MagicMock(name="dataset")
         dataset.map_batches.return_value.groupby.return_value \
             .map_groups.return_value.drop_columns.return_value = "clustered"
-        table = MagicMock()
-        table.bucket_mode.return_value = BucketMode.HASH_FIXED
-        table.table_schema = TableSchema(
+        table = self._make_table(BucketMode.HASH_FIXED)
+        table.schema.return_value = TableSchema(
             fields=Schema.from_pyarrow_schema(pa.schema([
                 ('id', pa.int64()), ('value', pa.string())])).fields,
             options={'bucket': '2', 'bucket-key': 'id'},
         )
+        table.partition_keys = table.schema().partition_keys
+        table.fields = table.schema().fields
 
         out = maybe_apply_repartition(dataset, table, "map_groups")
 
@@ -251,13 +247,14 @@ class BucketModeDispatchTest(unittest.TestCase):
 
     def test_hash_fixed_groups_include_partition_keys(self):
         dataset = MagicMock(name="dataset")
-        table = MagicMock()
-        table.bucket_mode.return_value = BucketMode.HASH_FIXED
-        table.table_schema = TableSchema(
+        table = self._make_table(BucketMode.HASH_FIXED)
+        table.schema.return_value = TableSchema(
             fields=Schema.from_pyarrow_schema(pa.schema([
                 ('id', pa.int64()), ('dt', pa.string())])).fields,
             partition_keys=['dt'], options={'bucket': '2', 'bucket-key': 'id'},
         )
+        table.partition_keys = table.schema().partition_keys
+        table.fields = table.schema().fields
 
         maybe_apply_repartition(dataset, table, "map_groups")
 

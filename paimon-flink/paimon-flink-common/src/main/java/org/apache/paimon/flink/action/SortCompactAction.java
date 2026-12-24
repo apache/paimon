@@ -20,6 +20,7 @@ package org.apache.paimon.flink.action;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.OrderType;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.sink.SortCompactSinkBuilder;
 import org.apache.paimon.flink.sorter.TableSortInfo;
@@ -27,6 +28,7 @@ import org.apache.paimon.flink.sorter.TableSorter;
 import org.apache.paimon.flink.source.FlinkSourceBuilder;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ExecutionOptions;
@@ -36,10 +38,14 @@ import org.apache.flink.table.data.RowData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /** Compact with sort action. */
@@ -88,6 +94,26 @@ public class SortCompactAction extends CompactAction {
                 && fileStoreTable.bucketMode() != BucketMode.HASH_DYNAMIC) {
             throw new IllegalArgumentException("Sort Compact only supports bucket=-1 yet.");
         }
+        // The sink overwrites every file of the touched partitions in the snapshot it commits on.
+        // If someone appends to these partitions while the job is running, the appended files are
+        // not in the sorted data and would be silently dropped. So pin the read to one snapshot
+        // and use strict mode to fail the commit instead. An empty table counts as snapshot 0.
+        // Strict mode is forced because the check is skipped when it is disabled.
+        // copyWithoutTimeTravel keeps the current schema, which the sorter and sink use too.
+        Snapshot readSnapshot = readSnapshot(fileStoreTable);
+        Map<String, String> pinOptions = new HashMap<>();
+        CoreOptions.TIME_TRAVEL_KEYS.forEach(key -> pinOptions.put(key, null));
+        pinOptions.put(CoreOptions.SCAN_MODE.key(), null);
+        CoreOptions.SCAN_MODE.fallbackKeys().forEach(key -> pinOptions.put(key.getKey(), null));
+        if (readSnapshot != null) {
+            pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(readSnapshot.id()));
+        }
+        pinOptions.put(
+                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                String.valueOf(readSnapshot == null ? 0 : readSnapshot.id()));
+        pinOptions.put(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key(), "true");
+        fileStoreTable = fileStoreTable.copyWithoutTimeTravel(pinOptions);
+
         Map<String, String> tableConfig = fileStoreTable.options();
         FlinkSourceBuilder sourceBuilder =
                 new FlinkSourceBuilder(fileStoreTable)
@@ -144,6 +170,39 @@ public class SortCompactAction extends CompactAction {
                 .forRowData(sorter.sort())
                 .overwrite()
                 .build();
+    }
+
+    /**
+     * Returns the snapshot this sort compact reads, or null if the table has no snapshot. Throws if
+     * the snapshot cannot be determined before the job runs, because the overwrite could then drop
+     * data written after it.
+     */
+    @Nullable
+    private static Snapshot readSnapshot(FileStoreTable table) {
+        CoreOptions.StartupMode mode = table.coreOptions().startupMode();
+        switch (mode) {
+            case LATEST_FULL:
+            case LATEST:
+                return table.latestSnapshot().orElse(null);
+            case FROM_SNAPSHOT:
+            case FROM_SNAPSHOT_FULL:
+            case FROM_TIMESTAMP:
+                Optional<Snapshot> snapshot = TimeTravelUtil.tryTravelToSnapshot(table);
+                if (snapshot.isPresent()) {
+                    return snapshot.get();
+                }
+                break;
+            default:
+                break;
+        }
+        throw new UnsupportedOperationException(
+                String.format(
+                        "Sort compact cannot determine the snapshot it reads with scan mode '%s', "
+                                + "so it cannot make sure that overwriting the sorted partitions "
+                                + "keeps data written after that snapshot. Read the latest "
+                                + "snapshot or time travel to a snapshot id, tag, watermark or "
+                                + "timestamp instead.",
+                        mode));
     }
 
     public SortCompactAction withOrderStrategy(String sortStrategy) {

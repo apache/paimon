@@ -31,13 +31,14 @@ from pypaimon.read.split import Split
 from pypaimon.read.read_type import OutputProjection, output_schema, reader_adapter
 from pypaimon.read.blob_read_support import deferred_blob_field_names
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
+from pypaimon.table import source
 from pypaimon.write.row_id_conflict import resolve_write_fields
 
 from pypaimon.read.constants import ROW_KIND_COLUMN
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
 def _widened_numeric_type(old, new):
@@ -47,7 +48,7 @@ def _widened_numeric_type(old, new):
             and (old.type, new.type) in {('INT', 'BIGINT'), ('FLOAT', 'DOUBLE')})
 
 
-class TableRead:
+class TableRead(source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
     # Cap peak concurrent BLOB range reads across the whole parallel read:
@@ -67,7 +68,7 @@ class TableRead:
         from pypaimon.read.merge_engine_support import check_sequence_field_valid
         if table.is_primary_key_table:
             check_sequence_field_valid(table)
-        self.table: "FileStoreTable" = table
+        self.table: "Table" = table
         from pypaimon.read.read_dispatch import validate_read_backend
         validate_read_backend(self)
         self.predicate = predicate
@@ -126,7 +127,7 @@ class TableRead:
         first_file = next(files, None)
         if first_file is None or not self.table.options.data_evolution_enabled():
             return
-        schema_id = self.table.table_schema.id
+        schema_id = self.table.schema().id
         newer_layouts = {
             (file.schema_id, tuple(file.write_cols) if file.write_cols is not None else None)
             for file in chain((first_file,), files) if file.schema_id > schema_id
@@ -136,7 +137,7 @@ class TableRead:
         requested_ids = {field.id for field in self._scan_read_type}
         fields = {field.id: field for field in self.table.fields if field.id in requested_ids}
         for newer_id, write_cols in newer_layouts:
-            schema = self.table.schema_manager.get_schema(newer_id)
+            schema = self.table.metadata_reader().schema(newer_id)
             for field in resolve_write_fields(schema, write_cols):
                 old = fields.get(field.id)
                 if old is not None and _widened_numeric_type(old.type, field.type):
@@ -228,7 +229,7 @@ class TableRead:
         splits: List[Split],
         parallelism: Optional[int] = None,
         blob_parallelism: Optional[int] = None,
-    ) -> Optional[pyarrow.Table]:
+    ) -> pyarrow.Table:
         """Read ``splits`` into a single arrow ``Table``.
 
         Args:
@@ -334,8 +335,10 @@ class TableRead:
         raise ValueError("Predicate field %r with path %r is not in the reader projection"
                          % (predicate.field, path))
 
-    def _output_arrow_schema(self, splits=None):
-        schema = read_arrow_schema(self.read_type)
+    def _output_arrow_schema(self, splits=None, *, schema=None):
+        """Apply authorization and projection to the supplied or default read schema."""
+        if schema is None:
+            schema = read_arrow_schema(self.read_type)
         masks = set()
         if splits:
             for split in splits:

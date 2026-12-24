@@ -87,9 +87,9 @@ def _check_not_renamed(
 def reject_search_under_query_auth(table) -> None:
     """Refuses a search on a query-auth table. Called from the methods that build a scan or a
     read rather than from the builder constructors, which a deserialized builder skips."""
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
-    if isinstance(table, FileStoreTable) and table.options.query_auth_enabled:
+    if isinstance(table, Table) and table.options.query_auth_enabled:
         raise ValueError(
             "Search is not supported on a query-auth table: the index ranks raw values, "
             "which a column mask invalidates.")

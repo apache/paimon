@@ -166,14 +166,12 @@ class NativePlanIntegrationTest(unittest.TestCase):
             rb = native_table.new_read_builder()
             rb.new_read().to_arrow(rb.new_scan().plan().splits())
 
-    def test_copy_removed_persisted_scan_option_uses_native(self):
-        # The resolved schema must replace, rather than merge, persisted options.
-        self.cat.create_table('default.snapopt_t', Schema.from_pyarrow_schema(
-            self.schema, options={'scan.snapshot-id': '1'}), False)
+    def test_copy_removed_dynamic_scan_option_uses_native(self):
+        self.cat.create_table('default.snapopt_t', Schema.from_pyarrow_schema(self.schema), False)
         self._write('snapopt_t', [{'k': 1, 'v': 'a'}])   # snapshot 1
         self._write('snapopt_t', [{'k': 2, 'v': 'b'}])   # snapshot 2
-        native = self.cat.get_table('default.snapopt_t').copy(
-            {'scan.snapshot-id': None, 'scan.native-plan.enabled': 'true'})
+        historical = self.cat.get_table('default.snapopt_t').copy({'scan.snapshot-id': '1'})
+        native = historical.copy({'scan.snapshot-id': None, 'scan.native-plan.enabled': 'true'})
         builder = native.new_read_builder()
         scan = builder.new_scan()
         with patch(
@@ -227,6 +225,30 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self.assertEqual(rows, [{'k': 2}, {'k': 3}])
         self.assertEqual(streamed, rows)
         self.assertTrue(builder.explain().native_planned)
+
+    def test_native_constants_and_null_comparisons(self):
+        self.cat.create_table('default.filters', Schema.from_pyarrow_schema(self.schema), False)
+        self._write('filters', [
+            {'k': 1, 'v': 'apple'}, {'k': 2, 'v': None}, {'k': 3, 'v': 'other'}])
+        table = self.cat.get_table('default.filters').copy({
+            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        pb = table.new_read_builder().new_predicate_builder()
+        with patch('pypaimon.read.read_dispatch._python_scan_execution',
+                   side_effect=AssertionError('Python scan fallback')), \
+                patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+                      side_effect=AssertionError('Python read fallback')):
+            all_splits = table.new_read_builder().new_scan().plan().splits()
+            for predicate, expected in [
+                (pb.always_true(), [1, 2, 3]), (pb.always_false(), []),
+                (pb.not_equal('k', None), []), (pb.not_between('k', 2, None), []),
+                (pb.not_like('v', 'a%'), [3]),
+                (pb.or_predicates([pb.equal('v', None), pb.equal('k', 1)]), [1]),
+            ]:
+                with self.subTest(predicate=predicate):
+                    builder = table.new_read_builder().with_filter(predicate).with_projection(['k'])
+                    for splits in (builder.new_scan().plan().splits(), all_splits):
+                        actual = builder.new_read().to_arrow(splits).column('k').to_pylist()
+                        self.assertEqual(sorted(actual), expected)
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')

@@ -25,7 +25,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
@@ -33,7 +33,7 @@ from pypaimon.schema.column_directive_utils import (
 from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
-                                        VectorType,
+                                        VectorType, contains_decimal256,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
@@ -48,12 +48,6 @@ from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            UpdateColumnType, UpdateComment)
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.special_fields import SpecialFields
-
-
-# Python strips these control characters at field boundaries; the native reader keeps them.
-_PYTHON_ONLY_SEQUENCE_PADDING = re.compile(r"^\s*[\x1c-\x1f]|[\x1c-\x1f]\s*$")
-# Java's String.trim() removes characters up to U+0020.
-_JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
 
 
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
@@ -809,6 +803,22 @@ def _duplicates(names: List[str]) -> List[str]:
     return sorted(name for name, count in Counter(names).items() if count > 1)
 
 
+def _validate_decimal_formats(schema: TableSchema):
+    if not any(contains_decimal256(field.type) for field in schema.fields):
+        return
+    options = CoreOptions.from_dict(schema.options)
+    inline = options.blob_descriptor_fields() | options.blob_view_fields()
+    if not any(contains_decimal256(field.type) and (not is_blob_file_field(field) or field.name in inline)
+               for field in schema.fields):
+        return
+    levels = schema.options.get(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), '')
+    formats = list(levels.values()) if isinstance(levels, dict) else [
+        entry.partition(':')[2] for entry in levels.split(',')]
+    formats.extend([options.file_format(), options.changelog_file_format()])
+    if any(fmt and fmt.strip().lower() == 'orc' for fmt in formats):
+        raise ValueError("ORC does not support DECIMAL precision above 38.")
+
+
 def _validate_columns_and_keys(schema: Schema):
     """Java's Schema checks that column names are unique and that partition
     and primary keys do not repeat and are columns. A key that is not a column
@@ -840,6 +850,9 @@ def _validate_sequence_field_option(value: Optional[str]) -> None:
 
 def _validate_options(options: dict, previous_options: Optional[dict] = None):
     from pypaimon.common.options.core_options import MergeEngine
+
+    for key in options:
+        CoreOptions.validate_schema_option(key)
 
     key = CoreOptions.MERGE_ENGINE.key()
     # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
@@ -1088,6 +1101,13 @@ class SchemaManager:
         """Create a copy of SchemaManager for a different branch."""
         return SchemaManager(self.file_io, self.table_path, branch_name)
 
+    def _direct_oss_listing(self) -> bool:
+        # Do not load optional OSS backends when opening a local table.
+        if not self.schema_path.startswith("oss://"):
+            return False
+        from pypaimon.filesystem.oss_file_io import OssFileIO
+        return isinstance(self.file_io, OssFileIO) and not self.file_io._legacy_oss_mode()
+
     def latest(self) -> Optional['TableSchema']:
         try:
             versions = self._list_versioned_files()
@@ -1095,11 +1115,19 @@ class SchemaManager:
                 return None
 
             max_version = max(versions)
+            if self._direct_oss_listing() and max_version not in self.schema_cache:
+                # The listing already confirms the file exists. It may still
+                # disappear between listing and opening it.
+                try:
+                    content = self.file_io.read_file_utf8(self._to_schema_path(max_version))
+                except FileNotFoundError:
+                    return None
+                self.schema_cache[max_version] = TableSchema.from_json(content)
             return self.get_schema(max_version)
         except Exception as e:
             raise RuntimeError(f"Failed to load schema from path: {self.schema_path}") from e
 
-    def list_all(self) -> List['TableSchema']:
+    def list_all(self, limit: Optional[int] = None) -> List['TableSchema']:
         """Return every committed schema in ascending ID order.
 
         Missing IDs (deleted on disk after expiry, for instance) are
@@ -1108,6 +1136,8 @@ class SchemaManager:
         ids = sorted(self._list_versioned_files())
         schemas: List['TableSchema'] = []
         for schema_id in ids:
+            if limit is not None and len(schemas) >= limit:
+                break
             schema = self.get_schema(schema_id)
             if schema is not None:
                 schemas.append(schema)
@@ -1159,6 +1189,7 @@ class SchemaManager:
                 and any(field.name == SpecialFields.SPARSE_UPDATE.name for field in new_schema.fields)
                 and CoreOptions.from_dict(new_schema.options).merge_engine() == MergeEngine.SPARSE_UPDATE):
             raise ValueError("Column '_SPARSE_UPDATE' is reserved for sparse-update metadata.")
+        _validate_decimal_formats(new_schema)
         _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,
@@ -1189,8 +1220,19 @@ class SchemaManager:
             self.schema_cache[schema_id] = schema
         return self.schema_cache[schema_id]
 
+    def earliest_creation_time(self) -> int:
+        """Modification time of the earliest retained schema, in milliseconds."""
+        path = self._to_schema_path(0)
+        if not self.file_io.exists(path):
+            versions = self._list_versioned_files()
+            if not versions:
+                raise FileNotFoundError(f"No schema found at {self.schema_path}")
+            path = self._to_schema_path(min(versions))
+        return self.file_io.get_file_status(path).mtime_ns // 1_000_000
+
     def _list_versioned_files(self) -> List[int]:
-        if not self.file_io.exists(self.schema_path):
+        # OSS FileSelector allows missing directories except in legacy mode.
+        if not self._direct_oss_listing() and not self.file_io.exists(self.schema_path):
             return []
 
         statuses = self.file_io.list_status(self.schema_path)
@@ -1403,52 +1445,20 @@ class SchemaManager:
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
             parsed_names = CoreOptions.from_dict(new_options).sequence_field()
-            original_names = {field.name for field in sequence_option_fields}
             final_names = {field.id: field.name for field in new_fields}
             sequence_names = {
                 field.name: final_names[field.id] for field in sequence_option_fields
                 if field.id in final_names
             }
-            # SQLContext can bind a single trailing empty entry to a real column.
-            if (len(sequence_fields) == len(parsed_names) + 1
-                    and "" not in parsed_names and sequence_names.get("")):
-                parsed_names.append("")
-
             for i, old_name in enumerate(parsed_names):
-                entry = sequence_fields[i]
-                # Preserve Java bindings to column names with whitespace Python strips.
-                java_name = entry.strip(_JAVA_TRIM_CHARACTERS)
-                java_final_name = sequence_names.get(java_name)
-                if java_final_name is not None and java_name != java_name.strip():
-                    if java_final_name == java_name:
-                        continue
-                    if (not java_final_name or "," in java_final_name
-                            or java_final_name != java_final_name.strip(_JAVA_TRIM_CHARACTERS)):
-                        raise ValueError(
-                            f"Cannot preserve Java sequence.field binding for {java_name!r} "
-                            f"after rename to {java_final_name!r}"
-                        )
-                    # The final name of the original Python field follows its ID.
-                    if (old_name in original_names
-                            and java_final_name.strip() != sequence_names.get(old_name)):
-                        raise ValueError(
-                            f"Ambiguous sequence.field rename from {java_name!r} to {java_final_name!r} "
-                            f"would change the existing Python binding for {old_name!r}"
-                        )
-                    sequence_fields[i] = java_final_name
+                new_name = sequence_names.get(old_name, old_name)
+                if new_name == old_name:
                     continue
-
-                new_name = sequence_names.get(old_name)
-                if new_name is None or (old_name != entry and (
-                    _PYTHON_ONLY_SEQUENCE_PADDING.search(entry)
-                    or _PYTHON_ONLY_SEQUENCE_PADDING.search(new_name)
-                )):
-                    sequence_fields[i] = rename_mappings.get(entry, entry)
-                elif new_name != old_name and (
-                    old_name == entry or ("," not in new_name and new_name == new_name.strip())
-                ):
-                    # A space keeps an empty field name even at the end of the list.
-                    sequence_fields[i] = new_name or " "
-            new_options[sequence_field] = ",".join(sequence_fields)
+                if "," in new_name or new_name != new_name.strip(JAVA_TRIM_CHARACTERS):
+                    raise ValueError(f"Cannot represent column '{new_name}' in '{sequence_field}'.")
+                # A space keeps an empty field name even at the end of a legacy schema's list.
+                sequence_fields[i] = new_name or " "
+            if parsed_names:
+                new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
 
         return new_options

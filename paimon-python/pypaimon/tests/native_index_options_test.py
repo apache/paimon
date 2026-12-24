@@ -119,10 +119,7 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
         else:
             assert native_plan(table, predicate=predicate) is convert.return_value
         bridge.assert_called_once_with(table)
-    if streaming:
-        bridge.return_value.new_read_builder.assert_called_once_with()
-    else:
-        bridge.return_value.new_read_builder.assert_called_once_with({'scalar-index.search-mode': 'full'})
+    bridge.return_value.new_read_builder.assert_called_once_with()
     options = json.loads(_resolved_schema_json(table))['options']
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']

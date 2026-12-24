@@ -79,8 +79,9 @@ def validate_read_backend(read):
         validate_read(read)
 
 
-def try_read_torch_blob_batch(read, splits, row_ids, blob_parallelism):
+def try_read_torch_blob_batch(dataset, splits, row_ids):
     """Use aligned Python BLOB reads only for unprotected scans with automatic split concurrency."""
+    read = dataset.table_read
     options = read.table.options
     if (options.native_read_enabled() or options.query_auth_enabled
             or options.read_parallelism() is not None):
@@ -89,7 +90,7 @@ def try_read_torch_blob_batch(read, splits, row_ids, blob_parallelism):
     if len(blobs) != 1 or len(read.read_type) < 2:
         return None
     from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
-    return try_read_blob_batch(read, splits, row_ids, read.read_type[blobs.pop()].name, blob_parallelism)
+    return try_read_blob_batch(dataset, splits, row_ids, read.read_type[blobs.pop()].name)
 
 
 def _native_read_execution(read):
@@ -436,7 +437,11 @@ def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
 
 def native_plan_requested(scan) -> bool:
     """Resolve Native planning preference without loading a disabled backend."""
-    from pypaimon.common.options.core_options import CoreOptions
+    from pypaimon.common.options.core_options import CoreOptions, StartupMode
+    # The native snapshot override cannot carry a pinned delta range or file cutoff.
+    if ('_read_snapshot' in vars(scan.table) and scan.table.options.startup_mode() in (
+            StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL)):
+        return False
     if scan.table.options.options.contains(CoreOptions.SCAN_NATIVE_PLAN_ENABLED):
         return scan.table.options.native_plan_enabled()
     if scan.table.options.native_plan_enabled():

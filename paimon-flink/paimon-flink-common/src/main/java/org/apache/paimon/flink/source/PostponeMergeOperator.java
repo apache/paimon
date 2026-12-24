@@ -24,8 +24,6 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.flink.FlinkRowData;
-import org.apache.paimon.flink.FlinkRowDataWithBlob;
-import org.apache.paimon.flink.FlinkRowWrapper;
 import org.apache.paimon.flink.NestedProjectedRowData;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.sort.BinaryExternalSortBuffer;
@@ -51,7 +49,6 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Set;
 
 import static org.apache.paimon.flink.source.PostponeMergeOnRead.BUCKET;
 import static org.apache.paimon.flink.source.PostponeMergeOnRead.CARRIER_TYPE;
@@ -122,11 +119,7 @@ final class PostponeMergeOperator extends AbstractStreamOperator<RowData>
                         options.writeBufferSpillDiskSize());
         read = readBuilder.newRead().withIOManager(ioManager);
 
-        Set<Integer> blobFields = FlinkRowWrapper.blobFieldIndexes(resultReadType);
-        flinkRow =
-                blobFields.isEmpty()
-                        ? new FlinkRowData(null)
-                        : new FlinkRowDataWithBlob(null, blobFields, blobAsDescriptor);
+        flinkRow = new FlinkRowData.Factory(resultReadType, blobAsDescriptor).create(null);
         projectedRow = NestedProjectedRowData.copy(outerProject);
         recordLimiter = RecordLimiter.create(limit);
     }

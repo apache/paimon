@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 
 import pyarrow as pa
 
@@ -206,6 +206,35 @@ class MultimodalConnection:
             dry_run=dry_run,
         )
 
+    def scan_lerobot_episodes(
+            self,
+            table_name: str,
+            *,
+            dataset_id: Optional[str] = None,
+            dataset_name: Optional[str] = None,
+            dataset_index: Optional[int] = None,
+            episodes: Optional[List[int]] = None,
+            video_columns: Optional[List[str]] = None,
+            tag_name: Optional[str] = None,
+            snapshot_ids: Optional[Dict[str, int]] = None):
+        """Scan one source in a LeRobot table group, returning one row per Episode.
+
+        Use the group prefix passed to load_from_lerobot. Select a source by
+        ID, unique name or zero-based index in dataset ID order. The selector
+        is optional for a single source. Episode indices are source-local.
+
+        Call select() to project Episode metadata, then to_arrow() or
+        to_arrow_batch_reader(). Requested video columns are
+        appended as unsigned clip descriptors. No media is decoded or staged.
+        The first execution pins the three snapshots for this scan.
+        """
+        from pypaimon.multimodal.lerobot.episode_scan import LeRobotEpisodeScan
+
+        return LeRobotEpisodeScan(
+            self.catalog, self._identifier(table_name), dataset_id=dataset_id,
+            dataset_name=dataset_name, dataset_index=dataset_index, episodes=episodes,
+            video_columns=video_columns, tag_name=tag_name, snapshot_ids=snapshot_ids)
+
     def export_to_lerobot(
             self,
             table_name: str,
@@ -308,7 +337,7 @@ def _table_exists(catalog, identifier: str) -> bool:
 
 
 def _validate_multimodal_table(table, identifier: str):
-    _validate_multimodal_schema(table.table_schema, identifier)
+    _validate_multimodal_schema(table.schema(), identifier)
 
 
 def _validate_multimodal_schema(table_schema, identifier: str):

@@ -78,6 +78,10 @@ The `--where` option supports SQL-like filter expressions:
 | `BETWEEN ... AND ...` | `age BETWEEN 20 AND 30` |
 | `LIKE` | `name LIKE 'A%'` |
 
+An unquoted `NULL` is case-insensitive and represents a null value. Use `name IS NULL` to find
+missing names and `name = 'NULL'` to match the text `NULL`. The filter `name IN ('Alice', NULL)`
+matches only Alice, and `name NOT IN ('Alice', NULL)` matches no rows.
+
 Multiple conditions can be combined with `AND` and `OR` (AND has higher precedence). Parentheses are supported for grouping:
 
 ```shell
@@ -114,6 +118,47 @@ Output:
   4   David   28  Shenzhen
   5     Eve   32  Hangzhou
 ```
+
+### Reading typed values as JSON
+
+Use `--format json` to get an array of row objects. A query with no matching
+rows returns `[]`. A null column value appears as JSON `null`.
+
+For example, suppose snapshot 1 of `test_db.orders_json` contains one order
+with a `BIGINT` ID, a `DATE` and a `DECIMAL(20, 2)` amount.
+
+```shell
+paimon table read test_db.orders_json --snapshot-id 1 --format json
+```
+
+```json
+[{"id": 9007199254740993, "ordered_on": "2024-01-02", "amount": "1234567890123456.70"}]
+```
+
+The CLI emits the ID as an integer. Use a JSON parser that preserves large
+integers, since converting this ID to a double rounds it to `9007199254740992`.
+Dates use ISO 8601 strings. Decimal values are strings so the reader can
+recover the exact amount, including the trailing zero.
+
+```python
+import json
+import sys
+from decimal import Decimal
+
+for order in json.load(sys.stdin):
+    if order["amount"] is not None:
+        print(order["id"], Decimal(order["amount"]))
+```
+
+Save the script as `orders.py` and pipe the command output to it:
+
+```shell
+paimon table read test_db.orders_json --snapshot-id 1 --format json | python orders.py
+```
+
+Binary values use an object such as `{"encoding":"base64","data":"AQI="}`.
+Non-finite floating-point values use the strings `"NaN"`, `"Infinity"` and
+`"-Infinity"`.
 
 ## Table Explain
 

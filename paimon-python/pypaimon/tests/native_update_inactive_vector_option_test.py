@@ -47,7 +47,7 @@ _ROWS = [dict(id=i, pt='a', value=i * 10, payload=('blob-%d' % i).encode()) for 
 
 @pytest.mark.parametrize('vector,format_,expected', [
     (False, 'orc', True), (False, 'parquet', True),
-    (True, 'orc', False), (True, 'parquet', True),
+    (True, 'orc', False), (True, 'parquet', True), (True, 'Parquet', True),
 ])
 def test_update_format_gate_checks_only_active_vector_fields(tmp_path, vector, format_, expected):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})

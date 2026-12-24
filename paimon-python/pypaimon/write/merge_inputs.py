@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import pyarrow as pa
 
 from pypaimon.table.special_fields import SpecialFields
+from pypaimon.table.table import Table
 from pypaimon.write.merge_types import (
     LiteralValue,
     OnSpec,
@@ -200,7 +201,7 @@ def _prepare(
     from pypaimon.schema.data_types import PyarrowFieldParser
 
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(
-        target_table.table_schema.fields
+        target_table.fields
     )
     update_pa_schema = pa.schema(
         [full_pa_schema.field(c) for c in settable_field_names]
@@ -397,29 +398,17 @@ def _is_self_merge(target_table, source, target_on, source_on) -> bool:
 
 def _has_selected_read_view(table):
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-    return ('_read_snapshot' in vars(table)
-            or any(key in table.table_schema.options for key in SCAN_KEYS))
+    return table.is_snapshot_pinned() or not set(SCAN_KEYS).isdisjoint(table.options())
 
 
 def _is_table_like(obj) -> bool:
-    return hasattr(obj, "new_read_builder") and hasattr(obj, "snapshot_manager")
+    return isinstance(obj, Table)
 
 
 def _same_table(left, right) -> bool:
     if left is right:
         return True
-    return (
-        getattr(left, "table_path", None) == getattr(right, "table_path", None)
-        and str(getattr(left, "identifier", "")) == str(
-            getattr(right, "identifier", "")
-        )
-        and _current_branch(left) == _current_branch(right)
-    )
-
-
-def _current_branch(table):
-    current_branch = getattr(table, "current_branch", None)
-    return current_branch() if current_branch is not None else None
+    return left.location() == right.location() and left.identifier == right.identifier
 
 
 def _normalize_memory_source(source: Any) -> pa.Table:

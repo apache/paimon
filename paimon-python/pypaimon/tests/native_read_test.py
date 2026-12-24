@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
@@ -34,7 +35,7 @@ from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
 class _Split:
     def __init__(self, file_name='data.parquet', file_size=1):
-        self.files = [Mock(file_name=file_name, file_size=file_size, extra_files=[], write_cols=None)]
+        self.files = [Mock(file_name=file_name, file_size=file_size, row_count=1, extra_files=[], write_cols=None)]
 
 
 def _table_read(limit=None):
@@ -42,6 +43,7 @@ def _table_read(limit=None):
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.native_read_enabled.return_value = True
+    read.table.options.read_batch_size.return_value = 1024
     read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
     read.table.options.data_file_path_directory.return_value = None
@@ -108,13 +110,15 @@ def test_extract_array_preserves_null_parent():
     assert extract_array(batch, ['payload', 'value']).to_pylist() == [1, None, 3]
 
 
-def test_native_read_falls_back_before_opening_primary_file_with_row_sidecar():
+def test_native_read_keeps_primary_file_with_row_sidecar():
     read = _table_read()
     split = _Split()
+    split._native_split = object()
     split.files[0].extra_files = ['point-read.row']
-    with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        assert NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())])) is None
-    native.assert_not_called()
+    batch = _id_batch([1])
+    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[batch]) as native:
+        assert list(NativeTableRead(read).read_batches([split], batch.schema)) == [batch]
+    assert native.call_args[0][1] == [split._native_split]
 
 
 def test_native_read_returns_named_variant_expression_columns():
@@ -588,29 +592,22 @@ def test_native_read_forwards_one_global_limit(method_name, limit):
     assert native.call_args.kwargs['parallelism'] == 2
 
 
-@pytest.mark.parametrize('capability, requested, expected', [
-    (None, None, 1), (False, None, 1), (True, None, None),
-    (None, 1, 1), (None, 8, 8), (True, 8, 8),
-])
-def test_native_blob_default_requires_http_retry_support(capability, requested, expected):
+@pytest.mark.parametrize('requested', [None, 1, 8])
+def test_native_blob_parallelism_only_overrides_explicit_values(requested):
     from pypaimon.execution.native.read import table_read as native
 
-    extension = ModuleType('pypaimon_rust')
-    if capability is not None:
-        extension.HTTP_BLOB_RETRY_SUPPORTED = capability
     read = _table_read()
     builder = Mock()
     builder.with_blob_parallelism.return_value = builder
-    with patch.dict('sys.modules', {'pypaimon_rust': extension}), \
-            patch.object(native.runtime, 'native_runtime_available', return_value=True), \
+    with patch.object(native.runtime, 'native_runtime_available', return_value=True), \
             patch.object(native.native_table, '_native_query_auth_supported', return_value=True), \
             patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
             patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder):
         native._prepare_native_read(read.table, read_type=read.read_type, blob_parallelism=requested)
-    if expected is None:
+    if requested is None:
         builder.with_blob_parallelism.assert_not_called()
     else:
-        builder.with_blob_parallelism.assert_called_once_with(expected)
+        builder.with_blob_parallelism.assert_called_once_with(requested)
 
 
 def test_native_row_iterator_keeps_serial_blob_reads():
@@ -744,7 +741,7 @@ def test_native_reader_setup_failure_falls_back_before_batches(ordered):
 
 def test_native_reader_qualifies_all_splits_before_starting_core():
     read = _table_read()
-    splits = [_Split(), _Split('unsupported.vortex')]
+    splits = [_Split(), _Split('data.unsupported')]
     for split in splits:
         split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
@@ -796,7 +793,7 @@ def test_native_read_failure_falls_back():
 
 def test_native_read_falls_back_for_unsupported_file_format():
     read = _table_read()
-    read.table.options.file_format.return_value = 'vortex'
+    read.table.options.file_format.return_value = 'unsupported'
     schema = pa.schema([('id', pa.int32())])
     split = _Split()
     split._native_split = object()
@@ -807,10 +804,11 @@ def test_native_read_falls_back_for_unsupported_file_format():
     native.assert_not_called()
 
 
-def test_native_avro_read_uses_native_path():
+@pytest.mark.parametrize('file_format', ['avro', 'vortex', 'Parquet'])
+def test_native_format_read_uses_native_path(file_format):
     read = _table_read()
-    read.table.options.file_format.return_value = 'avro'
-    split = _Split('data.avro')
+    read.table.options = CoreOptions.from_dict({'file.format': file_format, 'read.native.enabled': 'true'})
+    split = _Split('data.' + file_format.lower())
     split._native_split = object()
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
@@ -822,8 +820,20 @@ def test_native_avro_read_uses_native_path():
     native.assert_called_once()
 
 
+def test_vortex_batches_without_python_vortex():
+    read = _table_read()
+    read.table.options.read_batch_size.return_value = 2
+    split = _Split('data.vortex')
+    split.files[0].row_count = 3
+    split._native_split = object()
+    with patch('pypaimon.execution.native.read.table_read.find_spec', return_value=None), \
+            patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1, 2, 3])]):
+        batches = NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
+        assert [batch.column(0).to_pylist() for batch in batches] == [[1, 2], [3]]
+
+
 @pytest.mark.parametrize('file_name', [
-    'camera.unsupported', 'data.vector.unsupported', 'data.vector.vortex'])
+    'camera.unsupported', 'data.vector.unsupported'])
 def test_native_read_falls_back_for_unsupported_dedicated_file(file_name):
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])
@@ -836,7 +846,7 @@ def test_native_read_falls_back_for_unsupported_dedicated_file(file_name):
     native.assert_not_called()
 
 
-@pytest.mark.parametrize('file_name', ['picture.blob', 'camera.video', 'data.vector.parquet'])
+@pytest.mark.parametrize('file_name', ['picture.blob', 'camera.video', 'data.vector.parquet', 'data.vector.vortex'])
 def test_native_read_supports_dedicated_files_and_forwards_parallelism(file_name):
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])

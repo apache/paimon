@@ -42,8 +42,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -190,6 +192,46 @@ public class BitmapIndexReaderTest {
             assertRows(reader.visitEqual(((start + count - 1) * 2) + 1).get());
             assertRows(
                     reader.visitIn(Arrays.asList(-2000, -1, 0, 1, 1998)).get(), 0L, 1000L, 1999L);
+        }
+    }
+
+    @Test
+    void testRangeSkipsUpperBoundForKeysBelowLowerBound() throws IOException {
+        int keyCount = 512;
+        ResultEntry result;
+        try (BitmapGlobalIndexWriter writer =
+                new BitmapGlobalIndexWriter(
+                        fileWriter, new KeySerializer.IntSerializer(), 16 * 1024, null)) {
+            for (int i = 0; i < keyCount; i++) {
+                writer.write(i, i);
+            }
+            result = writer.finish().get(0);
+        }
+
+        Path path = new Path(result.filePath());
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(
+                        path, fileIO.getFileSize(path), result.rowCount(), result.meta());
+        AtomicInteger comparisons = new AtomicInteger();
+        KeySerializer serializer =
+                new KeySerializer.IntSerializer() {
+                    @Override
+                    public Comparator<Object> createComparator() {
+                        Comparator<Object> delegate = super.createComparator();
+                        return (left, right) -> {
+                            comparisons.incrementAndGet();
+                            return delegate.compare(left, right);
+                        };
+                    }
+                };
+        try (BitmapIndexReader reader = new BitmapIndexReader(serializer, fileReader, meta, null)) {
+            // One bounds check and two block lookups. Only the last two keys pass the lower bound.
+            assertRows(reader.visitBetween(510, 511).get(), 510L, 511L);
+            assertThat(comparisons.get()).isLessThanOrEqualTo(keyCount + 3 + 2);
+
+            comparisons.set(0);
+            assertRows(reader.visitRange(510, 511, false, true).get(), 511L);
+            assertThat(comparisons.get()).isLessThanOrEqualTo(keyCount + 3 + 1);
         }
     }
 

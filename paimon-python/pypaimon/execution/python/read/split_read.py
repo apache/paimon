@@ -89,9 +89,11 @@ from pypaimon.execution.python.read.reader.key_value_wrap_reader import KeyValue
 from pypaimon.execution.python.read.reader.shard_batch_reader import ShardBatchReader
 from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     AggregateMergeFunction, build_field_aggregators)
+from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import \
+    ReducerMergeFunctionWrapper
 from pypaimon.execution.python.read.reader.sort_merge_reader import (
     SortMergeReaderWithMinHeap, builtin_seq_comparator)
-from pypaimon.read.split import Split
+from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
@@ -120,6 +122,18 @@ def format_identifier(file_name):
         assert second_idx != -1, "%s is not a legal file name." % file_name
         return file_name[second_idx + 1:idx]
     return ext
+
+
+class _PreloadedDeletionVectorSplit(DataSplit):
+    """A temporary single-file split for in-process reads only.
+
+    The predicate reader reuses the deletion vector the planner loaded to
+    track physical row positions, avoiding a second read of the vector file.
+    """
+
+    def __init__(self, data_file, partition, bucket, deletion_file, deletion_vector):
+        super().__init__([data_file], partition, bucket, True, [deletion_file])
+        self.deletion_vector = deletion_vector
 
 
 class SplitRead(ABC):
@@ -886,6 +900,10 @@ class SplitRead(ABC):
             for file in self.split.files)
 
     def _genarate_deletion_file_readers(self):
+        if isinstance(self.split, _PreloadedDeletionVectorSplit):
+            vector = self.split.deletion_vector
+            self.deletion_file_readers = {self.split.files[0].file_name: lambda: vector}
+            return
         self.deletion_file_readers = {}
         if self.split.data_deletion_files:
             for data_file, deletion_file in zip(self.split.files, self.split.data_deletion_files):
@@ -1238,11 +1256,11 @@ class MergeFileSplitRead(SplitRead):
                 self.table.primary_keys,
                 self.table.options,
             )
-            return AggregateMergeFunction(
+            return ReducerMergeFunctionWrapper(AggregateMergeFunction(
                 key_arity=len(self.trimmed_primary_key),
                 value_arity=self.value_arity,
                 field_aggregators=field_aggregators,
-            )
+            ))
         return build_merge_function(
             engine=engine,
             raw_options=self.table.options.options.to_map(),
@@ -1415,6 +1433,53 @@ class DataEvolutionSplitRead(SplitRead):
         self._defer_blob_resolution = defer_blob_resolution
         self._eager_blob_fields = set(eager_blob_fields or [])
         self._deferred_blob_fields = self._deferred_blob_field_names()
+
+    @classmethod
+    def video_indexes(cls, table, split, names):
+        """Return per-column row-ID indexes in request order, or None for a regular read.
+
+        Direct lookup must never skip authorization, version merging or column
+        resolution. Only use isolated, non-overlapping video file providers.
+        """
+        from pypaimon.execution.python.read.reader.video_format_reader import VideoColumnIndex
+
+        if (not names or not table.options.data_evolution_enabled() or not table.options.row_tracking_enabled()
+                or table.options.query_auth_enabled or not isinstance(split, (DataSplit, IndexedSplit))
+                or not set(names).issubset(table.options.video_frame_fields())):
+            return None
+        fields = {field.name: field for field in table.fields}
+        if not set(names).issubset(fields):
+            return None
+        ids = {fields[name].id: name for name in names}
+        planner = cls(table, None, [fields[n] for n in names], split, True)
+        by_name = {name: [] for name in names}
+        # Resolve renamed columns by field ID against the file schema.
+        if any(f.first_row_id is None for f in planner.split.files):
+            return None
+        for group in planner._split_by_row_id(planner.split.files):
+            if is_dedicated(group[0]):
+                return None
+            for bunch in planner._split_field_bunches(group, group[0].non_null_row_id_range()):
+                selected = ids.keys() & set(planner._bunch_field_ids(bunch, []))
+                if not selected:
+                    continue
+                if not isinstance(bunch, BlobBunch) or len(selected) != 1:
+                    return None
+                files = bunch.files()
+                if any(not f.file_name.endswith(".video") for f in files):
+                    return None
+                by_name[ids[selected.pop()]].extend(files)
+
+        indexes = []
+        for files in by_name.values():
+            if not files:
+                return None
+            index = VideoColumnIndex(table.file_io, files)
+            # The fallback reader resolves overlapping versions and placeholders.
+            if any(a.first_row_id + a.row_count > b.first_row_id for a, b in zip(index.files, index.files[1:])):
+                return None
+            indexes.append(index)
+        return indexes
 
     def _push_down_predicate(self) -> Optional[Predicate]:
         # Data evolution: files may have different schemas, so we don't push predicate
@@ -1652,9 +1717,12 @@ class DataEvolutionSplitRead(SplitRead):
                     system_columns[SpecialFields.ROW_ID.name] = (
                         i for r in selected for i in range(r.from_, r.to + 1))
                 seq = SpecialFields.SEQUENCE_NUMBER
-                if seq.id in read_ids:
-                    # Use the newest covering file, even when its data columns are not projected.
-                    sequence_plan = self._vector_read_ranges([(f, {seq.id}) for f in need_merge_files], logical_range)
+                if seq.id in read_ids and (not fields_files or len(need_merge_files) == 1):
+                    # A lone file supplies its own sequence. With multiple BLOB
+                    # versions the fallback reader must resolve placeholders first.
+                    sequence_plan = self._vector_read_ranges(
+                        [(f, {seq.id}) for f in need_merge_files], logical_range,
+                        preferred=self._tracking_vectors(need_merge_files, vector_files))
                     system_columns[seq.name] = (
                         providers[0][0].max_sequence_number
                         for ranges, providers in self._distribute_row_ranges(sequence_plan, selected)
@@ -1764,12 +1832,35 @@ class DataEvolutionSplitRead(SplitRead):
     def _vector_file_order(file: DataFileMeta) -> Tuple[int, str]:
         return -file.max_sequence_number, file.file_name
 
-    @staticmethod
+    def _tracking_vectors(self, files, projected):
+        """Select the vector providers for row tracking as in DataEvolutionVectorReadPlanner."""
+        if len(files) == 1:
+            return None
+        groups = {}
+        providers = {}
+        for file in files:
+            names = set(file.write_cols)
+            fields = [f for f in self._resolve_schema(file.schema_id).fields if f.name in names]
+            columns = tuple(f.name.encode('utf-16-be') for f in fields)
+            key = file.schema_id, format_identifier(file.file_name), columns
+            for field in fields:
+                if providers.setdefault(field.id, key) != key:
+                    # The same column occurs in different bunches. Prefer the
+                    # newest projected provider, or the newest file if unprojected.
+                    return {f.file_name for f, _ in projected}
+            groups.setdefault(key, set()).add(file.file_name)
+        # Independent bunches are ordered by Java's VectorStoreBunchKey.
+        return groups[min(groups)]
+
     def _vector_read_ranges(
-            vector_files: List[Tuple[DataFileMeta, Set[int]]],
-            logical_range: Range) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
+            self, vector_files: List[Tuple[DataFileMeta, Set[int]]],
+            logical_range: Range, preferred=None) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
         """Plan row ranges over which each vector field has the same newest file."""
-        candidates = sorted(vector_files, key=lambda entry: DataEvolutionSplitRead._vector_file_order(entry[0]))
+        def priority(entry):
+            file = entry[0]
+            return (preferred is not None and file.file_name not in preferred, self._vector_file_order(file))
+
+        candidates = sorted(vector_files, key=priority)
         projected_ids = set().union(*(field_ids for _, field_ids in candidates))
         boundaries = {logical_range.from_: [], logical_range.to + 1: []}
         for i, (file, _) in enumerate(candidates):
@@ -1813,6 +1904,9 @@ class DataEvolutionSplitRead(SplitRead):
         partition_ids = [field.id for field in self.table.fields if field.name in self.table.partition_keys]
         file_bunches = {}
         fixed_sources = {}
+        seq = SpecialFields.SEQUENCE_NUMBER
+        if system_columns is not None and seq.id in read_ids and seq.name not in system_columns:
+            fixed_sources[seq.id] = bunches[0]
         for bunch in bunches:
             if isinstance(bunch, DataBunch):
                 file_bunches[bunch.files()[0].file_name] = bunch
@@ -2025,9 +2119,11 @@ class DataEvolutionSplitRead(SplitRead):
         names = self._remove_partition_fields(read_fields)
         files = bunch.files()
         batch_size = self.table.options.read_batch_size()
-        if isinstance(bunch, BlobBunch) and (len(files) != 1 or not bunch.sequential_read_optimize()):
+        include_sequence = read_fields[-1].id == SpecialFields.SEQUENCE_NUMBER.id
+        if isinstance(bunch, BlobBunch) and (
+                include_sequence or len(files) != 1 or not bunch.sequential_read_optimize()):
             return BlobFallbackBatchReader(
-                [(file, partial(reader._create_raw_blob_file_reader, file, names)) for file in files],
+                [(file, partial(reader._create_raw_blob_file_reader, file, names[:1])) for file in files],
                 read_fields[0].name,
                 PyarrowFieldParser.from_paimon_schema([read_fields[0]]).field(0).type,
                 self.row_ranges,
@@ -2036,6 +2132,7 @@ class DataEvolutionSplitRead(SplitRead):
                 batch_size=batch_size,
                 blob_parallelism=self._blob_parallelism,
                 logical_ranges=[bunch.logical_range()],
+                include_sequence=include_sequence,
             )
 
         if isinstance(bunch, VectorBunch) and len(files) > 1 and self.row_ranges is not None:
@@ -2085,7 +2182,9 @@ class DataEvolutionSplitRead(SplitRead):
             read_fields,
             self.read_fields,
             None,
-            self._read_blob_as_descriptor(read_fields),
+            # Metadata-only tracking needs the placeholder markers in the
+            # BLOB index, never the payload.
+            read_fields == [SpecialFields.SEQUENCE_NUMBER.name] or self._read_blob_as_descriptor(read_fields),
             batch_size=self.table.options.read_batch_size(),
             row_indices=row_indices,
             blob_parallelism=blob_parallelism,
@@ -2099,11 +2198,16 @@ class DataEvolutionSplitRead(SplitRead):
 
         fields_files = []
         blob_bunch_map = {}
+        capacity = 16
         row_count = -1
         row_id_push_down = self.row_ranges is not None
 
         for file in need_merge_files:
             if DataFileMeta.is_blob_file(file.file_name):
+                # Java HashMap.computeIfAbsent checks for growth before
+                # every lookup, including another file of an existing column.
+                if len(blob_bunch_map) > capacity * 3 // 4:
+                    capacity *= 2
                 field_id = self._get_field_id_from_write_cols(file)
                 if field_id not in blob_bunch_map:
                     blob_bunch_map[field_id] = BlobBunch(
@@ -2114,6 +2218,15 @@ class DataEvolutionSplitRead(SplitRead):
                 row_count = file.row_count
                 row_range = file.row_id_range()
 
+        if not fields_files and len(blob_bunch_map) > 1:
+            # The first BLOB bunch supplies tracking for a dedicated-only
+            # group. Java prepends new fields within each hash bucket.
+            def bucket(field_id):
+                return (field_id ^ (field_id >> 16)) & (capacity - 1)
+
+            first = min(reversed(list(blob_bunch_map)), key=bucket)
+            fields_files.append(blob_bunch_map.pop(first))
+            fields_files[0].finish()
         for bunch in blob_bunch_map.values():
             bunch.finish()
             fields_files.append(bunch)
