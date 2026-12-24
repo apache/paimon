@@ -60,16 +60,26 @@ class TableUpsertByKey:
         Returns:
             List of CommitMessages to be committed.
         """
-        from pypaimon.write.update_dispatch import UpsertOperations
-        return UpsertOperations(self).upsert(data, upsert_keys, update_cols)
+        from pypaimon.write.update_dispatch import upsert
+        self._validate_inputs(data, upsert_keys, update_cols)
+        return upsert(self, data, upsert_keys, update_cols)
 
     def upsert_rows(self, rows, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import UpsertOperations
-        return UpsertOperations(self).upsert_rows(rows, upsert_keys, update_cols)
+        from pypaimon.write.row_utils import row_to_named_values
+        from pypaimon.write.update_dispatch import upsert
+        row_list = self._normalize_rows(rows)
+        if not row_list:
+            raise ValueError('rows must not be empty.')
+        if update_cols == []:
+            raise ValueError('column_names cannot be empty')
+        row_items = [(row, row_to_named_values(row, self.table.fields)) for row in row_list]
+        for _, values_by_name in row_items:
+            self._validate_row_inputs(values_by_name, upsert_keys, update_cols)
+        return upsert(self, row_items, upsert_keys, update_cols, rows=True)
 
     def _create_native_upsert(self, data, upsert_keys, columns):
-        from pypaimon.write.update_dispatch import UpsertOperations
-        return UpsertOperations(self)._create_native_upsert(data, upsert_keys, columns)
+        from pypaimon.write.update_dispatch import prepare_native_write_operation
+        return prepare_native_write_operation('upsert', self.table, self.commit_user, data, upsert_keys, columns)
 
     @staticmethod
     def _normalize_rows(rows):

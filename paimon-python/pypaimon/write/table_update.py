@@ -31,6 +31,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_input import RowIdInput
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
 
@@ -69,12 +70,12 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self).new_shard_updator(shard_num, total_shard_count)
+        from pypaimon.write.update_dispatch import new_shard_updator
+        return new_shard_updator(self, shard_num, total_shard_count)
 
     def _update_by_arrow_with_row_id(self, table: pa.Table, commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._update_by_arrow_with_row_id(table, commit_identifier)
+        from pypaimon.write.update_dispatch import update_by_arrow_with_row_id
+        return update_by_arrow_with_row_id(self, table, commit_identifier)
 
     def _upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
@@ -97,17 +98,18 @@ class TableUpdate:
         Returns:
             List of :class:`CommitMessage` objects to be committed.
         """
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._upsert_by_arrow_with_key(table, upsert_keys, commit_identifier)
+        return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert(
+            table, upsert_keys, self.update_cols)
 
     def _upsert_by_key(self, rows, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._upsert_by_key(rows, upsert_keys, commit_identifier)
+        return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert_rows(
+            rows, upsert_keys, self.update_cols)
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._merge_into(source, on, when_matched, when_not_matched, commit_identifier)
+        from pypaimon.table.data_evolution_merge_into import merge_into
+        return merge_into(self.table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
+                          commit_user=self.commit_user, commit_identifier=commit_identifier)
 
     def _update_by_predicate(
             self, predicate: Optional[Predicate], assignments: Mapping[str, Any],
@@ -118,16 +120,16 @@ class TableUpdate:
         literals or callables receiving one matched logical file group as an
         Arrow table.
         """
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._update_by_predicate(predicate, assignments, commit_identifier, read_columns)
+        from pypaimon.write.update_dispatch import update_by_predicate
+        return update_by_predicate(self, predicate, assignments, commit_identifier, read_columns)
 
     def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._delete_by_predicate(predicate, commit_identifier)
+        from pypaimon.write.update_dispatch import delete_by_predicate
+        return delete_by_predicate(self, predicate, commit_identifier)
 
     def _delete_by_row_id(self, row_ids: RowIdInput, commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._delete_by_row_id(row_ids, commit_identifier)
+        from pypaimon.write.update_dispatch import delete_by_row_id
+        return delete_by_row_id(self, row_ids, commit_identifier)
 
     def _validate_predicate_update(self, assignments, read_columns, has_callable, has_array):
         from pypaimon.write.update_validation import _validate_predicate_update
@@ -155,8 +157,8 @@ class BatchTableUpdate(TableUpdate):
         file groups. Conflicting overlap is rejected. Files staged by earlier
         batches are retained if a later batch fails.
         """
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self).update_by_arrow_batches_with_row_id(tables)
+        from pypaimon.write.update_dispatch import update_by_arrow_batches_with_row_id
+        return update_by_arrow_batches_with_row_id(self, tables)
 
     def upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str]
