@@ -323,11 +323,13 @@ class CliTableTest(unittest.TestCase):
                                   False)
         self._append_table_row(identifier, id=1, v=4)
         self._append_table_row(identifier, id=1, v=6)
+        before = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertEqual([{'id': 1, 'v': 10}], before)
         self.catalog.alter_table(identifier, [SchemaChange.set_option('fields.v.aggregate-function', 'max')])
         self._append_table_row(identifier, id=2, v=3)
 
         rows = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
-        self.assertEqual([{'id': 1, 'v': 10}], rows)
+        self.assertEqual([{'id': 1, 'v': 6}], rows)
         latest = json.loads(self._run_table_command_success('read', identifier, '-f', 'json'))
         self.assertCountEqual([{'id': 1, 'v': 6}, {'id': 2, 'v': 3}], latest)
         table = self.catalog.get_table(identifier)
@@ -348,11 +350,13 @@ class CliTableTest(unittest.TestCase):
                                   False)
         self._append_table_row(identifier, id=1, seq=20)
         self._append_table_row(identifier, id=1, seq=10)
+        before = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertEqual([{'id': 1, 'seq': 20}], before)
         self.catalog.alter_table(identifier, [SchemaChange.rename_column('seq', 'rev'),
                                               SchemaChange.set_option('sequence.field.sort-order', 'descending')])
 
         rows = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
-        self.assertEqual([{'id': 1, 'seq': 20}], rows)
+        self.assertEqual([{'id': 1, 'seq': 10}], rows)
 
     def test_cli_table_read_explain_snapshot_deletion_vectors_merge_on_read(self):
         from pypaimon.schema.schema_change import SchemaChange
@@ -364,10 +368,10 @@ class CliTableTest(unittest.TestCase):
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, primary_keys=['id'], options=options),
                                   False)
 
-        # Each commit adds one level-0 file. The option in that snapshot determines its visibility.
+        # The snapshot selects the files. The current merge-on-read option controls visibility.
         for snapshot_id, change, expected in (
-                (1, SchemaChange.set_option(key, 'true'), []),
-                (2, SchemaChange.remove_option(key), [{'id': 1}, {'id': 2}])):
+                (1, SchemaChange.set_option(key, 'true'), [{'id': 1}]),
+                (2, SchemaChange.remove_option(key), [])):
             self._append_table_row(identifier, id=snapshot_id)
             self.catalog.alter_table(identifier, [change])
             args = (identifier, '--snapshot-id', str(snapshot_id), '-f', 'json')

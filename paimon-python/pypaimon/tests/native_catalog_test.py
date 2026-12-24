@@ -183,6 +183,42 @@ def test_native_copy_keeps_resolved_table_until_serialization(catalog):
     assert _read(table) == [1, 2]
 
 
+def test_schema_copies_keep_native_handles_and_read_state(catalog):
+    from pypaimon.execution.native import table as native
+    from pypaimon.schema.data_types import AtomicType
+
+    _create(catalog)
+    original = catalog.get_table('default.t')
+    _write(original, [{'id': 1}])
+    removed = original.copy({'read.parallelism': None})
+    catalog.alter_table('default.t', [
+        SchemaChange.add_column('extra', AtomicType('STRING')),
+        SchemaChange.set_option('read.parallelism', '4'),
+    ])
+    current = catalog.get_table('default.t')
+    _write(current, [{'id': 2, 'extra': 'new'}])
+    _native_table(current)
+    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
+            patch.object(native, '_load_rest_table', side_effect=AssertionError('reloaded REST')), \
+            patch.object(RustTable, '_with_schema', side_effect=AssertionError('rebuilt from Python schema')):
+        _, previous = current.metadata_reader().snapshot_view(1)
+        selected = current.copy({'scan.snapshot-id': '1'})
+        for historical in (previous, selected):
+            assert historical.field_names == ['id']
+            assert _read(historical) == [1]
+            refreshed = historical.copy_with_latest_schema()
+            assert refreshed.field_names == ['id', 'extra']
+            assert _read(refreshed) == [1]
+            assert historical.field_names == ['id']
+        assert _read(current) == [1, 2]
+    captured = removed.copy_with_snapshot(original.snapshot(1)).metadata_reader().pinned_view()
+    worker = pickle.loads(pickle.dumps(captured)).restore(current)
+    for source in (removed, pickle.loads(pickle.dumps(removed)), worker):
+        refreshed = source.copy_with_latest_schema()
+        assert refreshed.field_names == ['id', 'extra']
+        assert 'read.parallelism' not in refreshed.table_schema.options
+
+
 def test_native_writer_and_reader_share_filesystem_table(tmp_path):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
     from pypaimon.table.table import Table

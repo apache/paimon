@@ -65,9 +65,12 @@ def _with_snapshot(table, builder, *, search=None):
         return builder.with_snapshot(search._native_snapshot)
     if '_read_snapshot' not in vars(table):
         return builder
-    snapshot = table._read_snapshot
+    return builder.with_snapshot(_native_snapshot(table, table._read_snapshot))
+
+
+def _native_snapshot(table, snapshot):
     if snapshot is None:
-        return builder.with_snapshot(None)
+        return None
 
     from pypaimon_rust.datafusion import Snapshot
     from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
@@ -76,7 +79,7 @@ def _with_snapshot(table, builder, *, search=None):
     # Share Rust's metadata verification across stages, never across processes.
     cache = vars(table).setdefault('_native_read_snapshot', _ProcessLocalHandles())
     value = JSON.to_json(snapshot)
-    return builder.with_snapshot(cache.get_or_create(value, lambda: Snapshot._from_json(value)))
+    return cache.get_or_create(value, lambda: Snapshot._from_json(value))
 
 
 def _configure_native_read_builder(builder, predicate, limit, projection,

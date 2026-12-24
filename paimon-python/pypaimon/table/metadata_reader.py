@@ -35,11 +35,13 @@ class _PinnedReadView:
     snapshot: Optional["Snapshot"]
     branch: str
     full_scan: bool = False
+    dynamic_option_keys: tuple = ()
 
     def restore(self, table: "Table") -> "Table":
         if table.current_branch() != self.branch:
             table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
+        view._applied_dynamic_options = {key: self.schema.options.get(key) for key in self.dynamic_option_keys}
         view._read_snapshot = self.snapshot
         if self.full_scan:
             view._read_full_scan = True
@@ -73,7 +75,8 @@ class TableMetadataReader:
         if not table.is_snapshot_pinned():
             raise ValueError("The table has no pinned read view")
         return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch(),
-                               getattr(table, '_read_full_scan', False))
+                               getattr(table, '_read_full_scan', False),
+                               tuple(getattr(table, '_applied_dynamic_options', ())))
 
     def consumers(self):
         return self._table.consumer_manager().consumers()

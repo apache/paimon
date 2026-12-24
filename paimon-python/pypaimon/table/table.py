@@ -159,10 +159,10 @@ class Table(ABC):
 
     def copy_with_latest_schema(self) -> "Table":
         """Refresh the write schema without changing the branch or effective options."""
-        return self.metadata_reader().copy_with_latest_schema()
+        raise self._unsupported("schema refresh")
 
     def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout):
-        return self.metadata_reader().with_snapshot_schema(snapshot, use_snapshot_layout=use_snapshot_layout)
+        raise self._unsupported("snapshot schemas")
 
     def path_factory(self):
         return self.metadata_reader().path_factory()
