@@ -19,7 +19,7 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-from pypaimon.catalog.rust_catalog import native_table_type, validate_tag_retention
+from pypaimon.catalog.rust_catalog import validate_tag_retention
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
@@ -40,15 +40,29 @@ def _schema(value):
 class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
-    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None):
-        self.table_type = native_table_type(table_schema.options)
-        self.is_format_table = self.table_type == 'format-table'
-        self.is_object_table = self.table_type == 'object-table'
-        self.is_file_store_table = self.table_type in ('table', 'materialized-table')
+    is_file_store_table = True
+    _is_iceberg_table = False
+
+    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *, table_type=None):
+        # Building an ordinary file-store view from a schema needs no SDK import.
+        if table_type is not None or 'type' in table_schema.options:
+            from pypaimon_rust import TableType
+
+            table_type = table_type or TableType(table_schema.options['type'])
+            self.is_format_table = table_type is TableType.FORMAT_TABLE
+            self.is_object_table = table_type is TableType.OBJECT_TABLE
+            self.is_file_store_table = table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
+            self._is_iceberg_table = table_type is TableType.ICEBERG_TABLE
+        self._table_type = table_type
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
         if self.is_object_table and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(TableSchema.from_json(self._native_table().schema_json()), native=True)
+
+    @property
+    def table_type(self):
+        from pypaimon_rust import TableType
+        return self._table_type or TableType.TABLE
 
     def location(self):
         return self.table_path
@@ -87,7 +101,7 @@ class RustTable(Table):
         applied = {**getattr(self, '_applied_dynamic_options', {}), **options}
         pinned = self.is_snapshot_pinned() and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
-        if self.table_type == 'iceberg-table':
+        if self._is_iceberg_table:
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         else:
             schema = copy_native_schema(self, applied, resolve=resolve_time_travel and not pinned)
@@ -96,7 +110,7 @@ class RustTable(Table):
             identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
                                            branch=options['branch'])
             env = env.copy(identifier)
-        view = RustTable(self.file_io, identifier, self.table_path, schema, env)
+        view = RustTable(self.file_io, identifier, self.table_path, schema, env, table_type=self._table_type)
         view._applied_dynamic_options = applied
         if not self.is_file_store_table:
             validate_simple_table_read(view)
@@ -111,7 +125,7 @@ class RustTable(Table):
 
     def new_read_builder(self):
         from pypaimon.read.read_builder import ReadBuilder
-        if self.table_type == 'iceberg-table':
+        if self._is_iceberg_table:
             raise self._unsupported("read")
         return ReadBuilder(self)
 
@@ -136,7 +150,8 @@ class RustTable(Table):
         file_io = FileIO.get(path, Options(file_io_options or {}))
         options = _options_to_native(file_io.properties.to_map())
         native = Table.from_path(path, options=options)
-        table = cls(file_io, cls._path_identifier(path), path, TableSchema.from_json(native.schema_json()))
+        table = cls(file_io, cls._path_identifier(path), path, TableSchema.from_json(native.schema_json()),
+                    table_type=native.table_type())
         _retain_path_table(table, options, native)
         return table
 

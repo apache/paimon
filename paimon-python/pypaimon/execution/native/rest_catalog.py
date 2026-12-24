@@ -43,7 +43,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.catalog.rust_catalog import (
-    RustCatalog, identifier_pair, json_array, native_table_type, partition_rows, schema_json)
+    RustCatalog, identifier_pair, json_array, partition_rows, schema_json)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 
@@ -312,23 +312,26 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
             self._fuse_resolver = FusePathResolver(self.context.options, self.rest_api)
 
     @staticmethod
-    def create(file_io, table_path, table_schema, catalog_environment):
+    def create(file_io, table_path, table_schema, catalog_environment, *, table_type=None):
         from pypaimon.table.rust_table import RustTable
-        return RustTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
+        return RustTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment,
+                         table_type=table_type)
 
     def load_table(self, identifier, internal_file_io, external_file_io, metadata_loader):
+        from pypaimon_rust import TableType
         metadata = metadata_loader(identifier)
         options = metadata.schema.options
+        table_type = TableType(options.get(CoreOptions.TYPE.key(), TableType.TABLE))
         path = options[CoreOptions.PATH.key()]
         file_io = external_file_io if metadata.is_external else internal_file_io
         # External file-store tables bind their own storage. Format and object
         # tables use the REST response to restore the native table on workers.
-        standalone = metadata.is_external and native_table_type(options) not in ("format-table", "object-table")
+        standalone = metadata.is_external and table_type not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)
         environment = CatalogEnvironment(
             identifier, metadata.uuid, None if standalone else self.catalog_loader(),
             supports_version_management=True, rest_table_response=metadata.rest_table_response,
             catalog_context=self.context)
-        return self.create(file_io(path), path, metadata.schema, environment)
+        return self.create(file_io(path), path, metadata.schema, environment, table_type=table_type)
 
     def file_io_for_data(self, table_path: str, identifier: Identifier):
         """
@@ -376,8 +379,7 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
             except BadRequestException as e:
                 raise IllegalArgumentError(str(e)) from e
         if not table.is_file_store_table:
-            name = {"format-table": "FormatTable", "object-table": "ObjectTable",
-                    "iceberg-table": "IcebergTable"}[table.table_type]
+            name = table.table_type.name.title().replace('_', '')
             raise ValueError(f"drop_partitions is not supported for table type '{name}'.")
         commit = table.new_batch_write_builder().new_commit()
         try:

@@ -53,6 +53,7 @@ def _prepare(builder, data):
 
 @pytest.mark.parametrize('managed', [False, True])
 def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, managed):  # noqa: F811
+    from pypaimon_rust import TableType
     cat, server = rest_catalog
     schema = pa.schema([('id', pa.int64()), ('dt', pa.string())])
     cat.create_table('default.t', Schema.from_pyarrow_schema(
@@ -71,6 +72,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         table = cat.get_table('default.t')
         assert type(table) is RustTable
         base = _native_table(table)
+        assert table.table_type is base.table_type() is TableType.FORMAT_TABLE
         assert base is _native_table(table, for_write=True)
         with pytest.raises(ValueError, match='metastore.partitioned-table'):
             table.copy({'metastore.partitioned-table': None if managed else 'true'})
@@ -103,6 +105,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
 
 
 def test_native_table_types_share_builders(tmp_path):
+    from pypaimon_rust import TableType
     from pypaimon.read.read_builder import ReadBuilder
     from pypaimon.write.write_builder import BatchWriteBuilder
 
@@ -110,15 +113,19 @@ def test_native_table_types_share_builders(tmp_path):
     catalog.create_database('default', True)
     fields = pa.schema([('id', pa.int64())])
     assert RustTable.__bases__ == (Table,)
-    for name, schema in [
-            ('plain', Schema.from_pyarrow_schema(fields)),
-            ('fmt', Schema.from_pyarrow_schema(fields, options={'type': 'format-table', 'file.format': 'parquet'})),
-            ('obj', Schema(options={'type': 'object-table'}))]:
+    for name, kind, schema in [
+            ('plain', TableType.TABLE, Schema.from_pyarrow_schema(fields)),
+            ('fmt', TableType.FORMAT_TABLE, Schema.from_pyarrow_schema(
+                fields, options={'type': 'format-table', 'file.format': 'parquet'})),
+            ('obj', TableType.OBJECT_TABLE, Schema(options={'type': 'object-table'}))]:
         identifier = 'default.' + name
         catalog.create_table(identifier, schema, False)
         table = catalog.get_table(identifier)
         assert type(table) is RustTable
-        assert type(table.copy({})) is RustTable
+        view = table.copy({})
+        assert type(view) is RustTable
+        assert table.table_type is view.table_type is kind
+        assert pickle.loads(pickle.dumps(view)).table_type is kind
         with pytest.raises(ValueError, match="table type"):
             table.copy_without_time_travel({'type': 'iceberg-table'})
         assert type(table.new_read_builder()) is ReadBuilder

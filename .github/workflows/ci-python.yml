@@ -88,6 +88,7 @@ jobs:
             a9ff8fbb47fadf7c704e06b27bed240413538eb0  # paimon-rust #1836
             beb65de4074bfe944083068a54d30d343d6f7ccd  # paimon-rust #1834
             49d6379a65d46cd7e290cc5b9b35e8c243955703  # paimon-rust #1835
+            39d99ad5f95b94d8e3c26154ecdba31684d9bf53  # paimon-rust #1835
             383fbfd76fba8e209ea674f2bb2cb5a3321b5312  # paimon-rust #1837
           )
           # The container runs as a different user from the checkout owner.
