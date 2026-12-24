@@ -33,6 +33,7 @@ import org.apache.paimon.mergetree.compact.KvCompactionManagerFactory;
 import org.apache.paimon.metrics.MetricGroupImpl;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.metrics.BlobFetchMetrics;
+import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.operation.metrics.WriterBufferMetric;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -174,6 +175,7 @@ public class AbstractFileStoreWriteCloseTest {
         CacheKey page = CacheKey.forPosition(new Path("lookup.sst"), 0, 8, false);
         write.cacheManager.getPage(page, ignored -> new byte[8]);
         AtomicBoolean metricClosed = new AtomicBoolean();
+        AtomicBoolean scanMetricClosed = new AtomicBoolean();
         MetricRegistry metricRegistry =
                 (groupName, variables) ->
                         new MetricGroupImpl(groupName, variables) {
@@ -181,6 +183,9 @@ public class AbstractFileStoreWriteCloseTest {
                             public void close() {
                                 if (WriterBufferMetric.GROUP_NAME.equals(groupName)) {
                                     metricClosed.set(true);
+                                }
+                                if (ScanMetrics.RESTORE_GROUP_NAME.equals(groupName)) {
+                                    scanMetricClosed.set(true);
                                 }
                             }
                         };
@@ -225,6 +230,7 @@ public class AbstractFileStoreWriteCloseTest {
         assertThatThrownBy(write::close).hasMessage("writer close failed");
         assertThat(write.cacheManager.contains(page)).isFalse();
         assertThat(metricClosed).isTrue();
+        assertThat(scanMetricClosed).isTrue();
         assertThat(factoryClosed).isTrue();
     }
 
