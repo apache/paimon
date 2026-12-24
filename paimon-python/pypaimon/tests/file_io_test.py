@@ -943,7 +943,8 @@ class RangeReadSessionTest(unittest.TestCase):
                     patch.object(session.executor, 'map', wraps=session.executor.map) as mapped:
                 result = io.read_ranges_coalesced(ranges, 24, _session=session)
             self.assertEqual([(path.encode() * 32)[i:i + 1] for path, i, _ in ranges], result)
-            return len(mapped.call_args.args[1])
+            _, scheduled_lanes = mapped.call_args[0]
+            return len(scheduled_lanes)
 
         self.assertEqual(24, lanes(hot))
         self.assertEqual(24, lanes(hot + [('cold', 0, 1)]))
