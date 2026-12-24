@@ -289,7 +289,9 @@ def test_pk_row_kind_limit_is_global_across_snapshot_and_delta_splits(tmp_path):
     # conceal extra rows or payload reads in the core row-kind path.
     fields = [field for field in table.fields if field.name in ('id', 'payload')]
     rust_splits = [native_split_from_python(split) for split in splits]
-    reader = native_read(table, rust_splits, read_type=fields, include_row_kind=True, limit=1)
+    from pypaimon.read.table_read import TableRead
+    read = TableRead(table, None, fields, include_row_kind=True, limit=1)
+    reader = native_read(read, rust_splits)
     try:
         rows = [row for batch in reader for row in batch.to_pylist()]
     finally:

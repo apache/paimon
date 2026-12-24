@@ -52,8 +52,7 @@ read = SimpleNamespace(
     _parquet_row_group_cache=request,
     _output_arrow_schema=lambda splits: schema,
     _resolve_parallelism=lambda value, count: 1,
-    _resolve_blob_parallelism=lambda value: 1,
-    _batches_to_arrow=lambda batches, output_schema: pa.Table.from_batches(batches, schema=output_schema))
+    _resolve_blob_parallelism=lambda value: 1)
 with patch('pypaimon.read.read_dispatch._native_read_execution',
            return_value=SimpleNamespace(read_batches=lambda *args, **kwargs: [batch])):
     assert to_arrow(read, [object()]).to_pydict() == {'value': [7]}

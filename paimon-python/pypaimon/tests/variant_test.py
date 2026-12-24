@@ -59,7 +59,6 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.variant_shredding import (
     VARIANT_ARROW_TYPE,
@@ -1503,11 +1502,8 @@ class TestVariantPaimonTable(unittest.TestCase):
                 splits = builder.new_scan().plan().splits()
                 self.assertTrue(splits)
                 read = builder.new_read()
-                kwargs = NativeTableRead(read)._read_kwargs()
-                self.assertEqual(
-                    [field.name for field in kwargs['read_type']], projection)
-                self.assertNotIn('nested_projection', kwargs)
-                field = next(field for field in kwargs['read_type']
+                self.assertEqual([field.name for field in read.read_type], projection)
+                field = next(field for field in read.read_type
                              if field.name == column)
                 self.assertEqual(
                     field.type.fields[0].description,

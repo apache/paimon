@@ -32,7 +32,7 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.execution.native.read.table_read import (_prepare_native_read, native_read)
+from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.split_adapter import (native_split_from_python)
 from pypaimon.schema.schema_change import SchemaChange
@@ -381,8 +381,8 @@ class NativePlanIntegrationTest(unittest.TestCase):
         plan = builder.new_scan().plan()
         self.assertEqual(len(plan.splits()), 4)
 
-        with patch('pypaimon.execution.native.read.table_read._prepare_native_read',
-                   wraps=_prepare_native_read) as prepare, \
+        with patch('pypaimon.execution.native.read.table_read.native_read',
+                   wraps=native_read) as prepare, \
                 patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader was used')):
@@ -396,8 +396,8 @@ class NativePlanIntegrationTest(unittest.TestCase):
         ])
         prepare.assert_called_once()
 
-        with patch('pypaimon.execution.native.read.table_read._prepare_native_read',
-                   wraps=_prepare_native_read) as prepare, \
+        with patch('pypaimon.execution.native.read.table_read.native_read',
+                   wraps=native_read) as prepare, \
                 patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader was used')):
@@ -1529,8 +1529,8 @@ class NativePlanIntegrationTest(unittest.TestCase):
         native_table = self.cat.get_table('default.pt_t')
         builder = native_table.new_read_builder()
         plan = builder.new_scan().plan()
-        with patch('pypaimon.execution.native.read.table_read._prepare_native_read',
-                   wraps=_prepare_native_read) as prepare:
+        with patch('pypaimon.execution.native.read.table_read.native_read',
+                   wraps=native_read) as prepare:
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
         prepare.assert_called_once()
         self.assertEqual(sorted(rows, key=lambda row: row['k']), [

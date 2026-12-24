@@ -27,6 +27,7 @@ import pyarrow
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.read.plan import Plan
+from pypaimon.read.read_support import _batches_to_arrow
 from pypaimon.read.reader.field_indices import blob_field_indices
 from pypaimon.read.split import Split
 from pypaimon.read.scan_stats import ScanStats
@@ -212,7 +213,7 @@ def to_arrow(
         native_batches = native.read_batches(
             splits, schema, parallelism=_native_arrow_parallelism(self, parallelism, effective),
             blob_parallelism=blob_parallelism, ordered=True)
-        return self._batches_to_arrow(require_native(native_batches, 'Arrow read'), schema)
+        return _batches_to_arrow(require_native(native_batches, 'Arrow read'), schema)
 
     from pypaimon.execution.python.read.table_read import PythonTableRead
     return PythonTableRead(self)._materialize(splits, schema, parallelism, effective_bp)

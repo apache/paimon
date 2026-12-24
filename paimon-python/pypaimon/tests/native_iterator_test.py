@@ -257,11 +257,12 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     assert result == [((value,), RowKind.INSERT) for value in [1, 2, 3]]
     native.assert_called_once()
     transported = [getattr(split, '_native_split', split) for split in splits + splits]
-    assert native.call_args.args == (read.table, transported)
-    assert native.call_args.kwargs['limit'] == 3
+    config, received = native.call_args.args
+    assert config.table is read.table and received == transported
+    assert config.limit == 3
     assert native.call_args.kwargs['parallelism'] == 1
     assert native.call_args.kwargs['ordered'] is True
-    assert native.call_args.kwargs['include_row_kind'] is True
+    assert config.include_row_kind is True
     assert batches.closed
     assert read.limit == 3
 

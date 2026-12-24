@@ -81,10 +81,10 @@ def test_bound_read_uses_live_configuration_and_selected_executor(table, backend
     schema = read._output_arrow_schema(splits)
     closed = []
 
-    def native_batches(*args, **kwargs):
-        values = [1, 2, 3][:kwargs['limit']]
+    def native_batches(config, splits, **kwargs):
+        values = [1, 2, 3][:config.limit]
         batch = pa.record_batch([pa.array(values, type=pa.int32())], names=['id'])
-        if kwargs.get('include_row_kind'):
+        if config.include_row_kind:
             batch = pa.record_batch(
                 [pa.array(['+I'] * len(values)), batch.column(0)], names=['rowkind', 'id'])
 
@@ -107,7 +107,7 @@ def test_bound_read_uses_live_configuration_and_selected_executor(table, backend
     assert read.limit == 2 and not read.include_row_kind and read._row_kind_column == '_row_kind'
     if backend == 'native':
         native.assert_called_once()
-        assert native.call_args[1]['limit'] == 2
+        assert native.call_args[0][0].limit == 2
         python.assert_not_called()
         assert closed == [True]
     else:

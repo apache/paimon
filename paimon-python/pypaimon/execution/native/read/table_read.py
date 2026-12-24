@@ -24,13 +24,11 @@ import pyarrow
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate import Predicate
 from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField
 
 _NATIVE_READ_FILE_FORMATS = frozenset({
     CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
@@ -41,50 +39,17 @@ _NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIV
 _NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
 
 
-def _prepare_native_read(table, predicate: Optional[Predicate] = None,
-                         limit: Optional[int] = None,
-                         projection: Optional[List[str]] = None,
-                         blob_parallelism: Optional[int] = None,
-                         read_type: Optional[List[DataField]] = None,
-                         include_row_kind: bool = False, for_merge: bool = False):
-    """Create the configured Core reader entrypoint."""
+def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
+    """Apply the public read configuration once and stream from Rust."""
     if not runtime.native_runtime_available():
-        raise RuntimeError(
-            "native.enabled needs the pypaimon-rust extension")
-    if read_type is None:
-        from pypaimon.read.read_builder import ReadBuilder
-        resolved = ReadBuilder(table)
-        if projection is not None:
-            resolved.with_projection(projection)
-        read_type = resolved.read_type()
+        raise RuntimeError("native.enabled needs the pypaimon-rust extension")
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), predicate, limit, projection,
-        read_type=read_type,
-        include_row_kind=include_row_kind)
+        native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
+        read_type=read.read_type, include_row_kind=read.include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
-    reader = builder._new_merge_read() if for_merge else builder.new_read()
-    return reader.read_arrow
-
-
-def native_read(table, splits, predicate: Optional[Predicate] = None,
-                limit: Optional[int] = None,
-                projection: Optional[List[str]] = None,
-                blob_parallelism: Optional[int] = None,
-                read_type: Optional[List[DataField]] = None,
-                include_row_kind: bool = False,
-                parallelism: int = 1,
-                ordered: bool = False, for_merge: bool = False):
-    """Run one Core read; ``ordered`` retains the supplied split order."""
-    read_splits = _prepare_native_read(
-        table,
-        predicate=predicate,
-        limit=limit,
-        projection=projection,
-        blob_parallelism=blob_parallelism,
-        read_type=read_type,
-        include_row_kind=include_row_kind, for_merge=for_merge)
-    return read_splits(splits, parallelism=parallelism, ordered=ordered)
+    reader = builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
+    return reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
 
 
 class NativeTableRead:
@@ -133,29 +98,11 @@ class NativeTableRead:
         effective = 1 if parallelism is None else parallelism
         try:
             batches = native_read(
-                read.table, rust_splits,
-                parallelism=effective,
-                ordered=ordered,
-                **self._read_kwargs(blob_parallelism))
+                read, rust_splits, parallelism=effective, ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             raise
         return self.convert_batches(batches, schema)
-
-    def _read_kwargs(self, blob_parallelism=None):
-        read = self._read
-        kwargs = {
-            'predicate': read.predicate,
-            'limit': read.limit,
-        }
-        if blob_parallelism is not None:
-            kwargs['blob_parallelism'] = blob_parallelism
-        kwargs['read_type'] = read.read_type
-        if vars(read).get('_for_merge'):
-            kwargs['for_merge'] = True
-        if read.include_row_kind:
-            kwargs['include_row_kind'] = True
-        return kwargs
 
     def convert_batches(self, batches, schema):
         read = self._read

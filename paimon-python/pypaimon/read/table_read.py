@@ -264,11 +264,6 @@ class TableRead(source.TableRead):
         from pypaimon.read.read_dispatch import to_arrow
         return to_arrow(self, splits, parallelism, blob_parallelism)
 
-    @staticmethod
-    def _batches_to_arrow(batches, schema, allow_type_cast: bool = False):
-        from pypaimon.read.read_support import _batches_to_arrow
-        return _batches_to_arrow(batches, schema, allow_type_cast)
-
     @property
     def nested_name_paths(self):
         if self.output_projection is None:
