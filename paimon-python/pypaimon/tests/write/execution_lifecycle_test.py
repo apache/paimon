@@ -60,10 +60,7 @@ def test_native_commit_never_constructs_python_resources(native_bridge, operatio
         commit.add_commit_callback(callback)
         if operation in ('commit', 'overwrite'):
             commit.commit([_message()])
-            if operation == 'overwrite':
-                native_bridge.commit.assert_called_once_with(['wire-message'])
-            else:
-                native_bridge.commit.assert_called_once_with(BATCH_COMMIT_IDENTIFIER, ['wire-message'])
+            native_bridge.commit.assert_called_once_with(['wire-message'])
         elif operation == 'abort':
             commit.abort([_message()])
             native_bridge.abort.assert_called_once_with(['wire-message'])

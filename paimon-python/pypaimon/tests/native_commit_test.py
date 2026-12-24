@@ -434,7 +434,7 @@ def test_publication_response_loss_does_not_duplicate_or_delete_files(
     if overwrite:
         builder.overwrite()
     messages = _prepare(builder, [{'id': 1, 'pt': None}])
-    native = create_native_commit(table, builder.commit_user, builder.static_partition)
+    native = create_native_commit(table, builder.commit_user, builder.static_partition, batch=True)
     proxy = Mock(wraps=native)
 
     def publish_then_fail(*args):

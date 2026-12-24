@@ -92,11 +92,11 @@ def test_native_truncate_publication_error_never_retries_or_aborts(tmp_path, ope
 def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_path):
     table = _table(tmp_path)
     commit = table.new_batch_write_builder().new_commit()
-    stream, batch = Mock(), Mock()
+    batch = Mock()
     try:
         with patch(
                 'pypaimon.execution.native.write.native_commit.create_native_commit',
-                side_effect=[stream, batch]) as create, \
+                return_value=batch) as create, \
                 patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages', return_value=[]), \
                 patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=True), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
@@ -106,16 +106,17 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
             # Java truncatePartitions does not consume the one-shot batch commit.
             commit.table = table.copy({'snapshot.ignore-empty-commit': 'false'})
             commit.commit([])
-        stream.abort.assert_called_once_with([])
-        stream.close.assert_called_once_with()
+        batch.abort.assert_called_once_with([])
+        batch.close.assert_not_called()
         batch.truncate_partitions.assert_called_once_with([{'pt': 'a'}])
         batch.commit.assert_called_once_with([])
-        assert create.call_args_list[1][1] == {'batch': True}
+        create.assert_called_once_with(table, commit.commit_user, None, batch=True)
         fallback.assert_not_called()
         with pytest.raises(RuntimeError, match='one-time'):
             commit.commit([])
     finally:
         commit.close()
+    batch.close.assert_called_once_with()
 
 
 def _bind_fuse(table, root, cached=False):

@@ -59,8 +59,6 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
         if overwrite_partition is not None:
             builder = builder.with_overwrite(overwrite_partition)
         return builder.new_commit()
-    # Append commits use the stream committer with the Python writer's identity;
-    # Python enforces each mode's lifecycle and empty-commit rules.
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 

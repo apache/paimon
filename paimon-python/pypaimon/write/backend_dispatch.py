@@ -129,10 +129,9 @@ def create_write(table, commit_user, static_partition=None, stream=False,
 def create_postpone_bucket_planner(table, known_num_buckets=None):
     """Resolve metadata before Ray materializes or writes any input."""
     if table.options.native_write_enabled():
-        def prepare():
-            from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
-            return create_native_postpone_bucket_planner(table, known_num_buckets)
-        return require_native(try_prepare_native(prepare), 'postpone bucket planning')
+        from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
+        return require_native(try_prepare_native(
+            create_native_postpone_bucket_planner, table, known_num_buckets), 'postpone bucket planning')
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
     return PythonPostponeBucketPlanner(table, known_num_buckets=known_num_buckets)
 
@@ -140,10 +139,9 @@ def create_postpone_bucket_planner(table, known_num_buckets=None):
 def create_input_router(table, bucket_plan=None):
     """Select bucket routing before a distributed task receives input rows."""
     if table.options.native_write_enabled():
-        def prepare():
-            from pypaimon.execution.native.write.input_routing import create_native_input_router
-            return create_native_input_router(table, bucket_plan)
-        return require_native(try_prepare_native(prepare), 'fixed bucket routing')
+        from pypaimon.execution.native.write.input_routing import create_native_input_router
+        return require_native(try_prepare_native(
+            create_native_input_router, table, bucket_plan), 'fixed bucket routing')
     if bucket_plan is not None:
         from pypaimon.execution.python.write.input_routing import PostponeFixedBucketInputRouter
         return PostponeFixedBucketInputRouter(table, bucket_plan)
@@ -177,23 +175,9 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
 def load_postpone_bucket_metadata(table):
     """Select metadata planning before public bucket arithmetic consumes input."""
     if table.options.native_write_enabled():
-        def prepare():
-            from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
-            planner = create_native_postpone_bucket_planner(table)
-            return None if planner is None else planner.current_plan().as_dict()
-        return require_native(try_prepare_native(prepare), 'postpone bucket metadata')
+        return create_postpone_bucket_planner(table).current_plan().as_dict()
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
     return PythonPostponeBucketPlanner._load_bucket_metadata(table)
-
-
-def prepare_native_commit(owner, messages, *, batch=False):
-    if not owner.table.options.native_commit_enabled():
-        return None
-
-    def prepare():
-        from pypaimon.execution.native.write.commit import prepare_native_commit as prepare_commit
-        return prepare_commit(owner, messages, batch=batch)
-    return require_native(try_prepare_native(prepare), 'table commit')
 
 
 def prepare_native_write_operation(operation, table, commit_user, *args, **kwargs):
@@ -430,7 +414,7 @@ def abort_table_commit(owner, messages):
 
 
 def truncate_table_commit(owner, commit_identifier):
-    prepared = owner._prepare_native_commit([], batch=True)
+    prepared = owner._prepare_native_commit([])
     if prepared is not None:
         prepared[0].truncate_table(commit_identifier)
         return
@@ -438,7 +422,7 @@ def truncate_table_commit(owner, commit_identifier):
 
 
 def truncate_partitions_commit(owner, partitions, commit_identifier):
-    prepared = owner._prepare_native_commit([], batch=True)
+    prepared = owner._prepare_native_commit([])
     if prepared is not None:
         prepared[0].truncate_partitions(partitions, commit_identifier)
         return

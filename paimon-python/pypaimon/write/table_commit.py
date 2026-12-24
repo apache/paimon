@@ -19,7 +19,7 @@ from typing import Dict, List, Optional
 
 from pypaimon.table import Table, sink
 from pypaimon.write.backend_dispatch import (
-    abort_table_commit, close_table_commit, commit_table_messages, prepare_native_commit,
+    abort_table_commit, close_table_commit, commit_table_messages, try_prepare_native,
     truncate_partitions_commit, truncate_table_commit,
 )
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -64,8 +64,12 @@ class TableCommit:
         """Publish prepared messages while preserving files on any failure."""
         return commit_table_messages(self, commit_messages, commit_identifier, snapshot_properties)
 
-    def _prepare_native_commit(self, messages, *, batch=False):
-        return prepare_native_commit(self, messages, batch=batch)
+    def _prepare_native_commit(self, messages):
+        if not self.table.options.native_commit_enabled():
+            return None
+        from pypaimon.common.native_support import require_native
+        from pypaimon.execution.native.write.commit import prepare_native_commit
+        return require_native(try_prepare_native(prepare_native_commit, self, messages), 'table commit')
 
     def abort(self, commit_messages: List[CommitMessage]):
         """Delete explicitly abandoned, known-uncommitted files.
