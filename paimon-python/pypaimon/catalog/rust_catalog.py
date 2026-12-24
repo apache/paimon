@@ -174,7 +174,7 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
 
     def _load_data_table(self, identifier: Identifier):
         from pypaimon_rust import TableType
-        from pypaimon.execution.native.table import _retain_filesystem_table
+        from pypaimon.execution.native.table import retain_storage_table
         from pypaimon.table.rust_table import RustTable
 
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
@@ -191,7 +191,7 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
 
         environment = CatalogEnvironment(identifier=identifier, catalog_loader=self.catalog_loader())
         table = RustTable(self.file_io, identifier, table_path, table_schema, environment, table_type=table_type)
-        _retain_filesystem_table(table, self._native, native_table)
+        retain_storage_table(table, native_table, catalog=self._native)
         return table
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:

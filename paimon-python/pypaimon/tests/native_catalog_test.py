@@ -167,6 +167,40 @@ def test_rust_table_metadata_and_copies_use_native_handles(catalog):
         assert table.delete_tag('first')
 
 
+def test_native_copy_keeps_resolved_table_until_serialization(catalog):
+    from pypaimon.execution.native import table as native
+
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    _write(table, [{'id': 1}])
+    _write(table, [{'id': 2}])
+    view = table.copy({'scan.snapshot-id': '1'})
+    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
+            patch.object(native, '_load_rest_table', side_effect=AssertionError('reloaded REST')):
+        assert _read(view) == [1]
+        assert _native_table(view.copy({})) is _native_table(view)
+    assert _read(pickle.loads(pickle.dumps(view))) == [1]
+    assert _read(table) == [1, 2]
+
+
+def test_native_writer_and_reader_share_filesystem_table(tmp_path):
+    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.table.table import Table
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    _create(catalog)
+    source = catalog.get_table('default.t')
+    for table in (source, Table.from_path(source.location()), source.copy({'read.batch-size': '2'})):
+        handle = _native_table(table)
+        assert create_native_write_table(table) is handle
+        copied = table.copy({})
+        copied.table_schema.options.clear()
+        copied.table_schema.options.update(reversed(list(table.table_schema.options.items())))
+        assert create_native_write_table(copied) is handle
+    assert _native_table(source).schema().options() == source.table_schema.options
+
+
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
     from pypaimon.table.table import Table

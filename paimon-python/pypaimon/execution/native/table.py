@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Adapt a resolved public table to the optional Native execution runtime."""
+"""Bind a RustTable view to its catalog or filesystem in the current process."""
 
 import json
 import os
@@ -30,7 +30,7 @@ from pypaimon.common.options.options_utils import OptionsUtils
 
 
 def _native_blob_view_supported(table, read_names) -> bool:
-    """Resolve Blob views natively only when Python itself can resolve them."""
+    """A BLOB view needs a catalog that Rust can reconstruct on the worker."""
     if (not (table.options.blob_view_fields() & set(read_names))
             or not table.options.blob_view_resolve_enabled()):
         return True
@@ -40,21 +40,14 @@ def _native_blob_view_supported(table, read_names) -> bool:
         metastore = _catalog_metastore(loader)
         if metastore == 'filesystem':
             from pypaimon.catalog.rust_catalog import native_file_io_supported
-            return native_file_io_supported(table.file_io) and _table_catalog(table, None) is not None
+            return native_file_io_supported(table.file_io)
         return metastore == 'rest'
     # A catalogless resolved table has no context to resolve views, so native and
     # Python both retain the view struct values. If a catalog context is retained
     # without a loader, Python can resolve through it but Rust from_resolved_schema
-    # cannot, so fall back.
+    # cannot. Reject that execution mode.
     catalog_context = getattr(environment, 'catalog_context', None)
     return catalog_context() is None if callable(catalog_context) else True
-
-
-def _partition_fields(table):
-    """Ordered partition DataFields, used to decode the split partition bytes."""
-    schema = table.table_schema
-    by_name = {f.name: f for f in schema.fields}
-    return [by_name[name] for name in schema.partition_keys]
 
 
 def _catalog_metastore(loader) -> Optional[str]:
@@ -130,7 +123,7 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     return _catalog_context_options(table)
 
 
-def copy_native_schema(table, overrides, *, resolve):
+def copy_native_table(table, overrides, *, resolve):
     """Apply overrides in Rust without reopening storage for a schema-only copy."""
     from pypaimon_rust import TableSchema as NativeSchema
     from pypaimon.schema.table_schema import TableSchema
@@ -144,11 +137,12 @@ def copy_native_schema(table, overrides, *, resolve):
         selectors = table.table_schema.options.keys() | changes.keys()
         if not resolve or ('branch' not in changes and selectors.isdisjoint(SCAN_KEYS)):
             schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
-            return TableSchema.from_json(schema.to_json())
-    return TableSchema.from_json(_native_table(table).copy(changes).schema_json())
+            return TableSchema.from_json(schema.to_json()), None
+    native = _native_table(table).copy(changes)
+    return TableSchema.from_json(native.schema_json()), native
 
 
-def _resolved_schema_json(table) -> str:
+def _resolved_schema_json(table, *, for_write=False) -> str:
     """Preserve all effective table options as strings for Rust."""
     from pypaimon.common.json_util import JSON
     options = _options_to_native(table.table_schema.options)
@@ -157,7 +151,15 @@ def _resolved_schema_json(table) -> str:
         # such as "on" unchanged would disable authorization in Rust.
         options['query-auth.enabled'] = _option_value_to_string(OptionsUtils.convert_to_boolean(
             table.table_schema.options['query-auth.enabled']))
-    return JSON.to_json(table.table_schema.copy(new_options=options))
+    if for_write and table.is_file_store_table:
+        # Rust and Python have the same defaults. Only normalize explicit
+        # boolean spellings such as "off" before handing them to the writer.
+        for key in ('dynamic-partition-overwrite', 'snapshot.ignore-empty-commit',
+                    'row-tracking.partition-group-on-commit', 'data-evolution.row-sidecar.enabled'):
+            if key in options:
+                options[key] = _option_value_to_string(OptionsUtils.convert_to_boolean(table.table_schema.options[key]))
+    # Rust option maps have no iteration order. Equivalent copies share a handle.
+    return JSON.to_json(table.table_schema.copy(new_options=options), sort_keys=True)
 
 
 def _resolved_rest_table_response(table, identifier=None):
@@ -183,24 +185,14 @@ def _resolved_rest_table_response(table, identifier=None):
 class _NativeRestTableCache(_ProcessLocalHandles):
     """Reuse the unpinned table across views of one REST response."""
 
-    def get(self, response, database, table, options, token_loader=None, catalog=None):
-        from pypaimon_rust.datafusion import Table
-
+    def get(self, response, database, table, catalog, token_loader=None):
         def create():
             token = token_loader() if token_loader else None
-            if catalog is not None:
-                initial = None if token is None else (dict(token.token), token.expire_at_millis)
-                return catalog.table_from_rest_response(
-                    (database, table), response, initial_data_token=initial)
-            if token is None:
-                return Table.from_rest_response(
-                    response, database=database, table=table, rest_options=options)
-            return Table.from_rest_response_with_token(
-                response, database=database, table=table, rest_options=options,
-                data_token=dict(token.token), expires_at_millis=token.expire_at_millis)
+            initial = None if token is None else (dict(token.token), token.expire_at_millis)
+            return catalog.table_from_rest_response(
+                (database, table), response, initial_data_token=initial)
 
-        key = (response, database, table, tuple(sorted(options.items())), catalog)
-        return self.get_or_create(key, create)
+        return self.get_or_create((catalog, response, database, table), create)
 
 
 def _rest_data_token(table):
@@ -263,8 +255,8 @@ def _validate_native_fuse_binding(table):
     raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
 
 
-def _native_table(table, *, for_write=False):
-    """Reuse the catalog binding and FileIO for this schema and its options."""
+def _native_table(table, *, for_write=False, resolved=None):
+    """Bind the view once per process, retaining an already resolved Rust copy."""
     from pypaimon.table.table_factory import is_rust_table
 
     if not is_rust_table(table):
@@ -276,29 +268,40 @@ def _native_table(table, *, for_write=False):
         unsupported_native('custom Python catalog environment')
     identifier = _validate_native_fuse_binding(table) or table.identifier
     file_io_options = _resolved_schema_file_io_options(table)
+    if file_io_options is None and _catalog_metastore(environment.catalog_loader) != 'rest':
+        unsupported_native('this catalog or FileIO')
     options = _catalog_options(table) if file_io_options is None else file_io_options
     if for_write:
         options = _native_write_options(table, options)
 
     catalog = _table_catalog(table, options)
+    storage = _storage_key(table, catalog, options)
+    schema = _resolved_schema_json(table, for_write=for_write)
 
     def load():
-        return _load_native_table(table, identifier, options, use_catalog=file_io_options is None,
-                                  catalog=catalog)
+        if resolved is not None:
+            return resolved
+        if file_io_options is None:
+            return _load_rest_table(table, identifier, catalog, schema)
+        return _load_filesystem_table(table, catalog, options, schema, storage)
 
-    if catalog is not None:
-        # Reads of the same schema and options share a handle across snapshots.
-        return _table_handle(table, catalog, identifier, load)
-    return load()
+    if storage is None:
+        native = load()
+    else:
+        key = (storage, identifier.get_full_name(), environment.uuid, environment.rest_table_response, schema)
+        native = table._native_handle.get_or_create(key, load)
+    if table.current_branch() != 'main' and native.branch() != table.current_branch():
+        raise RuntimeError("Native table did not resolve the requested branch")
+    return native
 
 
-def _table_handle(table, catalog, identifier, create):
-    environment = table.catalog_environment
-    key = (catalog, identifier.get_full_name(), table.identifier.get_full_name(),
-           table.table_path, table.file_io, environment.uuid, environment.rest_table_response,
-           _resolved_schema_json(table))
-    handle = vars(table).setdefault('_native_handle', _ProcessLocalHandles())
-    return handle.get_or_create(key, create)
+def _storage_key(table, catalog, options):
+    if catalog is None:
+        binding = _resolved_table_cache_binding(table.table_path, options)
+        if binding is None:
+            return None
+        catalog = tuple(sorted(options.items())), binding
+    return catalog, table.table_path, table.identifier.get_full_name(), table.file_io
 
 
 def _resolved_table_cache_binding(path, options):
@@ -325,121 +328,60 @@ def _resolved_table_cache_binding(path, options):
 
 
 def _table_catalog(table, options):
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
-    from pypaimon.table.rust_table import RustTable
-
-    environment = table.catalog_environment
-    if type(table) is not RustTable or type(environment) is not CatalogEnvironment:
-        return None
-    if type(environment.catalog_loader) is not RustCatalogLoader:
-        return None
-    return environment.catalog_loader.native_catalog(options)
+    loader = table.catalog_environment.catalog_loader
+    return loader.native_catalog(options) if loader is not None else None
 
 
-def _retain_filesystem_table(table, catalog, native=None):
-    """Restore serialized views from their original schema, never the latest one."""
-    cache = vars(table.catalog_environment).setdefault('_native_filesystem_table', _ProcessLocalHandles())
-    key = (catalog, table.table_path, table.identifier.get_full_name(), table.file_io)
-
-    def create():
-        if native is not None:
-            return native
-        return catalog.table_from_resolved_schema(
-            (table.identifier.get_database_name(), table.identifier.get_table_name()),
-            native_filesystem_path(table.table_path), _resolved_schema_json(table), branch=table.current_branch())
-    base = cache.get_or_create(key, create)
-    if native is not None and 'query-auth.enabled' not in table.table_schema.options:
-        _table_handle(table, catalog, table.identifier, lambda: base)
-    return base
+def retain_storage_table(table, native, *, catalog=None, options=None):
+    """Keep the opened FileIO across option copies, but never serialize it to workers."""
+    storage = _storage_key(table, catalog, options)
+    if storage is None:
+        return
+    cache = table.catalog_environment._native_storage = _ProcessLocalHandles()
+    # A stored authorization option may need normalization before first use.
+    schema = None if 'query-auth.enabled' in table.table_schema.options else _resolved_schema_json(table)
+    cache.get_or_create(storage, lambda: (native, schema))
 
 
-def _retain_path_table(table, options, native=None):
-    from pypaimon_rust.datafusion import Table
+def _load_filesystem_table(table, catalog, options, schema, storage):
+    """Use the captured schema on workers without looking up the latest version."""
+    identifier = table.identifier
 
     def create():
-        if native is not None:
-            return native
-        return Table.from_resolved_schema(table.table_path, _resolved_schema_json(table),
-                                          branch=table.current_branch(), options=options)
+        if catalog is not None:
+            return catalog.table_from_resolved_schema(
+                (identifier.get_database_name(), identifier.get_table_name()),
+                native_filesystem_path(table.table_path), schema, branch=table.current_branch())
+        from pypaimon_rust.datafusion import Table
+        # Table.from_path accepts literal directory names, including "$branch_".
+        # Only catalog identifiers should be parsed as table and branch names.
+        identity = table.catalog_environment.identifier
+        names = {} if identity is None else {
+            'database': identity.get_database_name(), 'table': identity.get_table_name()}
+        return Table.from_resolved_schema(
+            table.table_path, schema, branch=table.current_branch(), options=options, **names)
 
-    cache = vars(table.catalog_environment).setdefault('_native_path_table', _ProcessLocalHandles())
-    binding = _resolved_table_cache_binding(table.table_path, options)
-    if binding is None:
+    cache = getattr(table.catalog_environment, '_native_storage', None)
+    if cache is None or storage is None:
         return create()
-    return cache.get_or_create((table.table_path, table.file_io, tuple(sorted(options.items())), binding), create)
+    base, original_schema = cache.get_or_create(storage, lambda: (create(), schema))
+    if original_schema == schema:
+        return base
+    return base.copy_with_resolved_schema(schema, branch=table.current_branch())
 
 
-def _load_native_table(table, identifier, options, *, use_catalog, catalog=None):
+def _load_rest_table(table, identifier, catalog, schema):
     rest_response = _resolved_rest_table_response(table, identifier)
     if rest_response is not None:
         cache = table.catalog_environment.__dict__.setdefault(
             '_native_rest_table_cache', _NativeRestTableCache())
-        rt = cache.get(
-            rest_response,
-            database=identifier.get_database_name(),
-            table=identifier.get_object_name(),
-            options=options,
-            token_loader=lambda: _rest_data_token(table), catalog=catalog)
-    elif not use_catalog and catalog is not None:
-        rt = _with_native_resolved_schema(table, _retain_filesystem_table(table, catalog))
-    elif not use_catalog and '_native_path_table' in vars(table.catalog_environment):
-        rt = _with_native_resolved_schema(table, _retain_path_table(table, options))
-    elif not use_catalog:
-        from pypaimon_rust.datafusion import Table
-        if (options.get('local-cache.dir')
-                and _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem'):
-            # A standalone Rust FileIO misses Python filesystem catalog
-            # fast-forward invalidations. Keep disk/shared caching for immutable
-            # data and indexes, excluding paths such as snapshot-N and schema-N.
-            whitelist = options.get('local-cache.whitelist', 'meta,global-index')
-            kinds = [name.strip() for name in whitelist.split(',')]
-            if '*' in kinds:
-                kinds = ['data', 'bucket-index', 'global-index', 'file-index']
-            options['local-cache.whitelist'] = ','.join(name for name in kinds if name != 'meta')
-        resolved = _resolved_schema_json(table)
-
-        def create():
-            return Table.from_resolved_schema(
-                table.table_path, resolved,
-                database=table.identifier.get_database_name(),
-                table=table.identifier.get_table_name(),
-                branch=table.current_branch(), options=options)
-
-        binding = _resolved_table_cache_binding(table.table_path, options)
-        if binding is not None:
-            # Ordinary read-option copies share this environment. Retain only
-            # the unpinned table/FileIO; each scan still discovers its snapshot.
-            cache = table.catalog_environment.__dict__.setdefault(
-                '_native_resolved_table_cache', _ProcessLocalHandles())
-            key = (table.table_path, table.identifier.get_full_name(), table.current_branch(),
-                   resolved, tuple(sorted(options.items())), table.file_io, binding)
-            rt = cache.get_or_create(key, create)
-        else:
-            rt = create()
+        rt = cache.get(rest_response, identifier.get_database_name(), identifier.get_object_name(),
+                       catalog, token_loader=lambda: _rest_data_token(table))
     else:
-        from pypaimon_rust.datafusion import PaimonCatalog
-        # The Python loader has already resolved /config, including typed
-        # FUSE options. Match RESTCatalogLoader.load() and reuse that context.
-        if catalog is None:
-            catalog = PaimonCatalog(options, config_required=False)
-        # REST may keep branch schemas in the catalog only. Load the base
-        # environment, then attach the schema/branch already resolved here.
-        rt = catalog.get_table((
-            identifier.get_database_name(), identifier.get_object_name()))
+        rt = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
         if rt.location() != table.table_path:
             raise RuntimeError('Native catalog resolved a different table location')
     if identifier != table.identifier:
-        # Construct the originally bound table, then use the existing copy API.
-        # Core retains its FileIO while resolving the branch's REST identity.
+        # The original branch owns the bound FUSE mount.
         rt = rt.copy({'branch': table.current_branch()})
-    if use_catalog:
-        rt = _with_native_resolved_schema(table, rt)
-    if table.current_branch() != 'main':
-        if rt.branch() != table.current_branch():
-            raise RuntimeError("Native table did not resolve the requested branch")
-    return rt
-
-
-def _with_native_resolved_schema(table, native_table):
-    return native_table.copy_with_resolved_schema(_resolved_schema_json(table), branch=table.current_branch())
+    return rt.copy_with_resolved_schema(schema, branch=table.current_branch())
