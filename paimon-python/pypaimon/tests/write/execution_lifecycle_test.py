@@ -228,6 +228,7 @@ def test_invalid_commit_configuration_fails_before_allocating_either_backend(
         core.assert_not_called()
 
 
+@pytest.mark.execution_defaults
 def test_native_writer_does_not_construct_python_writer_or_file_index(
         tmp_path):
     import pyarrow as pa
@@ -253,6 +254,7 @@ def test_native_writer_does_not_construct_python_writer_or_file_index(
     builder.new_write.return_value.close.assert_called_once_with()
 
 
+@pytest.mark.execution_defaults
 def test_native_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path):
     import pyarrow as pa
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
@@ -274,6 +276,7 @@ def test_native_row_id_updater_does_not_construct_python_updater_or_file_index(t
         updates, ['value'])
 
 
+@pytest.mark.execution_defaults
 def test_native_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     import pyarrow as pa
     from pypaimon.write.merge_types import WhenMatched, source_col

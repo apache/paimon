@@ -336,6 +336,7 @@ def test_training_validates_search_execution_options(frames, target):
 
 
 @pytest.mark.parametrize("target", ["to_torch", "to_contiguous_window_dataset"])
+@pytest.mark.python_read
 def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
     from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 

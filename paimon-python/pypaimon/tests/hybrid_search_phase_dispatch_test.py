@@ -25,7 +25,6 @@ import pytest
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.json_util import JSON
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.snapshot.snapshot import Snapshot
@@ -105,7 +104,7 @@ def test_native_routes_keep_public_builders_and_captured_metadata(search_table, 
     predicate = search_table.new_read_builder().new_predicate_builder().equal('body', 'keep')
     builder.with_filter(predicate)
     snapshot = Snapshot(3, 7, 0, 'base', 'delta', 2, 2, 'writer', 1, 'APPEND', 0) if captured else None
-    native_snapshot = None if snapshot is None else SimpleNamespace(_to_json=lambda: JSON.to_json(snapshot))
+    native_snapshot = snapshot
     native = Mock()
     native.route_builders.return_value = [SimpleNamespace(snapshot=lambda: native_snapshot) for _ in range(2)]
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_builder',
@@ -114,7 +113,7 @@ def test_native_routes_keep_public_builders_and_captured_metadata(search_table, 
                   side_effect=AssertionError('Resolved a captured snapshot again')):
         routes = try_native_hybrid_routes(builder)
     assert [route.route for route in routes] == builder._routes
-    assert all(route.search_builder._table._read_snapshot == snapshot for route in routes)
+    assert all(route.search_builder._native_snapshot == snapshot for route in routes)
     assert routes[0].search_builder._vector_column.name == 'embedding'
     assert routes[0].search_builder._query_vector == [1.0, 0.0]
     assert routes[0].search_builder._options == {'ivf.nprobe': '2'}
@@ -124,7 +123,7 @@ def test_native_routes_keep_public_builders_and_captured_metadata(search_table, 
     assert callable(routes[0].search_builder.new_vector_search_scan)
     assert callable(routes[1].search_builder.new_full_text_read)
     restored = pickle.loads(pickle.dumps(routes))
-    assert [route.search_builder._table._read_snapshot for route in restored] == [snapshot, snapshot]
+    assert [route.search_builder._native_snapshot for route in restored] == [snapshot, snapshot]
     assert '_read_snapshot' not in vars(search_table)
     native.route_builders.assert_called_once_with()
 

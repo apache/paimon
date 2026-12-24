@@ -32,10 +32,10 @@ pytestmark = pytest.mark.python_write
 
 @pytest.fixture
 def make_table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('default', True)
-
     def create(options=None, sequence_type=None, partitioned=False):
+        catalog = CatalogFactory.create({
+            'warehouse': str(tmp_path), 'native.enabled': (options or {}).get('write.native.enabled', 'false')})
+        catalog.create_database('default', True)
         arrow_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
             ('seq', sequence_type if sequence_type is not None else pa.int64()),

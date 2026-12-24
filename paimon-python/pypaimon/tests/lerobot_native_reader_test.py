@@ -59,6 +59,7 @@ def reader(table, **options):
         table.raw_table.copy(options), columns=["index", "value"])
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize("option", [None, "read.native.enabled", "scan.native-plan.enabled"])
@@ -91,6 +92,7 @@ def test_native_frame_lookup_keeps_residual_and_snapshot(frames, option):
         current.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_native_frame_lookup_preserves_tag_after_pickle(frames):
     frames.raw_table.create_tag("training")
@@ -107,6 +109,7 @@ def test_native_frame_lookup_preserves_tag_after_pickle(frames):
         restored.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_native_frame_lookup_in_spawn_worker(frames):
     current = reader(frames)
@@ -141,6 +144,7 @@ def test_explicit_python_keeps_cached_lookup_without_runtime(frames):
             current.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_native_plan_failure_does_not_restart_python_lookup(frames):
     current = reader(frames)
@@ -194,6 +198,7 @@ def test_indexed_reader_preserves_python_default_and_table_options(frames, avail
         current.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
@@ -215,6 +220,7 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
         current.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 @pytest.mark.parametrize("denied", [False, True])
 def test_native_lookup_preserves_query_authorization(frames, denied):
@@ -236,6 +242,7 @@ def test_native_lookup_preserves_query_authorization(frames, denied):
         current.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_pickled_native_reader_retains_snapshot_and_projection(frames):
     frames.add(pa.table({"index": [40], "value": [4]}))
@@ -255,6 +262,7 @@ def test_pickled_native_reader_retains_snapshot_and_projection(frames):
         restored.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult

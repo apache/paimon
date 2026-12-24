@@ -156,7 +156,8 @@ def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
     core.close.assert_called_once_with()
 
 
-def test_python_delete_matching_respects_independent_read_backend(tmp_path):
+@pytest.mark.python_read
+def test_python_delete_matching_uses_python_reader(tmp_path):
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                               'deletion-vectors.enabled': 'true'})
     builder = table.new_batch_write_builder()
@@ -168,8 +169,6 @@ def test_python_delete_matching_respects_independent_read_backend(tmp_path):
         writer.close()
         commit.close()
 
-    table = table.copy({'write.native.enabled': 'true', 'read.native.enabled': 'false',
-                        'scan.native-plan.enabled': 'false'})
     updater = table.new_batch_write_builder().new_update()
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 2)
     original_import = builtins.__import__

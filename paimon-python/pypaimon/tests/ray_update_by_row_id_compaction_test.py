@@ -57,7 +57,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
-        cls.catalog_options = {'warehouse': os.path.join(cls.tempdir, 'warehouse')}
+        # This suite injects retries into the Python FileStoreCommit and conflict rewriter.
+        cls.catalog_options = {'warehouse': os.path.join(cls.tempdir, 'warehouse'), 'native.enabled': False}
         cls.catalog = CatalogFactory.create(cls.catalog_options)
         cls.catalog.create_database('default', True)
         cls.initialized_here = not ray.is_initialized()

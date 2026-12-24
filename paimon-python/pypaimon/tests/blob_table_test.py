@@ -2848,6 +2848,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             )
 
     def test_blob_view_default_read_uses_upstream_file_io(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         from pypaimon import Schema
         from pypaimon.table.row.blob import BlobViewStruct
 
@@ -5646,6 +5647,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 result.column('picture').to_pylist(), [b'raw-payload-9'])
 
     def test_blob_view_as_descriptor_get_blob_uses_upstream_file_io(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         """blob-as-descriptor=true still must read source .blob with source FileIO.
 
         Stage 1 retains each BlobViewStruct so get_blob().to_data() can select

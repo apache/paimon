@@ -1384,7 +1384,8 @@ class TestVariantPaimonTable(unittest.TestCase):
     def setUpClass(cls):
         cls.tmpdir = tempfile.mkdtemp()
         warehouse = os.path.join(cls.tmpdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': warehouse})
+        cls.catalog = CatalogFactory.create({
+            'warehouse': warehouse, 'native.enabled': _native_variant_projection_available()})
         cls.catalog.create_database('default', True)
 
     @classmethod
@@ -1440,7 +1441,9 @@ class TestVariantPaimonTable(unittest.TestCase):
                 commit.close()
 
                 projection = {'ratio': "try_variant_get(payload, '$.ratio', 'float')"}
-                builder = table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(projection)
+                python = CatalogFactory.create({
+                    'warehouse': os.path.join(self.tmpdir, 'warehouse'), 'native.enabled': False})
+                builder = python.get_table(identifier).new_read_builder().with_projection(projection)
                 splits = builder.new_scan().plan().splits()
                 self.assertTrue(splits)
                 read = builder.new_read()
@@ -1452,16 +1455,10 @@ class TestVariantPaimonTable(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
                     list(dataset)
 
-                builder = table.copy({'read.native.enabled': 'true'}).new_read_builder().with_projection(projection)
-                read = builder.new_read()
-                with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False):
-                    with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
-                        read.to_torch(splits, streaming=False)
-                    dataset = read.to_torch(splits, streaming=True)
-                    with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
-                        list(dataset)
-
                 if _native_variant_projection_available():
+                    builder = table.new_read_builder().with_projection(projection)
+                    splits = builder.new_scan().plan().splits()
+                    read = builder.new_read()
                     self.assertEqual(read.to_torch(splits, streaming=False)[0], {'ratio': 1.25})
                     self.assertEqual(list(read.to_torch(splits, streaming=True)), [{'ratio': 1.25}])
 

@@ -48,6 +48,7 @@ _ROWS = [dict(id=i, pt='a', value=i * 10, payload=('blob-%d' % i).encode()) for 
 @pytest.mark.parametrize('vector,format_', [
     (False, 'orc'), (False, 'parquet'), (True, 'orc'), (True, 'parquet'), (True, 'Parquet'),
 ])
+@pytest.mark.execution_defaults
 def test_update_delegates_vector_formats_to_native_writer(tmp_path, vector, format_):
     from pypaimon.execution.native.write.native_update import create_native_update
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})

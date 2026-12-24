@@ -2077,12 +2077,17 @@ class JavaPyReadWriteTest(unittest.TestCase):
         snapshot_after = table.new_read_builder().new_scan().plan().snapshot_id
         self.assertGreater(snapshot_after, snapshot_before)
 
+        # Java accepts a dedicated BLOB range contained in the compacted data
+        # range. Verify the update still addresses the same row after compaction.
         tc = wb.new_commit()
         try:
-            with self.assertRaises(RuntimeError):
-                tc.commit(stale_commit_msgs)
+            tc.commit(stale_commit_msgs)
         finally:
             tc.close()
+        reader = table.new_read_builder().with_projection(['_ROW_ID', 'f2'])
+        rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        self.assertEqual([50], [row['_ROW_ID'] for row in rows.to_pylist()
+                                if row['f2'] == b'blob50-updated'])
 
     @parameterized.expand(get_file_format_params())
     def test_read_data_evolution_table(self, file_format):

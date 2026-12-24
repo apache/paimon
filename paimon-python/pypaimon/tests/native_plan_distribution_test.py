@@ -468,6 +468,7 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
                 self._read(table, native, slice_=(0, 1))
 
 
+@pytest.mark.python_plan
 class SlicedDeletionVectorLimitTest(_DistributionFixture, unittest.TestCase):
     """Reader correctness also runs when the optional Rust package is absent."""
 

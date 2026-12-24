@@ -35,9 +35,8 @@ from pypaimon.table.system.system_table_loader import load
 from pypaimon.tests import native_plan_rest_test
 
 rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = pytest.mark.skipif(
-    not native_runtime_available(),
-    reason='Native system-table reader required')
+pytestmark = [pytest.mark.execution_defaults,
+              pytest.mark.skipif(not native_runtime_available(), reason='Native system-table reader required')]
 
 SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.string()), ('pt', pa.string())])
 
@@ -47,7 +46,7 @@ def source(request, tmp_path):
     if request.param == 'rest':
         catalog, server = request.getfixturevalue('rest_catalog')
     else:
-        catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
         catalog.create_database('default', True)
         server = None
     catalog.create_table('default.metadata', Schema.from_pyarrow_schema(

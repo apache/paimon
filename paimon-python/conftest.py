@@ -294,7 +294,9 @@ def enable_native_backends(request, monkeypatch, catalog_execution_default):
         def enabled(self, default=None):
             if mixed and self.options.contains(option):
                 return self.options.get(option)
-            if python_execution or python_only:
+            if python_only:
+                return False
+            if python_execution and self._native_execution is None:
                 return False
             return original(self, default)
 

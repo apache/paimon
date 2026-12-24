@@ -66,6 +66,7 @@ def _publish_reassigned_partition(table, partition_value):
 
 @pytest.mark.parametrize('phase', ['after_mapping', 'commit_cas'])
 @pytest.mark.parametrize('concurrent_change', ['same_partition', 'other_partition', 'append'])
+@pytest.mark.python_write
 def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, concurrent_change):
     conn = pm.connect(options={'warehouse': str(tmp_path / 'warehouse')})
     table = conn.create_table('images', schema=pa.schema([

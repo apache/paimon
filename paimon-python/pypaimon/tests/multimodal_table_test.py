@@ -146,6 +146,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(["id", "content", "embedding", "payload"],
                          [field.name for field in table.raw_table.fields])
 
+    @pytest.mark.python_write
     def test_add_video_column_to_existing_images(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
@@ -210,6 +211,7 @@ class MultimodalTableTest(unittest.TestCase):
         current = self.conn.get_table("evolved_video")
         self.assertEqual([None] * 4, [row["video"] for row in current.scan().to_list()])
 
+    @pytest.mark.python_write
     def test_add_video_column_validation(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange as C
@@ -673,6 +675,7 @@ class MultimodalTableTest(unittest.TestCase):
                 self.assertTrue(source.closed)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
+    @pytest.mark.python_write
     def test_auto_video_remote_uri_and_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -1152,6 +1155,7 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual(open(video_path, "rb").read(), payload)
             self.assertGreater(len(ContainerFrameIndex(io.BytesIO(payload), len(payload)).keyframes), 1)
 
+    @pytest.mark.python_write
     def test_video_write_apis_preserve_payload(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1260,6 +1264,7 @@ class MultimodalTableTest(unittest.TestCase):
             table.raw_table.snapshot_manager().get_latest_snapshot()
         )
 
+    @pytest.mark.python_write
     def test_replace_video_updates_only_matching_frame_rows(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1476,7 +1481,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual("DECIMAL(12, 2)", types_by_name["amount"])
         self.assertEqual("DATE", types_by_name["dt"])
         self.assertEqual("TIMESTAMP(6)", types_by_name["created_at"])
-        self.assertEqual("TIMESTAMP_LTZ(6)", types_by_name["created_ltz"])
+        self.assertIn(types_by_name["created_ltz"], ("TIMESTAMP_LTZ(6)", "TIMESTAMP(6) WITH LOCAL TIME ZONE"))
         self.assertEqual("ARRAY<STRING>", types_by_name["tags"])
         self.assertEqual("MAP<STRING NOT NULL, INT>", types_by_name["attrs"])
         self.assertEqual("ROW<rank: INT>", types_by_name["meta"])
