@@ -123,6 +123,14 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     return _catalog_context_options(table)
 
 
+def _native_option_changes(overrides):
+    changes = {k: None if v is None else _option_value_to_string(v, k) for k, v in overrides.items()}
+    if changes.get('query-auth.enabled') is not None:
+        from pypaimon.schema.schema_manager import _option_bool
+        changes['query-auth.enabled'] = _option_value_to_string(_option_bool(overrides['query-auth.enabled']))
+    return changes
+
+
 def copy_native_table(table, overrides, applied, *, resolve):
     """Apply overrides in Rust without reopening storage for a schema-only copy."""
     from pypaimon_rust import TableSchema as NativeSchema
@@ -135,10 +143,7 @@ def copy_native_table(table, overrides, applied, *, resolve):
     select_schema = resolve and ('branch' in overrides or not selectors.isdisjoint(SCAN_KEYS))
     if select_schema:
         overrides = applied
-    changes = {k: None if v is None else _option_value_to_string(v, k) for k, v in overrides.items()}
-    if changes.get('query-auth.enabled') is not None:
-        from pypaimon.schema.schema_manager import _option_bool
-        changes['query-auth.enabled'] = _option_value_to_string(_option_bool(overrides['query-auth.enabled']))
+    changes = _native_option_changes(overrides)
     if table.is_file_store_table and not select_schema:
         schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
         return TableSchema.from_json(schema.to_json()), None

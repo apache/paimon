@@ -191,13 +191,6 @@ class RustTable(Table):
             return self._read_snapshot
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
-    def _native_for_schema_copy(self):
-        native = self._native_table()
-        # A worker's effective schema cannot distinguish absent options from explicit removals.
-        if self._applied_dynamic_options:
-            return native._with_dynamic_option_keys(list(self._applied_dynamic_options))
-        return native
-
     def _wrap_native(self, native):
         from pypaimon.execution.native.table import _native_table
 
@@ -208,20 +201,23 @@ class RustTable(Table):
         view = copy(self)
         view._native_handle = _ProcessLocalHandles()
         view._set_schema(schema, native=True)
+        # A refresh can supply a new default for a previously removed option.
+        view._applied_dynamic_options = {key: schema.options.get(key) for key in self._applied_dynamic_options}
         _native_table(view, resolved=native)
         return view
 
     def copy_with_latest_schema(self):
         self._require_file_store("schema refresh")
-        return self._wrap_native(self._native_for_schema_copy().copy_with_latest_schema())
+        return self._wrap_native(self._native_table().copy_with_latest_schema())
 
-    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout):
+    def _with_snapshot_schema(self, snapshot):
         from pypaimon.execution.native.read.builder import _native_snapshot
+        from pypaimon.execution.native.table import _native_option_changes
 
         if snapshot.schema_id is None:
             raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-        return self._wrap_native(self._native_for_schema_copy().copy(
-            _native_snapshot(self, snapshot), use_snapshot_layout=use_snapshot_layout))
+        return self._wrap_native(self._native_table().copy(
+            _native_option_changes(self._applied_dynamic_options), snapshot=_native_snapshot(self, snapshot)))
 
     def copy_with_snapshot(self, snapshot):
         self._require_file_store("snapshot pinning")

@@ -87,7 +87,7 @@ class TableMetadataReader:
         snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
         # File listings without an explicit version display the current column statistics.
         if snapshot is not None and (snapshot_id is not None or for_query):
-            table = table._with_snapshot_schema(snapshot, use_snapshot_layout=for_query)
+            table = table._with_snapshot_schema(snapshot)
         # An explicit metadata version selects the complete snapshot, overriding
         # incremental and creation-time defaults configured on the catalog table.
         return snapshot, table._copy_with_snapshot(snapshot)

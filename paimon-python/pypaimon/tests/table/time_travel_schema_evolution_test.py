@@ -95,7 +95,10 @@ class TestTimeTravelSchemaEvolution:
         self.catalog.alter_table('test.t', [SchemaChange.add_column('seq', AtomicType('BIGINT'))])
         current = self.catalog.get_table('test.t')
         self._write(current, {'id': 1, 'rev': 5, 'seq': 500})
-        for view in [current.pin_read_view(), old.pin_read_view(), old.copy_with_latest_schema()]:
+        refreshed = old.copy_with_latest_schema()
+        assert refreshed.field_names == current.field_names
+        assert refreshed.options()['sequence.field'] == 'seq'
+        for view in [current.pin_read_view(), old.pin_read_view()]:
             assert view.options()['sequence.field'] == 'rev'
             assert self._read(view) == [{'id': 1, 'rev': 20, 'seq': None}]
         historical = current.copy({'scan.snapshot-id': '2'}).pin_read_view()
@@ -554,7 +557,13 @@ class TestTimeTravelSchemaEvolution:
         current = self.catalog.get_table('test.t')
 
         for value in ('payload_v2', None):
-            historical = current.copy({'vector-field': value}).copy({'scan.snapshot-id': '1'})
+            configured = current.copy({'vector-field': value})
+            pinned = configured.copy_with_snapshot(current.snapshot(1))
+            worker = pinned.metadata_reader().pinned_view().restore(current)
+            for source in (configured, worker):
+                _, captured = source.metadata_reader().snapshot_view(1)
+                assert captured.table_schema.options.get('vector-field') == value
+            historical = configured.copy({'scan.snapshot-id': '1'})
             repeated = historical.copy({'read.batch-size': '7'})
             assert repeated.table_schema.options.get('vector-field') == value
             assert repeated._applied_dynamic_options == {

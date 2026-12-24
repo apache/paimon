@@ -161,7 +161,7 @@ class Table(ABC):
         """Refresh the write schema without changing the branch or effective options."""
         raise self._unsupported("schema refresh")
 
-    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout):
+    def _with_snapshot_schema(self, snapshot):
         raise self._unsupported("snapshot schemas")
 
     def path_factory(self):
@@ -204,7 +204,7 @@ class Table(ABC):
         if (self.is_file_store_table and snapshot is not None and not self.is_snapshot_pinned()
                 and (any(key in self.table_schema.options for key in SCAN_KEYS)
                      or snapshot.schema_id is None or snapshot.schema_id > self.table_schema.id)):
-            view = self._with_snapshot_schema(snapshot, use_snapshot_layout=False)
+            view = self._with_snapshot_schema(snapshot)
         return view.copy_with_snapshot(snapshot)
 
     def copy_with_snapshot(self, snapshot: Optional["Snapshot"]) -> "Table":
@@ -376,5 +376,6 @@ class Table(ABC):
 
     def _with_schema(self, schema: "TableSchema") -> "Table":
         view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
-        view._applied_dynamic_options = dict(getattr(self, '_applied_dynamic_options', {}))
+        view._applied_dynamic_options = {
+            key: schema.options.get(key) for key in getattr(self, '_applied_dynamic_options', ())}
         return view

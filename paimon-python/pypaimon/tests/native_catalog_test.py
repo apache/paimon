@@ -216,7 +216,10 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     for source in (removed, pickle.loads(pickle.dumps(removed)), worker):
         refreshed = source.copy_with_latest_schema()
         assert refreshed.field_names == ['id', 'extra']
-        assert 'read.parallelism' not in refreshed.table_schema.options
+        assert 'read.parallelism' not in source.table_schema.options
+        assert refreshed.table_schema.options['read.parallelism'] == '4'
+        selected = refreshed.copy({'scan.snapshot-id': '1'})
+        assert selected.table_schema.options['read.parallelism'] == '4'
 
 
 def test_native_writer_and_reader_share_filesystem_table(tmp_path):

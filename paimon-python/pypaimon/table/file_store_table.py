@@ -479,42 +479,32 @@ class FileStoreTable(Table):
 
     def copy_with_latest_schema(self) -> Table:
         latest = self.metadata_reader().latest_schema()
-        if latest is None or latest.id == self.table_schema.id:
+        if latest is None:
             return self
-        options = self._exclude_current_schema_field_options(
-            latest, self.options.options, set(getattr(self, '_applied_dynamic_options', ())), refresh=True)
+        options = {**latest.options, **self.table_schema.options}
+        if latest.id == self.table_schema.id and options == self.table_schema.options:
+            return self
         view = self._with_schema(latest.copy(new_options=options))
         if self.is_snapshot_pinned():
             self._copy_read_state(view)
         return view
 
-    def _with_snapshot_schema(self, snapshot, *, use_snapshot_layout: bool) -> Table:
+    def _with_snapshot_schema(self, snapshot) -> Table:
         if snapshot.schema_id is None:
             raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
         dynamic = set(getattr(self, '_applied_dynamic_options', ()))
-        layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
-        if snapshot.schema_id == self.table_schema.id and (not use_snapshot_layout or layout_keys.isdisjoint(dynamic)):
+        if snapshot.schema_id == self.table_schema.id:
             return self
         schema = self.metadata_reader().schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
         options = self._exclude_current_schema_field_options(schema, self.options.options, dynamic)
-        if use_snapshot_layout:
-            for key in layout_keys:
-                if key in schema.options:
-                    options[key] = schema.options[key]
-                else:
-                    options.pop(key, None)
         return self._with_schema(schema.copy(new_options=options))
 
     @staticmethod
     def _exclude_current_schema_field_options(
-            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str], *, refresh=False) -> dict:
-        current = options.to_map()
-        historical_options = {}
-        if refresh:
-            historical_options = {k: v for k, v in historical_schema.options.items() if k not in dynamic_option_keys}
-        historical_options.update(current)
+            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
+        historical_options = options.to_map()
         # Sequence column names follow renames. Runtime options such as sort order stay current.
         for keys in (
                 (CoreOptions.SEQUENCE_FIELD.key(),),
@@ -523,10 +513,11 @@ class FileStoreTable(Table):
                 (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
                 (CoreOptions.BLOB_VIEW_FIELD.key(),),
                 (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
-            source = current if dynamic_option_keys.intersection(keys) else historical_schema.options
+            if dynamic_option_keys.intersection(keys):
+                continue
             for key in keys:
-                if key in source:
-                    historical_options[key] = source[key]
+                if key in historical_schema.options:
+                    historical_options[key] = historical_schema.options[key]
                 else:
                     historical_options.pop(key, None)
         return historical_options

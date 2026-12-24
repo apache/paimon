@@ -402,8 +402,16 @@ class CliTableTest(unittest.TestCase):
                 commit.truncate_table()
             self._append_table_row(identifier, id=2, pt=pt)
 
-            for snapshot_id, row_id, name, override in ((1, 1, names[0], value), (3, 2, names[1], None)):
-                with self.subTest(option=option, snapshot=snapshot_id):
+            # Time travel preserves the current partition options, including overrides.
+            _, historical = table.metadata_reader().snapshot_view(1)
+            assert historical.table_schema.options[option] == value
+            assert table.copy({'scan.snapshot-id': '1'}).table_schema.options[option] == value
+
+            # Select the old layout explicitly to read files written before the ALTER.
+            old = table.copy_without_time_travel({option: None})
+            for snapshot_id, row_id, name, source in ((1, 1, names[0], old), (3, 2, names[1], table)):
+                with self.subTest(option=option, snapshot=snapshot_id), patch.object(
+                        type(self.catalog), 'get_table', return_value=source):
                     args = (identifier, '--snapshot-id', str(snapshot_id))
                     plan = self._run_table_command_success('explain', *args, '--verbose')
                     planned = [Path(line.split('file: ', 1)[1]) for line in plan.splitlines()
@@ -413,11 +421,6 @@ class CliTableTest(unittest.TestCase):
                     read_args = ('read', *args, '-s', 'id', '-f', 'json')
                     rows = json.loads(self._run_table_command_success(*read_args))
                     self.assertEqual([{'id': row_id}], rows)
-
-                    # A catalog override cannot move files already written with the old layout.
-                    view = table.copy_without_time_travel({option: override})
-                    with patch.object(type(self.catalog), 'get_table', return_value=view):
-                        self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
 
     def test_cli_table_read_explain_snapshot_branch_and_selectors(self):
         from pypaimon.schema.schema_change import SchemaChange
@@ -1474,15 +1477,18 @@ class CliTableTest(unittest.TestCase):
         self._append_table_row(identifier, id=1, pt=pa.scalar(None, pa.string()))
         table_path = Path(self.catalog.get_table(identifier).table_path)
         data_file, = (table_path / 'pt=__DEFAULT_PARTITION__').rglob('*.parquet')
-        self.catalog.alter_table(identifier, [SchemaChange.set_option('partition.default-name', 'EMPTY')])
-
-        for selector in (('--snapshot-id', '1'), ()):
-            with self.subTest(selector=selector):
-                result = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, *selector,
-                                                                    '-f', 'json'))
-                self.assertEqual(1, result['snapshot_id'])
-                row, = result['file_key_ranges']
-                self.assertEqual(data_file, Path(row['file_path']))
+        for partition in ('__DEFAULT_PARTITION__', 'EMPTY'):
+            if partition == 'EMPTY':
+                self.catalog.alter_table(identifier, [SchemaChange.set_option('partition.default-name', partition)])
+            # File names come from the manifest. The current options determine the partition directory.
+            expected = table_path / ('pt=' + partition) / data_file.relative_to(table_path / 'pt=__DEFAULT_PARTITION__')
+            for selector in (('--snapshot-id', '1'), ()):
+                with self.subTest(partition=partition, selector=selector):
+                    result = json.loads(self._run_table_command_success(
+                        'list-file-key-ranges', identifier, *selector, '-f', 'json'))
+                    self.assertEqual(1, result['snapshot_id'])
+                    row, = result['file_key_ranges']
+                    self.assertEqual(expected, Path(row['file_path']))
 
     def test_cli_table_index_inspection_empty_and_invalid_arguments(self):
         identifier, _ = self._create_snapshot_table(snapshots=[])
