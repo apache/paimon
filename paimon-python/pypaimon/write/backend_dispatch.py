@@ -183,27 +183,16 @@ def load_postpone_bucket_metadata(table):
 def prepare_native_write_operation(operation, table, commit_user, *args, **kwargs):
     if not table.options.native_write_enabled():
         return None
-    names = {
-        'update': 'create_native_update',
-        'update_by_row_id': 'create_native_update_by_row_id',
-        'shard_update': 'create_native_shard_updator',
-        'upsert': 'create_native_upsert',
-        'predicate_update': 'create_native_predicate_update',
-        'predicate_delete': 'create_native_predicate_delete',
-        'delete': 'create_native_delete',
-    }
-    name = names[operation]
-
-    def prepare():
-        from pypaimon.execution.native.write import native_update
-        native = getattr(native_update, name)(table, commit_user, *args, **kwargs)
-        if native is not None and operation == 'update_by_row_id':
-            from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-            # Preserve the public return type without inheriting Python's file
-            # rewriting implementation in the Native adapter.
-            TableUpdateByRowId.register(native_update.NativeTableUpdateByRowId)
-        return native
-    return require_native(try_prepare_native(prepare), operation)
+    from pypaimon.execution.native.write import native_update
+    factory = {
+        'update': native_update.create_native_update,
+        'shard_update': native_update.create_native_shard_updator,
+        'upsert': native_update.create_native_upsert,
+        'predicate_update': native_update.create_native_predicate_update,
+        'predicate_delete': native_update.create_native_predicate_delete,
+        'delete': native_update.create_native_delete,
+    }[operation]
+    return require_native(try_prepare_native(factory, table, commit_user, *args, **kwargs), operation)
 
 
 def prepare_native_merge_into(*args, **kwargs):
@@ -304,7 +293,9 @@ def create_row_id_update_execution(table, commit_user, commit_identifier, precom
     elif precomputed is not None and table.options.native_write_enabled():
         unsupported_native('row ID update with Python file metadata')
     if table.options.native_write_enabled():
-        return prepare_native_write_operation('update_by_row_id', table, commit_user, commit_identifier, precomputed)
+        from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
+        return require_native(try_prepare_native(
+            create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed), 'row ID update')
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
     return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)
@@ -338,10 +329,8 @@ def _validate_captured_row_id_plan(table, captured):
 
 
 def native_row_id_update_selected(worker):
-    native = sys.modules.get('pypaimon.execution.native.write.native_update')
-    native_type = getattr(native, 'NativeTableUpdateByRowId', None)
     execution = vars(worker).get('_execution', worker)
-    return native_type is not None and isinstance(execution, native_type)
+    return getattr(execution, '_is_native', False) is True
 
 
 def validate_row_id_update_rows(worker, captured_plan, first_row_id, row_ids):

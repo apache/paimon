@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from abc import ABCMeta
 from typing import TYPE_CHECKING, List, Optional
 
 import pyarrow as pa
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
     from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 
 
-class TableUpdateByRowId(RowIdUpdateInputMixin, metaclass=ABCMeta):
+class TableUpdateByRowId(RowIdUpdateInputMixin):
     """Incrementally prepare updates addressed by stable row IDs."""
 
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'

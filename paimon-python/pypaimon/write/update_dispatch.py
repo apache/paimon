@@ -31,7 +31,6 @@ from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import row_to_named_values
 from pypaimon.write.row_input import RowIdInput, normalize_row_ids
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
@@ -39,13 +38,6 @@ class TableUpdateOperations:
 
     def __init__(self, context):
         self._context = context
-
-    def _new_row_id_updater(self, commit_identifier: int, _precomputed_files_info=None) -> TableUpdateByRowId:
-        context = self._context
-        # The public constructor and builders share one selection boundary,
-        # including complete plans transported to distributed workers.
-        return TableUpdateByRowId(context.table, context.commit_user, commit_identifier,
-                                  _precomputed_files_info=_precomputed_files_info)
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         context = self._context

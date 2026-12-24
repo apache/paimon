@@ -82,8 +82,10 @@ def test_native_row_id_updater_keeps_the_public_return_type():
     with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                return_value=native):
         table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
-        result = dispatch.prepare_native_write_operation('update_by_row_id', table, 'writer', 1)
+        from pypaimon.write.table_update import StreamTableUpdate
+        result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
     assert result is native
+    assert not hasattr(result, '_execution')
     assert isinstance(result, TableUpdateByRowId)
     assert issubclass(NativeTableUpdateByRowId, TableUpdateByRowId)
 

@@ -33,7 +33,8 @@ from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_commit import (
     create_native_write_table, from_native_commit_messages,
 )
-from pypaimon.write.row_input import RowIdUpdateInputMixin, normalize_row_ids
+from pypaimon.write.row_input import normalize_row_ids
+from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.row_utils import _contains_blob_value, value_for_arrow
 
 
@@ -513,8 +514,10 @@ class NativeBatchTableUpdate:
         return from_native_commit_messages(self.table, messages)
 
 
-class NativeTableUpdateByRowId(RowIdUpdateInputMixin):
+class NativeTableUpdateByRowId(TableUpdateByRowId):
     """Adapt Python row inputs around the core incremental Arrow updater."""
+
+    _is_native = True
 
     def __init__(self, table, commit_user, commit_identifier, writer):
         self.table = table

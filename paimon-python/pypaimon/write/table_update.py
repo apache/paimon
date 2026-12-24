@@ -45,8 +45,11 @@ class TableUpdate:
         self.projection = None
 
     def _new_row_id_updater(self, commit_identifier: int, _precomputed_files_info=None) -> TableUpdateByRowId:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._new_row_id_updater(commit_identifier, _precomputed_files_info)
+        if self.table.options.native_write_enabled():
+            from pypaimon.write.backend_dispatch import create_row_id_update_execution
+            return create_row_id_update_execution(
+                self.table, self.commit_user, commit_identifier, _precomputed_files_info)
+        return TableUpdateByRowId(self.table, self.commit_user, commit_identifier, _precomputed_files_info)
 
     def with_update_type(self, update_cols: List[str]):
         update_cols = list(dict.fromkeys(update_cols))
