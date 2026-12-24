@@ -19,6 +19,8 @@
 
 import io
 
+_EXIF_ORIENTATION = 274
+
 
 def to_tensor(values, dtype=None):
     """Convert numeric window values to a tensor with a leading time axis.
@@ -71,7 +73,10 @@ def _decode_image(payload):
             "or Pillow.") from error
 
     with Image.open(io.BytesIO(payload)) as image:
-        image = ImageOps.exif_transpose(image)
+        # exif_transpose copies even an upright image. JPEG exposes its
+        # orientation in the header; other formats may need to load first.
+        if image.format != "JPEG" or image.getexif().get(_EXIF_ORIENTATION, 1) != 1:
+            image = ImageOps.exif_transpose(image)
         if image.mode == "P":
             image = image.convert("RGBA" if "transparency" in image.info else "RGB")
         array = np.array(image, copy=True)
