@@ -136,6 +136,13 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
+    @Nullable
+    public PartialMerge createPartialMerge(RowType keyType, RowType valueType) {
+        // The write buffer only contains new records. Lookup runs when reading older levels.
+        return mergeFunction.createPartialMerge(keyType, valueType);
+    }
+
+    @Override
     public boolean requireCopy() {
         return true;
     }

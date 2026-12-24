@@ -19,6 +19,9 @@
 package org.apache.paimon.mergetree.compact;
 
 import org.apache.paimon.KeyValue;
+import org.apache.paimon.types.RowType;
+
+import javax.annotation.Nullable;
 
 /**
  * Merge function to merge multiple {@link KeyValue}s.
@@ -50,4 +53,16 @@ public interface MergeFunction<T> {
 
     /** Require copy input kv, this may cache kv in memory. */
     boolean requireCopy();
+
+    /** Partial aggregation during a flush or compaction that excludes older runs. */
+    @Nullable
+    default PartialMerge createPartialMerge(RowType keyType, RowType valueType) {
+        return null;
+    }
+
+    /** An earlier row, if present, must precede getResult() in a separate sorted run. */
+    interface PartialMerge extends MergeFunctionWrapper<KeyValue> {
+        @Nullable
+        KeyValue previousResult();
+    }
 }

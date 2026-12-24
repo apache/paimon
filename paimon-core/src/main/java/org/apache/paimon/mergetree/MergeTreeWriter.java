@@ -235,21 +235,23 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
                     changelogProducer == ChangelogProducer.INPUT
                             ? writerFactory.createRollingChangelogFileWriter(0)
                             : null;
-            final RollingFileWriter<KeyValue, DataFileMeta> dataWriter =
-                    writerFactory.createRollingMergeTreeFileWriter(0, FileSource.APPEND);
-
-            try {
+            MergeTreeRunWriter dataWriter =
+                    new MergeTreeRunWriter(writerFactory, 0, FileSource.APPEND);
+            try (MergeTreeRunWriter data = dataWriter;
+                    RollingFileWriter<KeyValue, DataFileMeta> changes = changelogWriter) {
                 writeBuffer.forEach(
                         keyComparator,
                         mergeFunction,
-                        changelogWriter == null ? null : changelogWriter::write,
-                        dataWriter::write);
+                        changes == null ? null : changes::write,
+                        data);
+            } catch (Exception e) {
+                dataWriter.abort();
+                if (changelogWriter != null) {
+                    changelogWriter.abort();
+                }
+                throw e;
             } finally {
                 writeBuffer.clear();
-                // dataWriter is a local and is reachable from nowhere else, so a failing
-                // changelogWriter.close() would strand it open with its rolled files unaborted.
-                // closeAll runs both and attaches the second failure to the first.
-                IOUtils.closeAll(changelogWriter, dataWriter);
             }
 
             if (changelogWriter != null) {

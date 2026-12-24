@@ -33,6 +33,8 @@ import org.apache.paimon.data.serializer.InternalSerializers;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.memory.MemorySegmentPool;
 import org.apache.paimon.mergetree.compact.MergeFunction;
+import org.apache.paimon.mergetree.compact.MergeFunction.PartialMerge;
+import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.mergetree.compact.ReducerMergeFunctionWrapper;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.reader.RecordReader;
@@ -173,12 +175,17 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             @Nullable KvConsumer rawConsumer,
             KvConsumer mergedConsumer)
             throws IOException {
-        // TODO do not use iterator
+        PartialMerge partial = mergeFunction.createPartialMerge(keyType, valueType);
         MergeIterator mergeIterator =
                 new MergeIterator(
-                        rawConsumer, buffer.sortedIterator(), keyComparator, mergeFunction);
+                        rawConsumer,
+                        buffer.sortedIterator(),
+                        keyComparator,
+                        mergeFunction,
+                        partial);
         while (mergeIterator.hasNext()) {
-            mergedConsumer.accept(mergeIterator.next());
+            KeyValue result = mergeIterator.next();
+            mergedConsumer.accept(partial == null ? null : partial.previousResult(), result);
         }
     }
 
@@ -187,7 +194,8 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             Comparator<InternalRow> keyComparator, MergeFunction<KeyValue> mergeFunction)
             throws IOException {
         MergeIterator mergeIterator =
-                new MergeIterator(null, buffer.sortedIterator(), keyComparator, mergeFunction);
+                new MergeIterator(
+                        null, buffer.sortedIterator(), keyComparator, mergeFunction, null);
         return new RecordReader<KeyValue>() {
 
             private boolean read;
@@ -236,7 +244,7 @@ public class SortBufferWriteBuffer implements WriteBuffer {
         @Nullable private final KvConsumer rawConsumer;
         private final MutableObjectIterator<BinaryRow> kvIter;
         private final Comparator<InternalRow> keyComparator;
-        private final ReducerMergeFunctionWrapper mergeFunctionWrapper;
+        private final MergeFunctionWrapper<KeyValue> mergeFunctionWrapper;
         private final boolean requireCopy;
 
         // previously read kv
@@ -253,12 +261,14 @@ public class SortBufferWriteBuffer implements WriteBuffer {
                 @Nullable KvConsumer rawConsumer,
                 MutableObjectIterator<BinaryRow> kvIter,
                 Comparator<InternalRow> keyComparator,
-                MergeFunction<KeyValue> mergeFunction)
+                MergeFunction<KeyValue> mergeFunction,
+                @Nullable PartialMerge partial)
                 throws IOException {
             this.rawConsumer = rawConsumer;
             this.kvIter = kvIter;
             this.keyComparator = keyComparator;
-            this.mergeFunctionWrapper = new ReducerMergeFunctionWrapper(mergeFunction);
+            this.mergeFunctionWrapper =
+                    partial == null ? new ReducerMergeFunctionWrapper(mergeFunction) : partial;
             this.requireCopy = mergeFunction.requireCopy();
 
             int totalFieldCount = keyType.getFieldCount() + 2 + valueType.getFieldCount();

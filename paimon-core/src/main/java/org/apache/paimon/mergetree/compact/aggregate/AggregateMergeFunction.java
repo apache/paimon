@@ -27,6 +27,7 @@ import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullValueAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastValueAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMergeMapWithKeyTimeAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldPrimaryKeyAggFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataType;
@@ -38,6 +39,7 @@ import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -57,16 +59,48 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
     private KeyValue reused;
     private boolean currentDeleteRow;
     private final boolean removeRecordOnDelete;
+    private final boolean snapshotOrdering;
 
     public AggregateMergeFunction(
             InternalRow.FieldGetter[] getters,
             FieldAggregator[] aggregators,
             boolean removeRecordOnDelete,
             boolean[] nullables) {
+        this(getters, aggregators, removeRecordOnDelete, nullables, false);
+    }
+
+    private AggregateMergeFunction(
+            InternalRow.FieldGetter[] getters,
+            FieldAggregator[] aggregators,
+            boolean removeRecordOnDelete,
+            boolean[] nullables,
+            boolean snapshotOrdering) {
+        this.snapshotOrdering = snapshotOrdering;
         this.getters = getters;
         this.aggregators = aggregators;
         this.removeRecordOnDelete = removeRecordOnDelete;
         this.nullables = nullables;
+    }
+
+    @Override
+    @Nullable
+    public PartialMerge createPartialMerge(RowType keyType, RowType valueType) {
+        // A snapshot id replaces the sequence number of every append record. Two rows
+        // written in the same snapshot could then be replayed in either order.
+        if (snapshotOrdering) {
+            return null;
+        }
+        int[] positions =
+                IntStream.range(0, aggregators.length)
+                        .filter(
+                                i ->
+                                        FieldMergeMapWithKeyTimeAggFactory.NAME.equals(
+                                                aggregators[i].name))
+                        .toArray();
+        return positions.length == 0
+                ? null
+                : new KeyTimePartialMerge(
+                        this, keyType, valueType, positions, removeRecordOnDelete);
     }
 
     @Override
@@ -179,7 +213,8 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
                     fieldAggregators,
                     removeRecordOnDelete,
                     ArrayUtils.toPrimitiveBoolean(
-                            fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)));
+                            fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)),
+                    options.snapshotSequenceOrdering());
         }
     }
 
