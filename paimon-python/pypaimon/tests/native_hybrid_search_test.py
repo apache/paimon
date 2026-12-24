@@ -384,8 +384,9 @@ def test_manual_routes_pin_one_snapshot_and_keep_public_scan_read_api(rest_catal
                   side_effect=AssertionError('Python route capture')):
         routes = builder.route_builders()
     assert latest.call_count == 1
-    snapshots = [route.search_builder._table._read_snapshot for route in routes]
-    assert snapshots[0].id == snapshots[1].id
+    assert all(route.search_builder._table is table for route in routes)
+    snapshots = [route.search_builder._native_snapshot for route in routes]
+    assert snapshots[0].id() == snapshots[1].id()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved captured view')):
         vector = routes[0].search_builder
@@ -405,7 +406,8 @@ def test_manual_empty_routes_remain_empty_after_first_commit(rest_catalog):
     table = indexes._create(catalog, schema=SCHEMA, options={'read.native.enabled': 'true'})
     builder = _builder(table)
     routes = builder.route_builders()
-    assert all(route.search_builder._table._read_snapshot is None for route in routes)
+    assert all(route.search_builder._table is table and route.search_builder._native_snapshot is None
+               for route in routes)
     indexes._append(table, _rows(), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
         results = [builder.to_route_result(route, route.execute_local()) for route in routes]

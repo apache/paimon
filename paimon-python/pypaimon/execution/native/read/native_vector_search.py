@@ -38,7 +38,7 @@ def _native_vector_builder(builder, batch=False):
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
-    native = _with_snapshot(table, native)
+    native = _with_snapshot(table, native, search=builder)
     if builder._vector_column is not None:
         native.with_vector_column(builder._vector_column.name)
     native.with_limit(builder._limit).with_options(_options_to_native(builder._options))

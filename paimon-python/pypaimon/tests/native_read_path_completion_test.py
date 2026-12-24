@@ -258,6 +258,24 @@ def test_authorized_python_and_serialized_splits_use_native_reader(guarded_table
 
 
 @completion_api
+def test_authorized_full_read_preserves_scan_mode_across_transport(guarded_table):
+    import pickle
+
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'EQUAL', [2])])
+    table = table.copy({'scan.file-creation-time-millis': '4102444800000'})
+    _, full = table.metadata_reader().snapshot_view(None)
+    splits = full.new_read_builder().new_scan().plan().splits()
+    wire = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
+            for split in splits]
+    worker = pickle.loads(pickle.dumps(full))
+    read = worker.new_read_builder().with_projection(['id']).new_read()
+    assert read.to_arrow(wire).to_pylist() == [{'id': 2}]
+    assert not table.new_read_builder().new_scan().plan().splits()
+
+
+@completion_api
 @pytest.mark.parametrize('pinned', [False, True])
 def test_authorized_historical_schema_reads_natively(guarded_table, pinned):
     table, server = guarded_table

@@ -553,7 +553,7 @@ class FileStoreTable(Table):
             schema, self.options.options, set(getattr(self, '_applied_dynamic_options', {})))
         view = self._with_schema(schema.copy(new_options=options))
         if self.is_snapshot_pinned():
-            view._read_snapshot = self._read_snapshot
+            self._copy_read_state(view)
         return view
 
     def _with_schema(self, schema: TableSchema) -> 'FileStoreTable':
@@ -581,6 +581,9 @@ class FileStoreTable(Table):
                 else:
                     options.pop(key, None)
         return self._with_schema(schema.copy(new_options=options))
+
+    def _copy_read_state(self, view):
+        view._read_snapshot = self._read_snapshot
 
     def is_snapshot_pinned(self) -> bool:
         return hasattr(self, "_read_snapshot")
@@ -701,11 +704,7 @@ class FileStoreTable(Table):
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
-            new_table._read_snapshot = self._read_snapshot
-            # Copies of one pinned view share lazily allocated backend
-            # resources. Copying a Python table must not initialize a backend.
-            if '_native_read_snapshot' in vars(self):
-                new_table._native_read_snapshot = self._native_read_snapshot
+            self._copy_read_state(new_table)
         return new_table
 
     def _travel_to_snapshot(self, options: Options):

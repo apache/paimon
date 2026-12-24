@@ -53,11 +53,16 @@ def _predicate_to_native(predicate: Predicate) -> dict:
 
 
 def _native_read_builder(table):
-    return _with_snapshot(table, native_table._native_table(table).new_read_builder())
+    builder = _with_snapshot(table, native_table._native_table(table).new_read_builder())
+    if getattr(table, '_read_full_scan', False):
+        builder.with_full_scan()
+    return builder
 
 
-def _with_snapshot(table, builder):
+def _with_snapshot(table, builder, *, search=None):
     """Attach a captured head to this read only. None captures an empty table."""
+    if search is not None and '_native_snapshot' in vars(search):
+        return builder.with_snapshot(search._native_snapshot)
     if '_read_snapshot' not in vars(table):
         return builder
     snapshot = table._read_snapshot

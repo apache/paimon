@@ -96,6 +96,18 @@ class RustTable(FileStoreTable):
         _native_read_builder(view)  # Validate the original scan options before distribution.
         return view
 
+    def _copy_read_state(self, view):
+        super()._copy_read_state(view)
+        if '_native_read_snapshot' in vars(self):
+            view._native_read_snapshot = self._native_read_snapshot
+        view._read_full_scan = getattr(self, '_read_full_scan', False)
+
+    def _copy_with_snapshot(self, snapshot):
+        # Explicit metadata reads select the complete state without rewriting options.
+        view = self.copy_with_snapshot(snapshot)
+        view._read_full_scan = True
+        return view
+
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):
         validate_tag_retention(time_retained)
         return _table_call(self._native_table().create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)

@@ -40,7 +40,7 @@ def _native_full_text_builder(builder, require_limit=True):
         raise NotImplementedError('Primary-key full-text search only supports the FAST full-text index search mode')
     if require_limit and (builder._limit is None or builder._limit <= 0):
         raise ValueError('Limit must be positive, set via with_limit()')
-    native = _with_snapshot(table, _native_table(table).new_full_text_search_builder())
+    native = _with_snapshot(table, _native_table(table).new_full_text_search_builder(), search=builder)
     if builder._field_name is not None and builder._query is not None:
         native.with_query(builder._field_name, builder._query)
     if builder._limit is not None:

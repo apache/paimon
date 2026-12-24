@@ -34,12 +34,15 @@ class _PinnedReadView:
     schema: "TableSchema"
     snapshot: Optional["Snapshot"]
     branch: str
+    full_scan: bool = False
 
     def restore(self, table: "FileStoreTable") -> "FileStoreTable":
         if table.current_branch() != self.branch:
             table = table.copy_without_time_travel({"branch": self.branch})
         view = table._with_schema(self.schema)
         view._read_snapshot = self.snapshot
+        if self.full_scan:
+            view._read_full_scan = True
         return view
 
 
@@ -69,7 +72,8 @@ class TableMetadataReader:
         table = self._table
         if not table.is_snapshot_pinned():
             raise ValueError("The table has no pinned read view")
-        return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch())
+        return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch(),
+                               getattr(table, '_read_full_scan', False))
 
     def consumers(self):
         return self._table.consumer_manager().consumers()

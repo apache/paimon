@@ -221,6 +221,22 @@ def test_missing_index_preserves_native_error_without_retry(rest_catalog, family
     assert hybrid.indexes._ids(table) == list(range(8))
 
 
+def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
+    catalog, _ = rest_catalog
+    table = hybrid._table(catalog).copy({'scan.file-creation-time-millis': '4102444800000'})
+    snapshot = table.latest_snapshot()
+    window = table.copy_with_snapshot(snapshot)
+    _, full = table.metadata_reader().snapshot_view(snapshot.id)
+    restored = full.metadata_reader().pinned_view().restore(table)
+
+    assert window._native_table() is full._native_table() is table._native_table()
+    assert full.schema().options == table.schema().options
+    assert hybrid.indexes._ids(window) == []
+    assert hybrid.indexes._ids(full) == list(range(8))
+    assert hybrid.indexes._ids(restored) == list(range(8))
+    assert hybrid.indexes._ids(table) == []
+
+
 def test_snapshot_selection_is_local_to_each_read(rest_catalog):
     from pypaimon.execution.native.read.builder import _native_read_builder
 

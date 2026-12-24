@@ -171,7 +171,7 @@ class PythonTableScan:
         if has_time_travel:
             def time_travel_manifest_scanner():
                 snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
-                if snapshot is None:
+                if snapshot is None and not scan.table.is_snapshot_pinned():
                     raise ValueError(
                         "Could not resolve time travel snapshot from scan options."
                     )

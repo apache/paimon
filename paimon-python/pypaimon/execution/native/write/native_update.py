@@ -23,6 +23,7 @@ from datetime import date, datetime, time
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
@@ -75,9 +76,8 @@ def _apply_row_id_plan(update, table, plan=None):
     if plan is not None:
         from pypaimon.execution.native.write.row_id_plan import native_plan
         update.with_plan(native_plan(plan.table, plan.plan))
-    elif table.is_snapshot_pinned():
-        from pypaimon.execution.native.read.builder import _native_read_builder
-        update.with_plan(_native_read_builder(table).new_scan().plan_all())
+    else:
+        _with_snapshot(table, update)
 
 
 def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None):
@@ -392,7 +392,7 @@ def create_native_upsert(table, commit_user, data, keys, columns):
               .with_update_type(columns))
     if blob_rows is not None:
         writer.with_blob_uri_reader_factory(blob_rows)
-    return NativeTableUpsert(table, writer, keys, data, blob_rows)
+    return NativeTableUpsert(table, _with_snapshot(table, writer), keys, data, blob_rows)
 
 
 def create_native_predicate_update(table, commit_user, predicate, columns=None):
@@ -410,7 +410,7 @@ def create_native_predicate_update(table, commit_user, predicate, columns=None):
         native_table.new_read_builder().with_filter(native_predicate)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
-    return NativePredicateTableUpdate(table, writer, native_predicate)
+    return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
 
 
 def create_native_predicate_delete(table, commit_user, predicate):
@@ -443,7 +443,7 @@ def create_native_predicate_delete(table, commit_user, predicate):
         native_table.new_read_builder().with_filter(native_predicate)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
-    return NativePredicateTableUpdate(table, writer, native_predicate)
+    return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
 
 
 def create_native_delete(table, commit_user, plan=None):

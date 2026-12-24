@@ -85,25 +85,14 @@ def try_native_hybrid_routes(builder):
 
 
 def _captured_routes(builder, native):
-    # Core resolves the read view once. Retain ordinary public per-route
-    # builders so callers can still configure them and create scans and reads.
-    # Reconstructing these configurations must not resolve another snapshot.
-    from copy import copy
-    from pypaimon.common.json_util import JSON
-    from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.source.hybrid_search_builder import HybridSearchRouteBuilder
 
-    captured = native.route_builders()
     routes = []
-    for route, native_route in zip(builder._routes, captured):
-        snapshot = native_route.snapshot()
-        snapshot = None if snapshot is None else JSON.from_json(snapshot._to_json(), Snapshot)
-        execution = copy(builder)
-        execution._table = builder._table._copy_with_snapshot(snapshot)
-        search = (execution._new_vector_search_builder(route) if route.is_vector() else
-                  execution._new_full_text_search_builder(route))
-        # Capture the execution engine for separately executed routes, including
-        # range vector and full-text routes of a filesystem hybrid search.
+    for route, native_route in zip(builder._routes, native.route_builders()):
+        search = (builder._new_vector_search_builder(route) if route.is_vector() else
+                  builder._new_full_text_search_builder(route))
+        # Keep the Rust snapshot on the route, including an explicitly empty read.
+        search._native_snapshot = native_route.snapshot()
         routes.append(HybridSearchRouteBuilder(route, search))
     return routes
 

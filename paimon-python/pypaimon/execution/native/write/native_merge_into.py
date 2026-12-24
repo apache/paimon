@@ -20,6 +20,7 @@
 import pyarrow as pa
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.write.native_update import (
     _dictionary_value_type, _native_row_id_table, _native_update_columns_supported,
@@ -55,7 +56,6 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
         source_fields = source.new_read_builder().with_projection(projection).read_type()
         source_schema = PyarrowFieldParser.from_paimon_schema(source_fields)
-        from pypaimon.execution.native.read.builder import _native_read_builder
         native_source = _native_read_builder(source)
     source, matched, not_matched, context = _prepare(
         table, source, list(matched), list(not_matched), on, source_schema=source_schema)
@@ -75,7 +75,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     builder = (native_table.new_batch_write_builder().with_commit_user(commit_user)
                if commit_identifier == BATCH_COMMIT_IDENTIFIER else
                native_table.new_stream_write_builder().with_commit_user(commit_user))
-    writer = builder.new_update()
+    writer = _with_snapshot(table, builder.new_update())
     return NativeTableMergeInto(table, writer, native_source if native_source is not None else source,
                                 list(zip(target_keys, source_keys)),
                                 encoded_matched, encoded_not_matched, commit_identifier)
