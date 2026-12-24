@@ -39,7 +39,6 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Native index planning imported Python execution: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonExecution())
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -91,8 +90,7 @@ assert [(value.column, value.field_id, value.family) for value in definitions] =
 ]
 
 with TemporaryDirectory() as directory, ExitStack() as stack:
-    table = RustTable(FileIO.get(directory), Identifier('default', 'indexed'), directory,
-                           schema, CatalogEnvironment(catalog_loader=object()))
+    table = RustTable(FileIO.get(directory), Identifier('default', 'indexed'), directory, schema)
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)
     core_scan = Mock()
@@ -102,7 +100,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     core_builder.with_projection.return_value = core_builder
     core_builder.new_scan.return_value = core_scan
     stack.enter_context(patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
-    stack.enter_context(patch('pypaimon.execution.native.table._resolved_schema_file_io_options', return_value={}))
     stack.enter_context(patch('pypaimon.execution.native.read.builder._native_read_builder',
                               return_value=core_builder))
     scan = table.new_read_builder().with_filter(predicate).new_scan()
