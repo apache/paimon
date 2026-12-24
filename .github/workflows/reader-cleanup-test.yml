@@ -16,7 +16,7 @@
 name: Reader cleanup regression (fork only)
 on:
   push:
-    branches: [codex/paimon-lance-reader-cleanup]
+    branches: [paimon-lance-reader-cleanup]
   workflow_dispatch:
 permissions:
   contents: read
