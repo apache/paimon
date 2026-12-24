@@ -204,9 +204,12 @@ class RayReadByRowIdTest(unittest.TestCase):
                            dynamic_options={"deletion-vectors.enabled": "true"})
 
     def test_rejects_disabling_query_auth_dynamically(self):
-        target = self._create({**self.de_options, "query-auth.enabled": "true"})
+        from pypaimon.schema.schema_change import SchemaChange
+
+        target = self._create()
         self._write(target, pa.Table.from_pydict(
             {"id": [1], "name": ["a"], "age": [1]}, schema=self.pa_schema))
+        self.catalog.alter_table(target, [SchemaChange.set_option("query-auth.enabled", "true")])
         src = pa.table({"_ROW_ID": [0]}, schema=pa.schema([("_ROW_ID", pa.int64())]))
         for value in ("false", False, None, "invalid"):
             with self.subTest(value=value):
