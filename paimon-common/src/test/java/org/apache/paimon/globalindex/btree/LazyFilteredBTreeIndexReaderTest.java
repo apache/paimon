@@ -44,6 +44,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SemaphoredDelegatingExecutor;
 
 import org.junit.jupiter.api.Assertions;
@@ -417,6 +418,37 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
             assertRows(reader.visitEqual(ref, min).join().get(), 0L);
             assertRows(reader.visitLessThan(ref, max).join().get(), 0L);
             assertThat(countingReader.openedFiles).containsExactly(written.get(0).filePath());
+        }
+    }
+
+    @TestTemplate
+    public void testRowRangesClippedToTotalRowCountForAllMatchAndComplement() throws Exception {
+        Object literal = data.get(dataNum / 2).getKey();
+        List<GlobalIndexIOMeta> written =
+                Arrays.asList(
+                        writeData(Arrays.asList(Pair.of(literal, 0L), Pair.of(literal, 2L))),
+                        writeData(Arrays.asList(Pair.of(literal, 1L), Pair.of(literal, 3L))));
+        FieldRef ref = new FieldRef(1, "testField", dataType);
+        List<Range> wideRanges = Arrays.asList(new Range(1, 2), new Range(10, 20));
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        fileReader, written, 4, wideRanges, newDirectExecutorService())) {
+            assertRows(reader.visitEqual(ref, literal).join().get(), 1L, 2L);
+            assertRows(reader.visitIsNotNull(ref).join().get(), 1L, 2L);
+            assertRows(reader.visitNotEqual(ref, literal).join().get());
+            assertRows(reader.visitNotIn(ref, Collections.singletonList(literal)).join().get());
+        }
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        fileReader, written, 4, wideRanges, newDirectExecutorService())) {
+            Object other = data.get(0).getKey();
+            if (comparator.compare(other, literal) != 0) {
+                assertRows(reader.visitNotEqual(ref, other).join().get(), 1L, 2L);
+                assertRows(
+                        reader.visitNotIn(ref, Collections.singletonList(other)).join().get(),
+                        1L,
+                        2L);
+            }
         }
     }
 

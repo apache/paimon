@@ -120,6 +120,25 @@ public class BTreePostingListTest {
         matches = new RoaringNavigableMap64();
         BTreePostingList.addTo(MemorySlice.wrap(BTreePostingList.serialize(rows)), matches, filter);
         assertThat(matches).isEmpty();
+
+        MemorySlice slice = MemorySlice.wrap(BTreePostingList.serialize(rows));
+        filter.clear();
+        filter.add(selected);
+        assertThat(BTreePostingList.deserialize(slice, 0, filter)).isEmpty();
+        assertThat(BTreePostingList.deserialize(slice, 1, filter)).containsExactly(selected);
+        filter.add(excluded);
+        assertThat(BTreePostingList.deserialize(slice, 2, filter)).containsExactly(selected);
+        filter.clear();
+        filter.add(excluded);
+        assertThat(BTreePostingList.deserialize(slice, 2, filter)).isEmpty();
+        if (rows.size() > 1) {
+            filter.clear();
+            filter.add(rows.get(1));
+            filter.add(selected);
+            assertThat(BTreePostingList.deserialize(slice, 1, filter)).containsExactly(rows.get(1));
+            assertThat(BTreePostingList.deserialize(slice, 2, filter))
+                    .containsExactly(rows.get(1), selected);
+        }
     }
 
     @Test

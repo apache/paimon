@@ -316,17 +316,19 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
+    protected GlobalIndexResult baseRows() {
+        return totalRowCount == 0
+                ? GlobalIndexResult.createEmpty()
+                : GlobalIndexResult.fromRange(new Range(0, totalRowCount - 1));
+    }
+
     @SafeVarargs
     private final CompletableFuture<Optional<GlobalIndexResult>> complement(
             CompletableFuture<Optional<GlobalIndexResult>>... excludeFutures) {
         return CompletableFuture.allOf(excludeFutures)
                 .thenApply(
                         ignored -> {
-                            GlobalIndexResult result =
-                                    totalRowCount == 0
-                                            ? GlobalIndexResult.createEmpty()
-                                            : GlobalIndexResult.fromRange(
-                                                    new Range(0, totalRowCount - 1));
+                            GlobalIndexResult result = baseRows();
                             for (CompletableFuture<Optional<GlobalIndexResult>> future :
                                     excludeFutures) {
                                 Optional<GlobalIndexResult> excluded = future.join();
