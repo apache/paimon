@@ -54,7 +54,7 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
     assert result.returncode == 0, result.stderr
 
 
-def test_native_system_scan_never_materializes_the_python_provider():
+def test_system_scan_never_materializes_the_python_provider():
     from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
 
     rows = pa.table({'id': [7, 11]})

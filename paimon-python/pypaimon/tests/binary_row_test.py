@@ -53,10 +53,10 @@ class BinaryRowTest(unittest.TestCase):
         ])
         cls.catalog.create_table('default.test_append', Schema.from_pyarrow_schema(
             pa_schema, partition_keys=['f0'], options={
-                'file.format': _random_format(), 'write.native.enabled': 'false'}), False)
+                'file.format': _random_format()}), False)
         cls.catalog.create_table('default.test_pk', Schema.from_pyarrow_schema(
             pa_schema, partition_keys=['f2'], primary_keys=['f0'],
-            options={'bucket': '1', 'file.format': _random_format(), 'write.native.enabled': 'false'}), False)
+            options={'bucket': '1', 'file.format': _random_format()}), False)
         cls.data = pa.Table.from_pydict({
             'f0': [1, 2, 3, 4, 5],
             'f1': ['abc', 'abbc', 'bc', 'd', None],
@@ -87,7 +87,7 @@ class BinaryRowTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_not_equal_append(self):
         table = self.catalog.get_table('default.test_append')
         self._overwrite_manifest_entry(table)
@@ -99,7 +99,7 @@ class BinaryRowTest(unittest.TestCase):
         self.assertEqual(expected, actual)
         self.assertEqual(len(expected), len(splits))
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_less_than_append(self):
         table = self.catalog.get_table('default.test_append')
 
@@ -123,7 +123,7 @@ class BinaryRowTest(unittest.TestCase):
         self.assertEqual(expected, actual)
         self.assertEqual(len(expected), len(splits))
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_is_not_null_append(self):
         table = self.catalog.get_table('default.test_append')
         file_scanner = FileScanner(table, lambda: ([], None))
@@ -149,7 +149,7 @@ class BinaryRowTest(unittest.TestCase):
         self.assertEqual(expected, actual)
         self.assertEqual(len(expected), len(splits))
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_is_in_append(self):
         table = self.catalog.get_table('default.test_append')
         self._overwrite_manifest_entry(table)
@@ -171,7 +171,7 @@ class BinaryRowTest(unittest.TestCase):
         self.assertEqual(expected, actual)
         self.assertEqual(len(splits), len(expected))  # test partition filter when filtering ManifestEntry
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_not_equal_pk(self):
         table = self.catalog.get_table('default.test_pk')
         read_builder = table.new_read_builder()
@@ -182,7 +182,7 @@ class BinaryRowTest(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(len(splits), len(expected))  # test partition filter when filtering ManifestEntry
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_less_than_pk(self):
         table = self.catalog.get_table('default.test_pk')
         read_builder = table.new_read_builder()
@@ -202,7 +202,7 @@ class BinaryRowTest(unittest.TestCase):
         expected = self.data.slice(4, 1)
         self.assertEqual(actual, expected)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_is_not_null_pk(self):
         table = self.catalog.get_table('default.test_pk')
         read_builder = table.new_read_builder()
@@ -212,7 +212,7 @@ class BinaryRowTest(unittest.TestCase):
         expected = self.data.slice(0, 4)
         self.assertEqual(actual, expected)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_is_in_pk(self):
         table = self.catalog.get_table('default.test_pk')
         read_builder = table.new_read_builder()
@@ -224,7 +224,7 @@ class BinaryRowTest(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(len(splits), len(expected))  # test key stats filter when filtering ManifestEntry
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_append_multi_cols(self):
         # Create a 10-column append table and write 10 rows
         pa_schema = pa.schema([

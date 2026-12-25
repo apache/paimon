@@ -217,7 +217,7 @@ def test_string_key_and_nested_payload(lookup, kind):
 @pytest.mark.parametrize("lookup", [True], indirect=True, ids=["native"])
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
-def test_native_lookup_uses_only_rust_index_execution(lookup, kind):
+def test_lookup_uses_only_rust_index_execution(lookup, kind):
     # pypaimon.ray also exports a function named indexed_lookup_join.
     lookup_module = import_module("pypaimon.ray.indexed_lookup_join")
     table, _ = lookup

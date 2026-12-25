@@ -71,7 +71,7 @@ def test_decimal256_backend_and_merge(catalog, primary_key):
     _append(table, data)
     if primary_key:
         _append(table, data)
-    assert _read(table.copy({'read.native.enabled': 'true'})) == data.to_pylist()
+    assert _read(table) == data.to_pylist()
 
 
 @pytest.mark.parametrize('key,value', [('file.format', 'orc'), ('file.format.per.level', '0:orc'),

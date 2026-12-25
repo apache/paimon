@@ -58,7 +58,6 @@ def pk_table(tmp_path):
         archive.extractall(tmp_path)
     return CatalogFactory.create({"warehouse": str(tmp_path)}).get_table(
         "default.test_pk_vector_golden").copy({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
             "vector-index.search-mode": "full"})
 
 

@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import pytest
 
+from pypaimon.tests.table_utils import rust_table
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.tests import operation_backend_isolation_test as operations
@@ -33,13 +34,11 @@ _hybrid = operations._hybrid
 _InlineExecutor = operations._InlineExecutor
 _forbid_native = retention._forbid_native
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _python_result(table, routes=2, executor=None):
-    table = table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    table = table.copy_without_time_travel({})
     return _hybrid(table, routes).execute(executor)
 
 
@@ -152,7 +151,7 @@ def test_failed_python_hook_does_not_change_standalone_phase_selection(search_ta
     assert caught.value is failure
     assert len(received) == 1
     assert received[0].result.results().to_list() == [0, 1]
-    builder = _hybrid(search_table.copy({'read.native.enabled': 'true'}), 1)
+    builder = _hybrid(rust_table(search_table), 1)
     expected_rank, expected_routes = object(), object()
     # Load the hybrid module before mocking the capability functions it imports.
     from pypaimon.execution.native.read import native_hybrid_search
@@ -170,7 +169,7 @@ def test_failed_python_hook_does_not_change_standalone_phase_selection(search_ta
 
 def test_active_python_hook_does_not_change_another_threads_phase_selection(search_table):
     builder = _hybrid(search_table, 1)
-    standalone = _hybrid(search_table.copy({'read.native.enabled': 'true'}), 1)
+    standalone = _hybrid(rust_table(search_table), 1)
     expected = _python_result(search_table, routes=1)
     saved = builder.rank
     entered, release = Event(), Event()

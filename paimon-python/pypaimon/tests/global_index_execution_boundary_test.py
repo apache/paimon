@@ -25,7 +25,7 @@ import textwrap
 import pytest
 
 
-def test_native_index_read_build_and_drop_do_not_import_python_index_execution():
+def test_index_read_build_and_drop_do_not_import_python_index_execution():
     script = r"""
 import importlib.abc
 import sys

@@ -343,7 +343,7 @@ class DynamicBucketTest(unittest.TestCase):
             ):
                 list(_iter_hashes(table, entry))
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_regular_dynamic_writer_uses_persistent_index(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'regular_dynamic')
@@ -368,7 +368,7 @@ class DynamicBucketTest(unittest.TestCase):
             result = self._read_arrow(table).sort_by('id').to_pydict()
             self.assertEqual({'id': [1, 2], 'value': ['new', 'other']}, result)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_regular_dynamic_writer_retains_only_requested_index_hashes(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'bounded_restore')
@@ -383,7 +383,7 @@ class DynamicBucketTest(unittest.TestCase):
             self.assertEqual(1, len(partition_index.hash_to_bucket))
             self.assertEqual({}, writer._execution.row_key_extractor._index_maintainer._states)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_legacy_dynamic_data_without_hash_index_fails_fast(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'legacy_no_index')
@@ -403,7 +403,7 @@ class DynamicBucketTest(unittest.TestCase):
             ):
                 new_writer.write_arrow(pa.table({'id': [1], 'value': ['new']}))
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_cross_partition_write_requires_global_index(self):
         with tempfile.TemporaryDirectory() as root:
             catalog = CatalogFactory.create({'warehouse': root})
@@ -444,13 +444,11 @@ class DynamicBucketTest(unittest.TestCase):
 
             self.assertTrue(table.file_io.exists(index_path))
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_failed_hash_index_prepare_retries_the_complete_increment(self):
         for failed_call in (1, 2):
             with self.subTest(failed_call=failed_call), tempfile.TemporaryDirectory() as root:
                 table = self._create_table(root, 'retry_prepare', target_row_num=1).copy({
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
                     'changelog-producer': 'input'})
                 builder = table.new_stream_write_builder()
                 writer, commit = builder.new_write(), builder.new_commit()
@@ -489,7 +487,7 @@ class DynamicBucketTest(unittest.TestCase):
                     writer.close()
                     commit.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_stream_writer_releases_prepared_hash_index_ownership(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'stream_prepared')
@@ -670,7 +668,7 @@ class DynamicBucketTest(unittest.TestCase):
             stale_writer.close()
             stale_commit.close()
 
-    @pytest.mark.python_commit
+    @pytest.mark.python_only
     def test_retry_after_disjoint_hash_index_commit_preserves_prepared_files(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'retry_hash_commit', target_row_num=1)

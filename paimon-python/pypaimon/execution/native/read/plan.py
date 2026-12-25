@@ -117,11 +117,12 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
 
 def _from_native_plan(table, rust_plan) -> Plan:
     """Keep one split/metadata bridge for batch and streaming planning."""
+    from pypaimon_rust import TableType
     rust_splits = rust_plan.splits()
-    if table.is_format_table:
+    if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import format_split
         return Plan([format_split(table, split) for split in rust_splits], _native_stats=rust_plan.stats())
-    if table.is_object_table:
+    if table.table_type is TableType.OBJECT_TABLE:
         from pypaimon.table.object.object_split import ObjectSplit
         return Plan([ObjectSplit(table.file_io, table.location(), split) for split in rust_splits],
                     _native_stats=rust_plan.stats())

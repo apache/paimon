@@ -38,10 +38,6 @@ from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
-from pypaimon.tests import native_plan_rest_test
-
-
-rest_catalog = native_plan_rest_test.rest_catalog
 
 
 class _FakeField:

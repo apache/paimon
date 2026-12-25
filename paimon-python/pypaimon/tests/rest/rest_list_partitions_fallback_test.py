@@ -85,7 +85,7 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         with self.assertRaisesRegex(ValueError, "drop_partitions is not supported"):
             self.rest_catalog.drop_partitions(identifier, [{"dt": "p1"}])
 
-    @pytest.mark.native_plan
+    @pytest.mark.execution_defaults
     def test_unmanaged_format_partitions_discovered_from_directories(self):
         identifier = self._create_format_table('default.parts_unmanaged_format')
         self._make_endpoint_not_implemented()

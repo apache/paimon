@@ -294,9 +294,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         self.assertEqual(embed_by_id[2], [4.0, 5.0, 6.0])
         self.assertEqual(embed_by_id[3], [7.0, 8.0, 9.0])
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_table_partial_update_shared_vector_file(self):
         from pypaimon.utils.range import Range
 
@@ -388,9 +386,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         self.assertEqual(dict(expected, _ROW_ID=[row_id, second_row_id]),
                          read(['embedding_v2', '_ROW_ID', 'embedding']).to_pydict())
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_updates_across_inline_and_dedicated_files(self):
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -433,9 +429,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             expected['embedding'] = [[3., 3.]]
             self.assertEqual(expected, result)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_null_predicates_after_switching_to_dedicated_vector_files(self):
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -481,9 +475,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
                 self.assertTrue(splits)
                 self.assertEqual(expected, reader.new_read().to_arrow(splits).to_pydict())
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolled_vector_updates(self):
         vortex = pytest.importorskip('vortex')
         cases = [
@@ -494,9 +486,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             with self.subTest(layout=case):
                 self._assert_rolled_vector_update(vortex, *case)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolled_update_of_shared_vector_file(self):
         vortex = pytest.importorskip('vortex')
         for updated_row_count in (80, 72):
@@ -504,9 +494,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
                 self._assert_rolled_vector_update(
                     vortex, '1MB', '1KB', updated_row_count, False, shared_vector_file=True)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolled_vector_backfill_decodes_parquet_anchor_once(self):
         from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
         from pypaimon.schema.data_types import AtomicType, VectorType

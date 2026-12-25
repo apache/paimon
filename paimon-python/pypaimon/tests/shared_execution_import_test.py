@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pytest
 
 
-def test_native_table_preparation_does_not_load_python_write_implementations():
+def test_table_preparation_does_not_load_python_write_implementations():
     source = """
 import importlib.abc
 import sys
@@ -118,7 +118,7 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon_rust')) f
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_native_read_schema_and_commit_path_adapters_do_not_load_python_casts():
+def test_read_schema_and_commit_path_adapters_do_not_load_python_casts():
     source = """
 import importlib.abc
 import sys
@@ -136,7 +136,7 @@ sys.meta_path.insert(0, BlockPythonCasts())
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
 from pypaimon.execution.native.read.table_read import NativeTableRead
-from pypaimon.execution.native.write.native_commit import native_messages_supported
+from pypaimon.execution.native.write.native_commit import validate_file_store_messages
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory, canonical_data_file_path
 
 fields = [DataField(0, 'nested', RowType(False, [
@@ -165,9 +165,14 @@ file = SimpleNamespace(external_path=None, file_path=path, file_name='data.parqu
 message = SimpleNamespace(partition=partition, bucket=0, new_files=[file], changelog_files=[],
                           compact_before=[], compact_after=[], compact_changelog_files=[],
                           compact_index_adds=[], compact_index_deletes=[])
-assert native_messages_supported(table, [message])
+validate_file_store_messages(table, [message])
 file.file_path = path + '.wrong'
-assert not native_messages_supported(table, [message])
+try:
+    validate_file_store_messages(table, [message])
+except NotImplementedError as error:
+    assert 'native.enabled=false' in str(error)
+else:
+    raise AssertionError('accepted non-canonical file path')
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -26,19 +26,16 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 
 
-def test_native_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
+def test_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
     warehouse = str(tmp_path / 'warehouse')
     catalog = CatalogFactory.create({'warehouse': warehouse})
     catalog.create_database('default', True)
     catalog.create_table('default.records', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('p', pa.string())]),
         primary_keys=['id', 'p'], partition_keys=['p'], options={
-            'bucket': '-1', 'dynamic-bucket.target-row-num': '1', 'write.native.enabled': 'true',
+            'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
         }), False)
-    table = catalog.get_table('default.records').copy({
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-    })
+    table = catalog.get_table('default.records')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

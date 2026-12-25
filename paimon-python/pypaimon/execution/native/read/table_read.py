@@ -23,20 +23,11 @@ import pyarrow
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
+from pypaimon.execution.native.table import validate_native_blob_view
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-
-_NATIVE_READ_FILE_FORMATS = frozenset({
-    CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
-    CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
-    CoreOptions.FILE_FORMAT_MOSAIC, CoreOptions.FILE_FORMAT_VORTEX,
-})
-_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
-_NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
 
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
@@ -77,27 +68,12 @@ class NativeTableRead:
         effective = read._resolve_parallelism(parallelism, len(splits))
         # Core sizes its worker pool by independent file groups, not just split count.
         parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
-        file_format = read.table.options.file_format()
-        if read.table.is_file_store_table and file_format not in _NATIVE_READ_FILE_FORMATS:
-            unsupported_native("file format '{}' is not yet supported".format(file_format))
         if not splits:
             return []
-        if not self._blob_view_supported():
-            unsupported_native(
-                "the table uses an unsupported BLOB view")
+        validate_native_blob_view(read.table, (field.name for field in read._scan_read_type))
         from pypaimon.execution.native.read.split_adapter import native_split_from_python
         rust_splits = []
         for split in splits:
-            if not read.table.is_file_store_table:
-                if split._native_split is None:
-                    raise ValueError("Native reads require splits planned by the native table")
-                rust_splits.append(split._native_split)
-                continue
-            for data_file in split.files:
-                name = data_file.file_name.lower()
-                if (not name.endswith(_NATIVE_READ_FILE_SUFFIXES)
-                        and not name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                    unsupported_native("a split contains a file unsupported by the native reader")
             rust_split = getattr(split, '_native_split', None)
             if rust_split is None:
                 rust_split = native_split_from_python(split, ranges_use_row_ids=(
@@ -105,10 +81,9 @@ class NativeTableRead:
             rust_splits.append(rust_split)
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
-        effective = 1 if parallelism is None else parallelism
         try:
             batches = native_read(
-                read, rust_splits, parallelism=effective, ordered=ordered, blob_parallelism=blob_parallelism)
+                read, rust_splits, parallelism=parallelism, ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             raise
@@ -165,11 +140,6 @@ class NativeTableRead:
             arrays.insert(0, batch.column(read._row_kind_column))
             fields.insert(0, batch.schema.field(read._row_kind_column))
         return pyarrow.RecordBatch.from_arrays(arrays, schema=pyarrow.schema(fields))
-
-    def _blob_view_supported(self) -> bool:
-        read = self._read
-        from pypaimon.execution.native.table import _native_blob_view_supported
-        return _native_blob_view_supported(read.table, (field.name for field in read._scan_read_type))
 
     def read_rows(self, splits):
         read = self._read

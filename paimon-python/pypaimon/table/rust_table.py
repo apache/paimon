@@ -42,31 +42,21 @@ def _schema(value):
 class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
-    is_file_store_table = True
-    _is_iceberg_table = False
-
     def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *, table_type=None):
-        # Building an ordinary file-store view from a schema needs no SDK import.
-        if table_type is not None or 'type' in table_schema.options:
-            from pypaimon_rust import TableType
+        from pypaimon_rust import TableType
 
-            table_type = table_type or TableType(table_schema.options['type'])
-            self.is_format_table = table_type is TableType.FORMAT_TABLE
-            self.is_object_table = table_type is TableType.OBJECT_TABLE
-            self.is_file_store_table = table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
-            self._is_iceberg_table = table_type is TableType.ICEBERG_TABLE
-        self._table_type = table_type
+        self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         self._native_handle = _ProcessLocalHandles()
         self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
-        if self.is_object_table and not self.fields:
+        if self.table_type is TableType.OBJECT_TABLE and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(TableSchema.from_json(self._native_table().schema_json()), native=True)
 
-    @property
-    def table_type(self):
+    def _require_file_store(self, operation):
         from pypaimon_rust import TableType
-        return self._table_type or TableType.TABLE
+        if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
+            raise self._unsupported(operation)
 
     def location(self):
         return self.table_path
@@ -78,6 +68,9 @@ class RustTable(Table):
         return self.table_schema.comment
 
     def validate_write_columns(self, names):
+        from pypaimon_rust import TableType
+        if self.table_type is not TableType.FORMAT_TABLE:
+            return
         if len(names) != len(self.field_names) or set(names) != set(self.field_names):
             raise ValueError(f"Format table write schema mismatch: expected {self.field_names}, got {names}")
 
@@ -94,19 +87,20 @@ class RustTable(Table):
         return self._copy(options, resolve_time_travel=False)
 
     def _copy(self, options, *, resolve_time_travel):
+        from pypaimon_rust import TableType
         from pypaimon.execution.native.table import _native_table, copy_native_table
         from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         from pypaimon.table.simple_table import validate_simple_table_read
 
-        if not self.is_file_store_table and options.get('branch') is not None:
-            raise self._unsupported("branches")
+        if options.get('branch') is not None:
+            self._require_file_store("branches")
         applied = {**self._applied_dynamic_options, **options}
         pinned = self.is_snapshot_pinned() and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
         native = None
-        if self._is_iceberg_table:
+        if self.table_type is TableType.ICEBERG_TABLE:
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         else:
             schema, native = copy_native_table(self, options, applied, resolve=resolve_time_travel and not pinned)
@@ -116,9 +110,9 @@ class RustTable(Table):
                                            branch=options['branch'] or DEFAULT_MAIN_BRANCH)
             if env.identifier is not None:
                 env = env.copy(identifier)
-        view = RustTable(self.file_io, identifier, self.table_path, schema, env, table_type=self._table_type)
+        view = RustTable(self.file_io, identifier, self.table_path, schema, env, table_type=self.table_type)
         view._applied_dynamic_options = applied
-        if not self.is_file_store_table:
+        if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
         if not options:
             view._native_handle = self._native_handle
@@ -132,15 +126,17 @@ class RustTable(Table):
         return BucketMode.from_table(self)
 
     def new_read_builder(self):
+        from pypaimon_rust import TableType
         from pypaimon.read.read_builder import ReadBuilder
-        if self._is_iceberg_table:
+        if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
         return ReadBuilder(self)
 
     def new_batch_write_builder(self):
+        from pypaimon_rust import TableType
         from pypaimon.write.write_builder import BatchWriteBuilder
-        if not self.is_file_store_table and not self.is_format_table:
-            raise self._unsupported("batch write")
+        if self.table_type is not TableType.FORMAT_TABLE:
+            self._require_file_store("batch write")
         return BatchWriteBuilder(self)
 
     @classmethod

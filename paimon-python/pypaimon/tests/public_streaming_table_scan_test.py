@@ -32,7 +32,7 @@ from pypaimon.read.plan import Plan
 from pypaimon.read.streaming_table_scan import AsyncStreamingTableScan, StreamTableScan
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -40,10 +40,7 @@ def table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.stream_facade', Schema.from_pyarrow_schema(
-        pa.schema([('id', pa.int32())]), options={
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        }), False)
+        pa.schema([('id', pa.int32())])), False)
     return catalog.get_table('default.stream_facade')
 
 
@@ -95,7 +92,7 @@ def test_all_streaming_entrypoints_select_native_without_python_resources(table,
     core.plan.assert_called_once()
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
 def test_python_streaming_does_not_consult_native_runtime(table, entrypoint):
     with patch('pypaimon.execution.native.runtime.native_runtime_available') as runtime:
@@ -110,7 +107,7 @@ def test_python_streaming_does_not_consult_native_runtime(table, entrypoint):
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-def test_native_setup_failure_does_not_switch_to_python(table, entrypoint):
+def test_setup_failure_does_not_switch_to_python(table, entrypoint):
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
                side_effect=ImportError('optional runtime unavailable')):
         with pytest.raises(ImportError, match='optional runtime unavailable'):
@@ -118,6 +115,7 @@ def test_native_setup_failure_does_not_switch_to_python(table, entrypoint):
 
 
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
+@pytest.mark.execution_defaults
 def test_planning_errors_never_switch_to_python(table, entrypoint):
     failure = OSError('native frame unavailable')
     core = Mock()
@@ -125,7 +123,7 @@ def test_planning_errors_never_switch_to_python(table, entrypoint):
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core), \
             patch('pypaimon.execution.python.read.streaming_table_scan.AsyncStreamingTableScan',
                   side_effect=AssertionError('late Python fallback')):
-        scan = _create(table.copy({'scan.native-plan.enabled': 'true'}), entrypoint)
+        scan = _create(table, entrypoint)
         try:
             with pytest.raises(OSError) as caught:
                 scan.plan()
@@ -140,11 +138,12 @@ def test_public_streaming_does_not_expose_scanner_injection(table):
         AsyncStreamingTableScan(table, follow_up_scanner=object())
 
 
+@pytest.mark.execution_defaults
 def test_python_constructor_controls_do_not_force_python_execution(table):
     core = Mock()
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core):
         scan = AsyncStreamingTableScan(
-            table.copy({'scan.native-plan.enabled': 'true'}), prefetch_enabled=False, diff_threshold=3)
+            table, prefetch_enabled=False, diff_threshold=3)
     try:
         assert isinstance(scan._execution, NativeStreamScan)
     finally:

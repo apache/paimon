@@ -40,7 +40,7 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 TOKEN = 'test-token'

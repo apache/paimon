@@ -253,8 +253,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             self.assertIn('aggregation', msg)
         self.assertIn(expected_substring, msg)
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_remove_record_on_delete_rejected(self):
         self._create_and_expect_unsupported(
             'agg_reject_remove_on_delete',
@@ -262,7 +261,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             'aggregation.remove-record-on-delete',
         )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_unsupported_stream_write_rejected_at_construction(self):
         table = self._create_pk_table(
             'agg_stream_reject', field_aggs={'total': 'sum'},
@@ -274,7 +273,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         self.assertEqual(glob.glob(
             os.path.join(table.table_path, '**', '*.parquet'), recursive=True), [])
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_dynamic_bucket_rejected_before_index_creation(self):
         from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 
@@ -301,7 +300,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             self.assertEqual(glob.glob(
                 os.path.join(table.table_path, '**', '*.parquet'), recursive=True), [])
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_false_retract_options_remain_writable(self):
         table = self._create_pk_table(
             'agg_false_retract', field_aggs={'total': 'sum'}, extra_options={
@@ -344,8 +343,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             error_type=ValueError,
         )
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_field_sequence_group_rejected(self):
         self._create_and_expect_unsupported(
             'agg_reject_sequence_group',
@@ -353,8 +351,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             'fields.max_score.sequence-group',
         )
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_out_of_scope_field_aggregator_rejected(self):
         # rbm64 is the aggregator identifier this engine doesn't support
         # yet. The guard must reject the config rather than let the
@@ -365,8 +362,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             'fields.label.aggregate-function',
         )
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_out_of_scope_default_aggregator_rejected(self):
         self._create_and_expect_unsupported(
             'agg_reject_default_rbm64',
@@ -467,8 +463,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         return sorted(rb.new_read().to_arrow(splits).to_pylist(),
                       key=lambda r: r['id'])
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_retract_rows_fold_into_aggregation(self):
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -500,8 +495,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             [{'id': 1, 'total': 25, 'max_score': 5, 'label': 'b'},
              {'id': 2, 'total': 0, 'max_score': 3, 'label': None}])
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_retract_on_aggregator_without_retract_fails(self):
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -519,8 +513,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
                 NotImplementedError, "'max' does not support retraction"):
             self._read_without_op(table, ['id', 'max_score'])
 
-    @pytest.mark.python_write
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_keyless_nested_update_retract_removes_one_copy(self):
         item = pa.struct([('a', pa.int32()), ('b', pa.string())])
         pa_schema = pa.schema([

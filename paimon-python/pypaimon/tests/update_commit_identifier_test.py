@@ -29,8 +29,7 @@ from pypaimon.write.table_update import StreamTableUpdate
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 _OPERATIONS = [
     ('new_update_by_row_id', '_new_row_id_updater', 0),
@@ -115,8 +114,6 @@ def test_invalid_identifier_leaves_input_callbacks_files_and_snapshot_untouched(
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.records', Schema.from_pyarrow_schema(schema, options={
         'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.records')
     batch = table.new_batch_write_builder()

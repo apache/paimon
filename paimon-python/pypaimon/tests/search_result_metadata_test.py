@@ -118,7 +118,7 @@ def test_post_filter_and_deleted_rows_keep_score_alignment(docs, batch):
             query(docs, batch).select(["_ROW_ID"]).where("id >= 2").with_score().to_arrow()
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_query_authorization_keeps_final_lookup(docs):
     from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult

@@ -147,7 +147,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                 _RowIdUpdateFileWriter(table, (), ['id'])
             output_stream.assert_not_called()
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     @mock.patch.object(_RowIdUpdateFileWriter, '_ROW_GROUP_MAX_ROWS', 2)
     def test_partial_upsert_streams_original_file_group(self):
         schema = pa.schema([
@@ -653,8 +653,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         self.assertEqual(('Dave', 40, 'Houston'), rows[4])
         self.assertTrue(all(os.path.exists(path) for path in stale_paths))
 
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_failed_commit_rewrite_preserves_prepared_groups_and_can_retry(self):
         from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 

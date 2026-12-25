@@ -32,7 +32,7 @@ from pypaimon.write.row_kind import skip_write_row
 
 
 _NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, _NATIVE])]
+_ENGINES = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, _NATIVE])]
 
 
 def _table(tmp_path, native=False, **options):
@@ -130,12 +130,12 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
     assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist() == [expected]
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @_NATIVE
 @pytest.mark.parametrize('input_', ['row', 'batch', 'table', 'pandas'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('kind,field', [('-D', 'id'), ('-D', 'seq'), ('-U', 'value'), ('+I', 'value')])
-def test_native_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kind, field):
+def test_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kind, field):
     table, schema = _table(tmp_path, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
@@ -152,10 +152,10 @@ def test_native_filtered_events_keep_required_null_checks(tmp_path, input_, stre
         writer.close()
 
 
-def test_native_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
+def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     import pandas as pd
 
-    table, schema = _table(tmp_path)
+    table, schema = _table(tmp_path, native=True)
     native = Mock()
     writer = NativeBatchTableWrite(table, 'user', None, native)
     rows = [dict(id=1, op='-D', seq=1, value=None), dict(id=2, op='+I', seq=2, value=42)]
@@ -182,7 +182,8 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
     table = catalog.get_table('default.t')
     data = pd.DataFrame([dict(id=1, value=None)])
     writer = table.new_batch_write_builder().new_write()
-    facade = NativeBatchTableWrite(table, 'native-user', None, Mock())
+    native = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    facade = NativeBatchTableWrite(native.get_table('default.t'), 'native-user', None, Mock())
     try:
         with pytest.raises(ValueError, match='non-null column|non-nullable'):
             writer.write_pandas(data)
@@ -229,14 +230,15 @@ def test_internal_row_kinds_check_required_nulls_before_filtering(tmp_path, kind
         writer.close()
 
 
-def test_native_bridge_leaves_nested_value_validation_to_core():
+def test_bridge_leaves_nested_value_validation_to_core():
     from pypaimon.common.options.core_options import CoreOptions
+    from pypaimon_rust import TableType
 
     transport = pa.schema([('items', pa.list_(pa.int32()))])
     declared = pa.schema([('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])
     data = pa.RecordBatch.from_arrays([pa.array([[None]], type=transport.field(0).type)], schema=transport)
     table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
-                            is_format_table=False, options=CoreOptions.from_dict({}))
+                            table_type=TableType.TABLE, options=CoreOptions.from_dict({}))
     writer = NativeBatchTableWrite(table, "user", None, Mock())
     with patch('pypaimon.execution.native.write.native_write.normalize_arrow_write_nullability',
                side_effect=AssertionError('bridge inspected values before core filtering'), create=True), \

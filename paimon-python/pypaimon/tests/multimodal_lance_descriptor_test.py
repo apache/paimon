@@ -115,7 +115,7 @@ def test_export_lance_unresolvable_legacy_descriptor_does_not_publish(conn, tmp_
 
 
 @pytest.mark.parametrize("mode", ["create", "overwrite"])
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_export_lance_rejects_video_frame_in_ordinary_descriptor_field(conn, tmp_path, mode):
     video = tmp_path / "video.bin"
     video.write_bytes(b"encoded-video")
@@ -123,7 +123,7 @@ def test_export_lance_rejects_video_frame_in_ordinary_descriptor_field(conn, tmp
     # Seed the invalid legacy value through Python; Native rejects it before export.
     table = lance_tests._table(conn, "frame_reference", {"id": pa.int32(), "payload": pa.large_binary()}, [
         {"id": 1, "payload": descriptor},
-    ], options={"blob-descriptor-field": "payload", "write.native.enabled": "false"})
+    ], options={"blob-descriptor-field": "payload"})
     path = tmp_path / "frame_reference.lance"
     if mode == "overwrite":
         lance.write_dataset(pa.table({"id": [99]}), str(path))

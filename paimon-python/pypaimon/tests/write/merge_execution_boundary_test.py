@@ -27,8 +27,7 @@ from pypaimon.execution.python.write.merge_transform import _build_insert_transf
 from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.mark.parametrize('module', [
@@ -98,8 +97,6 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     catalog.create_table('default.actions', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.actions')
     builder = table.new_batch_write_builder()

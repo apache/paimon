@@ -44,14 +44,13 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     native_source = None
     if _is_table_like(source) and not self_merge:
         # The source can be an append or PK table; only the target requires DE.
-        from pypaimon.execution.native.table import (_native_blob_view_supported)
+        from pypaimon.execution.native.table import validate_native_blob_view
         from pypaimon.table.table_factory import is_rust_table
         if (not is_rust_table(source)
                 or source.options.video_frame_fields()
                 or (source.is_primary_key_table and not source.trimmed_primary_keys)):
             return None
-        if not _native_blob_view_supported(source, source.field_names):
-            return None
+        validate_native_blob_view(source, source.field_names)
         from pypaimon.schema.data_types import PyarrowFieldParser
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
         source_fields = source.new_read_builder().with_projection(projection).read_type()

@@ -3063,7 +3063,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 "subtask_index": [0],
             }), info)
 
-    def test_native_metadata_does_not_require_json_values(self):
+    def test_metadata_does_not_require_json_values(self):
         import pandas as pd
 
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_native_"))
@@ -3221,7 +3221,7 @@ class LeRobotValidationTest(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_episode_aware_multi_video_import(self):
         import pandas as pd
 
@@ -4994,7 +4994,7 @@ class LeRobotImportTest(unittest.TestCase):
         self.assertEqual(1, episode.num_episodes)
         self.assertEqual(2, int(episode[0]["index"]))
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_paimon_dataset_rejects_unavailable_frame_index(self):
         self.connection.load_from_lerobot(
             "missing_frame_index", self.image_source)
@@ -5026,7 +5026,7 @@ class LeRobotImportTest(unittest.TestCase):
                     RuntimeError, "Failed to query the Paimon global index"):
                 dataset[0]
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_paimon_dataset_rejects_query_authorization(self):
         self.connection.load_from_lerobot(
             "authorized_frames", self.image_source)

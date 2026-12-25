@@ -55,8 +55,6 @@ catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int64()), ('value', pa.int32())])
 catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
     'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-    'write.native.enabled': str(engine == 'native').lower(), 'commit.native.enabled': 'false',
-    'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
 }), False)
 table = catalog.get_table('default.data')
 data = pa.table({'id': [1, 2], 'value': [9, 7]}, schema=schema)

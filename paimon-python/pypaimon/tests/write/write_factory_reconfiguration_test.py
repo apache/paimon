@@ -28,7 +28,7 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.schema.data_types import PyarrowFieldParser
 
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_ENGINES = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
@@ -248,7 +248,7 @@ def test_first_row_encoding_failure_does_not_fix_write_type(tmp_path, backend, b
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
     from pypaimon.table.row.blob import Blob
 
-    table = _table(tmp_path, False, blob=blob_input != 'none')
+    table = _table(tmp_path, backend != 'python', blob=blob_input != 'none')
     builder = table.new_batch_write_builder()
     core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
     writer = builder.new_write() if backend == 'python' else NativeBatchTableWrite(table, 'job', None, core)
@@ -354,7 +354,7 @@ def test_inline_blob_conversion_failure_does_not_fix_write_type(tmp_path, backen
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
     from pypaimon.table.row.blob import Blob, BlobView
 
-    table = _table(tmp_path, False, blob=True).copy({'blob-%s-field' % inline: 'payload'})
+    table = _table(tmp_path, backend != 'python', blob=True).copy({'blob-%s-field' % inline: 'payload'})
     builder = table.new_batch_write_builder()
     core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
     writer = builder.new_write() if backend == 'python' else NativeBatchTableWrite(table, 'job', None, core)

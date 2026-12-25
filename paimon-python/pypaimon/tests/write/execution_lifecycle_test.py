@@ -32,8 +32,7 @@ def _table():
     options = Mock()
     options.native_commit_enabled.return_value = True
     options.snapshot_ignore_empty_commit.return_value = False
-    return SimpleNamespace(options=options, identifier='test', is_file_store_table=True,
-                           is_format_table=False, new_snapshot_commit=Mock())
+    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock())
 
 
 def _message():
@@ -44,14 +43,13 @@ def _message():
 def native_bridge():
     native = Mock()
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=native), \
-            patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=True), \
             patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
                   return_value=['wire-message']):
         yield native
 
 
 @pytest.mark.parametrize('operation', ['commit', 'overwrite', 'abort', 'truncate', 'partitions', 'close'])
-def test_native_commit_never_constructs_python_resources(native_bridge, operation):
+def test_commit_never_constructs_python_resources(native_bridge, operation):
     table = _table()
     table.new_snapshot_commit.side_effect = AssertionError('Python snapshot committer was constructed')
     callback = Mock()
@@ -90,7 +88,8 @@ def test_unsupported_messages_do_not_switch_committers(native_bridge):
         table.new_snapshot_commit.assert_not_called()
         commit.commit([_message()], 1)
         create.assert_not_called()
-        with patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=False):
+        with patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
+                   side_effect=NotImplementedError('native.enabled=false')):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 commit.commit([_message()], 2)
         commit.commit([_message()], 3)
@@ -106,7 +105,7 @@ def test_unsupported_messages_do_not_switch_committers(native_bridge):
 
 
 @pytest.mark.parametrize('operation', ['commit', 'overwrite', 'truncate', 'partitions'])
-def test_native_publication_failure_never_constructs_python_or_aborts(native_bridge, operation, tmp_path):
+def test_publication_failure_never_constructs_python_or_aborts(native_bridge, operation, tmp_path):
     table = _table()
     table.new_snapshot_commit.side_effect = AssertionError('Python fallback after publication')
     prepared_file = tmp_path / 'prepared.parquet'
@@ -183,16 +182,15 @@ def test_callback_closure_is_owned_once_even_if_native_close_fails(native_bridge
     table.new_snapshot_commit.assert_not_called()
 
 
-def _data_evolution_table(tmp_path):
+def _data_evolution_table(tmp_path, native=True):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.int64())]), options={
             'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-            'write.native.enabled': 'true', 'commit.native.enabled': 'true',
         }), False)
     return catalog.get_table('default.t')
 
@@ -212,8 +210,7 @@ def _core_builder():
 ])
 def test_invalid_commit_configuration_fails_before_allocating_either_backend(
         tmp_path, native, option):
-    table = _data_evolution_table(tmp_path).copy({
-        option: 'typo', 'commit.native.enabled': str(native).lower()})
+    table = _data_evolution_table(tmp_path, native=native).copy({option: 'typo'})
     with patch.object(table, 'new_snapshot_commit',
                       side_effect=AssertionError('Python snapshot committer was constructed')) as snapshot, \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit',
@@ -228,7 +225,7 @@ def test_invalid_commit_configuration_fails_before_allocating_either_backend(
 
 
 @pytest.mark.execution_defaults
-def test_native_writer_does_not_construct_python_writer_or_file_index(
+def test_writer_does_not_construct_python_writer_or_file_index(
         tmp_path):
     import pyarrow as pa
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
@@ -254,7 +251,7 @@ def test_native_writer_does_not_construct_python_writer_or_file_index(
 
 
 @pytest.mark.execution_defaults
-def test_native_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path):
+def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path):
     import pyarrow as pa
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -276,7 +273,7 @@ def test_native_row_id_updater_does_not_construct_python_updater_or_file_index(t
 
 
 @pytest.mark.execution_defaults
-def test_native_merge_does_not_construct_python_writer_or_file_index(tmp_path):
+def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     import pyarrow as pa
     from pypaimon.write.merge_types import WhenMatched, source_col
 
@@ -339,7 +336,7 @@ def test_python_close_failure_still_closes_callbacks_once():
     callback.close.assert_called_once_with()
 
 
-def test_native_abort_error_does_not_repeat_cleanup_through_python(native_bridge):
+def test_abort_error_does_not_repeat_cleanup_through_python(native_bridge):
     table = _table()
     table.new_snapshot_commit.side_effect = AssertionError('Python cleanup was constructed')
     failure = OSError('native cleanup failed after deleting some files')
@@ -353,7 +350,7 @@ def test_native_abort_error_does_not_repeat_cleanup_through_python(native_bridge
     commit.close()
 
 
-def test_native_callback_error_keeps_publication_outside_fallback_and_closes_once(native_bridge):
+def test_callback_error_keeps_publication_outside_fallback_and_closes_once(native_bridge):
     from pypaimon.common.json_util import JSON
     from pypaimon.snapshot.snapshot import Snapshot
 
@@ -395,7 +392,7 @@ def test_native_callback_error_keeps_publication_outside_fallback_and_closes_onc
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('written', [False, True])
-def test_native_writer_attribute_queries_never_select_python(tmp_path, stream, written):
+def test_writer_attribute_queries_never_select_python(tmp_path, stream, written):
     import pyarrow as pa
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
     from pypaimon.write.table_write import TableWrite
@@ -423,7 +420,7 @@ def test_native_writer_attribute_queries_never_select_python(tmp_path, stream, w
     core.close.assert_called_once_with()
 
 
-def test_native_batch_preparation_failure_retains_execution_lifecycle_state_without_python(tmp_path):
+def test_batch_preparation_failure_retains_execution_lifecycle_state_without_python(tmp_path):
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
     core = Mock()
@@ -442,7 +439,7 @@ def test_native_batch_preparation_failure_retains_execution_lifecycle_state_with
 
 
 @pytest.mark.parametrize('failed', [False, True])
-def test_native_preparation_is_one_attempt_without_exposing_executor_state(tmp_path, failed):
+def test_preparation_is_one_attempt_without_exposing_executor_state(tmp_path, failed):
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
     core = Mock()

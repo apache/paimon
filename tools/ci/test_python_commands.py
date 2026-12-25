@@ -27,11 +27,10 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'paimon-python' / 'dev' / 'lint-python.sh'
-NATIVE_STAGES = ('PLAN', 'READ', 'WRITE', 'UPDATE', 'COMMIT')
 
 
 class PythonCommandsTest(unittest.TestCase):
-    def test_mixed_sessions_keep_execution_without_full_suite_coverage_gates(self):
+    def test_mixed_sessions_pass_through_execution_and_report_failures(self):
         for execution in ('native', 'python'):
             for mixed_status in (0, 17):
                 with self.subTest(execution=execution, status=mixed_status), tempfile.TemporaryDirectory() as temp:
@@ -49,21 +48,18 @@ class PythonCommandsTest(unittest.TestCase):
                         'if k.startswith("PYPAIMON_TEST_")}))\' > "$CI_TEST_CAPTURE"\n'
                         'exit "$CI_TEST_MIXED_STATUS"\n')
                     env = dict(
-                        os.environ,
+                        {k: v for k, v in os.environ.items() if not k.startswith("PYPAIMON_TEST_")},
                         CI_TEST_PYTHON=sys.executable,
                         CI_TEST_CAPTURE=str(capture),
                         CI_TEST_MIXED_STATUS=str(mixed_status),
                         PYPAIMON_TEST_EXECUTION=execution,
                     )
-                    env.update({'PYPAIMON_TEST_NATIVE_' + stage: '1' for stage in NATIVE_STAGES})
                     result = subprocess.run(
                         ['bash', str(script), '-i', 'mixed'], env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
                     self.assertEqual(0 if mixed_status == 0 else 1, result.returncode, result.stdout)
                     child_env = json.loads(capture.read_text())
-                    self.assertEqual(execution, child_env['PYPAIMON_TEST_EXECUTION'])
-                    for stage in NATIVE_STAGES:
-                        self.assertEqual('0', child_env.get('PYPAIMON_TEST_NATIVE_' + stage), stage)
+                    self.assertEqual({'PYPAIMON_TEST_EXECUTION': execution}, child_env)
 
 
 if __name__ == '__main__':

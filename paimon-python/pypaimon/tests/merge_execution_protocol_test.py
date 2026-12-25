@@ -33,9 +33,6 @@ from pypaimon.write.merge_types import (
 )
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 @pytest.fixture
 def native_protocol(monkeypatch, request):
     calls = []
@@ -66,7 +63,7 @@ def native_protocol(monkeypatch, request):
             return execute(batch, self.compiled)
 
     datafusion = merge_sdk_module()
-    if request.node.get_closest_marker('native_plan'):
+    if request.node.get_closest_marker('execution_defaults'):
         import pypaimon_rust.datafusion as bindings
         datafusion.__getattr__ = lambda name: getattr(bindings, name)
     else:
@@ -103,7 +100,7 @@ def _native_update(clauses, callable_input_columns=None):
     )
 
 
-def test_native_update_restores_callable_aliases_and_preserves_result_chunks(native_protocol):
+def test_update_restores_callable_aliases_and_preserves_result_chunks(native_protocol):
     observed = []
     chunks = pa.chunked_array([
         pa.array([101], pa.int32()), pa.array([202], pa.int32()),
@@ -143,7 +140,7 @@ def test_native_update_restores_callable_aliases_and_preserves_result_chunks(nat
     assert observed[0]['s.source_id'].equals(batch['t.id'])
 
 
-def test_native_self_update_keeps_explicit_callable_read_order(native_protocol):
+def test_self_update_keeps_explicit_callable_read_order(native_protocol):
     observed = []
 
     def values(view):
@@ -165,7 +162,7 @@ def test_native_self_update_keeps_explicit_callable_read_order(native_protocol):
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete'])
-def test_native_custom_row_id_preserves_aliases_and_output_schema(native_protocol, operation):
+def test_custom_row_id_preserves_aliases_and_output_schema(native_protocol, operation):
     observed = []
 
     def values(view):
@@ -203,7 +200,7 @@ def test_native_custom_row_id_preserves_aliases_and_output_schema(native_protoco
         assert observed[0].column_names == ['t.custom_id', 't.value']
 
 
-def test_native_transports_coalesced_and_missing_column_assignments(native_protocol):
+def test_transports_coalesced_and_missing_column_assignments(native_protocol):
     clauses = [_NormalizedClause({
         'key': SourceColumnRef('source_id'),
         'source': SourceColumnRef('value'),
@@ -225,9 +222,9 @@ def test_native_transports_coalesced_and_missing_column_assignments(native_proto
     }
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
-def test_native_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, native_protocol, stream):
+def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, native_protocol, stream):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.write.merge_types import WhenMatched as PublicWhenMatched, WhenNotMatched as PublicWhenNotMatched
     from pypaimon.write.merge_types import lit, source_col, target_col
@@ -236,8 +233,7 @@ def test_native_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('other', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
-        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'write.native.enabled': 'true',
-        'deletion-vectors.enabled': 'true',
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     native_table = Mock()
@@ -286,7 +282,7 @@ def test_native_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_
     assert callback.call_args[0][0].column_names == ['s.source_id', 's.value', 't.id', 't.other', 't.value']
 
 
-def test_native_delete_restores_requested_field_and_schema_metadata(native_protocol):
+def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
     transform = create_merge_batch_transform(
@@ -299,7 +295,7 @@ def test_native_delete_restores_requested_field_and_schema_metadata(native_proto
     assert result['_ROW_ID'].to_pylist() == [7, 8]
 
 
-def test_native_insert_callback_retains_source_aliases_and_dictionary_types(native_protocol):
+def test_insert_callback_retains_source_aliases_and_dictionary_types(native_protocol):
     batch = pa.table({
         's.source_id': pa.array([1, 2], pa.int32()).dictionary_encode(),
         's.value': pa.array([10, 20], pa.int32()),
@@ -328,7 +324,7 @@ def test_native_insert_callback_retains_source_aliases_and_dictionary_types(nati
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])
-def test_native_transform_keeps_empty_schema_and_compiled_state_local(native_protocol, operation):
+def test_transform_keeps_empty_schema_and_compiled_state_local(native_protocol, operation):
     clauses = [_NormalizedClause({'value': SourceColumnRef('value')})]
     schema = _update_schema()
     if operation == 'update':
@@ -359,7 +355,7 @@ def test_native_transform_keeps_empty_schema_and_compiled_state_local(native_pro
 
 
 @pytest.mark.parametrize('phase', ['compile', 'execute', 'callable'])
-def test_native_failure_preserves_exception_identity_without_python_replay(native_protocol, phase):
+def test_failure_preserves_exception_identity_without_python_replay(native_protocol, phase):
     failure = ValueError('MERGE failure after selecting native execution')
 
     def callback(rows):
@@ -418,8 +414,8 @@ def test_missing_native_runtime_fails_before_consuming_input():
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert', 'self-update', 'self-delete'])
-@pytest.mark.native_plan
-def test_native_ray_preparation_does_not_require_python_datafusion(
+@pytest.mark.execution_defaults
+def test_ray_preparation_does_not_require_python_datafusion(
         tmp_path, monkeypatch, native_protocol, operation):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
@@ -431,7 +427,7 @@ def test_native_ray_preparation_does_not_require_python_datafusion(
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'true',
+        'deletion-vectors.enabled': 'true',
     }), False)
     source = Mock()
     source.schema.return_value = schema

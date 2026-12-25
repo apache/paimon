@@ -86,7 +86,8 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         self.static_partition = None
 
     def validate_input_columns(self, names):
-        if self.table.is_format_table:
+        from pypaimon.table.table_factory import is_rust_table
+        if is_rust_table(self.table):
             self.table.validate_write_columns(names)
 
     def overwrite(self, static_partition: Optional[dict] = None):

@@ -127,10 +127,6 @@ class SchemaPrimaryKeyNullabilityTest(unittest.TestCase):
             'bucket': '1',
             'file.format': 'parquet',
             'write-only': 'true',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
-            'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
         }
         with tempfile.TemporaryDirectory() as warehouse:
             catalog = CatalogFactory.create({'warehouse': warehouse})

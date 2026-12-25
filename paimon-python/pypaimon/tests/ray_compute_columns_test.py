@@ -195,7 +195,7 @@ def vector_frames(tmp_path, request):
     return table
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [False], indirect=True)
 def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     table = vector_frames
@@ -219,7 +219,7 @@ def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     assert sorted((file.first_row_id, file.row_count) for file in new_files) == [(0, 6), (6, 6)]
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [True], indirect=True)
 @pytest.mark.parametrize("columns", [["id"], ["embedding"], ["id", "embedding"]])
 def test_recompute_with_vector_files_inside_normal_ranges(vector_frames, ray_cluster, columns):

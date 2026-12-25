@@ -313,7 +313,7 @@ def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
     )
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('bucket', ['4', '-1'])
 @pytest.mark.parametrize('partitioned', [False, True])
 @pytest.mark.parametrize('overwrite', [False, True])
@@ -326,7 +326,6 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
     monkeypatch.setattr('pypaimon.write.table_write.create_python_write', reject_fallback)
     table = _create_pk_table(catalog, 'native_grouped', partitioned=partitioned, options={
         'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
-        'write.native.enabled': 'true', 'read.native.enabled': 'true',
     })
     initial = {'id': [1, 2], 'value': ['old', 'keep']}
     updated = {'id': [1, 3], 'value': ['new', 'added']}
@@ -350,12 +349,11 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
         assert len({(tuple(entry.partition.values), entry.bucket) for entry in indexes}) == len(indexes)
 
 
-@pytest.mark.parametrize('native', [False, pytest.param(True, marks=pytest.mark.native_plan)])
 @pytest.mark.parametrize('ignore_option,kind', [
     ('ignore-delete', '-D'), ('ignore-update-before', '-U')])
-def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, native, ignore_option, kind):
+def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, ignore_option, kind):
     options = {'bucket': '-1', 'file.format': 'parquet', 'rowkind.field': 'op',
-               ignore_option: 'true', 'write.native.enabled': str(native).lower()}
+               ignore_option: 'true'}
     catalog.create_table('test_db.filtered_group', pypaimon.Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('op', pa.string())]),
         primary_keys=['id'], options=options), False)

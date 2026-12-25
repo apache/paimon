@@ -46,8 +46,7 @@ def search_table(tmp_path):
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true'}), False)
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     return _adapter_table(catalog.get_table('default.search'))
 
 
@@ -64,7 +63,7 @@ def _builder(table, family):
     ('vector', False), ('batch', False), ('text', False), ('hybrid', False), ('vector', True),
 ])
 @pytest.mark.parametrize('configure_metric', [True, False])
-def test_native_search_routes_use_shared_index_options(search_table, tmp_path, family, configure_metric, legacy):
+def test_search_routes_use_shared_index_options(search_table, tmp_path, family, configure_metric, legacy):
     from pypaimon.execution.native.read import native_vector_search, native_full_text_search, native_hybrid_search
     from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute
 
@@ -78,8 +77,8 @@ def test_native_search_routes_use_shared_index_options(search_table, tmp_path, f
         'fields.body.index-options': '{"tokenizer":"raw","lower-case":false}',
     })
     if legacy:
-        from pypaimon.tests.native_index_options_test import _table
-        table = _adapter_table(_table(tmp_path / 'pk', True, dict(options, **{'read.native.enabled': 'true'})))
+        from pypaimon.tests.index.index_options_test import _table
+        table = _adapter_table(_table(tmp_path / 'pk', True, options))
     else:
         table = search_table.copy(options)
     core = Mock()
@@ -126,7 +125,7 @@ def test_native_search_routes_use_shared_index_options(search_table, tmp_path, f
     {'metric': 'COSINE'},
     {'fields.embedding.index-options': '{"refine_factor":4}'},
 ])
-def test_native_vector_query_options_preserve_explicit_metric_scope(search_table, family, query_options):
+def test_vector_query_options_preserve_explicit_metric_scope(search_table, family, query_options):
     from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
 
     table = search_table.copy({'global-index.ivf-pq.index-columns': 'embedding',
@@ -161,15 +160,14 @@ def test_native_vector_query_options_preserve_explicit_metric_scope(search_table
     ('vector', False), ('batch', False), ('hybrid', False), ('vector', True),
 ])
 @pytest.mark.parametrize('configured', [True, False])
-def test_native_configuration_needs_only_standard_builder_api(search_table, tmp_path, family, configured, legacy):
+def test_configuration_needs_only_standard_builder_api(search_table, tmp_path, family, configured, legacy):
     from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
 
     declaration = ({'pk-vector.index.columns': 'embedding', 'fields.embedding.pk-vector.index.type': 'ivf-flat'}
                    if legacy else {'global-index.ivf-flat.index-columns': 'embedding'})
     if legacy:
-        from pypaimon.tests.native_index_options_test import _table
-        table = _adapter_table(_table(tmp_path / 'pk', True, dict(
-            declaration if configured else {}, **{'read.native.enabled': 'true'})))
+        from pypaimon.tests.index.index_options_test import _table
+        table = _adapter_table(_table(tmp_path / 'pk', True, declaration if configured else {}))
     else:
         table = search_table.copy(declaration if configured else {})
     core = Mock(spec=['with_limit', 'with_ranker', 'with_options', 'with_vector_column',
@@ -198,7 +196,7 @@ def test_native_configuration_needs_only_standard_builder_api(search_table, tmp_
     ('batch', 'execute'), ('batch', 'scan'), ('batch', 'read'),
     ('hybrid', 'execute'), ('hybrid', 'routes'),
 ])
-def test_native_option_errors_never_select_python(search_table, family, entry):
+def test_option_errors_never_select_python(search_table, family, entry):
     from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
 
     table = search_table.copy({'global-index.ivf-flat.index-columns': 'embedding'})
@@ -231,7 +229,7 @@ def test_native_option_errors_never_select_python(search_table, family, entry):
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'hybrid'])
 @pytest.mark.parametrize('key', ['index_type', 'index-type', 'vector.index-type', 'fields.embedding.index-type'])
-def test_native_search_keeps_uninterpreted_options(search_table, family, key):
+def test_search_keeps_uninterpreted_options(search_table, family, key):
     from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
 
     table = search_table.copy({key: 'diskann'})
@@ -256,7 +254,7 @@ def test_native_search_keeps_uninterpreted_options(search_table, family, key):
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'hybrid'])
-def test_native_table_configuration_errors_propagate(search_table, family):
+def test_table_configuration_errors_propagate(search_table, family):
     from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
 
     table = search_table.copy({'global-index.ivf-flat.index-columns': 'embedding'})
@@ -276,7 +274,7 @@ def test_native_table_configuration_errors_propagate(search_table, family):
     core.route_builders.assert_not_called()
 
 
-def test_native_hybrid_vector_columns_keep_independent_types(tmp_path):
+def test_hybrid_vector_columns_keep_independent_types(tmp_path):
     from pypaimon.execution.native.read import native_hybrid_search
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
@@ -284,7 +282,7 @@ def test_native_hybrid_vector_columns_keep_independent_types(tmp_path):
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('other', pa.list_(pa.float32()))]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true', 'global-index.ivf-pq.index-columns': 'embedding',
+                 'global-index.ivf-pq.index-columns': 'embedding',
                  'global-index.diskann.index-column': 'other'}), False)
     table = _adapter_table(catalog.get_table('default.search'))
     builder = (table.new_hybrid_search_builder().with_limit(2)
@@ -302,7 +300,7 @@ def test_native_hybrid_vector_columns_keep_independent_types(tmp_path):
 
 
 @pytest.mark.parametrize('same_analyzer', [True, False])
-def test_native_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, same_analyzer):
+def test_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, same_analyzer):
     from pypaimon.execution.native.read import native_hybrid_search
     from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute
 
@@ -311,7 +309,6 @@ def test_native_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, s
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('body', pa.string()), ('title', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true',
                  'fields.body.index-options': '{"tokenizer":"raw"}',
                  'fields.title.index-options': '{"tokenizer":"%s"}' % ('raw' if same_analyzer else 'jieba')}),
         False)
@@ -334,7 +331,7 @@ def test_native_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, s
     assert all(call.args[-1] == {} for call in core.add_full_text_route.call_args_list)
 
 
-def test_native_vector_passes_field_options_without_knowing_type(search_table):
+def test_vector_passes_field_options_without_knowing_type(search_table):
     from pypaimon.execution.native.read import native_vector_search
 
     table = search_table.copy({'fields.embedding.index-options': '{"nlist":64}'})
@@ -394,7 +391,7 @@ def _ordinary_plan(family):
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
-def test_native_search_prepares_plain_plans_and_transports_readers_without_python(search_table, family):
+def test_search_prepares_plain_plans_and_transports_readers_without_python(search_table, family):
     builder = _builder(search_table, family)
     native, core_scan, core_read = _native_builder(family)
     scan_factory, read_factory = _factories(builder, family)
@@ -424,7 +421,7 @@ def test_native_search_prepares_plain_plans_and_transports_readers_without_pytho
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
-def test_native_search_reader_introspection_does_not_select_python_execution(search_table, family):
+def test_search_reader_introspection_does_not_select_python_execution(search_table, family):
     builder = _builder(search_table, family)
     native, _, _ = _native_builder(family)
     _, read_factory = _factories(builder, family)
@@ -440,7 +437,7 @@ def test_native_search_reader_introspection_does_not_select_python_execution(sea
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
-def test_native_search_split_read_delegates_to_native_without_python(search_table, family):
+def test_search_split_read_delegates_to_native_without_python(search_table, family):
     builder = _builder(search_table, family)
     native, _, core_read = _native_builder(family)
     _, read_factory = _factories(builder, family)
@@ -465,7 +462,7 @@ def test_native_search_split_read_delegates_to_native_without_python(search_tabl
 
 
 @pytest.mark.parametrize('phase', ['scan', 'read'])
-def test_native_search_failure_never_creates_python_execution(search_table, phase):
+def test_search_failure_never_creates_python_execution(search_table, phase):
     builder = _builder(search_table, 'vector')
     native, core_scan, core_read = _native_builder('vector')
     failure = OSError('search may already have read remote state')
@@ -501,7 +498,7 @@ def test_ordinary_python_plans_use_native_without_fallback(search_table, family)
     method.assert_called_once_with(native_plan)
 
 
-def test_native_reader_keeps_query_options_captured_before_transport(search_table):
+def test_reader_keeps_query_options_captured_before_transport(search_table):
     builder = _builder(search_table, 'vector').with_option('ivf-flat.metric', 'l2')
     native, _, _ = _native_builder('vector')
     with patch(_native_factory('vector'), return_value=native):
@@ -887,7 +884,7 @@ def test_search_plan_conversion_rejects_splits_from_the_other_search_family(sear
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
-def test_native_reader_propagates_missing_plan_api(search_table, family):
+def test_reader_propagates_missing_plan_api(search_table, family):
     class IncompleteSdk(ModuleType):
         def __getattr__(self, name):
             if name in ('VectorScanPlan', 'FullTextScanPlan'):
@@ -911,7 +908,7 @@ def test_native_reader_propagates_missing_plan_api(search_table, family):
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text', 'hybrid'])
 @pytest.mark.parametrize('failure', [False, True])
-def test_native_search_adapters_use_only_sdk_execute(search_table, family, failure):
+def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
     from pypaimon.execution.native.read import native_full_text_search, native_hybrid_search, native_vector_search
 
     expected = SimpleNamespace(row_ids=lambda: {7: 0.75})

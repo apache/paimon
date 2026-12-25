@@ -42,8 +42,6 @@ catalog.create_database('default', True)
 catalog.create_table('default.records', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int64()), ('value', pa.string())]), options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
     }), False)
 table = catalog.get_table('default.records')
 builder = table.new_batch_write_builder()
