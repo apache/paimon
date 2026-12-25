@@ -546,23 +546,26 @@ class _PreFilterQuery(ScanQuery):
                 and all(name == SpecialFields.ROW_ID.name for name in projection))
 
     def _read_global_index_result(self, result):
-        metadata_only = self._metadata_only_result()
-        if not (metadata_only or self._score_column or self._sort_by_score):
+        if not (self._score_column or self._sort_by_score):
             return super()._read_global_index_result(result)
+
+        native = self._table.options.native_enabled()
+        if native:
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+            result = to_native_scored_result(result)
 
         row_id_name = SpecialFields.ROW_ID.name
         projection = self._effective_projection()
         added_row_id = projection is None or row_id_name not in projection
-        if metadata_only:
-            native = getattr(result, '_native_result', None)
-            if native is None:
-                row_ids = pa.array(list(result.results()), type=pa.int64())
+        if self._metadata_only_result():
+            if native:
+                row_ids, scores = result.scored_rows(sort_by_score=self._sort_by_score)
             else:
-                row_ids, scores = native.scored_rows(sort_by_score=self._sort_by_score)
+                row_ids = pa.array(list(result.results()), type=pa.int64())
             fields = [read_arrow_schema([SpecialFields.ROW_ID]).field(row_id_name)] * (len(projection) or 1)
             table = pa.Table.from_arrays(
                 [row_ids] * len(fields), schema=pa.schema(fields))
-            if native is not None:
+            if native:
                 return self._with_scores(table, scores, added_row_id)
         else:
             lookup = copy(self)
@@ -595,36 +598,37 @@ class _PreFilterQuery(ScanQuery):
         return table
 
     def _finish_search_result(self, table, result, added_row_id):
-        if self._score_column or self._sort_by_score:
-            native = getattr(result, '_native_result', None)
-            if native is not None and not self._table.is_primary_key_table:
-                from pypaimon_rust import GlobalIndexResult
-                ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name)).combine_chunks()
-                (indices, scores), = GlobalIndexResult.select_rows([native], ids, sort_by_score=self._sort_by_score)
-                if len(indices) != len(ids):
-                    raise ValueError("Missing score for a selected search row.")
-                return self._with_scores(table.take(indices) if self._sort_by_score else table, scores, added_row_id)
-            row_ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name)).to_pylist()
-            scores = []
-            if row_ids:
-                getter = result.score_getter()
-                scores = [getter(row_id) for row_id in row_ids]
-                if any(score is None for score in scores):
-                    raise ValueError("Missing score for a selected search row.")
-            if self._score_column:
-                if self._score_column in table.column_names:
-                    raise ValueError("Score column name conflicts with a projected column: %s" % self._score_column)
-                table = table.append_column(self._score_column, pa.array(scores, type=pa.float64()))
-            if self._sort_by_score:
-                if isinstance(self, VectorQuery):
-                    from pypaimon.globalindex.vector_search_result import vector_score_order
+        if not (self._score_column or self._sort_by_score):
+            return self._with_scores(table, None, added_row_id)
+        ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name))
+        if self._table.options.native_enabled():
+            from pypaimon_rust import GlobalIndexResult
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
 
-                    order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
-                else:
-                    order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
-                table = table.take(pa.array(order, type=pa.int64()))
-        if added_row_id:
-            table = table.select([i for i, name in enumerate(table.column_names) if name != SpecialFields.ROW_ID.name])
+            (indices, scores), = GlobalIndexResult.select_rows(
+                [to_native_scored_result(result)], ids.combine_chunks(), sort_by_score=self._sort_by_score)
+            if len(indices) != len(ids):
+                raise ValueError("Missing score for a selected search row.")
+            if self._sort_by_score:
+                table = table.take(indices)
+            return self._with_scores(table, scores, added_row_id)
+
+        row_ids = ids.to_pylist()
+        scores = []
+        if row_ids:
+            getter = result.score_getter()
+            scores = [getter(row_id) for row_id in row_ids]
+            if any(score is None for score in scores):
+                raise ValueError("Missing score for a selected search row.")
+        table = self._with_scores(table, pa.array(scores, type=pa.float64()), added_row_id)
+        if self._sort_by_score:
+            if isinstance(self, VectorQuery):
+                from pypaimon.globalindex.vector_search_result import vector_score_order
+
+                order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
+            else:
+                order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
+            table = table.take(pa.array(order, type=pa.int64()))
         return table
 
     def pre_filter(self, predicate):
@@ -1010,12 +1014,11 @@ class BatchVectorQuery(_PreFilterQuery):
                 for result in results]
 
     def _read_batch_results(self, results):
-        from pypaimon.globalindex.global_index_result import GlobalIndexResult
         from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
         projection = self._effective_projection()
-        if len(results) > 1 and self._table.is_primary_key_table and not self._table.options.native_enabled():
+        native = self._table.options.native_enabled()
+        if len(results) > 1 and self._table.is_primary_key_table and not native:
             from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
             shared = read_primary_key_batch(self, results)
             if shared is not None:
@@ -1025,12 +1028,14 @@ class BatchVectorQuery(_PreFilterQuery):
                 or (projection and not self._configured_read_builder()._output_fields())):
             return [self._read_global_index_result(result) for result in results]
 
-        native = [getattr(result, '_native_result', None) for result in results]
-        if all(value is not None for value in native):
-            from pypaimon_rust import GlobalIndexResult as RustResult
-            selection = RustResult.union_row_ids(native)
+        if native:
+            from pypaimon_rust import GlobalIndexResult
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+            results = [to_native_scored_result(result) for result in results]
+            selection = GlobalIndexResult.union_row_ids(results)
         else:
-            native = None
+            from pypaimon.globalindex.global_index_result import GlobalIndexResult
+            from pypaimon.utils.roaring_bitmap import RoaringBitmap64
             row_ids = RoaringBitmap64()
             for result in results:
                 row_ids = RoaringBitmap64.or_(row_ids, result.results())
@@ -1048,9 +1053,10 @@ class BatchVectorQuery(_PreFilterQuery):
         fields = lookup._configured_read_builder()._output_fields()
         row_id_column = next(i for i, field in enumerate(fields) if field.id == SpecialFields.ROW_ID.id)
         table = lookup._read_search_rows(selection)
-        if native is not None:
-            matches = RustResult.select_rows(native, table.column(row_id_column).combine_chunks(),
-                                             limit=self._limit, sort_by_score=self._sort_by_score)
+        if native:
+            matches = GlobalIndexResult.select_rows(
+                results, table.column(row_id_column).combine_chunks(), limit=self._limit,
+                sort_by_score=self._sort_by_score)
             return [self._with_scores(table.take(indices), scores, added_row_id) for indices, scores in matches]
         positions = {row_id: i for i, row_id in enumerate(table.column(row_id_column).to_pylist())}
         output = []

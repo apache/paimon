@@ -25,7 +25,6 @@ from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.read import split_serializer
 
 
 def _with_partition_filter(builder, selection):
@@ -50,39 +49,8 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
         scan = scan.with_file_filters(*request.file_filters)
     global_index_result = request.global_index_result
     if global_index_result is not None and not table.options.query_auth_enabled:
-        # A PK result already selected a snapshot and physical files. Java's
-        # PrimaryKeyBatchScan returns those selections before ordinary planning.
-        from pypaimon_rust.datafusion import GlobalIndexResult, Split as NativeSplit
-        from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
-        from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-        from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
-        if isinstance(global_index_result, GlobalIndexSplitResult):
-            # Searches and scans share the same core GlobalIndexResult.
-            result = (getattr(global_index_result, '_native_result', None)
-                      if type(global_index_result) is PrimaryKeyScoredResult else None)
-            # Java's PK result uses snapshot 0 for an uncommitted table,
-            # whereas the core search uses None. Keep the Python result's ID.
-            if result is not None and result.snapshot_id() is None:
-                result = None
-            if result is None:
-                result = GlobalIndexResult.from_splits(
-                    global_index_result.snapshot_id,
-                    [NativeSplit.deserialize(split_serializer.serialize_split_v1(split))
-                     for split in global_index_result.splits])
-        elif isinstance(global_index_result, GlobalIndexResult):
-            result = global_index_result
-        elif getattr(global_index_result, '_native_result', None) is not None:
-            result = global_index_result._native_result
-        elif isinstance(global_index_result, ScoredGlobalIndexResult):
-            score = global_index_result.score_getter()
-            scores = {row_id: score(row_id) for row_id in global_index_result.results()}
-            if None in scores.values():
-                raise ValueError("Missing score for a selected row")
-            result = GlobalIndexResult.from_scored_row_ids(scores)
-        else:
-            result = GlobalIndexResult.from_row_ranges([
-                (range_.from_, range_.to) for range_ in global_index_result.results().to_range_list()])
-        scan = scan.with_global_index_result(result)
+        from pypaimon.execution.native.read.native_search_plan import to_native_index_result
+        scan = scan.with_global_index_result(to_native_index_result(global_index_result))
     if request.chunk_shuffle is not None:
         seed, chunk_size = request.chunk_shuffle
         scan = scan.with_chunk_shuffle(str(seed), chunk_size)

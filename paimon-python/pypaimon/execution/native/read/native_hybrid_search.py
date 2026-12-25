@@ -17,7 +17,7 @@
 
 """Transport hybrid queries, captured routes and weighted results to Rust Core."""
 
-from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
+from pypaimon.execution.native.read.native_search_plan import NativeScoredResult, to_native_scored_result
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
 from pypaimon.table.table_factory import is_rust_table
@@ -97,9 +97,7 @@ def _captured_routes(builder, native):
 
 def rank_hybrid_results(builder, route_results):
     """Fuse supplied scores without table access or validation of unused queries."""
-    from pypaimon_rust.datafusion import (
-        GlobalIndexResult, HybridSearchRanker, HybridSearchWeightedResult,
-    )
+    from pypaimon_rust.datafusion import HybridSearchRanker, HybridSearchWeightedResult
     from pypaimon.table.source.hybrid_search_builder import MRR_RANKER, RRF_RANKER, WEIGHTED_SCORE_RANKER
 
     ranker = {
@@ -107,18 +105,8 @@ def rank_hybrid_results(builder, route_results):
         MRR_RANKER: HybridSearchRanker.MRR,
         WEIGHTED_SCORE_RANKER: HybridSearchRanker.WEIGHTED_SCORE,
     }[builder._ranker]
-    weighted = []
-    for route_result in route_results:
-        result = route_result.result
-        if getattr(result, '_native_result', None) is not None:
-            weighted.append(HybridSearchWeightedResult(result._native_result, route_result.route.weight))
-            continue
-        rows = result.results()
-        if rows.is_empty():
-            scores = {}
-        else:
-            score = result.score_getter()
-            scores = {row_id: score(row_id) or 0.0 for row_id in rows}
-        weighted.append(HybridSearchWeightedResult(
-            GlobalIndexResult.from_scored_row_ids(scores), route_result.route.weight))
+    weighted = [
+        HybridSearchWeightedResult(to_native_scored_result(item.result, default_score=0.0), item.route.weight)
+        for item in route_results
+    ]
     return NativeScoredResult(ranker.rank(weighted, builder._limit))

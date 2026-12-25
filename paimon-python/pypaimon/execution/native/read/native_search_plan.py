@@ -22,15 +22,16 @@ from functools import cached_property, partial
 
 from pypaimon.common.native_support import require_native
 from pypaimon.common.json_util import JSON
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.execution.native.read.split_adapter import from_native_split
-from pypaimon.read.split_serializer import serialize_split_v1
+from pypaimon.read import split_serializer
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
     PrimaryKeyFullTextScanPlan, PrimaryKeyFullTextSearchSplit,
     PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit,
 )
+from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
@@ -117,7 +118,7 @@ def _split_to_native(split, full_text, snapshot=None):
         if data_split.snapshot_id is None and snapshot is not None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
-        return cls(sdk.Split.deserialize(serialize_split_v1(data_split)), files(split.payloads),
+        return cls(sdk.Split.deserialize(split_serializer.serialize_split_v1(data_split)), files(split.payloads),
                    list(split.uncovered_data_files),
                    {name: ranges(values) for name, values in split.row_ranges_by_file.items()})
     if isinstance(split, IndexFullTextSearchSplit):
@@ -187,6 +188,52 @@ class NativeScoredResult(DictBasedScoredIndexResult):
 
     def __getstate__(self):
         return dict(_native_result=None, _id_to_scores=self._id_to_scores, _bitmap=self._bitmap)
+
+
+def to_native_scored_result(result, *, default_score=None):
+    """Reuse live hits or reconstruct the current selection after mutation or transport."""
+    from pypaimon_rust import GlobalIndexResult
+
+    if isinstance(result, GlobalIndexResult):
+        return result
+    if isinstance(result, NativeScoredResult) and result._bitmap is None:
+        # A transported result already contains the full score map. Reuse the
+        # restored handle until results() exposes a mutable selection.
+        if result._native_result is None:
+            result._native_result = GlobalIndexResult.from_scored_row_ids(result._id_to_scores)
+        return result._native_result
+
+    rows = result.results()
+    scores = {}
+    if not rows.is_empty():
+        get_score = result.score_getter()
+        for row_id in rows:
+            score = get_score(row_id)
+            if score is None:
+                if default_score is None:
+                    raise ValueError("Missing score for a selected search row.")
+                score = default_score
+            scores[row_id] = score
+    return GlobalIndexResult.from_scored_row_ids(scores)
+
+
+def to_native_index_result(result):
+    """Adapt the public scan selection once, retaining physical PK splits."""
+    from pypaimon_rust import GlobalIndexResult, Split
+
+    if isinstance(result, GlobalIndexResult):
+        return result
+    if isinstance(result, GlobalIndexSplitResult):
+        if type(result) is PrimaryKeyScoredResult and result._native_result is not None:
+            # An uncommitted table uses snapshot 0 in Java and None in Rust.
+            if result._native_result.snapshot_id() is not None:
+                return result._native_result
+        splits = [Split.deserialize(split_serializer.serialize_split_v1(split)) for split in result.splits]
+        return GlobalIndexResult.from_splits(result.snapshot_id, splits)
+    if isinstance(result, ScoredGlobalIndexResult):
+        return to_native_scored_result(result)
+    return GlobalIndexResult.from_row_ranges([
+        (item.from_, item.to) for item in result.results().to_range_list()])
 
 
 def _result(table, value, primary_key):
