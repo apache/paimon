@@ -69,8 +69,14 @@ class TableRead(source.TableRead):
         if table.is_primary_key_table:
             check_sequence_field_valid(table)
         self.table: "Table" = table
-        from pypaimon.read.read_dispatch import validate_read_backend
-        validate_read_backend(self)
+        if table.options.native_read_enabled():
+            from pypaimon.execution.native.read.table_read import NativeTableRead
+            self._reader_type = NativeTableRead
+        else:
+            from pypaimon.execution.python.read.merge_engine_support import validate_read
+            from pypaimon.execution.python.read.table_read import PythonTableRead
+            validate_read(self)
+            self._reader_type = PythonTableRead
         self.predicate = predicate
         self.read_type = read_type
         self.output_projection = output_projection
@@ -157,8 +163,13 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         self._check_split_schema(splits)
-        from pypaimon.read.read_dispatch import to_iterator
-        return to_iterator(self, splits)
+        self._begin_auth_read(splits)
+
+        def rows():
+            if self.limit is None or self.limit > 0:
+                yield from self._reader_type(self).read_rows(splits)
+
+        return rows()
 
     def to_arrow_batch_reader(
             self,
@@ -200,8 +211,15 @@ class TableRead(source.TableRead):
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
         self._check_split_schema(splits)
-        from pypaimon.read.read_dispatch import _new_arrow_batch_reader
-        return _new_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+        schema = self._arrow_schema(splits)
+        batches = self._reader_type(self).read_batches(
+            splits, schema, parallelism=parallelism, blob_parallelism=blob_parallelism)
+        iterator = iter(batches)
+        return pyarrow.ipc.RecordBatchReader.from_batches(schema, iterator), iterator
+
+    def _arrow_schema(self, splits):
+        schema = self._output_arrow_schema(splits)
+        return self._add_row_kind_to_schema(schema) if self.include_row_kind else schema
 
     @staticmethod
     def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
@@ -261,8 +279,8 @@ class TableRead(source.TableRead):
                 split worker; more than 64 split workers can exceed that budget.
         """
         self._check_split_schema(splits)
-        from pypaimon.read.read_dispatch import to_arrow
-        return to_arrow(self, splits, parallelism, blob_parallelism)
+        return self._reader_type(self)._materialize(
+            splits, self._arrow_schema(splits), parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):

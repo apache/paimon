@@ -21,7 +21,7 @@ from unittest.mock import Mock
 
 from parameterized import parameterized
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_message import CommitMessage
@@ -149,10 +149,10 @@ class TestTableCommit(unittest.TestCase):
         commit.table.options.native_commit_enabled.return_value = False
         commit.commit_user = 'test_user'
         commit.overwrite_partition = overwrite_partition
-        commit._python_commit = PythonTableCommit(Mock(), overwrite_partition)
+        commit._execution = PythonTableCommit(Mock(), overwrite_partition)
         commit._batch_committed = False
         commit._commit_callbacks = []
-        commit._native_commit = None
+        commit._native = False
         return commit, python_commit(commit).file_store_commit
 
     # -- Overwrite mode: should always call overwrite(), even with empty messages --

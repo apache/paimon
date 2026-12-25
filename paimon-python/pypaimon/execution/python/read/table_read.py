@@ -92,6 +92,9 @@ class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
 
     def __init__(self, read):
+        from pypaimon.read.variant_read_type import has_variant_extractions
+        if has_variant_extractions(getattr(read, "read_type", ())):
+            raise RuntimeError("Variant extraction requires a compatible native reader: native.enabled is false")
         self._read = read
 
     @staticmethod
@@ -843,6 +846,7 @@ class PythonTableRead:
         return names
 
     def _materialize(self, splits, schema, parallelism=None, blob_parallelism=1):
+        blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
@@ -859,7 +863,8 @@ class PythonTableRead:
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
-        """Read lazily in split order; Python fallback readers remain serial."""
+        """Read lazily in split order."""
+        blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))

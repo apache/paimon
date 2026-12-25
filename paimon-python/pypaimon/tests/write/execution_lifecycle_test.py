@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
@@ -93,7 +94,7 @@ def test_unsupported_messages_do_not_switch_committers(native_bridge):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 commit.commit([_message()], 2)
         commit.commit([_message()], 3)
-        assert commit._python_commit is None
+        assert isinstance(commit._execution, NativeTableCommit)
         assert native_bridge.commit.call_count == 2
         create.assert_not_called()
         table.new_snapshot_commit.assert_not_called()
@@ -163,7 +164,7 @@ def test_commit_executor_attribute_inspection_does_not_allocate_a_backend():
         assert not hasattr(commit, 'file_store_commit')
         with pytest.raises(AttributeError):
             _ = commit.file_store_commit
-        assert commit._python_commit is None
+        assert commit._execution is None
         table.new_snapshot_commit.assert_not_called()
         commit.close()
 

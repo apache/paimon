@@ -170,7 +170,7 @@ def test_polling_honors_public_control_overrides_and_cancellation(public, synchr
             acknowledgements.append(next_snapshot)
 
     execution = Mock()
-    with patch('pypaimon.read.read_dispatch.create_streaming_scan', return_value=execution):
+    with patch('pypaimon.read.streaming_table_scan.create_streaming_scan', return_value=execution):
         scan = CustomScan(object())
 
     async def consume():

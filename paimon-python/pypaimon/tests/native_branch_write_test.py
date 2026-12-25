@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.identifier import Identifier
@@ -66,8 +67,7 @@ def _commit(builder, messages, checkpoint=None, overwrite=False):
                 commit.commit(messages)
             else:
                 commit.commit(messages, checkpoint)
-        assert commit._native_commit is not None
-        assert commit._python_commit is None
+        assert isinstance(commit._execution, NativeTableCommit)
     finally:
         commit.close()
 

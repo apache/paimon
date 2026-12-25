@@ -20,7 +20,7 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon.write.backend_dispatch import create_merge_batch_transform
+from pypaimon.write.merge_transform import create_merge_batch_transform
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
 pytestmark = pytest.mark.native_plan

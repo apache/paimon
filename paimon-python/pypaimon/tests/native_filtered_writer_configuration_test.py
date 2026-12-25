@@ -78,7 +78,7 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
         getattr(writer, method)(previous)
         getattr(core, method).reset_mock()
         getattr(core, method).side_effect = error
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python fallback')):
             with pytest.raises(RuntimeError if state_error else ValueError, match=message) as raised:
                 getattr(writer, method)(replacement)
@@ -155,7 +155,7 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
         with ExitStack() as guards:
             if native:
                 guards.enter_context(patch(
-                    'pypaimon.write.backend_dispatch.create_python_write',
+                    'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('Python writer fallback')))
             writer.write_arrow(pa.Table.from_pylist([
                 dict(id=2, op='+I', payload=BlobDescriptor('custom://source', 6, 7).serialize()),

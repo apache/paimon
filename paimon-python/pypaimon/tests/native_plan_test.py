@@ -75,6 +75,7 @@ def _rust_plan_table():
 def _scan(native_enabled, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
+    scan._planner_type = NativeTableScan if native_enabled else None
     scan.table = Mock()
     scan.table.options.native_plan_enabled.return_value = native_enabled
     scan.table.options.native_read_enabled.return_value = False
@@ -264,7 +265,7 @@ class NativePlanTest(unittest.TestCase):
     def setUp(self):
         # Capability/FFI tests use a stub scanner as configuration and fallback
         # storage. Public hook selection is covered with real scanner facades.
-        selected = patch('pypaimon.read.read_dispatch._python_scan_selected', return_value=False)
+        selected = patch('pypaimon.read.table_scan.TableScan._has_scanner_hooks', return_value=False)
         selected.start()
         self.addCleanup(selected.stop)
         # Model an installed companion extension. Individual tests supply the

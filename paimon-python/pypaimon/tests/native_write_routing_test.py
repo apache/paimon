@@ -178,7 +178,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     module.write_paimon_dataset = Mock()
     dataset = object()
     with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}), \
-            patch('pypaimon.write.backend_dispatch.create_python_write', side_effect=AssertionError('Python writer')):
+            patch('pypaimon.write.table_write.create_python_write', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
                                 static_partition=partition) is None

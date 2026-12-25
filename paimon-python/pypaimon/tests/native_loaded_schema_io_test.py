@@ -57,8 +57,8 @@ def _commit(table, messages, native):
                      if native else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages)
-        assert (commit._native_commit is not None) == native
-        assert (commit._python_commit is None) == native
+        from pypaimon.execution.native.write.commit import NativeTableCommit
+        assert isinstance(commit._execution, NativeTableCommit) == native
     finally:
         commit.close()
 

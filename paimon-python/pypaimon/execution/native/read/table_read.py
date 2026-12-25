@@ -58,6 +58,11 @@ class NativeTableRead:
     def __init__(self, read):
         self._read = read
 
+    def _materialize(self, splits, schema, parallelism=None, blob_parallelism=None):
+        from pypaimon.read.read_support import _batches_to_arrow
+        return _batches_to_arrow(self.read_batches(
+            splits, schema, parallelism, blob_parallelism, ordered=True), schema)
+
     def read_batches(
             self,
             splits: List[Split],
@@ -67,6 +72,11 @@ class NativeTableRead:
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
+        import os
+        read._resolve_blob_parallelism(blob_parallelism)
+        effective = read._resolve_parallelism(parallelism, len(splits))
+        # Core sizes its worker pool by independent file groups, not just split count.
+        parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
         file_format = read.table.options.file_format()
         if read.table.is_file_store_table and file_format not in _NATIVE_READ_FILE_FORMATS:
             unsupported_native("file format '{}' is not yet supported".format(file_format))

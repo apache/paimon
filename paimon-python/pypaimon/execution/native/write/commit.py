@@ -80,14 +80,14 @@ def prepare_native_commit(owner, messages):
 
     if not owner.table.is_format_table and not native_messages_supported(owner.table, messages):
         return None
-    if owner._native_commit is None:
+    if owner._execution is None:
         batch = isinstance(owner, BatchTableCommit)
         native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch)
         if native is None:
             return None
-        owner._native_commit = NativeTableCommit(native, is_batch=batch)
+        owner._execution = NativeTableCommit(native, is_batch=batch)
     native_messages = to_native_commit_messages(owner.table, messages)
     # Callbacks may be registered after the native committer is created.
     # The public commit lifecycle owns callback closure in either execution path.
-    owner._native_commit._register_callbacks(owner.table, owner._commit_callbacks)
-    return owner._native_commit, native_messages
+    owner._execution._register_callbacks(owner.table, owner._commit_callbacks)
+    return owner._execution, native_messages

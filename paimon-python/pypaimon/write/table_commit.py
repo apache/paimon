@@ -18,10 +18,8 @@
 from typing import Dict, List, Optional
 
 from pypaimon.table import Table, sink
-from pypaimon.write.backend_dispatch import (
-    abort_table_commit, close_table_commit, commit_table_messages, try_prepare_native,
-    truncate_partitions_commit, truncate_table_commit,
-)
+from pypaimon.common.native_support import prepare_native
+from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
 from pypaimon.write.commit_message import CommitMessage
@@ -48,8 +46,8 @@ class TableCommit:
         self.overwrite_partition = static_partition
 
         self._commit_callbacks: List[CommitCallback] = []
-        self._native_commit = None
-        self._python_commit = None
+        self._execution = None
+        self._native = table.options.native_commit_enabled()
         self._closed = False
 
     def add_commit_callback(self, callback: CommitCallback) -> None:
@@ -62,14 +60,27 @@ class TableCommit:
             commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Publish prepared messages while preserving files on any failure."""
-        return commit_table_messages(self, commit_messages, commit_identifier, snapshot_properties)
+        identifier = validate_commit_identifier(commit_identifier)
+        messages = messages_for_commit(self.table, commit_messages)
+        # Static overwrites can remove a partition even without new files.
+        if (self.overwrite_partition is None and not messages
+                and self.table.options.snapshot_ignore_empty_commit()):
+            return
+        # Publication may already have succeeded when commit raises. Never abort on error.
+        execution, messages = self._prepare(messages)
+        return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
+
+    def _prepare(self, messages):
+        if self._native:
+            return self._prepare_native_commit(messages)
+        if self._execution is None:
+            from pypaimon.execution.python.write.table_commit import create_python_commit
+            self._execution = create_python_commit(self)
+        return self._execution, messages
 
     def _prepare_native_commit(self, messages):
-        if not self.table.options.native_commit_enabled():
-            return None
-        from pypaimon.common.native_support import require_native
         from pypaimon.execution.native.write.commit import prepare_native_commit
-        return require_native(try_prepare_native(prepare_native_commit, self, messages), 'table commit')
+        return prepare_native('table commit', prepare_native_commit, self, messages)
 
     def abort(self, commit_messages: List[CommitMessage]):
         """Delete explicitly abandoned, known-uncommitted files.
@@ -78,10 +89,22 @@ class TableCommit:
         have succeeded before its response failed. Internal failure paths
         must preserve prepared files instead of calling this method.
         """
-        return abort_table_commit(self, commit_messages)
+        execution, messages = self._prepare(commit_messages)
+        return execution.abort(messages)
 
     def close(self):
-        return close_table_commit(self)
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._execution is not None:
+                self._execution.close()
+        finally:
+            for callback in self._commit_callbacks:
+                try:
+                    callback.close()
+                except Exception:
+                    pass
 
 
 class BatchTableCommit(TableCommit, sink.BatchTableCommit):
@@ -105,10 +128,10 @@ class BatchTableCommit(TableCommit, sink.BatchTableCommit):
     def truncate_table(self) -> None:
         """Truncate the entire table, deleting all data."""
         self._check_committed()
-        return truncate_table_commit(self, BATCH_COMMIT_IDENTIFIER)
+        return self._prepare([])[0].truncate_table(BATCH_COMMIT_IDENTIFIER)
 
     def truncate_partitions(self, partitions: List[Dict[str, str]]) -> None:
-        return truncate_partitions_commit(self, partitions, BATCH_COMMIT_IDENTIFIER)
+        return self._prepare([])[0].truncate_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
 
     def _check_committed(self):
         if self._batch_committed:
@@ -137,3 +160,11 @@ class StreamTableCommit(TableCommit):
             commit_messages,
             commit_identifier,
             snapshot_properties=snapshot_properties)
+
+
+def messages_for_commit(table, messages):
+    # Format committers must validate even empty messages before an overwrite
+    # can clear a partition.
+    if table.is_file_store_table:
+        return [msg for msg in messages if not msg.is_empty()]
+    return list(messages)

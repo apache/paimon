@@ -134,7 +134,7 @@ def _group_by_partition_bucket(
 ):
     partition_keys = list(table.partition_keys or [])
     if router is None:
-        from pypaimon.write.backend_dispatch import create_input_router
+        from pypaimon.write.input_adapter import create_input_router
         router = create_input_router(table)
     col_names = set(f.name for f in table.fields)
     bucket_col = _pick_bucket_col_name(col_names)

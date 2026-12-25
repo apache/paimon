@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.common.native_support import prepare_native, unsupported_native
 from typing import TYPE_CHECKING, List, Optional
 
 import pyarrow as pa
@@ -37,7 +38,6 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
         self.table = table
         self.commit_user = commit_user
         self.commit_identifier = validate_commit_identifier(commit_identifier)
-        from pypaimon.write.backend_dispatch import create_row_id_update_execution
         self._execution = create_row_id_update_execution(
             table, commit_user, self.commit_identifier, _precomputed_files_info)
 
@@ -48,7 +48,6 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
         owner.table = table
         owner.commit_user = commit_user
         owner.commit_identifier = validate_commit_identifier(commit_identifier)
-        from pypaimon.write.backend_dispatch import create_python_row_id_update
         owner._execution = create_python_row_id_update(
             table, commit_user, owner.commit_identifier, _precomputed_files_info)
         return owner
@@ -69,3 +68,25 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
         # Internal Python metadata coordinators select _from_python before
         # requesting the broadcast index. Never initialize a second backend.
         return self._execution._snapshot_files_info()
+
+
+def create_python_row_id_update(table, commit_user, commit_identifier, precomputed=None):
+    """Create an updater after Python execution has already been selected."""
+    from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+    return PythonTableUpdateByRowId().initialize(table, commit_user, commit_identifier, precomputed)
+
+
+def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
+    """Select one incremental updater before capturing target files."""
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan, _validate_captured_row_id_plan
+    if isinstance(precomputed, CapturedRowIdPlan):
+        _validate_captured_row_id_plan(table, precomputed)
+    elif precomputed is not None and table.options.native_write_enabled():
+        unsupported_native('row ID update with Python file metadata')
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
+        return prepare_native(
+            'row ID update', create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed)
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+    return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)

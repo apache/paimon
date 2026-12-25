@@ -61,7 +61,7 @@ def _write(table, schema, rows, stream=False):
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativeTableWrite)
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             for row in rows:
                 writer.write_arrow(pa.Table.from_pylist([row], schema=schema))

@@ -39,7 +39,8 @@ _PYTHON_READER = ('pypaimon.execution.python.globalindex.vindex.'
 
 
 def _reader(reader_type=VindexVectorGlobalIndexReader):
-    return reader_type(SimpleNamespace(), '/indexes', [GlobalIndexIOMeta('index', 1)], {'option': 'value'})
+    return reader_type(SimpleNamespace(), '/indexes', [GlobalIndexIOMeta('index', 1)],
+                       {'option': 'value', 'native.enabled': True})
 
 
 def test_centroid_files_require_table_level_search():
@@ -77,7 +78,14 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_unavailable_native_reader_selects_python_once_and_preserves_public_load_hook():
+def test_missing_native_reader_does_not_open_python():
+    with patch(_NATIVE_FACTORY, return_value=None), patch(_PYTHON_READER) as python:
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            _reader().vector_metric()
+        python.assert_not_called()
+
+
+def test_explicit_python_reader_preserves_public_load_hook():
     class Reader(VindexVectorGlobalIndexReader):
         def _ensure_loaded(self):
             self.loaded = getattr(self, 'loaded', 0) + 1
@@ -86,14 +94,15 @@ def test_unavailable_native_reader_selects_python_once_and_preserves_public_load
     backend = Mock()
     backend.vector_metric.return_value = 'cosine'
     backend._run_search.return_value = ['scores']
-    reader = _reader(Reader)
+    reader = Reader(SimpleNamespace(), '/indexes', [GlobalIndexIOMeta('index', 1)],
+                    {'option': 'value', 'native.enabled': 'false'})
     with patch(_NATIVE_FACTORY, return_value=None) as native, patch(_PYTHON_READER, return_value=backend) as python:
         assert reader.vector_metric() == 'cosine'
         assert reader.visit_vector_search(VectorSearch([1., 2.], 3, 'embedding')).result() == 'scores'
         assert reader.loaded == 2
         assert reader._reader is backend._reader
         assert reader._index_input is backend._index_input
-        native.assert_called_once_with(reader._file_io, '/indexes', [reader._io_meta], {'option': 'value'})
+        native.assert_not_called()
         python.assert_called_once_with(reader._file_io, '/indexes', [reader._io_meta], {'option': 'value'})
         backend._ensure_loaded.assert_called_once_with()
         reader.close()

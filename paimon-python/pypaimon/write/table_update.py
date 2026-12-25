@@ -28,7 +28,9 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_input import RowIdInput
+from pypaimon.write.row_input import RowIdInput, normalize_row_ids
+from pypaimon.table.special_fields import SpecialFields
+from pypaimon.common.native_support import prepare_native
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
@@ -42,12 +44,13 @@ class TableUpdate:
     def __init__(self, table: Table, commit_user):
         self.table = table
         self.commit_user = commit_user
+        self._native = table.options.native_write_enabled()
         self.update_cols = None
         self.projection = None
 
     def _new_row_id_updater(self, commit_identifier: int, _precomputed_files_info=None) -> TableUpdateByRowId:
-        if self.table.options.native_write_enabled():
-            from pypaimon.write.backend_dispatch import create_row_id_update_execution
+        if self._native:
+            from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
             return create_row_id_update_execution(
                 self.table, self.commit_user, commit_identifier, _precomputed_files_info)
         return TableUpdateByRowId(self.table, self.commit_user, commit_identifier, _precomputed_files_info)
@@ -70,12 +73,35 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
-        from pypaimon.write.update_dispatch import new_shard_updator
-        return new_shard_updator(self, shard_num, total_shard_count)
+        if total_shard_count <= 0 or shard_num < 0 or shard_num >= total_shard_count:
+            raise ValueError('Shard index must be smaller than a positive shard count')
+        if self.update_cols == []:
+            raise ValueError('Shard update columns must not be empty')
+        if self._native:
+            from pypaimon.execution.native.write.native_update import create_native_shard_updator
+            return prepare_native('shard_update', create_native_shard_updator, self.table, self.commit_user,
+                                  self.projection, self.update_cols, shard_num, total_shard_count,
+                                  stream=isinstance(self, StreamTableUpdate))
+        return ShardTableUpdator._from_python(
+            self.table, self.projection, self.update_cols, self.commit_user, shard_num, total_shard_count)
 
     def _update_by_arrow_with_row_id(self, table: pa.Table, commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import update_by_arrow_with_row_id
-        return update_by_arrow_with_row_id(self, table, commit_identifier)
+        cols = self.update_cols if self.update_cols is not None else [
+            c for c in table.column_names if c != SpecialFields.ROW_ID.name]
+        if not cols:
+            raise ValueError("column_names cannot be empty")
+        if SpecialFields.ROW_ID.name not in table.column_names:
+            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
+        if not table.num_rows:
+            return []
+        return self._row_update(cols, commit_identifier).update_by_arrow_with_row_id(table)
+
+    def _row_update(self, columns, commit_identifier):
+        if self._native:
+            from pypaimon.execution.native.write.native_update import create_native_update
+            return prepare_native('update', create_native_update, self.table, self.commit_user, columns)
+        from pypaimon.execution.python.write.table_update import PythonTableUpdate
+        return PythonTableUpdate(self, commit_identifier)
 
     def _upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
@@ -120,16 +146,39 @@ class TableUpdate:
         literals or callables receiving one matched logical file group as an
         Arrow table.
         """
-        from pypaimon.write.update_dispatch import update_by_predicate
-        return update_by_predicate(self, predicate, assignments, commit_identifier, read_columns)
+        has_callable = any(callable(value) for value in assignments.values())
+        has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
+        read_columns = tuple(read_columns or ())
+        self._validate_predicate_update(assignments, read_columns, has_callable, has_array)
+        if self._native:
+            from pypaimon.execution.native.write.native_update import create_native_predicate_update
+            operation = prepare_native('predicate_update', create_native_predicate_update, self.table,
+                                       self.commit_user, predicate, list(assignments))
+        else:
+            from pypaimon.execution.python.write.table_update import PythonTableUpdate
+            operation = PythonTableUpdate(self, commit_identifier, predicate,
+                                          has_callable=has_callable, has_array=has_array)
+        return operation.update(assignments, read_columns)
 
     def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import delete_by_predicate
-        return delete_by_predicate(self, predicate, commit_identifier)
+        if self._native:
+            from pypaimon.execution.native.write.native_update import create_native_predicate_delete
+            operation = prepare_native('predicate_delete', create_native_predicate_delete, self.table,
+                                       self.commit_user, predicate)
+        else:
+            from pypaimon.execution.python.write.table_update import PythonTableUpdate
+            operation = PythonTableUpdate(self, commit_identifier, predicate)
+        return operation.delete()
 
     def _delete_by_row_id(self, row_ids: RowIdInput, commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import delete_by_row_id
-        return delete_by_row_id(self, row_ids, commit_identifier)
+        row_ids = normalize_row_ids(row_ids)
+        if self._native:
+            from pypaimon.execution.native.write.native_update import create_native_delete
+            operation = prepare_native('delete', create_native_delete, self.table, self.commit_user)
+        else:
+            from pypaimon.execution.python.write.table_update import PythonTableUpdate
+            operation = PythonTableUpdate(self, commit_identifier)
+        return operation.delete_by_row_id(row_ids)
 
     def _validate_predicate_update(self, assignments, read_columns, has_callable, has_array):
         from pypaimon.write.update_validation import _validate_predicate_update
@@ -157,8 +206,7 @@ class BatchTableUpdate(TableUpdate):
         file groups. Conflicting overlap is rejected. Files staged by earlier
         batches are retained if a later batch fails.
         """
-        from pypaimon.write.update_dispatch import update_by_arrow_batches_with_row_id
-        return update_by_arrow_batches_with_row_id(self, tables)
+        return self._row_update(self.update_cols, BATCH_COMMIT_IDENTIFIER).update_by_arrow_batches_with_row_id(tables)
 
     def upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str]
@@ -333,14 +381,12 @@ class ShardTableUpdator:
             raise ValueError('Shard index must be smaller than a positive shard count')
         if write_cols == []:
             raise ValueError('Shard update columns must not be empty')
-        from pypaimon.write.backend_dispatch import create_shard_update_execution
         self._execution = create_shard_update_execution(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
 
     @classmethod
     def _from_python(cls, table, projection, write_cols, commit_user, shard_num, total_shard_count):
         instance = cls.__new__(cls)
-        from pypaimon.write.backend_dispatch import create_python_shard_updator
         instance._execution = create_python_shard_updator(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
         return instance
@@ -360,3 +406,21 @@ class ShardTableUpdator:
 
     def update_by_arrow_batch(self, data: pa.RecordBatch):
         return self._execution.update_by_arrow_batch(data)
+
+
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
+    """Select the direct shard constructor's backend before capturing files."""
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.native_update import create_native_shard_updator
+        return prepare_native('shard_update', create_native_shard_updator, table, commit_user,
+                              projection, columns, shard, shard_count, plan=plan)
+    return create_python_shard_updator(table, projection, columns, commit_user, shard, shard_count,
+                                       splits=None if plan is None else plan.splits())
+
+
+def create_python_shard_updator(table, projection, columns, commit_user, shard=0, shard_count=1, *, splits=None):
+    """Initialize the Python shard resources only after backend selection."""
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+    from pypaimon.execution.python.write.table_update import ShardTableUpdator
+    return ShardTableUpdator(table, projection, columns, commit_user, shard, shard_count, splits=splits)

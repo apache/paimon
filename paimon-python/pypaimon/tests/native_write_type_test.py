@@ -66,7 +66,7 @@ def _check_writer(stack, writer, use_native):
     assert isinstance(writer, NativeTableWrite) == use_native
     if use_native:
         stack.enter_context(patch(
-            'pypaimon.write.backend_dispatch.create_python_write',
+            'pypaimon.write.table_write.create_python_write',
             side_effect=AssertionError('Python fallback')))
 
 

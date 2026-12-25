@@ -132,7 +132,7 @@ def test_blob_rows_mix_with_arrow_and_release_sources(tmp_path, kind, stream, ex
                 dict(id=2, pt='b', payload=empty), dict(id=3, pt='b', payload=None)]
     try:
         assert isinstance(writer, NativeTableWrite)
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             writer.write_arrow(pa.Table.from_pylist(
                 expected[:1], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
@@ -159,7 +159,7 @@ def test_stream_blob_rows_keep_routing_after_multiple_prepares(tmp_path, kind):
     try:
         for identifier in [1, 2]:
             blob = StreamBlob(('payload-%d' % identifier).encode())
-            with patch('pypaimon.write.backend_dispatch.create_python_write',
+            with patch('pypaimon.write.table_write.create_python_write',
                        side_effect=AssertionError('Python writer fallback')):
                 writer.write_row(GenericRow([identifier, 'a', _value(kind, blob)], table.fields))
             assert blob.opened == 1 and all(source.closed for source in blob.streams)
@@ -178,7 +178,7 @@ def test_blob_row_subset_uses_named_fields_without_opening_omitted_blobs(tmp_pat
     writer = builder.new_write().with_write_type(['pt', 'id'])
     omitted = StreamBlob(b'ignored', AssertionError('omitted Blob opened'))
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             writer.write_row(GenericRow([_value(kind, omitted), 1, 'a'],
                                         [table.fields[2], table.fields[0], table.fields[1]]))
@@ -198,7 +198,7 @@ def test_blob_row_map_preserves_java_null_keys(tmp_path, stream, blob_object):
     writer = builder.new_write()
     value = StreamBlob(b'NULL key') if blob_object else b'NULL key'
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             writer.write_row(GenericRow([1, 'a', [(None, value), ('normal', None)]], table.fields))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
@@ -221,7 +221,7 @@ def test_duplicate_blob_map_keys_are_rejected_before_opening_payloads(tmp_path):
     first = StreamBlob(b'first', AssertionError('duplicate map opened'))
     second = StreamBlob(b'second', AssertionError('duplicate map opened'))
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             with pytest.raises(ValueError, match='unique'):
                 writer.write_row(GenericRow([1, 'a', [(None, first), (None, second)]], table.fields))
@@ -243,7 +243,7 @@ def test_blob_row_stream_error_preserves_prepared_files_and_exception(tmp_path, 
         writer.write_row(GenericRow([0, 'a', _value(kind, b'prepared')], table.fields))
         messages = writer.prepare_commit(1)
         prepared = {path for path in tmp_path.rglob('*') if path.is_file() and path.suffix in ('.parquet', '.blob')}
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             with pytest.raises(OSError) as caught:
                 writer.write_row(GenericRow([1, 'a', _value(kind, bad)], table.fields))
@@ -414,7 +414,7 @@ def test_inline_blob_row_objects_keep_real_references(tmp_path, native_rest_cata
     value = (Blob.from_view(BlobViewStruct.deserialize(reference)) if option == 'blob-view-field'
              else Blob.from_descriptor_bytes(reference, table.file_io))
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             with patch.object(value, 'new_input_stream', side_effect=AssertionError('Inline reference opened')):
                 writer.write_row(GenericRow([4, 'a', 14, value], table.fields))

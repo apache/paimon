@@ -767,9 +767,9 @@ def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(ful
 
     snapshot = SimpleNamespace(id=7)
     manager = SimpleNamespace(
-        get_snapshot_by_id=Mock(return_value=snapshot),
+        snapshot=Mock(return_value=snapshot),
         get_latest_snapshot=Mock(side_effect=AssertionError('Resolved latest instead of the requested snapshot')))
-    table = SimpleNamespace(snapshot_manager=Mock(return_value=manager))
+    table = SimpleNamespace(metadata_reader=Mock(return_value=manager))
     core_result = SimpleNamespace(snapshot_id=lambda: 7, positions=lambda: [], splits=lambda: [])
     core = SimpleNamespace(read_plan=Mock(return_value=core_result))
     reader = NativeSearchRead(table, core, True, full_text=full_text)
@@ -781,7 +781,7 @@ def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(ful
             'pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
             side_effect=AssertionError('Resolved table time travel instead of the explicit plan snapshot')):
         result = reader.read_plan(requested)
-    manager.get_snapshot_by_id.assert_called_once_with(7)
+    manager.snapshot.assert_called_once_with(7)
     manager.get_latest_snapshot.assert_not_called()
     converted = convert.call_args[0][0]
     assert converted.snapshot() is snapshot
@@ -797,16 +797,16 @@ def test_missing_primary_key_plan_snapshot_does_not_fall_back_to_latest(full_tex
     from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
 
     manager = SimpleNamespace(
-        get_snapshot_by_id=Mock(return_value=None),
+        snapshot=Mock(return_value=None),
         get_latest_snapshot=Mock(side_effect=AssertionError('Expired plans cannot be rebound to latest')))
-    table = SimpleNamespace(snapshot_manager=Mock(return_value=manager))
+    table = SimpleNamespace(metadata_reader=Mock(return_value=manager))
     core = SimpleNamespace(read_plan=Mock())
     reader = NativeSearchRead(table, core, True, full_text=full_text)
     requested = (PrimaryKeyFullTextScanPlan if full_text else PrimaryKeyVectorScanPlan)(7, [object()])
     with patch('pypaimon.execution.native.read.native_search_plan._plan_to_native') as convert:
         with pytest.raises(ValueError, match='7'):
             reader.read_plan(requested)
-    manager.get_snapshot_by_id.assert_called_once_with(7)
+    manager.snapshot.assert_called_once_with(7)
     manager.get_latest_snapshot.assert_not_called()
     core.read_plan.assert_not_called()
     convert.assert_not_called()

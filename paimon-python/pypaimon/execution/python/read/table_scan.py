@@ -256,7 +256,7 @@ class PythonTableScan:
 
     @staticmethod
     def _file_scanner_hook(configuration, name):
-        from pypaimon.read.read_dispatch import file_scanner_hook
+        from pypaimon.read.file_scanner import file_scanner_hook
         hook = getattr(configuration, name)
 
         def call():
@@ -272,7 +272,7 @@ class PythonTableScan:
         return scanner
 
     def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
-        from pypaimon.read.read_dispatch import file_scanner_execution
+        from pypaimon.read.file_scanner import file_scanner_execution
         scan = self._scan
         scanner = self._scanner(auth_result)
         configuration = scan._file_scanner
@@ -296,7 +296,7 @@ class PythonTableScan:
             request = scan._scan_request() if captured_configuration else None
             scope = auth_scope(request)
             if scope != authorized_scope:
-                auth_result = scan._TableScan__auth_query(all_columns=unrestricted)
+                auth_result = scan._authorize(all_columns=unrestricted)
                 authorized_scope = scope
                 if unrestricted and auth_result is not None:
                     raise TableNoPermissionException(scan.table.identifier)
@@ -329,11 +329,22 @@ class PythonTableScan:
             return wrap_plan_with_auth(auth_result, plan), stats
         return result
 
-    def plan(self, auth_result=None):
-        return self._run_file_scan('scan', auth_result)
+    def plan(self, *, base=False):
+        return self._run_file_scan('scan', self._scan._authorize(), base=base)
 
     def plan_all(self):
+        if self._scan._authorize(all_columns=True) is not None:
+            raise TableNoPermissionException(self._scan.table.identifier)
         return self._run_file_scan('scan', None, all_files=True)
 
-    def scan_with_stats(self, auth_result=None):
-        return self._run_file_scan('scan_with_stats', auth_result)
+    def scan_with_stats(self, *, base=False):
+        return self._run_file_scan('scan_with_stats', self._scan._authorize(), base=base)
+
+    def scan_files(self, scanner, *, base=False):
+        if self._scan._authorize(all_columns=True) is not None:
+            raise TableNoPermissionException(self._scan.table.identifier)
+        entries = self._run_file_scan('plan_files', None, base=base)
+        source = self._file_scanner()
+        scanner._scanned_snapshot = source._scanned_snapshot
+        scanner._scanned_snapshot_id = source._scanned_snapshot_id
+        return entries

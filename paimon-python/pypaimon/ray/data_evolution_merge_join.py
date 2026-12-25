@@ -136,7 +136,7 @@ def _build_matched_transform(
     callable_input_columns: Optional[Sequence[str]] = None,
     native_enabled: bool = False,
 ):
-    from pypaimon.write.backend_dispatch import create_merge_batch_transform
+    from pypaimon.write.merge_transform import create_merge_batch_transform
     return create_merge_batch_transform(
         'update', clauses, on_map, on_pairs, update_cols, row_id_name,
         update_schema, callable_input_columns, native_enabled=native_enabled,
@@ -150,7 +150,7 @@ def _build_matched_delete_transform(
     delete_schema: pa.Schema,
     native_enabled: bool = False,
 ):
-    from pypaimon.write.backend_dispatch import create_merge_batch_transform
+    from pypaimon.write.merge_transform import create_merge_batch_transform
     return create_merge_batch_transform(
         'delete', clauses, on_map, row_id_name, delete_schema,
         native_enabled=native_enabled,
@@ -718,7 +718,7 @@ def distributed_update_apply(
         )
         update = captured_table.new_batch_write_builder().new_update()
         worker = update.new_update_by_row_id(_precomputed_files_info=info)
-        from pypaimon.write.backend_dispatch import validate_row_id_update_rows
+        from pypaimon.write.row_id_plan import validate_row_id_update_rows
         validate_row_id_update_rows(
             worker, info, int(group[frid_col][0].as_py()), for_update[row_id_name])
         msgs = worker.update_columns(for_update, list(captured_cols))
@@ -982,7 +982,7 @@ def build_not_matched_insert_ds(
             right_on=tuple(f"t.{c}" for c in target_on),
         )
 
-    from pypaimon.write.backend_dispatch import create_merge_batch_transform
+    from pypaimon.write.merge_transform import create_merge_batch_transform
 
     _transform = create_merge_batch_transform(
         'insert', clauses, captured_field_names, out_schema,

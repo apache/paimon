@@ -323,7 +323,7 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
     def reject_fallback(*args, **kwargs):
         raise AssertionError('Grouped Daft write fell back to Python')
 
-    monkeypatch.setattr('pypaimon.write.backend_dispatch.create_python_write', reject_fallback)
+    monkeypatch.setattr('pypaimon.write.table_write.create_python_write', reject_fallback)
     table = _create_pk_table(catalog, 'native_grouped', partitioned=partitioned, options={
         'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
         'write.native.enabled': 'true', 'read.native.enabled': 'true',

@@ -25,7 +25,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon import CatalogFactory, Schema
 from pypaimon.index.dynamic_bucket import to_signed_int32, validate_bucket_id
 from pypaimon.execution.python.write.dynamic_bucket import (

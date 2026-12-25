@@ -71,18 +71,14 @@ class _PaimonTableFrameReader:
 
     def _read_predicate(self, predicate, columns, indices=None):
         builder = self._table.new_read_builder().with_projection(columns)
-        from pypaimon.read.read_dispatch import plan_indexed_read
-        builder.with_filter(predicate)
-        plan = plan_indexed_read(builder.new_scan())
-        if plan is not None and self._require_index:
-            from pypaimon.globalindex.indexed_split import IndexedSplit
-            if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
-                   for split in plan.splits()):
-                raise RuntimeError(_MISSING_FRAME_INDEX)
-        if plan is not None:
-            splits = plan.splits()
+        if self._table.options.native_plan_enabled():
+            splits = builder.with_filter(predicate).new_scan().plan().splits()
+            if self._require_index:
+                from pypaimon.globalindex.indexed_split import IndexedSplit
+                if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
+                       for split in splits):
+                    raise RuntimeError(_MISSING_FRAME_INDEX)
         else:
-            builder = self._table.new_read_builder().with_projection(columns)
             splits, needs_filter = (
                 self._locator.locate(indices) if indices is not None
                 else self._locator.locate_predicate(predicate))
@@ -179,8 +175,10 @@ class _FrameLocator:
 
     def _index_scanner(self, predicate):
         if not self._scanner_initialized:
-            from pypaimon.globalindex.index_dispatch import create_python_scalar_index_scanner
-            self._scanner = create_python_scalar_index_scanner(
+            from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
+                DataEvolutionGlobalIndexScanner,
+            )
+            self._scanner = DataEvolutionGlobalIndexScanner.create(
                 self._table,
                 predicate=predicate,
                 snapshot=self._snapshot,

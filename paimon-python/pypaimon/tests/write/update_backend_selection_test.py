@@ -46,11 +46,11 @@ failure = OSError('A staged mutation may already have succeeded')
 core = Mock()
 core.prepare_commit.return_value = ['prepared']
 core.update_by_arrow_batch.side_effect = failure if sys.argv[1] == 'True' else None
-with patch('pypaimon.write.backend_dispatch.prepare_native_write_operation', return_value=core) as prepare:
-    table = SimpleNamespace(options=object(), identifier=object(),
+with patch('pypaimon.execution.native.write.native_update.create_native_shard_updator', return_value=core) as prepare:
+    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True), identifier=object(),
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
     shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 2)
-    prepare.assert_called_once_with('shard_update', table, 'writer', ['value'], ['value'], 0, 2, plan=None)
+    prepare.assert_called_once_with(table, 'writer', ['value'], ['value'], 0, 2, plan=None)
     assert shard.arrow_reader() is core.arrow_reader.return_value
     data = object()
     try:
@@ -73,7 +73,7 @@ core.close.assert_called_once_with()
 @pytest.mark.parametrize('shard,count,columns', [
     (-1, 1, ['value']), (1, 1, ['value']), (0, 0, ['value']), (0, 1, [])])
 def test_direct_shard_constructor_validates_before_backend_preparation(shard, count, columns):
-    with patch('pypaimon.write.backend_dispatch.prepare_native_write_operation') as prepare:
+    with patch('pypaimon.execution.native.write.native_update.create_native_shard_updator') as prepare:
         with pytest.raises(ValueError):
             ShardTableUpdator(Mock(), None, columns, 'writer', shard, count)
     prepare.assert_not_called()
@@ -110,8 +110,8 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
     # Nested target-file writing
     # must use the selected Python backend without reopening Native resources.
     prepare = Mock(return_value=None)
-    with patch('pypaimon.write.backend_dispatch.prepare_native_write_operation', prepare), \
-            patch('pypaimon.write.update_dispatch.prepare_native_write_operation', prepare):
+    with patch('pypaimon.write.table_update.prepare_native', prepare), \
+            patch('pypaimon.common.native_support.prepare_native', prepare):
         if operation == 'direct':
             messages = update.update_by_arrow_with_row_id(row_ids)
         elif operation == 'grouped':
@@ -137,10 +137,7 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
             finally:
                 shard.close()
     assert messages
-    if operation == 'predicate':
-        prepare.assert_not_called()
-    else:
-        prepare.assert_called_once()
+    prepare.assert_not_called()
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)

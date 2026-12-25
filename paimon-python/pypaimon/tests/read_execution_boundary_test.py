@@ -192,7 +192,7 @@ def test_native_stream_failure_does_not_create_a_python_reader(failure):
     read._deferred_blob_fields = set()
     read._output_arrow_schema = lambda splits: schema
     native = SimpleNamespace(read_batches=Mock(return_value=batches()))
-    with patch('pypaimon.read.read_dispatch._native_read_execution', return_value=native), \
+    with patch.object(read, '_reader_type', return_value=native, create=True), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         reader = read.to_arrow_batch_reader([], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
@@ -260,7 +260,7 @@ def test_native_materialization_always_closes_a_retained_batch_source(outcome, c
     read._project_batch_to_output = lambda batch: batch
     native = NativeTableRead(read)
     native.read_batches = Mock(return_value=native.convert_batches(source, schema))
-    with patch('pypaimon.read.read_dispatch._native_read_execution', return_value=native), \
+    with patch.object(read, '_reader_type', return_value=native, create=True), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         if outcome == 'schema-error':
             with pytest.raises(TypeError, match="has type int64, expected int32"):

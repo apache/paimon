@@ -161,7 +161,7 @@ def test_native_vector_write_preserves_slices_and_nulls(
     try:
         assert isinstance(writer, NativeTableWrite)
         assert writer._native_writer is not None
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Vector fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
@@ -186,7 +186,7 @@ def test_native_vortex_vector_write(native_rest_catalog, streaming):
     try:
         assert isinstance(writer, NativeTableWrite)
         data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Vortex fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
@@ -404,7 +404,7 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
         partial = pa.schema([PyarrowFieldParser.from_paimon_schema(table.fields).field(name)
                              for name in ['pt', 'id']])
         data = pa.table({'pt': ['b', 'a', None], 'id': [1, 2, 3]}, schema=partial)
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Partial write fallback')):
             if input_kind == 'arrow':
                 writer.write_arrow(data)
@@ -489,7 +489,7 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
         writer.close()
     writer = builder.new_write().with_write_type(['payload'])
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Blob-only write fallback')):
             writer.write_arrow(pa.table(
                 {'payload': [b'first', None, b'third']},

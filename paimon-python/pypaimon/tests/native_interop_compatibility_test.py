@@ -144,7 +144,7 @@ def test_native_default_bucketed_append_restores_advancing_sequence_ranges(nativ
             ranges.extend((f.min_sequence_number, f.max_sequence_number)
                           for message in messages for f in message.new_files)
             commit.commit(messages, seq) if stream else commit.commit(messages)
-            assert commit._native_commit is not None
+            assert commit._execution is not None
         finally:
             writer.close()
             commit.close()

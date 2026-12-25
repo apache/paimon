@@ -163,8 +163,8 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, n
                      if native_publication else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages, 7) if stream else commit.commit(messages)
-        assert (commit._native_commit is not None) == native_publication
-        assert (commit._python_commit is None) == native_publication
+        from pypaimon.execution.native.write.commit import NativeTableCommit
+        assert isinstance(commit._execution, NativeTableCommit) == native_publication
     finally:
         commit.close()
     actual = [{key: value for key, value in row.items() if key != '_ROW_ID'} for row in _read(table)]

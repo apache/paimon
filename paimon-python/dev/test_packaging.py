@@ -155,13 +155,8 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/deletionvectors/deletion_vector.py",
             "pypaimon/execution/python/deletionvectors/bitmap_deletion_vector.py",
             "pypaimon/execution/python/deletionvectors/apply_deletion_vector_reader.py",
-            "pypaimon/write/backend_dispatch.py",
-            "pypaimon/read/read_dispatch.py",
             "pypaimon/read/read_support.py",
             "pypaimon/read/read_explain.py",
-            "pypaimon/globalindex/index_dispatch.py",
-            "pypaimon/table/source/search_dispatch.py",
-            "pypaimon/write/update_dispatch.py",
             "pypaimon/write/table_write.py",
             "pypaimon/globalindex/vindex_input.py",
             "pypaimon/write/input_adapter.py",
@@ -200,6 +195,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/format_table_commit.py",
             "pypaimon/execution/python/write/bucket_metadata.py",
             "pypaimon/execution/native/file_table.py",
+            "pypaimon/execution/native/metadata.py",
             "pypaimon/execution/native/read/table_read.py",
             "pypaimon/execution/native/read/plan.py",
             "pypaimon/execution/native/read/system_table.py",
@@ -221,6 +217,11 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/write/backend_dispatch.py",
+            "pypaimon/read/read_dispatch.py",
+            "pypaimon/globalindex/index_dispatch.py",
+            "pypaimon/table/source/search_dispatch.py",
+            "pypaimon/write/update_dispatch.py",
             "pypaimon/execution/python/write/external_path_provider.py",
             "pypaimon/execution/python/read/predicate_json_parser.py",
             "pypaimon/execution/python/write/merge_condition.py",

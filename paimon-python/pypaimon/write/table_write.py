@@ -22,7 +22,7 @@ import pyarrow as pa
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.backend_dispatch import initialize_write
+from pypaimon.common.native_support import prepare_native
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import validate_write_columns
@@ -138,3 +138,59 @@ class StreamTableWrite(TableWrite):
 
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         return self._prepare_commit(validate_commit_identifier(commit_identifier))
+
+
+def create_python_write(table, commit_user, static_partition=None, stream=False,
+                        restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+    if fixed_bucket:
+        from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+        writer_type = PostponeFixedBucketBatchTableWrite
+    else:
+        writer_type = StreamTableWrite if stream else BatchTableWrite
+    writer = object.__new__(writer_type)
+    _initialize_python_write(writer, table, commit_user, static_partition, stream,
+                             restore_snapshot_id, fixed_bucket, bucket_plan)
+    return writer
+
+
+def _initialize_python_write(owner, table, commit_user, static_partition, stream,
+                             restore_snapshot_id, fixed_bucket, bucket_plan):
+    if fixed_bucket:
+        from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
+        execution = PythonPostponeFixedBucketWrite(owner)
+        execution.initialize(table, commit_user, static_partition, bucket_plan)
+    else:
+        from pypaimon.execution.python.write.table_write import PythonTableWrite
+        execution = PythonTableWrite(owner)
+        execution.initialize(table, commit_user, static_partition,
+                             restore_snapshot_id=restore_snapshot_id)
+    owner.table = table
+    owner.commit_user = commit_user
+    owner.static_partition = static_partition
+    owner._execution = execution
+    if isinstance(owner, BatchTableWrite):
+        owner._batch_committed = False
+
+
+def new_native_write(table, commit_user, static_partition=None, stream=False, *,
+                     restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+    from pypaimon.execution.native.write.native_write import create_native_write
+    return prepare_native('table write', create_native_write, table, commit_user, static_partition, stream,
+                          restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
+
+
+def initialize_write(owner, table, commit_user, static_partition=None, stream=False,
+                     restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+    # Direct public constructors and subclasses keep their own hooks.
+    from pypaimon.read.merge_engine_support import check_sequence_field_supported
+    check_sequence_field_supported(table)
+    if not table.options.native_write_enabled():
+        return _initialize_python_write(owner, table, commit_user, static_partition, stream,
+                                        restore_snapshot_id, fixed_bucket, bucket_plan)
+    owner.table = table
+    owner.commit_user = commit_user
+    owner.static_partition = static_partition
+    owner._execution = new_native_write(table, commit_user, static_partition, stream,
+                                        restore_snapshot_id=restore_snapshot_id,
+                                        fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
+    owner._execution._public_writer = owner

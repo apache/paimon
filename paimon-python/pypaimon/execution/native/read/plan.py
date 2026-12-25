@@ -18,7 +18,7 @@
 """Native batch and streaming planning behind the public scan facade."""
 
 from pypaimon.common.identifier import UNKNOWN_DATABASE
-from pypaimon.common.native_support import unsupported_native
+from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
@@ -143,12 +143,12 @@ class NativeTableScan:
     def __init__(self, scan):
         self._scan = scan
 
-    def plan(self, auth_result=None):
+    def plan(self, *, base=False):
         # Core requests and captures query authorization with its own plan.
-        return self._plan()
+        return require_native(self._plan(), 'scan planning')
 
     def plan_all(self):
-        return self._plan(all_files=True)
+        return require_native(self._plan(all_files=True), 'whole-table planning')
 
     def plan_files(self, skip_level0, only_read_real_buckets):
         """Plan complete file metadata before query result transformations."""
@@ -169,10 +169,17 @@ class NativeTableScan:
             runtime._raise_if_native_fork_safety_error(error)
             raise
 
-    def scan_with_stats(self, auth_result=None):
+    def scan_files(self, scanner, *, base=False):
+        entries, snapshot_id = require_native(
+            self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
+        scanner._scanned_snapshot = None
+        scanner._scanned_snapshot_id = snapshot_id
+        return entries
+
+    def scan_with_stats(self, *, base=False):
         # Core records counters in the same planning pass.
         plan = self.plan()
-        return None if plan is None else (plan, plan.stats())
+        return plan, plan.stats()
 
     def _native_plan_supported(self) -> bool:
         """Check whether Rust can represent this scan and its authorization context."""

@@ -91,7 +91,7 @@ def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(na
         commit.commit(messages, value)
     commit._prepare_native_commit.assert_not_called()
     table.new_snapshot_commit.assert_not_called()
-    assert commit._python_commit is None
+    assert commit._execution is None
     commit.close()
 
 

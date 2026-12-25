@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -118,8 +119,7 @@ def test_commit_follows_table_backend(tmp_path, backend):
     commit = builder.new_commit()
     try:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
-        assert (commit._native_commit is not None) == isinstance(table, RustTable)
-        assert (commit._python_commit is None) == isinstance(table, RustTable)
+        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
         assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     finally:
         commit.close()
@@ -385,7 +385,10 @@ def test_native_commit_preparation_error_does_not_publish(tmp_path, failure):
                        side_effect=ValueError('unsupported payload')):
                 with pytest.raises(RuntimeError if failure == 'construction' else ValueError, match='unsupported'):
                     commit.commit(messages)
-        assert commit._python_commit is None
+        if failure == 'construction':
+            assert commit._execution is None
+        else:
+            assert isinstance(commit._execution, NativeTableCommit)
         native.commit.assert_not_called()
         native.abort.assert_not_called()
         assert _rows(table) == []
@@ -471,7 +474,7 @@ def test_filesystem_snapshot_properties_follow_backend(tmp_path, properties, ove
                wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': None}]), snapshot_properties=properties)
         assert create.call_count == int(isinstance(table, RustTable))
-        assert (commit._native_commit is not None) == isinstance(table, RustTable)
+        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
     assert table.snapshot_manager().get_latest_snapshot().properties == (properties or None)
     commit.close()
 
@@ -510,7 +513,7 @@ def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
             try:
                 with pytest.raises(NotImplementedError, match='native.enabled=false'):
                     getattr(commit, method)(*args)
-                assert commit._python_commit is None
+                assert commit._execution is None
             finally:
                 commit.close()
         assert create.call_count == 2
@@ -530,7 +533,7 @@ def test_overwrite_conversion_failure_leaves_all_partitions_unchanged(tmp_path):
                       side_effect=ValueError('unsupported payload')):
             with pytest.raises(ValueError, match='unsupported payload'):
                 commit.commit(messages)
-        assert commit._python_commit is None
+        assert isinstance(commit._execution, NativeTableCommit)
         native.commit.assert_not_called()
         native.abort.assert_not_called()
         assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}, {'id': 3, 'pt': None}]
@@ -550,7 +553,7 @@ def test_filesystem_overwrite_callbacks_follow_backend(tmp_path):
             wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
         assert create.call_count == int(isinstance(table, RustTable))
-        assert (commit._native_commit is not None) == isinstance(table, RustTable)
+        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     callback.call.assert_called_once()
     commit.close()
@@ -642,17 +645,17 @@ def test_custom_manifest_target_uses_native_commit(tmp_path, native_rest_catalog
         commit.close()
 
 
-def test_close_releases_python_resources_even_if_native_close_fails(tmp_path):
+def test_close_releases_callbacks_once_even_if_executor_close_fails(tmp_path):
     commit = _table(tmp_path).new_batch_write_builder().new_commit()
-    from pypaimon.execution.python.write.table_commit import create_python_commit
-    commit._python_commit = create_python_commit(commit)
-    commit._native_commit = Mock()
-    commit._native_commit.close.side_effect = OSError('close failure')
-    with patch('pypaimon.execution.python.write.file_store_commit.'
-               'FileStoreCommit.close') as close:
-        with pytest.raises(OSError, match='close failure'):
-            commit.close()
-        close.assert_called_once()
+    callback = Mock()
+    commit.add_commit_callback(callback)
+    commit._execution = Mock()
+    commit._execution.close.side_effect = OSError('close failure')
+    with pytest.raises(OSError, match='close failure'):
+        commit.close()
+    commit.close()
+    commit._execution.close.assert_called_once_with()
+    callback.close.assert_called_once_with()
 
 
 @requires_native

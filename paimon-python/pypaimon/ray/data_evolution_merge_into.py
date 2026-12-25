@@ -50,7 +50,7 @@ from pypaimon.write.merge_transform import (
     WhenNotMatched,
     _NormalizedClause,
 )
-from pypaimon.write.backend_dispatch import check_update_access
+from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _estimate_dataset_size_bytes,

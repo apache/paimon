@@ -55,7 +55,7 @@ class StreamReadBuilder:
         """Initialize the StreamReadBuilder."""
         self.table = table
         self._predicate: Optional[Predicate] = None
-        self._read_builder = ReadBuilder(table)
+        self._read_builder = table.new_read_builder()
         self._poll_interval_ms: int = 1000
         self._include_row_kind: bool = False
         self._bucket_filter: Optional[Callable[[int], bool]] = None
@@ -129,8 +129,13 @@ class StreamReadBuilder:
 
     def new_streaming_scan(self) -> Union["AsyncStreamingTableScan", "StreamTableScan"]:
         """Create a stateful streaming scan using the configured backend."""
-        from pypaimon.read.read_dispatch import new_streaming_scan
-        return new_streaming_scan(self)
+        projection = self._projection_builder()
+        projection._validate_map_key_filter()
+        from pypaimon.read.streaming_table_scan import StreamTableScan
+        return StreamTableScan(
+            self.table, predicate=self._predicate, read_type=projection.read_type(),
+            poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
+            consumer_id=self._consumer_id)
 
     def new_read(self) -> TableRead:
         """Create a new TableRead with this builder's settings."""

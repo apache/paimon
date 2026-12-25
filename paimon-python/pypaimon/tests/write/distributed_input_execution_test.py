@@ -141,7 +141,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
             stack.enter_context(patch('pypaimon.' + target, side_effect=AssertionError(target)))
         stack.enter_context(patch('pypaimon.daft.daft_datasink._load_worker_table', return_value=table))
         factory = stack.enter_context(patch(
-            'pypaimon.write.backend_dispatch.create_dynamic_bucket_assigner', return_value=execution))
+            'pypaimon.write.input_adapter.create_dynamic_bucket_assigner', return_value=execution))
         native_plan = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', side_effect=AssertionError('Read authorization')))
         udf = make_dynamic_bucket_assignment_udf(

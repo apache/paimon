@@ -23,7 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 
 
 @pytest.fixture
@@ -115,8 +115,8 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)
-        assert (commit._native_commit is not None) == table.options.native_commit_enabled()
-        assert (commit._python_commit is None) == table.options.native_commit_enabled()
+        from pypaimon.execution.native.write.commit import NativeTableCommit
+        assert isinstance(commit._execution, NativeTableCommit) == table.options.native_commit_enabled()
     finally:
         commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1

@@ -92,7 +92,7 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
         reader = table.new_read_builder()
         predicate = reader.new_predicate_builder().equal('ts', datetime.datetime(2024, 1, 2))
         reader.with_filter(predicate).with_projection(['id'])
-        with mock.patch('pypaimon.read.read_dispatch._python_scan_execution',
+        with mock.patch('pypaimon.execution.python.read.table_scan.PythonTableScan',
                         side_effect=AssertionError('Python scan fallback')):
             plan = reader.new_scan().plan()
             result = reader.new_read().to_arrow(plan.splits())

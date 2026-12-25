@@ -38,7 +38,7 @@ import pandas as pd
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.execution.python.write.commit.overwrite_changes_provider import OverwriteChangesProvider
 
 

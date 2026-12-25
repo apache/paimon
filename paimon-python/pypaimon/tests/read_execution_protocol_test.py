@@ -144,7 +144,8 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
         return expected
 
     scanner.scan = scan
-    execution = PythonTableScan(SimpleNamespace(_file_scanner=scanner, _query_auth_fn=None))
+    execution = PythonTableScan(SimpleNamespace(
+        _file_scanner=scanner, _query_auth_fn=None, _authorize=lambda **kwargs: None))
     if failure:
         with pytest.raises(OSError, match='planning failed'):
             execution.plan_all()

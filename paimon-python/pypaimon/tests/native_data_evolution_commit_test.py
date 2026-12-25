@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.manifest_sidecar import read_sidecar, SUFFIX
@@ -67,8 +68,7 @@ def _commit(builder, messages, identifier=None, overwrite=False):
                 commit.commit(messages)
             else:
                 commit.commit(messages, identifier)
-        assert commit._native_commit is not None
-        assert commit._python_commit is None
+        assert isinstance(commit._execution, NativeTableCommit)
     finally:
         commit.close()
 

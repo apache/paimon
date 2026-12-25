@@ -40,6 +40,7 @@ class _Split:
 
 def _table_read(limit=None):
     read = TableRead.__new__(TableRead)
+    read._reader_type = NativeTableRead
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.native_read_enabled.return_value = True
@@ -186,6 +187,8 @@ def test_variant_fields_never_silently_falls_back_to_python():
     read._scan_read_type = read._adapter_read_type
     read._output_column_names = ['payload']
     read.output_projection = OutputProjection([('ratio', ['payload', '0'])], True)
+    from pypaimon.execution.python.read.table_read import PythonTableRead
+    read._reader_type = PythonTableRead
     read.table.options.native_read_enabled.return_value = False
 
     with pytest.raises(RuntimeError, match='native.enabled is false'):
@@ -653,22 +656,22 @@ def test_native_read_transports_blob_parallelism_for_one_core_read(
 def test_default_blob_parallelism_stays_serial_on_python(method_name, parallelism):
     read = _table_read()
     read._read_parallelism = None
+    from pypaimon.execution.python.read.table_read import PythonTableRead
+    read._reader_type = PythonTableRead
     read.table.options.native_read_enabled.return_value = False
     split = _Split()
     split._native_split = object()
     schema = pa.schema([('id', pa.int32())])
     python_path = 'pypaimon.execution.python.read.table_read.PythonTableRead.'
-    method = '_materialize' if method_name == 'to_arrow' else 'read_batches'
     batch = _id_batch([1])
-    output = pa.Table.from_batches([batch]) if method_name == 'to_arrow' else iter([batch])
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=RuntimeError('setup failed')) as native, \
-            patch(python_path + method, return_value=output) as python_read:
+            patch(python_path + '_arrow_batch_generator', return_value=iter([batch])) as python_read:
         result = getattr(read, method_name)([split], parallelism=parallelism)
         if method_name != 'to_arrow':
             result = result.read_all()
     assert result.to_pydict() == {'id': [1]}
-    python_read.assert_called_once_with([split], schema, parallelism, 1)
+    python_read.assert_called_once_with([split], schema, 1)
     native.assert_not_called()
 
 
@@ -698,6 +701,8 @@ def test_native_read_empty_splits_do_not_open_core(method_name):
 
 def test_python_batch_reader_preserves_blob_worker_cap():
     read = _table_read()
+    from pypaimon.execution.python.read.table_read import PythonTableRead
+    read._reader_type = PythonTableRead
     read.table.options.native_read_enabled.return_value = False
     splits = [_Split() for _ in range(16)]
     schema = pa.schema([('id', pa.int32())])

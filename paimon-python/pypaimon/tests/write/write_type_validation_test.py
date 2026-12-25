@@ -91,7 +91,7 @@ def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_pyth
     core = Mock()
     writer = NativeBatchTableWrite(table, 'user', None, core)
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('selected Python')) as pure:
             with pytest.raises(ValueError, match='Duplicate write column'):
                 writer.with_write_type(['id', 'id'])
