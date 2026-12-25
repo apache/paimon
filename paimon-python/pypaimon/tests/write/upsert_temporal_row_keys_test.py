@@ -170,6 +170,7 @@ def test_exact_temporal_row_keys_keep_native_matching(rest_client, kind):
 
 
 @pytest.mark.parametrize('kind', _UNSAFE_KINDS + _TICK_KINDS)
+@pytest.mark.execution_defaults
 def test_lossy_temporal_keys_are_rejected_before_constructing_core_updater(rest_client, kind):
     key_type, initial, _, value = _case(kind)
     _, target = _tables(rest_client, key_type, initial, False)
@@ -244,6 +245,7 @@ def test_pytz_temporal_keys_keep_the_existing_instant_conversion(rest_client):
     assert writer.data[0].column('key').to_pylist() == [initial]
 
 
+@pytest.mark.execution_defaults
 def test_partition_temporal_keys_also_preserve_their_original_identity(rest_client):
     schema = pa.schema([('key', pa.int32()), ('p', pa.timestamp('ms')), ('value', pa.int32())])
     rest_client.create_table('default.temporal_partition', Schema.from_pyarrow_schema(

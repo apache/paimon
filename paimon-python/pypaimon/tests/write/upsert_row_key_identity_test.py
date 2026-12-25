@@ -169,6 +169,7 @@ def test_large_integer_row_keys_require_explicit_python(rest_client):
         'mixed-exact', 'exact-large-integer-constructor', 'boolean', 'string', 'binary', 'large-binary',
         'bytes-to-string', 'bytes-to-large-string', 'string-to-binary', 'string-to-large-binary',
         'string-to-fixed-binary'])
+@pytest.mark.execution_defaults
 def test_row_transport_qualifies_keys_before_constructing_a_core_updater(
         rest_client, key_type, keys, accepted):
     _, target = _tables(rest_client, key_type, None, False)
@@ -215,6 +216,7 @@ def test_text_binary_row_key_constructors_cannot_change_match_identity(
     ]
 
 
+@pytest.mark.execution_defaults
 def test_row_transport_checks_partition_keys_even_when_they_are_not_upsert_keys(rest_client):
     schema = pa.schema([('key', pa.int32()), ('p', pa.int32()), ('value', pa.int32())])
     rest_client.create_table('default.partition_key_identity', Schema.from_pyarrow_schema(
