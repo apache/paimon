@@ -146,9 +146,16 @@ def to_native_commit_messages(table, messages):
 class _PreparedMessage(CommitMessage):
     """Keep the original message until the mutable Python fields escape."""
 
-    def __init__(self, table, message):
-        self._table = table
-        self._native = message
+    # dataclasses.replace reconstructs a message from its public fields.
+    # Keep CommitMessage.__init__ for that path.
+    _native = None
+
+    @classmethod
+    def from_native(cls, table, message):
+        prepared = cls.__new__(cls)
+        prepared._table = table
+        prepared._native = message
+        return prepared
 
     def _materialize(self):
         if self._native is None:
@@ -222,7 +229,7 @@ def from_native_commit_messages(table, messages):
     if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import format_messages
         return format_messages(messages)
-    return [_PreparedMessage(table, message) for message in messages]
+    return [_PreparedMessage.from_native(table, message) for message in messages]
 
 
 def native_commit_error(error):

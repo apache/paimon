@@ -75,10 +75,11 @@ def test_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(rest_clien
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
     batch = pa.record_batch([['west', 'west', 'east'], [2, 1, 2]], names=['p', 'id'])
     chunked_input = pa.Table.from_batches([batch.slice(0, 1), batch.slice(1)])
+    from pypaimon.tests.table_utils import python_table
     reference = DynamicBucketInputRouter(table.table_schema)
     _, partition_hashes, hashes = reference.extract_hashes_batch(batch)
     reference_assigner = DynamicBucketAssigner(
-        table, 1, 1, 0, 1, -1, snapshot=table.snapshot_manager().get_snapshot_by_id(snapshot_id))
+        python_table(table), 1, 1, 0, 1, -1, snapshot=table.snapshot_manager().get_snapshot_by_id(snapshot_id))
     expected = [bucket for bucket, _ in reference_assigner.assign_batch(
         reference._extract_partitions_batch(batch), partition_hashes, hashes)]
     with _forbid_python_input_execution(), \
