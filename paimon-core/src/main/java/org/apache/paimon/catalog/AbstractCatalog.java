@@ -35,6 +35,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.rest.responses.GetTagResponse;
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -456,7 +457,8 @@ public abstract class AbstractCatalog implements Catalog {
         copyTableDefaultOptions(schema.options());
         validateCreateTable(schema, false);
 
-        switch (Options.fromMap(schema.options()).get(TYPE)) {
+        TableType tableType = Options.fromMap(schema.options()).get(TYPE);
+        switch (tableType) {
             case TABLE:
             case MATERIALIZED_TABLE:
                 createTableImpl(identifier, schema);
@@ -467,6 +469,11 @@ public abstract class AbstractCatalog implements Catalog {
             case OBJECT_TABLE:
                 createObjectTable(identifier, schema);
                 break;
+            default:
+                throw new UnsupportedOperationException(
+                        this.getClass().getName()
+                                + " currently does not support table type "
+                                + tableType);
         }
     }
 
@@ -566,11 +573,70 @@ public abstract class AbstractCatalog implements Catalog {
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 existing.options().get(strategy), newSchema.options().get(strategy));
-        replaceTableImpl(identifier, (FileStoreTable) existing, newSchema);
+        FileStoreTable existingTable = (FileStoreTable) existing;
+        TableSchema latest = existingTable.schema();
+        TableSchema stagedSchema = TableSchema.create(latest.id() + 1, newSchema);
+        existingTable.schemaManager().validateSchema(stagedSchema);
+        CatalogUtils.validateFileStoreRuntimeSchema(
+                existingTable.fileIO(), existingTable.location(), stagedSchema);
+        replaceTableImpl(identifier, existingTable, newSchema);
+    }
+
+    /**
+     * Validate that this catalog can create a table with the given target {@link Schema}, without
+     * mutating catalog state or the caller's schema options.
+     */
+    public void validateCreateTableTarget(Identifier identifier, Schema schema) {
+        checkNotBranch(identifier, "createTable");
+        checkNotSystemTable(identifier, "createTable");
+        Schema candidate =
+                new Schema(
+                        schema.fields(),
+                        schema.partitionKeys(),
+                        schema.primaryKeys(),
+                        new HashMap<>(schema.options()),
+                        schema.comment());
+        validateCreateTable(candidate, false);
+        validateCustomTablePath(candidate.options());
+        copyTableDefaultOptions(candidate.options());
+        validateCreateTable(candidate, false);
+
+        TableType targetType = Options.fromMap(candidate.options()).get(TYPE);
+        switch (targetType) {
+            case TABLE:
+            case MATERIALIZED_TABLE:
+                CatalogUtils.validateCreateFileStoreSchema(
+                        fileIO,
+                        CatalogUtils.syntheticTablePath(identifier),
+                        TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(candidate)));
+                break;
+            case FORMAT_TABLE:
+                validateCreateFormatTable(identifier, candidate);
+                break;
+            case OBJECT_TABLE:
+                validateCreateObjectTable(identifier, candidate);
+                break;
+            default:
+                throw new UnsupportedOperationException(
+                        this.getClass().getName()
+                                + " currently does not support table type "
+                                + targetType);
+        }
+    }
+
+    protected void validateCreateFormatTable(Identifier identifier, Schema schema) {
+        throw new UnsupportedOperationException(
+                this.getClass().getName() + " currently does not support format table");
+    }
+
+    protected void validateCreateObjectTable(Identifier identifier, Schema schema) {
+        throw new UnsupportedOperationException(
+                this.getClass().getName() + " currently does not support object table");
     }
 
     private void dropAndCreateTable(Identifier identifier, Schema newSchema)
             throws TableNotExistException {
+        validateCreateTableTarget(identifier, newSchema);
         dropTable(identifier, false);
         try {
             createTable(identifier, newSchema, false);

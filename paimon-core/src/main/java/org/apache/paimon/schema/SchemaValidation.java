@@ -62,6 +62,7 @@ import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.GeneratedColumn;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SetUtils;
@@ -166,6 +167,70 @@ public class SchemaValidation {
      */
     public static void validateTableSchema(TableSchema schema) {
         validateTableSchema(schema, Collections.emptySet());
+    }
+
+    /**
+     * Validate a standalone target {@link TableSchema} before creating or replacing a table. Shares
+     * the same target-schema checks as {@link FileSystemSchemaManager#validateSchema}.
+     */
+    public static void validateNewTableSchema(TableSchema schema) {
+        validateTableSchema(schema);
+        validateAggregationFunctionTypes(schema);
+    }
+
+    /**
+     * Validate a target {@link TableSchema} before creating a new table (including drop-and-create
+     * replacement). Rejects fallback/primary branch references because a freshly created table has
+     * no branches yet.
+     */
+    public static void validateCreateTableSchema(TableSchema schema) {
+        validateNewTableSchema(schema);
+        String fallbackBranch = schema.options().get(CoreOptions.SCAN_FALLBACK_BRANCH.key());
+        String primaryBranch = schema.options().get(CoreOptions.SCAN_PRIMARY_BRANCH.key());
+
+        if (!StringUtils.isNullOrWhitespaceOnly(fallbackBranch)
+                && !StringUtils.isNullOrWhitespaceOnly(primaryBranch)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot set both '%s' and '%s' at the same time.",
+                            CoreOptions.SCAN_FALLBACK_BRANCH.key(),
+                            CoreOptions.SCAN_PRIMARY_BRANCH.key()));
+        }
+
+        if (!StringUtils.isNullOrWhitespaceOnly(fallbackBranch)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot set '%s' = '%s' because the branch '%s' does not exist.",
+                            CoreOptions.SCAN_FALLBACK_BRANCH.key(),
+                            fallbackBranch,
+                            fallbackBranch));
+        }
+
+        if (!StringUtils.isNullOrWhitespaceOnly(primaryBranch)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot set '%s' = '%s' because the branch '%s' does not exist.",
+                            CoreOptions.SCAN_PRIMARY_BRANCH.key(), primaryBranch, primaryBranch));
+        }
+
+        if (ChainTableUtils.isChainTable(schema.options())) {
+            String snapshotBranch =
+                    schema.options().get(CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH.key());
+            String deltaBranch = schema.options().get(CoreOptions.SCAN_FALLBACK_DELTA_BRANCH.key());
+            String currentBranch = schema.options().get(CoreOptions.BRANCH.key());
+            if (snapshotBranch != null
+                    && deltaBranch != null
+                    && !snapshotBranch.equalsIgnoreCase(currentBranch)
+                    && !deltaBranch.equalsIgnoreCase(currentBranch)) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Cannot set '%s' = '%s' and '%s' = '%s' because the branches do not exist.",
+                                CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH.key(),
+                                snapshotBranch,
+                                CoreOptions.SCAN_FALLBACK_DELTA_BRANCH.key(),
+                                deltaBranch));
+            }
+        }
     }
 
     /**

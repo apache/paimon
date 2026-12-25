@@ -45,6 +45,7 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogTableType;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
@@ -1205,6 +1206,21 @@ public class HiveCatalog extends AbstractCatalog {
         }
 
         renameHiveTable(fromView, toView);
+    }
+
+    @Override
+    protected void validateCreateFormatTable(Identifier identifier, Schema schema) {
+        if (formatTableDisabled()) {
+            throw new UnsupportedOperationException(
+                    "Format table is not enabled for " + identifier);
+        }
+        FormatTable.parseFormat(new CoreOptions(schema.options()).formatType());
+    }
+
+    @Override
+    protected void validateCreateObjectTable(Identifier identifier, Schema schema) {
+        SchemaValidation.validateCreateTableSchema(
+                TableSchema.create(0, buildObjectTableSchema(schema)));
     }
 
     @Override

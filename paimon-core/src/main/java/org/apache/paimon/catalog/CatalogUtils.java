@@ -29,7 +29,9 @@ import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
+import org.apache.paimon.rest.RESTCatalog;
 import org.apache.paimon.rest.exceptions.NotImplementedException;
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaValidation;
@@ -195,6 +197,67 @@ public class CatalogUtils {
                     "Generated columns are only supported for native Paimon tables.");
             validateDefaultValue(field.type(), field.defaultValue());
         }
+    }
+
+    /**
+     * Validate a target {@link Schema} before creating a new table (including drop-and-create
+     * replacement) against the given {@link Catalog}.
+     */
+    public static void validateCreateTableTarget(
+            Catalog catalog, Identifier identifier, Schema schema) {
+        Catalog rootCatalog = DelegateCatalog.rootCatalog(catalog);
+        if (rootCatalog instanceof AbstractCatalog) {
+            ((AbstractCatalog) rootCatalog).validateCreateTableTarget(identifier, schema);
+            return;
+        }
+        if (rootCatalog instanceof RESTCatalog) {
+            ((RESTCatalog) rootCatalog).validateCreateTableTarget(identifier, schema);
+            return;
+        }
+        checkNotBranch(identifier, "createTable");
+        checkNotSystemTable(identifier, "createTable");
+        Schema candidate =
+                new Schema(
+                        schema.fields(),
+                        schema.partitionKeys(),
+                        schema.primaryKeys(),
+                        new HashMap<>(schema.options()),
+                        schema.comment());
+        validateCreateTable(candidate, false);
+        TableType targetType = Options.fromMap(candidate.options()).get(CoreOptions.TYPE);
+        if (targetType == TableType.TABLE || targetType == TableType.MATERIALIZED_TABLE) {
+            validateCreateFileStoreSchema(
+                    null,
+                    syntheticTablePath(identifier),
+                    TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(candidate)));
+        }
+    }
+
+    /**
+     * Validate a standalone {@link TableSchema} for a freshly created FileStore table (including
+     * drop-and-create replacement), covering schema rules and runtime store construction.
+     */
+    public static void validateCreateFileStoreSchema(
+            @Nullable FileIO fileIO, Path tablePath, TableSchema tableSchema) {
+        SchemaValidation.validateCreateTableSchema(tableSchema);
+        validateFileStoreRuntimeSchema(fileIO, tablePath, tableSchema);
+    }
+
+    /** Validate runtime {@link org.apache.paimon.FileStore} construction without disk I/O. */
+    public static void validateFileStoreRuntimeSchema(
+            @Nullable FileIO fileIO, Path tablePath, TableSchema tableSchema) {
+        FileStoreTableFactory.createWithoutFallbackBranch(
+                        fileIO, tablePath, tableSchema, new Options(), CatalogEnvironment.empty())
+                .store();
+    }
+
+    public static Path syntheticTablePath(Identifier identifier) {
+        return new Path(
+                String.format(
+                        "/%s%s/%s",
+                        identifier.getDatabaseName(),
+                        Catalog.DB_SUFFIX,
+                        identifier.getTableName()));
     }
 
     private static void validateFormatTableOptions(Options options, boolean dataTokenEnabled) {

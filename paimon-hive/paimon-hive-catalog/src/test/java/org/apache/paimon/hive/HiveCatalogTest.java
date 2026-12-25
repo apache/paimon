@@ -1906,6 +1906,54 @@ public class HiveCatalogTest extends CatalogTestBase {
         assertThat(params).containsEntry("lastUpdateTime", String.valueOf(fileCreationTime / 1000));
     }
 
+    @Test
+    public void testReplaceTableRejectsUnsupportedFormatOrDisabledFormatTableWithoutDropping()
+            throws Exception {
+        String databaseName = "replace_format_guard_db";
+        catalog.dropDatabase(databaseName, true, true);
+        catalog.createDatabase(databaseName, true);
+        Identifier identifier = Identifier.create(databaseName, "t");
+        catalog.createTable(
+                identifier, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
+
+        Schema unsupportedFormatTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.TYPE.key(), TableType.FORMAT_TABLE.toString())
+                        .option(CoreOptions.FILE_FORMAT.key(), "avro")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, unsupportedFormatTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("unsupported file format");
+        assertThat(catalog.getTable(identifier)).isInstanceOf(FileStoreTable.class);
+
+        HiveConf hiveConf = new HiveConf();
+        Options opts = new Options();
+        opts.set(CatalogOptions.FORMAT_TABLE_ENABLED, false);
+        try (HiveCatalog disabledFormatCatalog =
+                new HiveCatalog(
+                        fileIO,
+                        hiveConf,
+                        "org.apache.hadoop.hive.metastore.HiveMetaStoreClient",
+                        CatalogContext.create(opts, hiveConf),
+                        warehouse)) {
+            Schema formatTarget =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .option(CoreOptions.TYPE.key(), TableType.FORMAT_TABLE.toString())
+                            .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                            .build();
+            assertThatThrownBy(
+                            () ->
+                                    disabledFormatCatalog.replaceTable(
+                                            identifier, formatTarget, false))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("Format table is not enabled");
+            assertThat(disabledFormatCatalog.getTable(identifier))
+                    .isInstanceOf(FileStoreTable.class);
+        }
+    }
+
     @Override
     protected boolean supportsAlterDatabase() {
         return true;

@@ -256,6 +256,18 @@ public class SparkGenericCatalog extends SparkBaseCatalog implements CatalogExte
     }
 
     @Override
+    public void validateTargetSchemaForDropAndCreate(
+            Identifier ident,
+            StructType schema,
+            Transform[] partitions,
+            Map<String, String> properties) {
+        if (usePaimon(properties.get(TableCatalog.PROP_PROVIDER))) {
+            sparkCatalog.validateTargetSchemaForDropAndCreate(
+                    ident, schema, partitions, properties);
+        }
+    }
+
+    @Override
     public StagedTable stageCreate(
             Identifier ident,
             StructType schema,

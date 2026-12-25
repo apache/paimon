@@ -386,6 +386,190 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: REPLACE TABLE with invalid schema preserves existing table and snapshots") {
+    withTable("src", "t") {
+      sql("CREATE TABLE src (id INT) USING paimon")
+      sql("INSERT INTO src VALUES (1), (2)")
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (7), (8)")
+      val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+
+      val error = intercept[UnsupportedOperationException] {
+        sql("REPLACE TABLE t TBLPROPERTIES ('changelog-producer' = 'input') AS SELECT * FROM src")
+      }
+      Assertions.assertTrue(error.getMessage.contains("changelog-producer"))
+      if (gteqSpark3_4) {
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+      }
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+      Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+      if (gteqSpark3_4) {
+        val collectError = intercept[IllegalArgumentException] {
+          sql("""
+                |REPLACE TABLE t (id INT, v INT)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id',
+                |  'bucket' = '1',
+                |  'merge-engine' = 'aggregation',
+                |  'fields.v.aggregate-function' = 'collect'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(
+          collectError.getMessage.contains(
+            "Data type for collect column must be 'Array' but was 'INT'"))
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+        val dropCreateCollectError = intercept[IllegalArgumentException] {
+          sql("""
+                |REPLACE TABLE t (id INT, v INT, pt STRING)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id,pt',
+                |  'bucket' = '1',
+                |  'merge-engine' = 'aggregation',
+                |  'fields.v.aggregate-function' = 'collect'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(
+          dropCreateCollectError.getMessage.contains(
+            "Data type for collect column must be 'Array' but was 'INT'"))
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+        val fallbackBranchError = intercept[IllegalArgumentException] {
+          sql("""
+                |REPLACE TABLE t (id INT, pt STRING)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'scan.fallback-branch' = 'non_existent_branch'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(fallbackBranchError.getMessage.contains(
+          "Cannot set 'scan.fallback-branch' = 'non_existent_branch' because the branch 'non_existent_branch' does not exist."))
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+        def assertOriginalTableIntact(): Unit = {
+          Assertions.assertTrue(spark.catalog.tableExists("t"))
+          checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+          Assertions.assertEquals(
+            oldSnapshotId,
+            loadTable("t").snapshotManager().latestSnapshotId())
+        }
+
+        val formatTableError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'format-table')")
+        }
+        Assertions.assertTrue(formatTableError.getMessage.contains("does not support format table"))
+        assertOriginalTableIntact()
+
+        val parquetProviderError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) USING parquet")
+        }
+        Assertions.assertTrue(
+          parquetProviderError.getMessage.contains("does not support format table"))
+        assertOriginalTableIntact()
+
+        val objectTableError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'object-table')")
+        }
+        Assertions.assertTrue(objectTableError.getMessage.contains("does not support object table"))
+        assertOriginalTableIntact()
+
+        val lanceTableError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'lance-table')")
+        }
+        Assertions.assertTrue(lanceTableError.getMessage.contains("lance-table"))
+        assertOriginalTableIntact()
+
+        val materializedError = intercept[UnsupportedOperationException] {
+          sql(
+            "REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'materialized-table', 'changelog-producer' = 'input')")
+        }
+        Assertions.assertTrue(materializedError.getMessage.contains("changelog-producer"))
+        assertOriginalTableIntact()
+
+        if (gteqSpark3_5) {
+          val generatedColError = intercept[IllegalArgumentException] {
+            sql("""
+                  |REPLACE TABLE t (
+                  |  id INT,
+                  |  event_time TIMESTAMP_NTZ,
+                  |  dt DATE GENERATED ALWAYS AS (CAST(event_time AS DATE))
+                  |)
+                  |PARTITIONED BY (dt)
+                  |TBLPROPERTIES ('type' = 'materialized-table')
+                  |""".stripMargin)
+          }
+          Assertions.assertTrue(
+            generatedColError.getMessage.contains(
+              "Generated columns are only supported for native Paimon tables."))
+          assertOriginalTableIntact()
+        }
+
+        val partialUpdateStoreError = intercept[IllegalStateException] {
+          sql("""
+                |REPLACE TABLE t (id INT, v INT, pt STRING)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id,pt',
+                |  'bucket' = '1',
+                |  'merge-engine' = 'partial-update',
+                |  'ignore-delete' = 'true',
+                |  'partial-update.remove-record-on-delete' = 'true'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(partialUpdateStoreError.getMessage.contains("conflicting behavior"))
+        assertOriginalTableIntact()
+
+        // Also cover direct stageReplace fallback (used when catalog.replaceTable throws
+        // UnsupportedOperationException).
+        val stagingCatalog = spark.sessionState.catalogManager
+          .catalog("paimon")
+          .asInstanceOf[org.apache.spark.sql.connector.catalog.StagingTableCatalog]
+        val stageFormatError = intercept[UnsupportedOperationException] {
+          stagingCatalog.stageReplace(
+            org.apache.spark.sql.connector.catalog.Identifier.of(Array("test"), "t"),
+            new org.apache.spark.sql.types.StructType()
+              .add("id", org.apache.spark.sql.types.IntegerType),
+            Array.empty[org.apache.spark.sql.connector.expressions.Transform],
+            java.util.Collections.singletonMap("type", "format-table")
+          )
+        }
+        Assertions.assertTrue(stageFormatError.getMessage.contains("does not support format table"))
+        assertOriginalTableIntact()
+
+        withTable("non_existent_t") {
+          val missingError = intercept[AnalysisException] {
+            sql("""
+                  |REPLACE TABLE non_existent_t (id INT, v INT, pt STRING)
+                  |PARTITIONED BY (pt)
+                  |TBLPROPERTIES (
+                  |  'primary-key' = 'id,pt',
+                  |  'bucket' = '1',
+                  |  'merge-engine' = 'aggregation',
+                  |  'fields.v.aggregate-function' = 'collect'
+                  |)
+                  |""".stripMargin)
+          }.getMessage
+          Assertions.assertTrue(
+            missingError.contains("TABLE_OR_VIEW_NOT_FOUND") ||
+              missingError.contains("cannot be found") ||
+              missingError.contains("not found"))
+        }
+      }
+    }
+  }
+
   test("Paimon DDL: REPLACE TABLE uncaches replaced table from CacheManager") {
     withTable("s") {
       sql("CREATE TABLE s (id INT) USING paimon")

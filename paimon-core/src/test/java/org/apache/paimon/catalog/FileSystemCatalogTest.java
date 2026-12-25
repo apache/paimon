@@ -21,11 +21,13 @@ package org.apache.paimon.catalog;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.TableType;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -35,6 +37,8 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
@@ -700,5 +704,158 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         Path schemaPath = schemaManager.toSchemaPath(id);
         fileIO.mkdirs(schemaPath.getParent());
         fileIO.overwriteFileUtf8(schemaPath, legacySchema.toString());
+    }
+
+    @Test
+    public void testReplaceTableWithInvalidSchemaKeepsExistingTable() throws Exception {
+        catalog.createDatabase("replace_invalid_db", false);
+        Identifier identifier = Identifier.create("replace_invalid_db", "t");
+        catalog.createTable(
+                identifier, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
+
+        BatchWriteBuilder writeBuilder = catalog.getTable(identifier).newBatchWriteBuilder();
+        try (IOManager ioManager = IOManager.create(tempFile.resolve("io").toString());
+                BatchTableWrite write = writeBuilder.newWrite().withIOManager(ioManager);
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(7));
+            commit.commit(write.prepareCommit());
+        }
+        Long snapshotId =
+                ((FileStoreTable) catalog.getTable(identifier))
+                        .snapshotManager()
+                        .latestSnapshotId();
+
+        Schema invalidSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("changelog-producer", "input")
+                        .build();
+
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidSchema, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("changelog-producer");
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        Schema invalidCollectSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.v.aggregate-function", "collect")
+                        .build();
+
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidCollectSchema, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Data type for collect column must be 'Array' but was 'INT'");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        Schema invalidFallbackSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("scan.fallback-branch", "non_existent_branch")
+                        .build();
+
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidFallbackSchema, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(
+                        "Cannot set 'scan.fallback-branch' = 'non_existent_branch' because the branch 'non_existent_branch' does not exist.");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        Schema formatTableTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "format-table")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, formatTableTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("does not support format table");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        Schema objectTableTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "object-table")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, objectTableTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("does not support object table");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        for (String unsupportedType : Arrays.asList("lance-table", "iceberg-table")) {
+            Schema unsupportedTypeTarget =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .option("type", unsupportedType)
+                            .build();
+            assertThatThrownBy(() -> catalog.replaceTable(identifier, unsupportedTypeTarget, false))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining(unsupportedType);
+
+            table = (FileStoreTable) catalog.getTable(identifier);
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+            assertThat(readIds(table)).containsExactly(7);
+        }
+
+        Schema invalidMaterializedTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "materialized-table")
+                        .option("changelog-producer", "input")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidMaterializedTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("changelog-producer");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        Schema invalidPartialUpdateStoreTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("ignore-delete", "true")
+                        .option("partial-update.remove-record-on-delete", "true")
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.replaceTable(
+                                        identifier, invalidPartialUpdateStoreTarget, false))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("conflicting behavior");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+    }
+
+    private List<Integer> readIds(FileStoreTable table) throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder();
+        TableScan scan = readBuilder.newScan();
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(scan.plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        return ids;
     }
 }

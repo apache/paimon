@@ -24,15 +24,20 @@ import org.apache.paimon.spark.analysis.NoSuchProcedureException;
 import org.apache.paimon.spark.procedure.Procedure;
 import org.apache.paimon.spark.procedure.ProcedureBuilder;
 
+import org.apache.spark.sql.connector.catalog.CatalogV2Util;
+import org.apache.spark.sql.connector.catalog.Column;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.StagingTableCatalog;
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableCatalogCapability;
+import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.StructType;
 
 import javax.annotation.Nullable;
 
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 
 import static org.apache.paimon.catalog.Catalog.SYSTEM_DATABASE_NAME;
@@ -56,6 +61,21 @@ public abstract class SparkBaseCatalog
     public Set<TableCatalogCapability> capabilities() {
         return Collections.singleton(SUPPORT_COLUMN_DEFAULT_VALUE);
     }
+
+    public void validateTargetSchemaForDropAndCreate(
+            Identifier ident,
+            Column[] columns,
+            Transform[] partitions,
+            Map<String, String> properties) {
+        validateTargetSchemaForDropAndCreate(
+                ident, CatalogV2Util.v2ColumnsToStructType(columns), partitions, properties);
+    }
+
+    public void validateTargetSchemaForDropAndCreate(
+            Identifier ident,
+            StructType schema,
+            Transform[] partitions,
+            Map<String, String> properties) {}
 
     @Override
     public Procedure loadProcedure(Identifier identifier) throws NoSuchProcedureException {

@@ -33,6 +33,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Base tests for spark read. */
 public class SparkGenericCatalogTest {
@@ -117,6 +118,35 @@ public class SparkGenericCatalogTest {
     public void testStructTable() {
         spark.sql(
                 "CREATE TABLE ST (a INT, b STRUCT<b1: STRING, b2: STRING, b3: STRING>) USING paimon");
+    }
+
+    @Test
+    public void testReplaceTableWithInvalidSchemaKeepsExistingTable() {
+        if (spark.version().compareTo("3.4") < 0) {
+            return;
+        }
+        spark.sql("CREATE TABLE RT (id INT) USING paimon");
+        spark.sql("INSERT INTO RT VALUES (7)");
+
+        assertThatThrownBy(
+                        () ->
+                                spark.sql(
+                                        "REPLACE TABLE RT (id INT) USING paimon TBLPROPERTIES ('type' = 'format-table')"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("does not support format table");
+        assertThat(spark.sql("SELECT * FROM RT").collectAsList().stream().map(Object::toString))
+                .containsExactly("[7]");
+
+        assertThatThrownBy(
+                        () ->
+                                spark.sql(
+                                        "REPLACE TABLE RT (id INT, v INT, pt STRING) USING paimon PARTITIONED BY (pt) "
+                                                + "TBLPROPERTIES ('primary-key' = 'id,pt', 'bucket' = '1', "
+                                                + "'merge-engine' = 'aggregation', 'fields.v.aggregate-function' = 'collect')"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Data type for collect column must be 'Array' but was 'INT'");
+        assertThat(spark.sql("SELECT * FROM RT").collectAsList().stream().map(Object::toString))
+                .containsExactly("[7]");
     }
 
     private void testReadWrite(String table) {

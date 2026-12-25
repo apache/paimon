@@ -83,6 +83,10 @@ public interface SchemaManager extends Serializable {
 
     boolean commit(TableSchema newSchema) throws Exception;
 
+    default void validateSchema(TableSchema newSchema) {
+        SchemaValidation.validateNewTableSchema(newSchema);
+    }
+
     TableSchema schema(long id);
 
     TableSchema tryGetSchema(long id) throws FileNotFoundException;
