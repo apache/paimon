@@ -148,7 +148,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           java-version: ${{ env.JDK_VERSION }}
-          distribution: 'temurin'
+          distribution: 'zulu'
 
       - name: Cache Maven dependencies
         uses: actions/cache@v5
