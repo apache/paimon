@@ -42,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -231,29 +232,44 @@ public class BitmapFileIndex implements FileIndexer {
 
         @Override
         public FileIndexResult visitEqual(FieldRef fieldRef, Object literal) {
+            if (literal == null) {
+                return new BitmapIndexResult(RoaringBitmap32::new);
+            }
             return visitIn(fieldRef, Collections.singletonList(literal));
         }
 
         @Override
         public FileIndexResult visitNotEqual(FieldRef fieldRef, Object literal) {
+            if (literal == null) {
+                return new BitmapIndexResult(RoaringBitmap32::new);
+            }
             return visitNotIn(fieldRef, Collections.singletonList(literal));
         }
 
         @Override
         public FileIndexResult visitIn(FieldRef fieldRef, List<Object> literals) {
+            List<Object> nonNullLiterals =
+                    literals.stream().filter(Objects::nonNull).collect(Collectors.toList());
+            if (nonNullLiterals.isEmpty()) {
+                return new BitmapIndexResult(RoaringBitmap32::new);
+            }
             return new BitmapIndexResult(
                     () -> {
                         readInternalMeta(fieldRef.type());
-                        return getInListResultBitmap(literals);
+                        return getInListResultBitmap(nonNullLiterals);
                     });
         }
 
         @Override
         public FileIndexResult visitNotIn(FieldRef fieldRef, List<Object> literals) {
+            if (literals.stream().anyMatch(Objects::isNull)) {
+                return new BitmapIndexResult(RoaringBitmap32::new);
+            }
             return new BitmapIndexResult(
                     () -> {
                         readInternalMeta(fieldRef.type());
                         RoaringBitmap32 bitmap = getInListResultBitmap(literals);
+                        bitmap.or(readNullBitmap());
                         bitmap.flip(0, bitmapFileIndexMeta.getRowCount());
                         return bitmap;
                     });
@@ -261,12 +277,26 @@ public class BitmapFileIndex implements FileIndexer {
 
         @Override
         public FileIndexResult visitIsNull(FieldRef fieldRef) {
-            return visitIn(fieldRef, Collections.singletonList(null));
+            return new BitmapIndexResult(
+                    () -> {
+                        readInternalMeta(fieldRef.type());
+                        return readNullBitmap().clone();
+                    });
         }
 
         @Override
         public FileIndexResult visitIsNotNull(FieldRef fieldRef) {
-            return visitNotIn(fieldRef, Collections.singletonList(null));
+            return new BitmapIndexResult(
+                    () -> {
+                        readInternalMeta(fieldRef.type());
+                        RoaringBitmap32 bitmap = readNullBitmap().clone();
+                        bitmap.flip(0, bitmapFileIndexMeta.getRowCount());
+                        return bitmap;
+                    });
+        }
+
+        private RoaringBitmap32 readNullBitmap() {
+            return bitmaps.computeIfAbsent(null, this::readBitmap);
         }
 
         private RoaringBitmap32 getInListResultBitmap(List<Object> literals) {

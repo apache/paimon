@@ -46,6 +46,7 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -251,6 +252,74 @@ public class BitmapFileIndexTest {
                 .isEqualTo(RoaringBitmap32.bitmapOf(0));
         assertThat(((BitmapIndexResult) reader.visitNotEqual(fieldRef, second)).get())
                 .isEqualTo(RoaringBitmap32.bitmapOf(1));
+    }
+
+    @Test
+    public void testSqlNullSemantics() throws Exception {
+        for (int version : new int[] {BitmapFileIndex.VERSION_1, BitmapFileIndex.VERSION_2}) {
+            FieldRef fieldRef = new FieldRef(0, "", DataTypes.STRING());
+            BinaryString a = BinaryString.fromString("a");
+            BinaryString b = BinaryString.fromString("b");
+            BinaryString c = BinaryString.fromString("c");
+            Object[] dataColumn = {a, null, b, null, a, c};
+            FileIndexReader reader =
+                    createTestReaderOnWriter(
+                            version,
+                            null,
+                            DataTypes.STRING(),
+                            writer -> {
+                                for (Object o : dataColumn) {
+                                    writer.write(o);
+                                }
+                            });
+
+            assertThat(reader.visitEqual(fieldRef, null).remain()).isFalse();
+            assertThat(reader.visitNotEqual(fieldRef, null).remain()).isFalse();
+            assertThat(((BitmapIndexResult) reader.visitNotEqual(fieldRef, a)).get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(2, 5));
+
+            assertThat(reader.visitIn(fieldRef, Collections.singletonList(null)).remain())
+                    .isFalse();
+            assertThat(((BitmapIndexResult) reader.visitIn(fieldRef, Arrays.asList(a, null))).get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(0, 4));
+            assertThat(reader.visitNotIn(fieldRef, Arrays.asList(a, null)).remain()).isFalse();
+            assertThat(((BitmapIndexResult) reader.visitNotIn(fieldRef, Arrays.asList(a, b))).get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(5));
+            assertThat(
+                            ((BitmapIndexResult)
+                                            reader.visitNotIn(fieldRef, Collections.emptyList()))
+                                    .get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(0, 2, 4, 5));
+
+            // Mutating a returned null bitmap must not corrupt the cached bitmap in Reader.
+            RoaringBitmap32 nulls = ((BitmapIndexResult) reader.visitIsNull(fieldRef)).get();
+            assertThat(nulls).isEqualTo(RoaringBitmap32.bitmapOf(1, 3));
+            nulls.add(0);
+            assertThat(((BitmapIndexResult) reader.visitIsNull(fieldRef)).get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(1, 3));
+            assertThat(((BitmapIndexResult) reader.visitIsNotNull(fieldRef)).get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(0, 2, 4, 5));
+
+            // All-null column: != and NOT IN must exclude every NULL row.
+            FieldRef intField = new FieldRef(0, "", DataTypes.INT());
+            FileIndexReader allNullReader =
+                    createTestReaderOnWriter(
+                            version,
+                            null,
+                            DataTypes.INT(),
+                            writer -> {
+                                writer.write(null);
+                                writer.write(null);
+                                writer.write(null);
+                            });
+            assertThat(allNullReader.visitNotEqual(intField, 1).remain()).isFalse();
+            assertThat(allNullReader.visitNotIn(intField, Arrays.asList(1, 2)).remain()).isFalse();
+            assertThat(allNullReader.visitNotIn(intField, Collections.emptyList()).remain())
+                    .isFalse();
+            assertThat(allNullReader.visitEqual(intField, null).remain()).isFalse();
+            assertThat(((BitmapIndexResult) allNullReader.visitIsNull(intField)).get())
+                    .isEqualTo(RoaringBitmap32.bitmapOf(0, 1, 2));
+        }
     }
 
     private void testStringType(int version) throws Exception {
