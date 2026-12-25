@@ -25,14 +25,11 @@ from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
-from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.write.native_commit import (
     create_native_write_table, from_native_commit_messages,
 )
-from pypaimon.write.row_utils import (
-    require_columns, row_to_named_values, row_values_to_arrow_table, validate_write_columns,
-)
+from pypaimon.write.row_utils import row_to_named_values, validate_write_columns
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
@@ -80,7 +77,8 @@ class NativeTableWrite:
         self._write_cols = None
         self._blob_rows = None
         self._defer_blob_input = False
-        if any(is_blob_file_field(field) for field in table.table_schema.fields):
+        self._blob_fields = [field.name for field in table.table_schema.fields if is_blob_file_field(field)]
+        if self._blob_fields:
             from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
             self._blob_rows = NativeBlobRows()
             self._native_writer.with_blob_uri_reader_factory(self._blob_rows)
@@ -198,10 +196,11 @@ class NativeTableWrite:
 
     def write_row(self, row):
         values = row_to_named_values(row, self.table.table_schema.fields)
-        require_columns(values, self.table.partition_keys, 'write_row')
-        columns = self._write_cols if set(values) == set(self._table_schema.names) else list(values)
+        for name in self._blob_fields:
+            if values.get(name) is not None:
+                values[name] = self._blob_rows.column(self.table, name, values[name])
         try:
-            self._native_writer.write_row(values, row.get_row_kind().value, lambda: self._encode_row(values), columns)
+            self._native_writer.write_row(values, row.get_row_kind().value)
         finally:
             # Core externalizes Blob values during write, before buffering PK
             # records. Their live Python objects need not survive the call.
@@ -209,28 +208,6 @@ class NativeTableWrite:
                 self._blob_rows.release_consumed()
                 if not self._defer_blob_input:
                     self._blob_rows.clear()
-
-    def _encode_row(self, values):
-        names = self._schema.names
-        require_columns(values, names, 'write_row')
-        if self._write_cols is not None:
-            routing = list(self.table.partition_keys)
-            if ((self.table.bucket_mode() == BucketMode.HASH_FIXED and self.table.options.bucket() > 1)
-                    or isinstance(self, NativePostponeFixedBucketTableWrite)):
-                routing.extend(self.table.table_schema.bucket_keys)
-            routing = list(dict.fromkeys(routing))
-            row_kind_field = self.table.options.options.to_map().get('rowkind.field')
-            if row_kind_field is not None:
-                routing.append(row_kind_field)
-            require_columns(values, routing, 'write_row')
-            # Keep the selected order, followed by routing/event fields. Values
-            # outside this transport remain untouched, including live Blobs.
-            names = list(names) + [name for name in self._table_schema.names
-                                   if name in routing and name not in names]
-        if self._blob_rows is not None:
-            return self._blob_rows.to_batch(self.table, [values], names)
-        data = row_values_to_arrow_table(values, self.table.table_schema.fields, names)
-        return self._prepare_native_arrow_data(data.to_batches()[0])
 
     def close(self):
         if self._native_writer is not None:

@@ -481,17 +481,16 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
         options=CoreOptions(Options({'bucket': '-2', 'postpone.target-row-num-per-bucket': '1'})))
     backend = Mock()
     staged, payloads = [], []
-    backend.write_row.side_effect = lambda values, kind, encode, columns: staged.append(encode())
+    backend.write_row.side_effect = lambda values, kind: staged.append(pa.array(values['payload'])[0].as_py())
     writer = NativePostponeFixedBucketTableWrite(table, 'job', None, None, backend)
     factory = backend.with_blob_uri_reader_factory.call_args[0][0]
     error = RuntimeError('prepare failed')
 
     def prepare():
-        for batch in staged:
-            for encoded in batch.column('payload').to_pylist():
-                uri = BlobDescriptor.deserialize(encoded).uri
-                with factory.create(uri).new_input_stream(uri) as stream:
-                    payloads.append(stream.read())
+        for encoded in staged:
+            uri = BlobDescriptor.deserialize(encoded).uri
+            with factory.create(uri).new_input_stream(uri) as stream:
+                payloads.append(stream.read())
         if fail:
             raise error
         return []
