@@ -756,7 +756,9 @@ class VideoFrameCollator:
         if metadata_cache is not None and not isinstance(metadata_cache, VideoMetadataCache):
             raise TypeError("metadata_cache must be a VideoMetadataCache.")
 
+        from pypaimon.table.rust_table import RustTable
         raw_table = getattr(table, "raw_table", table)
+        self._table = raw_table if isinstance(raw_table, RustTable) else None
         file_io = getattr(raw_table, "file_io", None)
         if file_io is None:
             raise ValueError("table must provide raw_table.file_io or file_io.")
@@ -986,8 +988,10 @@ class VideoFrameCollator:
             stream.video_length = descriptor.length
             stream.video_moov_range = (getattr(descriptor, "moov_offset", 0),
                                        getattr(descriptor, "moov_length", 0))
-            if callable(getattr(self.file_io, "read_ranges_coalesced", None)):
-                stream.video_read_ranges = lambda ranges: self.file_io.read_ranges_coalesced(
+            read_ranges = (self._table._read_blob_ranges if self._table is not None
+                           else getattr(self.file_io, "read_ranges_coalesced", None))
+            if callable(read_ranges):
+                stream.video_read_ranges = lambda ranges: read_ranges(
                     [(descriptor.uri, descriptor.offset + offset, length)
                      for offset, length in ranges], self.range_parallelism)
             if getattr(stream, "video_prefetch_bytes", 0):
@@ -1009,6 +1013,8 @@ class VideoFrameCollator:
         return decoder
 
     def _open_video_stream(self, descriptor):
+        if self._table is not None:
+            return self._table._open_blob(descriptor)
         file_io = self.file_io
         if self._max_cached_video_files and descriptor.uri.endswith(".video"):
             import pyarrow.fs as pafs

@@ -65,3 +65,12 @@ def build_native_index_shard(table, shard):
     """Execute captured metadata in Core; workers never replan or publish."""
     native = _native_table(table, for_write=True).new_global_index_build_builder()
     return from_native_commit_messages(table, native.build_shard(shard))
+
+
+def native_index_messages(operation, prepare, request, partition_filter, **kwargs):
+    from pypaimon.common.native_support import require_native, unsupported_native
+    try:
+        messages = prepare(request, partition_filter, **kwargs)
+    except NotImplementedError as error:
+        unsupported_native(str(error))
+    return require_native(messages, 'global index {} for {}'.format(operation, request._index_type))

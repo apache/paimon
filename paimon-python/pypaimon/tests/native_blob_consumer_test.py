@@ -27,7 +27,7 @@ from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests.native_blob_write_test import _table, _data, _read
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.native_plan
 
@@ -294,7 +294,7 @@ def test_blob_consumer_reentrant_native_read_and_write_type_projection(tmp_path)
 
     try:
         writer.with_blob_consumer(consumer).with_write_type(['id', 'small'])
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python writer fallback')):
             writer.write_arrow(_data(2))
             commit.commit(writer.prepare_commit())

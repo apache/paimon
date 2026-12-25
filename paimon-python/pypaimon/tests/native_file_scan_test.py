@@ -133,14 +133,16 @@ def test_native_raw_file_planning_ignores_query_result_transforms(table, skip_le
     native.with_row_ranges.assert_not_called()
 
 
-def test_raw_file_dispatch_does_not_probe_query_result_capabilities(table):
-    table = table.copy({'scan.native-plan.enabled': 'true'})
+@pytest.mark.native_plan
+@pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
+def test_raw_file_planning_ignores_query_only_shuffle_validation(table):
+    table = table.copy({'native.enabled': 'true'})
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     scan = table.new_read_builder().with_limit(1).new_scan()
     scanner = scan.file_scanner.with_chunk_shuffle(1, 2)
-    with patch.object(NativeTableScan, '_native_plan_supported', side_effect=AssertionError('Query transform probe')), \
-            patch.object(NativeTableScan, 'plan_files', return_value=(['file'], 7)) as native:
-        assert scanner.plan_files() == ['file']
-    native.assert_called_once_with(False, False)
+    assert sorted(entry.partition.values[0] for entry in scanner.plan_files()) == ['a', 'b']
+    with pytest.raises(ValueError, match='chunk_shuffle cannot combine with limit'):
+        scan.plan()
 
 
 def test_file_filters_are_forwarded_only_after_explicit_configuration(table):
@@ -148,11 +150,11 @@ def test_file_filters_are_forwarded_only_after_explicit_configuration(table):
     facade = scan.file_scanner
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         NativeTableScan(scan).plan()
-        assert 'file_filters' not in native.call_args[1]
+        assert native.call_args[0][1].file_filters is None
         facade.skip_level0 = True
         facade.with_all_buckets()
         NativeTableScan(scan).plan()
-        assert native.call_args[1]['file_filters'] == (True, False)
+        assert native.call_args[0][1].file_filters == (True, False)
 
 
 @pytest.mark.parametrize('assign_directly', [False, True])
@@ -166,7 +168,7 @@ def test_changed_file_predicate_is_used_by_native_planning(table, assign_directl
         scanner._set_predicate(predicate)
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         NativeTableScan(scan).plan()
-    assert native.call_args[1]['predicate'] is predicate
+    assert native.call_args[0][1].read_predicate is predicate
 
 
 @pytest.mark.python_plan
@@ -234,8 +236,8 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
                   side_effect=AssertionError('Native planning initialized Python')):
         plan = scan.plan()
     native.assert_called_once()
-    assert native.call_args[1]['predicate'] == predicate
-    assert 'partition_predicate' not in native.call_args[1]
+    assert native.call_args[0][1].read_predicate == predicate
+    assert native.call_args[0][1].partition_filter is None
     assert requested == []
     assert {split.partition.values[0] for split in plan.splits()} == {'a'}
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 1}]
@@ -288,11 +290,11 @@ def test_raw_file_partition_selection_overrides_the_derived_filter(
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 1)) as plan:
         result = NativeTableScan(scan).plan()
     assert result.snapshot_id == 1
-    assert plan.call_args[1]['predicate'] == predicate
+    assert plan.call_args[0][1].read_predicate == predicate
     if selected_partition is not None:
-        assert plan.call_args[1]['partition_predicate'] == scanner.partition_key_predicate
+        assert plan.call_args[0][1].partition_key_predicate == scanner.partition_key_predicate
     else:
-        assert 'partition_predicate' not in plan.call_args[1]
+        assert plan.call_args[0][1].partition_filter is None
 
 
 @pytest.mark.parametrize('original_partition_filter', [False, True])

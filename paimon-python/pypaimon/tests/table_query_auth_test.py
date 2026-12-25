@@ -84,6 +84,7 @@ class _FakeScan(TableScan):
     def __init__(self, plan, identifier=None, auth_result=None):
         self._plan = plan
         self._query_auth_fn = None
+        self._planner_type = None
         self.table = _FakeTable(identifier)
         self.file_scanner = _FakeFileScanner(plan)
         self._auth_result = auth_result
@@ -91,7 +92,7 @@ class _FakeScan(TableScan):
     def plan(self):
         return self._plan
 
-    def _TableScan__auth_query(self, all_columns=False):
+    def _authorize(self, all_columns=False):
         return self._auth_result
 
 

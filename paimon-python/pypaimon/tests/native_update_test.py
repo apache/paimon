@@ -30,7 +30,7 @@ from pypaimon.execution.native.write.native_update import create_native_delete, 
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.read.table_read import TableRead
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.backend_dispatch import native_row_id_update_selected
+from pypaimon.write.row_id_plan import native_row_id_update_selected
 
 
 pytestmark = pytest.mark.native_plan

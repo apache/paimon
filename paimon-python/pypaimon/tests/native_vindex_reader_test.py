@@ -151,7 +151,7 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
 
     file_io = FileIO()
     reader = VindexVectorGlobalIndexReader(
-        file_io, '/indexes', [GlobalIndexIOMeta('file', len(data))])
+        file_io, '/indexes', [GlobalIndexIOMeta('file', len(data))], {'native.enabled': True})
     with patch('paimon_vindex.VectorIndexReader', side_effect=AssertionError('third-party FFI used')):
         try:
             assert reader.vector_metric() == 'l2'

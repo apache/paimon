@@ -235,13 +235,13 @@ def test_de_scored_results_align_scores_in_core(vector_table, selection):
 
 def test_de_supplied_result_preserves_explicit_incremental_window(vector_table):
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-    from pypaimon.execution.native.read.plan import (native_plan)
     table = vector_table.copy({'read.native.enabled': 'true'})
     start = table.snapshot_manager().get_latest_snapshot().id
     vectors._write(table, [{'id': 7, 'embedding': [1, 0], 'pt': 1}])
     end = table.snapshot_manager().get_latest_snapshot().id
-    plan = native_plan(table, incremental_range=(start, end),
-                       global_index_result=DictBasedScoredIndexResult({0: 0.1, 6: 0.9}))
+    window = table.copy({'incremental-between': f'{start},{end}'})
+    result = DictBasedScoredIndexResult({0: 0.1, 6: 0.9})
+    plan = window.new_read_builder().new_scan().with_global_index_result(result).plan()
     assert plan.snapshot_id == end
     assert len(plan.splits()) == 1
     assert plan.splits()[0].scores() == pytest.approx([0.9])

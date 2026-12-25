@@ -31,7 +31,7 @@ from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-from pypaimon.write.backend_dispatch import native_row_id_update_selected
+from pypaimon.write.row_id_plan import native_row_id_update_selected
 
 
 pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]

@@ -113,8 +113,8 @@ def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, operation, 
     backend = Mock()
     calls = []
 
-    def prepare(self, messages, *, batch=False):
-        calls.append((messages, batch))
+    def prepare(self, messages):
+        calls.append(messages)
         return backend, []
 
     monkeypatch.setattr(TableCommit, '_prepare_native_commit', prepare)
@@ -123,7 +123,8 @@ def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, operation, 
     commit = object.__new__(BatchTableCommit)
     commit._batch_committed = False
     commit.overwrite_partition = None
-    commit._python_commit = Mock()
+    commit._native = True
+    commit._execution = Mock()
     error = RuntimeError('snapshot may already have published')
     if fail:
         getattr(backend, operation).side_effect = error
@@ -132,8 +133,8 @@ def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, operation, 
         assert raised.value is error
     else:
         getattr(commit, operation)(*args)
-    assert calls == [([], True)]
+    assert calls == [[]]
     assert instrumentation._native_commit_count == 1
     getattr(backend, operation).assert_called_once_with(*args, BATCH_COMMIT_IDENTIFIER)
-    commit._python_commit.truncate_table.assert_not_called()
-    commit._python_commit.truncate_partitions.assert_not_called()
+    commit._execution.truncate_table.assert_not_called()
+    commit._execution.truncate_partitions.assert_not_called()

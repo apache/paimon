@@ -314,10 +314,11 @@ def test_native_preparation_permission_refusal_is_not_retried_in_python(rest_cat
         native = stack.enter_context(patch(
             'pypaimon.execution.native.write.native_update.' + native_factory, side_effect=failure))
         python = [stack.enter_context(patch(
-            'pypaimon.write.backend_dispatch.' + name,
+            'pypaimon.write.' + name,
             side_effect=AssertionError('Permission refusal selected Python')))
-            for name in ('create_python_shard_updator', 'create_python_row_id_update',
-                         'create_python_row_id_delete')]
+            for name in ('table_update.create_python_shard_updator',
+                         'table_update_by_row_id.create_python_row_id_update',
+                         'table_delete.create_python_row_id_delete')]
         snapshot = stack.enter_context(patch.object(table, 'snapshot_manager',
                                                     side_effect=AssertionError('Unauthorized snapshot read')))
         with pytest.raises(TableNoPermissionException) as raised:

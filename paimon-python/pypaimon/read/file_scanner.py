@@ -14,7 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""File-level configuration and dispatch for the public table scanner."""
+"""File-level configuration for the public table scanner."""
+
+from contextlib import contextmanager
+from threading import local
 
 from pypaimon.common.options.core_options import StartupMode
 from pypaimon.read.scan_request import scan_partition_predicate
@@ -29,7 +32,6 @@ class FileScanner:
     strategies are internal to the selected executor.
     """
 
-    _is_dispatch_file_scanner = True
     _EXECUTION_HOOKS = frozenset(('scan', 'scan_with_stats', 'plan_files'))
     _CONFIGURATION_FIELDS = frozenset((
         'predicate', '_user_predicate', '_partition_predicate',
@@ -104,17 +106,14 @@ class FileScanner:
         return self._scan._scan_request()
 
     def scan(self):
-        from pypaimon.read.read_dispatch import file_scanner_call
         return file_scanner_call(self, 'scan')
 
     def scan_with_stats(self):
-        from pypaimon.read.read_dispatch import file_scanner_call
         plan, stats = file_scanner_call(self, 'scan_with_stats')
         self.scan_stats = stats
         return plan, stats
 
     def plan_files(self):
-        from pypaimon.read.read_dispatch import file_scanner_call
         return file_scanner_call(self, 'plan_files')
 
     def with_all_buckets(self):
@@ -153,3 +152,48 @@ class FileScanner:
 
     def _set_predicate(self, predicate):
         self.predicate = predicate
+
+
+_file_scanner_calls = local()
+
+
+@contextmanager
+def file_scanner_execution(configuration, delegate):
+    """Keep a public hook's base calls inside its authorized Python operation."""
+    previous = getattr(_file_scanner_calls, 'delegates', ())
+    _file_scanner_calls.delegates = previous + ((configuration, delegate),)
+    try:
+        yield
+    finally:
+        _file_scanner_calls.delegates = previous
+
+
+@contextmanager
+def file_scanner_hook(configuration, method):
+    previous = getattr(_file_scanner_calls, 'hook', None)
+    _file_scanner_calls.hook = (configuration, method)
+    try:
+        yield
+    finally:
+        _file_scanner_calls.hook = previous
+
+
+def file_scanner_call(scanner, method):
+    """Delegate an explicit public base method without invoking its hook again."""
+    hook = getattr(_file_scanner_calls, 'hook', None)
+    if hook is not None and hook[0] is scanner and hook[1] == method:
+        for configuration, delegate in reversed(getattr(_file_scanner_calls, 'delegates', ())):
+            if configuration is scanner:
+                return delegate(method)
+    # Calling a different public operation is a new authorization boundary:
+    # a projected-row grant must never authorize an explicit raw-file request.
+    if method == 'scan':
+        return scanner._scan.plan(_file_scanner_base=True)
+    if method == 'scan_with_stats':
+        return scanner._scan.scan_with_stats(_file_scanner_base=True)
+    return plan_files(scanner, _file_scanner_base=True)
+
+
+def plan_files(scanner, *, _file_scanner_base=False):
+    """Plan raw file metadata only with unrestricted whole-table permission."""
+    return scanner._scan._planner().scan_files(scanner, base=_file_scanner_base)

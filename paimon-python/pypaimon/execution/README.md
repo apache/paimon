@@ -45,24 +45,18 @@ pypaimon/
     arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
-    read_dispatch.py            Read/scan selection across the two backends
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
-    backend_dispatch.py         Preparation, backend selection and commit coordination
-    write_dispatch.py           Writer coordination and lifecycle
-    update_dispatch.py          Update/upsert/delete/MERGE coordination
     input_adapter.py            Pandas transport and distributed input conversion
     merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
     merge_transform.py          Shared Arrow assignments and callable inputs
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
-    index_dispatch.py           Index selection and Vindex resource ownership
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata, definitions and input routing
   table/source/
-    search_dispatch.py          Search selection and transported-plan coordination
   table/system/                 SystemSplit metadata and common Arrow output
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
@@ -100,7 +94,7 @@ Python executors. Python implementations do not load the optional Native SDK
 just because it is installed. The factory selects the table implementation once
 using `native.enabled`. The table and its copies retain that choice across
 planning, reading, writing and committing. When a native factory declines an
-operation, dispatch raises `NotImplementedError` with the option for selecting
+operation, the adapter raises `NotImplementedError` with the option for selecting
 Python. Setup and execution failures propagate to the caller. A captured
 row-ID plan and its
 table must use the same backend, as must the source and target of a table
@@ -116,9 +110,8 @@ Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
 construction also selects one execution backend before loading target files.
 Direct `TableWrite`, batch/stream writers and postpone fixed-bucket writers
 use the same selection boundary as builders while retaining their public class
-and subclass hooks. Writer resources and update executors are created in
-`write/backend_dispatch.py`; the public classes only delegate to the selected
-implementation. Python-only nested writers use explicit Python factories.
+and subclass hooks. Native builders return a single adapter around the Rust writer. Direct
+construction preserves the public batch hooks on that same adapter. Python-only nested writers use explicit Python factories.
 An operation that selected Python keeps its nested update/delete writers and
 writer-owned metadata restoration in Python, including MERGE actions and
 dynamic-bucket HASH validation. A committer that selected Python retains it
@@ -132,8 +125,11 @@ in Python, including captured snapshot views. Public table copies only share
 resource containers; backend caches are allocated by the backend that uses them.
 Hybrid queries use the table's backend for route planning, child execution and
 rank fusion. Custom Python hooks require a Python table.
-Scan selection, including LeRobot's indexed-read preference, belongs
-to `read_dispatch`; public scans do not mirror private Native capability methods.
+Each scan, reader, writer and committer selects its implementation once from
+the table's execution mode. The public builders share this behavior with
+direct construction.
+LeRobot uses the same scan interface for indexed reads. A standalone Vindex
+reader uses native.enabled and requires the selected engine to be available.
 Each scan retains its selected executor until its configuration changes. The
 Python executor owns its private file scanner and applies public file-level
 configuration. Installing, replacing or removing scanner execution hooks

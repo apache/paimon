@@ -46,7 +46,6 @@ class _StreamingScan:
         self._pending_consumer_owner = None
         self._closed = False
         self._generation = 0
-        from pypaimon.read.read_dispatch import create_streaming_scan
         self._execution = create_streaming_scan(
             self, poll_interval_ms, prefetch_enabled, diff_threshold)
 
@@ -183,3 +182,32 @@ class StreamTableScan(_StreamingScan):
 
 
 __all__ = ['AsyncStreamingTableScan', 'StreamTableScan']
+
+
+def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
+                          diff_threshold=10):
+    """Prepare one executor before any frame or checkpoint is consumed."""
+    from pypaimon.common.native_support import propagate_fork_safety_error
+
+    if scan.table.options.native_plan_enabled():
+        try:
+            from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+            return StreamTableScan(
+                scan.table, predicate=scan.predicate, read_type=scan._read_type,
+                poll_interval_ms=poll_interval_ms, bucket_filter=scan._bucket_filter,
+                consumer_id=scan._consumer_id)
+        except Exception as error:
+            propagate_fork_safety_error(error)
+            raise
+    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+    execution = AsyncStreamingTableScan(
+        table=scan.table,
+        predicate=scan.predicate,
+        poll_interval_ms=poll_interval_ms,
+        bucket_filter=scan._bucket_filter,
+        prefetch_enabled=prefetch_enabled,
+        diff_threshold=diff_threshold,
+        consumer_id=scan._consumer_id
+    )
+    execution._read_type = scan._read_type
+    return execution

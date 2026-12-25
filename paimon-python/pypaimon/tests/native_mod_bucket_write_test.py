@@ -28,7 +28,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests import native_plan_rest_test
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
 
 
@@ -138,7 +138,7 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog, native)
         with ExitStack() as guard:
             if native:
                 guard.enter_context(patch(
-                    'pypaimon.write.backend_dispatch.create_python_write',
+                    'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('fallback')))
                 guard.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.commit',
@@ -181,7 +181,7 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
         with ExitStack() as guards:
             if native:
                 guards.enter_context(patch(
-                    'pypaimon.write.backend_dispatch.create_python_write',
+                    'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',

@@ -20,6 +20,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow
@@ -134,11 +135,10 @@ def test_native_update_of_normal_columns_keeps_packed_video_frames(tmp_path, nat
     commit = builder.new_commit()
     try:
         assert any(file.first_row_id is not None for message in messages for file in message.new_files)
-        with patch('pypaimon.write.backend_dispatch.python_commit',
+        with patch('pypaimon.execution.python.write.table_commit.create_python_commit',
                    side_effect=AssertionError('unexpected Python publication')):
             commit.commit(messages)
-        assert commit._native_commit is not None
-        assert commit._python_commit is None
+        assert isinstance(commit._execution, NativeTableCommit)
     finally:
         commit.close()
     after = _read(table, True)[0].to_pylist()
@@ -194,7 +194,7 @@ def test_native_video_deletion_vectors_filter_both_arrow_readers(tmp_path, nativ
     commit = builder.new_commit()
     try:
         commit.commit(messages)
-        assert commit._native_commit is not None
+        assert commit._execution is not None
     finally:
         commit.close()
     for result in _read(table, True):

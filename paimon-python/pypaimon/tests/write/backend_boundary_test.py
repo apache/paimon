@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
+from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite
 
 
@@ -79,13 +79,12 @@ def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, overrid
 
 def test_native_adapter_owns_only_one_backend(tmp_path):
     core = Mock()
-    writer = NativeWrite(_table(tmp_path), 'job', None, False, core)
+    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
     for name in ('_python_writer', '_new_python_writer', '_switch_to_python',
                  'file_store_write', 'row_key_extractor'):
         assert not hasattr(writer, name)
     writer.write_arrow_batch(pa.record_batch(
         [pa.array([1], pa.int32()), ['one']], names=['id', 'value']))
-    assert writer._written
     core.write_arrow.assert_called_once()
     writer.close()
     core.close.assert_called_once_with()
@@ -117,16 +116,16 @@ def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
 @pytest.mark.parametrize('row_bridge', [False, True])
 def test_native_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row_bridge):
     core = Mock()
-    writer = NativeWrite(_table(tmp_path), 'job', None, False, core)
+    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
     factory = Mock()
     if row_bridge:
         writer._blob_rows = Mock()
     try:
         assert writer.with_blob_uri_reader_factory(factory) is writer
+        core.with_blob_uri_reader_factory.assert_called_once_with(writer._blob_rows if row_bridge else factory)
         core.with_blob_uri_reader_factory.reset_mock()
         with pytest.raises(TypeError, match='factory must provide callable create'):
             writer.with_blob_uri_reader_factory(42)
-        assert writer._blob_uri_reader_factory is factory
         if row_bridge:
             assert writer._blob_rows.fallback is factory
         core.with_blob_uri_reader_factory.assert_not_called()
@@ -139,10 +138,8 @@ def test_native_uri_reader_factory_validation_precedes_core_configuration(tmp_pa
     'restore_snapshot_id', 'batch_committed',
 ])
 def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
-    from pypaimon.write.write_dispatch import NativeTableWrite
-
     core = Mock()
-    writer = NativeTableWrite(_table(tmp_path), 'job', None, False, core)
+    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
     try:
         with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                    side_effect=AssertionError('attribute inspection selected Python')):

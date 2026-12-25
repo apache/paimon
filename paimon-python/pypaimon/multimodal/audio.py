@@ -28,7 +28,7 @@ import numpy as np
 from cachetools import LRUCache
 
 from pypaimon.common.file_io import pread, supports_pread
-from pypaimon.common.uri_reader import FileUriReader
+from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
 from pypaimon.multimodal.blob_store import _resolve_blob_ref
 from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde, BlobRef, OffsetInputStream
 
@@ -295,6 +295,8 @@ class AudioBlobReader:
         table = getattr(table, "raw_table", table)
         if not hasattr(table, "table_path") or not hasattr(table, "file_io"):
             raise TypeError("AudioBlobReader requires a table.")
+        from pypaimon.table.rust_table import RustTable
+        self._table = table if isinstance(table, RustTable) else None
         self._file_io = table.file_io
         self._table_root = table.table_path
         if header_cache_size < 0 or stream_buffer_bytes <= 0:
@@ -320,6 +322,15 @@ class AudioBlobReader:
         desc = blob.to_descriptor() if isinstance(blob, BlobRef) else blob
         if type(desc) is not BlobDescriptor:
             raise TypeError("Expected an audio BLOB descriptor, serialized descriptor or BlobRef.")
+        if self._table is not None:
+            if isinstance(blob, BlobRef):
+                from pypaimon.filesystem.local_file_io import LocalFileIO
+                reader = blob.uri_reader
+                if not (type(reader) is HttpUriReader or
+                        (type(reader) is FileUriReader and
+                         (reader.file_io is self._file_io or type(reader.file_io) is LocalFileIO))):
+                    raise NotImplementedError("Custom audio URI readers require native.enabled=false.")
+            return (_StorageScope(self._file_io), desc.uri, desc.offset, desc.length), desc
         if not isinstance(blob, BlobRef):
             blob = _resolve_blob_ref(self._file_io, self._table_root, desc)
             desc = blob.to_descriptor()
@@ -329,8 +340,13 @@ class AudioBlobReader:
     def _open(self, key, ref):
         _, uri, offset, length = key
         header = self._headers.get(key)
-        with ref.uri_reader.new_input_stream(uri) as source:
-            view = OffsetInputStream(source, offset, length)
+        if self._table is not None:
+            source = self._table._open_blob(ref)
+            offset = 0  # Rust seeks relative to the descriptor.
+        else:
+            source = ref.uri_reader.new_input_stream(uri)
+        with source:
+            view = source if self._table is not None else OffsetInputStream(source, offset, length)
             if header is None:
                 # Fetch the common RIFF/fmt/data headers together. Only the chunk
                 # walk determines where samples start, including for extended WAVs.
@@ -397,7 +413,8 @@ class AudioBlobReader:
             _, group = groups.setdefault(key, (ref, []))
             group.append((i, windows[i]))
 
-        read_ranges = getattr(self._file_io, "read_ranges_coalesced", None)
+        read_ranges = (self._table._read_blob_ranges if self._table is not None
+                       else getattr(self._file_io, "read_ranges_coalesced", None))
         if read_ranges and len(blobs) > 1:
             ranges, pending = [], []
             for key, (ref, group) in list(groups.items()):

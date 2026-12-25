@@ -118,7 +118,7 @@ def _native_only(commit, use_native):
         # storage table. Guard only the client's selected execution backend.
         return create_python_commit(owner)
 
-    assert commit._python_commit is None
+    assert commit._execution is None
     with patch('pypaimon.execution.python.write.table_commit.create_python_commit', side_effect=create_for_owner):
         yield
 

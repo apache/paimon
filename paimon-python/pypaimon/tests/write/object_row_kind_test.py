@@ -28,7 +28,7 @@ from pypaimon.table.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.projected_row import ProjectedRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.mixed_execution

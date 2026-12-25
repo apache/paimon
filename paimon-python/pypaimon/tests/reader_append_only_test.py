@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
 import sys
@@ -436,8 +436,9 @@ class AoReaderTest(unittest.TestCase):
 
     def test_commit_retry_filter(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
-        self.catalog.create_table('default.test_commit_retry_filter', schema, False)
-        table = self.catalog.get_table('default.test_commit_retry_filter')
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        catalog.create_table('default.test_commit_retry_filter', schema, False)
+        table = catalog.get_table('default.test_commit_retry_filter')
         write_builder = table.new_batch_write_builder()
 
         table_write = write_builder.new_write()

@@ -57,8 +57,19 @@ def merge_into(
     clauses do not invoke callbacks; callback errors propagate to the caller.
     """
     commit_identifier = validate_commit_identifier(commit_identifier)
-    from pypaimon.write.update_dispatch import merge_into as execute
-    return execute(
-        target_table, source, on=on, when_matched=when_matched,
-        when_not_matched=when_not_matched, commit_user=commit_user,
-        commit_identifier=commit_identifier)
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.write.merge_inputs import _is_table_like
+
+    if _is_table_like(source) and is_rust_table(target_table) != is_rust_table(source):
+        raise ValueError('MERGE source and target tables must use the same execution backend')
+    if target_table.options.native_write_enabled():
+        from pypaimon.common.native_support import require_native
+        from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
+        operation = require_native(create_native_merge_into(
+            target_table, source, on, when_matched, when_not_matched, commit_user, commit_identifier), 'MERGE INTO')
+    else:
+        from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
+        operation = PythonTableMergeInto(
+            target_table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
+            commit_user=commit_user, commit_identifier=commit_identifier)
+    return operation.prepare_commit()

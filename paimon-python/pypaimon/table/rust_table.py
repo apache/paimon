@@ -169,6 +169,15 @@ class RustTable(Table):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self)
 
+    def _open_blob(self, descriptor):
+        return self._native_table().open_blob(descriptor.serialize())
+
+    def _read_blob_ranges(self, ranges, parallelism):
+        from pypaimon.execution.native.read.blob_batch import read_descriptors
+        from pypaimon.table.row.blob import BlobDescriptor
+        descriptors = [None if r is None or None in r else BlobDescriptor(*r).serialize() for r in ranges]
+        return read_descriptors(self, descriptors, parallelism)
+
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()
 
@@ -310,6 +319,22 @@ class _RustFileSystemBranchManager(FileSystemBranchManager):
 
 
 class _RustMetadataReader(FileStoreTableMetadata):
+    def snapshot_manager(self):
+        from pypaimon.execution.native.metadata import RustSnapshotManager
+        return RustSnapshotManager(self._table)
+
+    def tag_manager(self):
+        from pypaimon.execution.native.metadata import RustTagManager
+        return RustTagManager(self._table)
+
+    def consumer_manager(self):
+        from pypaimon.execution.native.metadata import RustConsumerManager
+        return RustConsumerManager(self._table)
+
+    def changelog_manager(self):
+        from pypaimon.execution.native.metadata import RustChangelogManager
+        return RustChangelogManager(self._table)
+
     def schema(self, schema_id):
         return _schema(self._table._native_table().get_schema(schema_id))
 
@@ -327,11 +352,7 @@ class _RustMetadataReader(FileStoreTableMetadata):
         return _snapshot(self._table._native_table().snapshots_by_id([snapshot_id])[0])
 
     def list_snapshots(self, limit=None):
-        table = self._table._native_table()
-        ids = table.list_snapshot_ids()
-        if limit is not None:
-            ids = ids[:max(0, limit)]
-        return [_snapshot(s) for s in table.snapshots_by_id(ids) if s is not None]
+        return self.snapshot_manager().list_snapshots(limit)
 
 
 def _table_call(method, *args, **kwargs):

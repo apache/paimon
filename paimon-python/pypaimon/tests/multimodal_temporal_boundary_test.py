@@ -41,7 +41,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import pyarrow as pa
-from pypaimon.read.read_dispatch import to_arrow
+from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
 schema = pa.schema([('value', pa.int32())])
 batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
@@ -52,11 +52,9 @@ read = SimpleNamespace(
     _parquet_row_group_cache=request,
     _output_arrow_schema=lambda splits: schema,
     _resolve_parallelism=lambda value, count: 1,
-    _resolve_blob_parallelism=lambda value: 1,
-    _batches_to_arrow=lambda batches, output_schema: pa.Table.from_batches(batches, schema=output_schema))
-with patch('pypaimon.read.read_dispatch._native_read_execution',
-           return_value=SimpleNamespace(read_batches=lambda *args, **kwargs: [batch])):
-    assert to_arrow(read, [object()]).to_pydict() == {'value': [7]}
+    _resolve_blob_parallelism=lambda value: 1)
+with patch.object(NativeTableRead, 'read_batches', return_value=[batch]):
+    assert NativeTableRead(read)._materialize([object()], schema).to_pydict() == {'value': [7]}
 assert request._cache is None
 loaded = [name for name in sys.modules if name.startswith('pypaimon.execution.python.')]
 assert not loaded, loaded
@@ -136,7 +134,7 @@ def test_python_split_readers_share_decoded_cache_without_public_dispatch():
     request = _ParquetRowGroupCacheRequest(1024)
     execution = PythonTableRead(SimpleNamespace(_parquet_row_group_cache=request))
     execution._build_split_read = Mock(side_effect=lambda *args: SimpleNamespace())
-    with patch.dict(sys.modules, {'pypaimon.read.read_dispatch': None}):
+    with patch.dict(sys.modules, {'pypaimon.read.table_read': None}):
         first = execution._create_split_read(object())
         second = execution._create_split_read(object())
     assert first._parquet_row_group_cache is second._parquet_row_group_cache

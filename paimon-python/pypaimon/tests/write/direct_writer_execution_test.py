@@ -289,7 +289,7 @@ def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overw
         writer = _construct(PostponeFixedBucketBatchTableWrite, table)
         try:
             planner = writer._execution._planner
-            with patch('pypaimon.write.backend_dispatch.create_postpone_bucket_planner',
+            with patch('pypaimon.write.input_adapter.create_postpone_bucket_planner',
                        side_effect=AssertionError('distributed write selected a second planner')):
                 options = writer._distributed_write_options(overwrite=overwrite)
             assert options['postpone_bucket_planner'] is planner

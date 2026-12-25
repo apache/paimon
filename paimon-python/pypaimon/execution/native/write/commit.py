@@ -70,31 +70,24 @@ class NativeTableCommit:
             self._callbacks_registered = True
 
 
-def prepare_native_commit(owner, messages, *, batch=False):
+def prepare_native_commit(owner, messages):
     """Prepare the wire bridge before any snapshot mutation starts."""
     from pypaimon.execution.native.write.native_commit import (
         create_native_commit, native_messages_supported,
         to_native_commit_messages,
     )
-    if owner.table.is_format_table:
-        # The format writer stages files for a two-phase batch commit.
-        batch = True
-    elif not native_messages_supported(owner.table, messages):
+    from pypaimon.table.sink import BatchTableCommit
+
+    if not owner.table.is_format_table and not native_messages_supported(owner.table, messages):
         return None
-    if owner._native_commit is None or (batch and not owner._native_commit._is_batch):
-        native = create_native_commit(
-            owner.table, owner.commit_user, owner.overwrite_partition,
-            **({'batch': True} if batch else {}))
+    if owner._execution is None:
+        batch = isinstance(owner, BatchTableCommit)
+        native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch)
         if native is None:
             return None
-        if owner._native_commit is not None:
-            owner._native_commit.close()
-        owner._native_commit = NativeTableCommit(
-            native, is_batch=batch or owner.overwrite_partition is not None)
-    if owner._native_commit is None:
-        return None
+        owner._execution = NativeTableCommit(native, is_batch=batch)
     native_messages = to_native_commit_messages(owner.table, messages)
     # Callbacks may be registered after the native committer is created.
     # The public commit lifecycle owns callback closure in either execution path.
-    owner._native_commit._register_callbacks(owner.table, owner._commit_callbacks)
-    return owner._native_commit, native_messages
+    owner._execution._register_callbacks(owner.table, owner._commit_callbacks)
+    return owner._execution, native_messages

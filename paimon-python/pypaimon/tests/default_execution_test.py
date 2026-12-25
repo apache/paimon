@@ -26,7 +26,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
 from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -72,8 +72,8 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
         assert isinstance(writer, NativeTableWrite) == native
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
-        assert (commit._native_commit is not None) == native
-        assert (commit._python_commit is None) == native
+        from pypaimon.execution.native.write.commit import NativeTableCommit
+        assert isinstance(commit._execution, NativeTableCommit) == native
     finally:
         writer.close()
         commit.close()

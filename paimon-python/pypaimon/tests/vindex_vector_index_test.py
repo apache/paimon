@@ -171,9 +171,7 @@ class VindexVectorIndexTest(unittest.TestCase):
             DictBasedScoredIndexResult(scores).top_k(2).results().to_list(),
         )
 
-    @patch('pypaimon.execution.native.read.vindex_reader._native_reader_type',
-           return_value=None)
-    def test_batch_search_uses_native_batch_api(self, _native_reader):
+    def test_batch_search_uses_python_sdk_batch_api(self):
         old_module = sys.modules.get("paimon_vindex")
         sys.modules["paimon_vindex"] = types.SimpleNamespace(
             SearchParams=_FakeSearchParams,
@@ -185,6 +183,7 @@ class VindexVectorIndexTest(unittest.TestCase):
                 file_io=_BytesFileIO(),
                 index_path="/tmp",
                 io_metas=[GlobalIndexIOMeta(file_name="index", file_size=1)],
+                options={"native.enabled": False},
             )
 
             include_ids = RoaringBitmap64()

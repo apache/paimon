@@ -231,7 +231,7 @@ class PaimonDatasink(_DatasinkBase):
         table_commit = None
         try:
             write_returns = self._extract_write_returns(write_result)
-            from pypaimon.write.backend_dispatch import messages_for_commit
+            from pypaimon.write.table_commit import messages_for_commit
             messages = messages_for_commit(self.table, (msg for batch in write_returns for msg in batch))
 
             if not messages and not self._is_overwrite():
@@ -324,7 +324,7 @@ def write_paimon_dataset(
             )
         )
     ):
-        from pypaimon.write.backend_dispatch import create_input_router, create_postpone_bucket_planner
+        from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 
         planner = (
             postpone_bucket_planner

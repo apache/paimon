@@ -170,6 +170,7 @@ def test_frame_rows_require_explicit_payload_selection(tmp_path):
     table.add_video(str(path), [{"id": i} for i in range(96)])
     blobs = table.blobs(column="video", key_column="id")
     row = blobs.get_object(key=48)
+    assert row.read() == blobs.get_object(key=48, range="bytes=0-").read() == path.read_bytes()
     with pytest.raises(VideoClipError, match="frame rows"):
         table.videos(column="video", key_column="id").get_object(key=48)
     for value in (row, row.descriptor, blobs.get_object(key=48, range="bytes=0-")):

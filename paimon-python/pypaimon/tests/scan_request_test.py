@@ -90,12 +90,13 @@ def test_native_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         assert NativeTableScan(scan).plan().snapshot_id == 7
-        assert native.call_args[1]['row_ranges'] == [(1, 3)]
+        assert native.call_args[0][1].row_ranges == ((1, 3),)
         scan.file_scanner._row_ranges = []
         scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 3
         assert NativeTableScan(scan).plan().snapshot_id == 7
-        assert native.call_args[1]['row_ranges'] == []
-        assert native.call_args[1]['row_position_shard'] == (1, 3)
+        assert native.call_args[0][1].row_ranges == ()
+        request = native.call_args[0][1]
+        assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
 
 def test_native_planner_receives_limit_with_shard_and_keeps_the_result():
@@ -113,8 +114,9 @@ def test_native_planner_receives_limit_with_shard_and_keeps_the_result():
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=result) as native:
         plan = NativeTableScan(Scan()).plan()
     assert plan is result
-    assert native.call_args[1]['limit'] == 2
-    assert native.call_args[1]['row_position_shard'] == (0, 2)
+    assert native.call_args[0][1].read_limit == 2
+    request = native.call_args[0][1]
+    assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (0, 2)
 
 
 def test_metadata_limit_uses_merged_counts_and_keeps_unknown_counts():

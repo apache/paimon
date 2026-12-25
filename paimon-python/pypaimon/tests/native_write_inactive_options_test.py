@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.write.native_write import create_native_write
 
 
@@ -92,7 +92,7 @@ def _write(table, rows, stream=False, overwrite=None):
     with ExitStack() as stack:
         if native:
             stack.enter_context(patch(
-                'pypaimon.write.backend_dispatch.create_python_write',
+                'pypaimon.write.table_write.create_python_write',
                 side_effect=AssertionError('Python write fallback')))
         writer, commit = builder.new_write(), builder.new_commit()
         if native:
