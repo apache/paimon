@@ -41,6 +41,7 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  catalog/                      Public factory, shared catalog contracts and models
   common/
     arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
@@ -63,6 +64,7 @@ pypaimon/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     python/
+      catalog/                  Filesystem and REST catalog implementations
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
@@ -80,6 +82,7 @@ pypaimon/
       index/                    Primary-key index source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
+      catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
       manifest.py               Rust manifest readers
@@ -93,6 +96,13 @@ Corresponding Paimon APIs keep configuration, validation and explicit delegation
 they do not inherit either backend. Documented public method signatures, defaults, class
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
+
+The factory selects the built-in filesystem or REST catalog before importing
+its concrete implementation. Both backends share filesystem paths, system
+table routing, REST response conversion and error mapping. Each backend owns
+its table construction, partition operations and external schema resolution.
+Explicit imports of the existing catalog classes remain available. JDBC and
+custom catalog registrations keep their own constructors.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK

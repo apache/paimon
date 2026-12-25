@@ -35,14 +35,11 @@ from pypaimon.api.rest_exception import (
 from pypaimon.api.semantic_view import UpsertSemanticViewRequest
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, TableNotExistException, TableNoPermissionException
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.catalog.rest.abstract_rest_catalog import AbstractRESTCatalog
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.common.json_util import JSON
-from pypaimon.catalog.rust_catalog import (
+from pypaimon.execution.native.catalog.rust_catalog import (
     RustCatalog, identifier_pair, json_array, partition_rows, schema_json)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
@@ -296,20 +293,12 @@ class NativeRESTApi:
                           principal, column, ignore_if_not_exists)
 
 
-class RustRESTCatalog(RustCatalog, RESTCatalog):
+class RustRESTCatalog(RustCatalog, AbstractRESTCatalog):
     """Reuse RESTCatalog's response conversions with the Rust transport."""
 
     def __init__(self, loader):
         RustCatalog.__init__(self, loader)
-        self.rest_api = NativeRESTApi(loader)
-        self.warehouse = self.context.options.get(CatalogOptions.WAREHOUSE)
-        self.data_token_enabled = self.context.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
-        self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)
-        self.fuse_enabled = self.context.options.get(FuseOptions.FUSE_ENABLED, False)
-        self._fuse_resolver = None
-        if self.fuse_enabled:
-            from pypaimon.catalog.rest.fuse_support import FusePathResolver
-            self._fuse_resolver = FusePathResolver(self.context.options, self.rest_api)
+        AbstractRESTCatalog.__init__(self, self.context, NativeRESTApi(loader), token_loader=loader)
 
     @staticmethod
     def create(file_io, table_path, table_schema, catalog_environment, *, table_type=None):
@@ -332,24 +321,6 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
             supports_version_management=True, rest_table_response=metadata.rest_table_response,
             catalog_context=self.context)
         return self.create(file_io(path), path, metadata.schema, environment, table_type=table_type)
-
-    def file_io_for_data(self, table_path: str, identifier: Identifier):
-        """
-        Get FileIO for data access, supporting FUSE local path mapping.
-        """
-        if self._fuse_resolver is not None:
-            file_io = self._fuse_resolver.get_file_io(
-                table_path, identifier, self.data_token_enabled,
-                rest_token_file_io_factory=lambda: RESTTokenFileIO(
-                    identifier, table_path, self.context.options, catalog_loader=self.catalog_loader()),
-                default_file_io_factory=lambda: self.file_io_from_options(table_path),
-            )
-        elif self.data_token_enabled:
-            file_io = RESTTokenFileIO(identifier, table_path, self.context.options, catalog_loader=self._loader)
-        else:
-            file_io = self.file_io_from_options(table_path)
-        return CachingFileIO.wrap_with_caching_if_needed(
-            file_io, self.context.options, self._cache_manager)
 
     def list_partitions_paged(self, identifier, max_results=None, page_token=None, partition_name_pattern=None):
         # Rust already handles servers without a partition listing endpoint.

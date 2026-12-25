@@ -21,7 +21,6 @@
 from copy import copy
 
 from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-from pypaimon.catalog.rust_catalog import _ProcessLocalHandles, validate_tag_retention
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
@@ -44,6 +43,7 @@ class RustTable(Table):
 
     def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *, table_type=None):
         from pypaimon_rust import TableType
+        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
 
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         self._native_handle = _ProcessLocalHandles()
@@ -143,7 +143,8 @@ class RustTable(Table):
     def from_path(cls, table_path, file_io_options=None):
         import os
         from pypaimon_rust.datafusion import Table
-        from pypaimon.catalog.rust_catalog import _options_to_native, native_filesystem_path, relative_local_path
+        from pypaimon.execution.native.catalog.rust_catalog import (
+            _options_to_native, native_filesystem_path, relative_local_path)
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
@@ -212,6 +213,7 @@ class RustTable(Table):
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
     def copy_with_latest_schema(self):
+        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
         from pypaimon.execution.native.table import _native_table
 
         self._require_file_store("schema refresh")
@@ -250,11 +252,15 @@ class RustTable(Table):
         return view
 
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):
+        from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
+
         self._require_file_store("tags")
         validate_tag_retention(time_retained)
         return _table_call(self._native_table().create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
 
     def replace_tag(self, tag_name, snapshot_id=None, time_retained=None):
+        from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
+
         self._require_file_store("tags")
         validate_tag_retention(time_retained)
         return _table_call(self._native_table().replace_tag, tag_name, snapshot_id, time_retained)

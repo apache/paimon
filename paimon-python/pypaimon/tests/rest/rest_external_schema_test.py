@@ -21,24 +21,18 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_request import CreateTableRequest
 from pypaimon.api.api_response import ConfigResponse
 from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_exception import TableAlreadyExistException
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options import Options
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, RowType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
-
-
-pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -47,10 +41,11 @@ def catalog(tmp_path):
                                ConfigResponse(defaults={'prefix': 'external-schema'}), 'warehouse')
     server.start()
     try:
-        rest = RESTCatalog(CatalogContext.create_from_options(Options({
+        rest = CatalogFactory.create({
+            'metastore': 'rest',
             'uri': server.get_url(), 'warehouse': 'warehouse',
             'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'true',
-        })))
+        })
         rest.create_database('default', False)
         yield rest, server
     finally:
@@ -202,7 +197,7 @@ def test_rejects_conflicts_before_sending_create(catalog, existing_table, confli
         provided.options['new.option'] = 'value'
     before = _schema_files(path)
 
-    with patch.object(rest.rest_api, 'create_table') as create:
+    with patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
         with pytest.raises(ValueError, match='External table'):
             rest.create_table('default.registered', provided, ignore_if_exists)
         create.assert_not_called()
@@ -221,27 +216,33 @@ def test_existing_registration_keeps_ignore_if_exists_behavior(catalog, existing
         rest.create_table('default.registered', provided, False)
 
 
-@pytest.mark.parametrize('table_type', [None, 'format-table', 'object-table', 'iceberg-table', 'lance'])
+@pytest.mark.parametrize('table_type', [
+    None, 'materialized-table', 'format-table', 'object-table', 'iceberg-table', 'lance-table',
+])
 def test_other_tables_do_not_read_filesystem_schema(catalog, table_type):
-    rest, _ = catalog
+    rest, server = catalog
     options = {} if table_type is None else {'type': table_type, 'path': 's3://unused/table'}
     provided = Schema(fields=[DataField(0, 'id', AtomicType('INT'))], options=options)
     with patch.object(rest, 'file_io_from_options', side_effect=AssertionError('Unexpected filesystem lookup')), \
-            patch.object(rest.rest_api, 'create_table') as create:
+            patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
         rest.create_table('default.other', provided, False)
-        assert create.call_args[0][1] is provided
+        sent = JSON.from_json(create.call_args[0][1], CreateTableRequest).schema
+        assert sent.fields == provided.fields
+        assert sent.options == provided.options
 
 
 @pytest.mark.parametrize('directory_exists', [False, True])
 def test_path_without_schema_keeps_original_request(catalog, tmp_path, directory_exists):
-    rest, _ = catalog
+    rest, server = catalog
     path = tmp_path / 'without-schema'
     if directory_exists:
         path.mkdir()
     provided = Schema(fields=[DataField(0, 'id', AtomicType('INT'))], options={'path': path.as_uri()})
-    with patch.object(rest.rest_api, 'create_table') as create:
+    with patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
         rest.create_table('default.other', provided, False)
-        assert create.call_args[0][1] is provided
+        sent = JSON.from_json(create.call_args[0][1], CreateTableRequest).schema
+        assert sent.fields == provided.fields
+        assert sent.options == provided.options
     assert path.exists() == directory_exists
     assert not directory_exists or list(path.iterdir()) == []
 
@@ -254,32 +255,39 @@ def test_null_schema_keeps_api_validation(catalog):
         create.assert_not_called()
 
 
-@pytest.mark.parametrize('corrupt', [False, True], ids=['unreadable', 'corrupt'])
-def test_schema_read_errors_do_not_send_create(catalog, existing_table, corrupt):
-    rest, _ = catalog
+def test_corrupt_latest_schema_does_not_send_create(catalog, existing_table):
+    rest, server = catalog
     path, latest = existing_table
-    if corrupt:
-        (path / 'schema' / ('schema-%d' % latest.id)).write_text('invalid JSON')
+    (path / 'schema' / ('schema-%d' % latest.id)).write_text('invalid JSON')
     before = _schema_files(path)
-    file_io = FileIO.get(path.as_uri())
-    with patch.object(rest, 'file_io_from_options', return_value=file_io), \
-            patch.object(rest.rest_api, 'create_table') as create:
-        if corrupt:
-            with pytest.raises(RuntimeError, match='Failed to load schema'):
-                rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
-        else:
-            with patch.object(file_io, 'read_file_utf8', side_effect=PermissionError('denied')):
-                with pytest.raises(RuntimeError, match='Failed to load schema'):
-                    rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
+    with patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
+        with pytest.raises(RuntimeError, match='Failed to (load|parse) schema'):
+            rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
         create.assert_not_called()
     assert _schema_files(path) == before
 
 
+@pytest.mark.python_only
+def test_unreadable_schema_does_not_send_create(catalog, existing_table):
+    rest, server = catalog
+    path, _ = existing_table
+    before = _schema_files(path)
+    file_io = FileIO.get(path.as_uri())
+    with patch.object(rest, 'file_io_from_options', return_value=file_io), \
+            patch.object(file_io, 'read_file_utf8', side_effect=PermissionError('denied')), \
+            patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
+        with pytest.raises(RuntimeError, match='Failed to load schema'):
+            rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
+        create.assert_not_called()
+    assert _schema_files(path) == before
+
+
+@pytest.mark.python_only
 def test_inference_does_not_mutate_cached_schema(catalog, existing_table):
     rest, _ = catalog
     path, latest = existing_table
     before = deepcopy(latest)
-    with patch('pypaimon.catalog.rest.rest_catalog.SchemaManager') as manager, \
+    with patch('pypaimon.execution.python.catalog.rest_catalog.SchemaManager') as manager, \
             patch.object(rest.rest_api, 'create_table') as create:
         manager.return_value.latest.return_value = latest
         rest.create_table('default.registered', Schema(options={

@@ -78,7 +78,7 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon_rust')) f
     _run_isolated(tmp_path, source)
 
 
-def test_metadata_and_search_load_only_the_selected_backend(tmp_path):
+def test_metadata_and_search_load_only_the_selected_backend(tmp_path, rest_catalog):
     from pypaimon.common.options import Options
     from pypaimon.common.options.config import CatalogOptions
 
@@ -97,7 +97,9 @@ class BlockOtherBackend(importlib.abc.MetaPathFinder):
             raise AssertionError('Unexpected execution backend: ' + fullname)
 
 sys.meta_path.insert(0, BlockOtherBackend())
+import pickle
 import pypaimon.multimodal as pm
+from pypaimon import CatalogFactory, Schema
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
@@ -115,9 +117,18 @@ for name in SYSTEM_TABLES:
     assert rows.column_names == [field.name for field in read.read_type()]
 results = docs.search_vectors([[0., 1.], [1., 0.]]).limit(2).select(['id']).with_score().order_by_score().to_arrow()
 assert [t['id'][0].as_py() for t in results] == [0, 1]
+rest = CatalogFactory.create({
+    'metastore': 'rest', 'uri': sys.argv[3], 'warehouse': 'warehouse', 'native.enabled': sys.argv[2],
+    'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
+rest.create_table('default.registered', Schema(options={'path': table.location()}), False)
+rest = pickle.loads(pickle.dumps(rest.catalog_loader())).load()
+registered = rest.get_table('default.registered')
+assert registered.options.native_enabled() == native
+assert registered.field_names == table.field_names
 assert not any(name.startswith(blocked) for name in sys.modules)
 """
-    _run_isolated(tmp_path, source, str(native).lower())
+    _, server = rest_catalog
+    _run_isolated(tmp_path, source, str(native).lower(), server.get_url())
 
 
 def _run_isolated(tmp_path, source, *args):

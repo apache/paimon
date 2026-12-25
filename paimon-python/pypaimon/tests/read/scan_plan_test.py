@@ -27,7 +27,7 @@ from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
-from pypaimon.catalog.rust_catalog import RustCatalogLoader
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
 from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
@@ -931,7 +931,7 @@ class PlanTest(unittest.TestCase):
 
         response = json.dumps({'name': 't$branch_dev', 'path': 'oss://bucket/t',
                                'id': 'uuid', 'isExternal': False})
-        from pypaimon.catalog.rust_catalog import RustCatalogLoader
+        from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
         loader = RustCatalogLoader(CatalogContext.create_from_options(Options({
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
@@ -999,7 +999,7 @@ class PlanTest(unittest.TestCase):
         restored = pickle.loads(pickle.dumps(cache))
         self.assertEqual(restored._states, {})
         self.assertIsNot(restored.get(response, db, table, client), original)
-        with patch('pypaimon.catalog.rust_catalog.os.getpid', return_value=-1):
+        with patch('pypaimon.execution.native.catalog.rust_catalog.os.getpid', return_value=-1):
             self.assertIsNot(cache.get(response, db, table, client), original)
 
     def test_rest_cache_lifetime_and_concurrent_access(self):
@@ -1059,7 +1059,7 @@ class PlanTest(unittest.TestCase):
             def access():
                 results.append(cache.get('response', 'db', 't', catalog))
 
-            with patch('pypaimon.catalog.rust_catalog.Lock', side_effect=new_lock):
+            with patch('pypaimon.execution.native.catalog.rust_catalog.Lock', side_effect=new_lock):
                 first = Thread(target=access, name='first', daemon=True)
                 second = Thread(target=access, name='second', daemon=True)
                 first.start()

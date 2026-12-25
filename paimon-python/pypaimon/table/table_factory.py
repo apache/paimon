@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 
 
 def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
-    from pypaimon.catalog.rust_catalog import native_filesystem_supported
     from pypaimon.common.options import Options
     from pypaimon.common.options.config import CatalogOptions
     from pypaimon.table.file_store_table import FileStoreTable
@@ -38,6 +37,7 @@ def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
     options = Options(file_io_options or {})
     if options.get(CatalogOptions.NATIVE_ENABLED):
         from pypaimon.common.native_support import unsupported_native
+        from pypaimon.execution.native.catalog.rust_catalog import native_filesystem_supported
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.table.rust_table import RustTable
         if not native_filesystem_supported(str(table_path)):

@@ -18,7 +18,7 @@
 
 """Expose the metadata managers of the current native table and branch."""
 
-from pypaimon.catalog.rust_catalog import validate_tag_retention
+from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON

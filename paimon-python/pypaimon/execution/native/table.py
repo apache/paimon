@@ -22,7 +22,7 @@ import os
 from typing import Optional
 from urllib.parse import urlsplit
 
-from pypaimon.catalog.rust_catalog import (
+from pypaimon.execution.native.catalog.rust_catalog import (
     _ProcessLocalHandles, _option_value_to_string, _options_to_native, native_filesystem_path,
 )
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
@@ -48,7 +48,7 @@ def validate_native_blob_view(table, read_names):
     if metastore == 'rest':
         return
     if metastore == 'filesystem':
-        from pypaimon.catalog.rust_catalog import native_file_io_supported
+        from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
         if native_file_io_supported(table.file_io):
             return
     unsupported_native("BLOB view resolution with this catalog or FileIO")
@@ -56,7 +56,7 @@ def validate_native_blob_view(table, read_names):
 
 def _catalog_metastore(loader) -> Optional[str]:
     """Return the Rust catalog kind for an exact built-in loader."""
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
     if type(loader) is RustCatalogLoader:
         return loader.metastore
     return None
