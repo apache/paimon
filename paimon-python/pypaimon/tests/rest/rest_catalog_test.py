@@ -22,7 +22,7 @@ import pyarrow as pa
 from pypaimon import Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.instant import Instant
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -245,11 +245,8 @@ class RESTCatalogTest(RESTBaseTest):
             table_commit.close()
 
         # Rollback to snapshot 99 should fail
-        with self.assertRaises(Exception) as context:
+        with raises_catalog_error(self.rest_catalog, RuntimeError, 404, match="99"):
             table.rollback_to(99)
-        self.assertIn("Rollback snapshot", str(context.exception))
-        self.assertIn("99", str(context.exception))
-        self.assertIn("doesn't exist", str(context.exception))
 
     def test_table_rollback_to_nonexistent_tag(self):
         """Test that table-level rollback to non-existent tag raises ValueError."""
@@ -269,11 +266,8 @@ class RESTCatalogTest(RESTBaseTest):
         table_write.close()
         table_commit.close()
 
-        with self.assertRaises(Exception) as context:
+        with raises_catalog_error(self.rest_catalog, RuntimeError, 404, match="no-such-tag"):
             table.rollback_to("no-such-tag")
-        self.assertIn("Rollback tag", str(context.exception))
-        self.assertIn("no-such-tag", str(context.exception))
-        self.assertIn("doesn't exist", str(context.exception))
 
     def test_catalog_load_snapshot(self):
         """Test RESTCatalog.load_snapshot returns the latest snapshot."""
@@ -333,10 +327,10 @@ class RESTCatalogTest(RESTBaseTest):
         """Test that load_snapshot on a non-existent table raises an error."""
         from pypaimon.catalog.catalog_exception import TableNotExistException
         identifier = Identifier.from_string("default.no_such_table_for_snapshot")
-        with self.assertRaises(TableNotExistException) as context:
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404) as context:
             self.rest_catalog.load_snapshot(identifier)
-        self.assertIn("no_such_table_for_snapshot", str(context.exception))
-        self.assertIn("does not exist", str(context.exception))
+        self.assertIn("no_such_table_for_snapshot", str(context.value))
+        self.assertIn("does not exist", str(context.value))
 
     def test_get_table_by_id(self):
         from pypaimon.catalog.catalog_exception import (TableIdNoPermissionException,
@@ -395,17 +389,17 @@ class RESTCatalogTest(RESTBaseTest):
         self.assertIn("col1", str(context.value))
 
         missing = "default.no_such_table"
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.alter_table(missing, [SchemaChange.drop_column('col1')])
         self.rest_catalog.alter_table(missing, [SchemaChange.drop_column('col1')], True)
 
     def test_create_table_in_missing_database(self):
         from pypaimon.catalog.catalog_exception import DatabaseNotExistException
         pa_schema = pa.schema([('col1', pa.int32())])
-        with self.assertRaises(DatabaseNotExistException) as context:
+        with raises_catalog_error(self.rest_catalog, DatabaseNotExistException, 404) as context:
             self.rest_catalog.create_table(
                 "no_such_db.table", Schema.from_pyarrow_schema(pa_schema), False)
-        self.assertIn("no_such_db", str(context.exception))
+        self.assertIn("no_such_db", str(context.value))
 
     def test_catalog_load_snapshot_after_rollback(self):
         """Test load_snapshot returns correct snapshot after rollback."""

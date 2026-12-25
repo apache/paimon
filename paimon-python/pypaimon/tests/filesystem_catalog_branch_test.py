@@ -31,6 +31,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
@@ -159,20 +160,20 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
 
     def test_create_branch_duplicate_raises(self):
         self.catalog.create_branch(self.identifier, "b1")
-        with self.assertRaises(BranchAlreadyExistException) as cm:
+        with raises_catalog_error(self.catalog, BranchAlreadyExistException, 409) as cm:
             self.catalog.create_branch(self.identifier, "b1")
-        self.assertEqual(cm.exception.branch, "b1")
+        self.assertIn("b1", str(cm.value))
 
     def test_create_branch_table_not_exists(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.create_branch(
                 Identifier.from_string("default.no_such_table"), "b1")
 
     def test_create_branch_from_nonexistent_tag_raises(self):
-        with self.assertRaises(TagNotExistException) as cm:
+        with raises_catalog_error(self.catalog, TagNotExistException, 404) as cm:
             self.catalog.create_branch(
                 self.identifier, "b1", tag_name="absent_tag")
-        self.assertEqual(cm.exception.tag, "absent_tag")
+        self.assertIn("absent_tag", str(cm.value))
 
     def test_create_branch_from_existing_tag(self):
         # The from-tag happy path: create_tag then create_branch(tag_name=...)
@@ -230,7 +231,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self.assertEqual(self.catalog.list_branches(self.identifier), [])
 
     def test_list_branches_table_not_exists(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.list_branches(
                 Identifier.from_string("default.no_such_table"))
 
@@ -267,14 +268,14 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
     def test_rename_branch_to_existing_raises(self):
         self.catalog.create_branch(self.identifier, "b1")
         self.catalog.create_branch(self.identifier, "b2")
-        with self.assertRaises(BranchAlreadyExistException) as cm:
+        with raises_catalog_error(self.catalog, BranchAlreadyExistException, 400) as cm:
             self.catalog.rename_branch(self.identifier, "b1", "b2")
-        self.assertEqual(cm.exception.branch, "b2")
+        self.assertIn("b2", str(cm.value))
 
     def test_rename_branch_from_missing_raises(self):
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.catalog, BranchNotExistException, 400) as cm:
             self.catalog.rename_branch(self.identifier, "absent", "b2")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     # -- drop -----------------------------------------------------------------
 
@@ -285,9 +286,9 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
             "b1", self.catalog.list_branches(self.identifier))
 
     def test_drop_branch_missing_raises(self):
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.catalog, BranchNotExistException, 404) as cm:
             self.catalog.drop_branch(self.identifier, "absent")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_drop_main_branch_preserves_table(self):
         table = self.catalog.get_table(self.identifier)
@@ -302,9 +303,9 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
     # -- fast_forward ---------------------------------------------------------
 
     def test_fast_forward_missing_raises(self):
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.catalog, BranchNotExistException, 404) as cm:
             self.catalog.fast_forward(self.identifier, "absent")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_fast_forward_after_create_branch_from_tag(self):
         # Happy path: create a branch from a tag, then fast-forward main to
@@ -315,7 +316,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self.catalog.fast_forward(self.identifier, "b1")
 
     def test_fast_forward_table_not_exists(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.fast_forward("default.no_such_table", "b1")
 
     def test_fast_forward_rejects_system_table(self):

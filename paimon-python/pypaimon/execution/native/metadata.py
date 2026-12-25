@@ -66,28 +66,6 @@ class RustTableMetadata(TableMetadataReader):
         return [_schema(s) for s in schemas if s is not None]
 
 
-def _table_call(method, *args, **kwargs):
-    from pypaimon_rust.datafusion import CatalogError
-    try:
-        return method(*args, **kwargs)
-    except CatalogError as err:
-        if err.resource_type == 'TAG':
-            if err.code == 404 and method.__name__ == 'rollback_to':
-                raise ValueError(f"Rollback tag '{err.resource_name}' doesn't exist.") from err
-            reason = "doesn't exist" if err.code == 404 else "already exists"
-            raise ValueError(f"Tag '{err.resource_name}' {reason}.") from err
-        if err.resource_type == 'BRANCH' and err.code in (404, 409):
-            reason = "doesn't exist" if err.code == 404 else "already exists"
-            raise ValueError(f"Branch name '{err.resource_name}' {reason}.") from err
-        if err.resource_type == 'SNAPSHOT':
-            if method.__name__ == 'rollback_to':
-                raise ValueError(f"Rollback snapshot '{err.resource_name}' doesn't exist.") from err
-            raise ValueError(f"Snapshot id '{err.resource_name}' doesn't exist.") from err
-        if err.code == 400:
-            raise ValueError(err.message) from err
-        raise
-
-
 class RustSnapshotManager(SnapshotManager):
     def __init__(self, table, branch=None):
         super().__init__(table.file_io, table.table_path, branch or table.current_branch())
@@ -157,13 +135,14 @@ class RustTagManager(TagManager):
 
     def create_tag(self, snapshot, tag_name, ignore_if_exists=False, time_retained=None):
         validate_tag_retention(time_retained)
-        return _table_call(self._table._native_table().create_tag, tag_name, snapshot=_native_snapshot(snapshot),
-                           ignore_if_exists=ignore_if_exists, time_retained=time_retained)
+        return self._table._native_table().create_tag(
+            tag_name, snapshot=_native_snapshot(snapshot), ignore_if_exists=ignore_if_exists,
+            time_retained=time_retained)
 
     def replace_tag(self, snapshot, tag_name, time_retained=None):
         validate_tag_retention(time_retained)
-        return _table_call(self._table._native_table().replace_tag, tag_name, snapshot=_native_snapshot(snapshot),
-                           time_retained=time_retained)
+        return self._table._native_table().replace_tag(
+            tag_name, snapshot=_native_snapshot(snapshot), time_retained=time_retained)
 
     def rename_tag(self, old_name, new_name):
         return self._table.rename_tag(old_name, new_name)

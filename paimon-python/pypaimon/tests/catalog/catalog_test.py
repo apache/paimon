@@ -21,7 +21,7 @@
 import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -433,8 +433,22 @@ def test_rest_drop_format_partitions(rest_catalog, managed):  # noqa: F811
             cat.drop_partitions('default.t', [first])
 
 
+@pytest.mark.parametrize('status, resource', [(403, 'TABLE'), (404, 'TAG')])
+def test_optional_table_lookup_propagates_other_catalog_errors(status, resource):
+    from pypaimon_rust import CatalogError
+    from pypaimon.catalog.catalog_utils import get_table_if_exists
+
+    error = CatalogError('lookup failed')
+    error.code, error.resource_type = status, resource
+    catalog = Mock()
+    catalog.get_table.side_effect = error
+    with pytest.raises(CatalogError) as caught:
+        get_table_if_exists(catalog, 'default.t')
+    assert caught.value is error
+
+
 def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
-    from pypaimon.catalog.catalog_exception import TableAlreadyExistException, TableNotExistException
+    from pypaimon_rust import CatalogError
     from pypaimon.schema.schema_manager import SchemaManager
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -445,11 +459,13 @@ def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
             patch.object(SchemaManager, 'commit_changes', side_effect=AssertionError('Python ALTER')), \
             patch.object(SchemaManager, 'latest', side_effect=AssertionError('Python schema lookup')):
         cat.alter_table('default.t', changes, ignore_if_not_exists=True)
-        with pytest.raises(TableNotExistException):
+        with pytest.raises(CatalogError) as caught:
             cat.alter_table('default.t', changes)
+        assert (caught.value.code, caught.value.resource_type) == (404, 'TABLE')
         cat.create_table('default.t', schema, False)
-        with pytest.raises(TableAlreadyExistException):
+        with pytest.raises(CatalogError) as caught:
             cat.create_table('default.t', schema, False)
+        assert (caught.value.code, caught.value.resource_type) == (409, 'TABLE')
         cat.alter_table('default.t', changes)
         cat.create_table('default.t', schema, ignore_if_exists=True)
         table = cat.get_table('default.t')
@@ -469,7 +485,7 @@ def test_filesystem_create_validates_sequence_field(tmp_path):
 
 def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
     from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-    from pypaimon.catalog.catalog_exception import BranchAlreadyExistException, TagNotExistException
+    from pypaimon_rust import CatalogError
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
     cat.create_database('default', True)
@@ -486,10 +502,12 @@ def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
     with patch.object(FileSystemBranchManager, 'create_branch', side_effect=AssertionError('Python branch copy')):
         cat.create_branch(dev, 'copy', tag_name='release')
         cat.create_branch(dev, 'empty')
-        with pytest.raises(BranchAlreadyExistException):
+        with pytest.raises(CatalogError) as caught:
             cat.create_branch(dev, 'copy')
-        with pytest.raises(TagNotExistException):
+        assert (caught.value.code, caught.value.resource_type) == (409, 'BRANCH')
+        with pytest.raises(CatalogError) as caught:
             cat.create_branch(dev, 'missing', tag_name='unknown')
+        assert (caught.value.code, caught.value.resource_type) == (404, 'TAG')
     assert _read(cat.get_table('default.t$branch_copy')) == [2]
     assert _read(main) == [1]
     empty = cat.get_table('default.t$branch_empty')

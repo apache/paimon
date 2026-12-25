@@ -239,7 +239,7 @@ class CliTagTest(unittest.TestCase):
         _, err, code = self._run(
             'tag', 'replace', 'db.t', 'v1', '--snapshot-id', '999')
         self.assertEqual(1, code)
-        self.assertIn("Failed to replace tag", err)
+        self.assertTrue(err.startswith("Error: "), err)
         self.assertRegex(err, r"Snapshot.*999.*does(n't| not) exist")
 
     def test_replace_without_time_retained_drops_ttl(self):

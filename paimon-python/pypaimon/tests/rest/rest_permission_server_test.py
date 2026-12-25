@@ -40,7 +40,7 @@ from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_function_test import _mock_function
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
@@ -279,7 +279,7 @@ def test_dropping_a_database_removes_only_its_tables_and_policies(rest):
         catalog.drop_database('sales.eu', False, False)
     catalog.drop_database('sales', False, True)
     catalog.create_database('sales', False)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(catalog, TableNotExistException, 404):
         catalog.get_table(Identifier.create('sales', 'eu.users'))
     assert len(catalog.policy_management().list_policies(ListPoliciesRequest(tables[1])).elements) == 1
     catalog.drop_database('sales.eu', False, True)

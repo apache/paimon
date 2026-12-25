@@ -21,7 +21,7 @@ from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import IllegalStateError, TableNotExistException
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.format.format_table import FormatTable
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -95,12 +95,12 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         self.assertEqual(self._listed_specs(table_name), before)
 
     def test_unknown_table_raises_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_partitions(
                 "default.create_partitions_no_such_table", [{"dt": "20260807"}])
 
     def test_unknown_table_raises_on_an_empty_list_too(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_partitions(
                 "default.create_partitions_no_such_table", [])
 

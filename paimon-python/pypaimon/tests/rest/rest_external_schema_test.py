@@ -32,7 +32,7 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
@@ -213,7 +213,7 @@ def test_existing_registration_keeps_ignore_if_exists_behavior(catalog, existing
     provided = Schema(options={'path': path.as_uri()})
     rest.create_table('default.registered', provided, False)
     rest.create_table('default.registered', provided, True)
-    with pytest.raises(TableAlreadyExistException):
+    with raises_catalog_error(rest, TableAlreadyExistException, 409):
         rest.create_table('default.registered', provided, False)
 
 

@@ -26,7 +26,7 @@ def raises_catalog_error(catalog, python_error, status, **kwargs):
     from pypaimon.catalog.rust_catalog import RustCatalog
 
     if isinstance(catalog, RustCatalog):
-        from pypaimon_rust.datafusion import CatalogError
+        from pypaimon_rust import CatalogError
         with pytest.raises(CatalogError, **kwargs) as error:
             yield error
         assert error.value.code == status

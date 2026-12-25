@@ -36,7 +36,7 @@ from pypaimon.api.rest_exception import ServiceFailureException
 from pypaimon.api.token_loader import DLFToken
 from pypaimon.api.typedef import RESTAuthParameter
 from pypaimon.common.identifier import Identifier
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 from pypaimon.tests.write.branch_write_test import _assert_rows, _branch, _table, _write
 

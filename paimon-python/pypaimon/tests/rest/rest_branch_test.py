@@ -27,7 +27,7 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -59,12 +59,12 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
         return builder.new_read().to_arrow(builder.new_scan().plan().splits())
 
     def test_create_branch_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_branch(
                 Identifier.from_string("default.no_such_table"), "b1")
 
     def test_list_branches_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.list_branches(
                 Identifier.from_string("default.no_such_table"))
 
@@ -77,7 +77,7 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
         self.assertEqual(self._read(branch).num_rows, 0)
 
     def test_create_branch_from_missing_tag_raises(self):
-        with self.assertRaises(TagNotExistException):
+        with raises_catalog_error(self.rest_catalog, TagNotExistException, 404):
             self.rest_catalog.create_branch(
                 self._identifier(), "b1", tag_name="missing")
 
@@ -159,9 +159,9 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
     def test_create_branch_duplicate_raises(self):
         identifier = self._identifier()
         self.rest_catalog.create_branch(identifier, "b1")
-        with self.assertRaises(BranchAlreadyExistException) as cm:
+        with raises_catalog_error(self.rest_catalog, BranchAlreadyExistException, 409) as cm:
             self.rest_catalog.create_branch(identifier, "b1")
-        self.assertEqual(cm.exception.branch, "b1")
+        self.assertIn("b1", str(cm.value))
 
     def test_list_branches_returns_created(self):
         identifier = self._identifier()
@@ -184,15 +184,15 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
 
     def test_drop_branch_missing_raises(self):
         identifier = self._identifier()
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.rest_catalog, BranchNotExistException, 404) as cm:
             self.rest_catalog.drop_branch(identifier, "absent")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_fast_forward_missing_raises(self):
         identifier = self._identifier()
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.rest_catalog, BranchNotExistException, 404) as cm:
             self.rest_catalog.fast_forward(identifier, "absent")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_fast_forward_happy(self):
         identifier = self._identifier()

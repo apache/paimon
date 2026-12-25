@@ -24,7 +24,6 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
-from pypaimon.catalog import catalog_exception as errors
 from pypaimon.catalog.catalog import Catalog, _responses
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_loader import CatalogLoader
@@ -123,7 +122,7 @@ class RustCatalogLoader(CatalogLoader):
         return self._handles.get_or_create(properties, create, variant=tuple(sorted(effective.items())))
 
     def load_table_token(self, identifier):
-        response = _call(self.native_catalog().load_table_token, identifier=identifier)
+        response = self.native_catalog().load_table_token(identifier_pair(identifier))
         return JSON.from_json(response, _responses.GetTableTokenResponse)
 
     def load(self):
@@ -186,32 +185,32 @@ class RustCatalog(Catalog):
         return _responses.PagedList(*self._native.list_databases_paged(max_results, page_token, database_name_pattern))
 
     def get_database(self, name):
-        return Database(name, _call(self._native.get_database, name))
+        return Database(name, self._native.get_database(name))
 
     def create_database(self, name: str, ignore_if_exists: bool,
                         properties: Optional[Dict[str, str]] = None) -> None:
         check_not_system_database(name)
-        return _call(self._native.create_database, name, ignore_if_exists, properties)
+        return self._native.create_database(name, ignore_if_exists, properties)
 
     def drop_database(self, name: str, ignore_if_not_exists: bool = False, cascade: bool = False) -> None:
         check_not_system_database(name)
-        return _call(self._native.drop_database, name, ignore_if_not_exists, cascade)
+        return self._native.drop_database(name, ignore_if_not_exists, cascade)
 
     def alter_database(self, name, changes):
         check_not_system_database(name)
         if not self._rest:
             return super().alter_database(name, changes)
         updates, removals = PropertyChange.get_set_properties_to_remove_keys(changes)
-        _call(self._native.alter_database, name, list(removals), updates)
+        self._native.alter_database(name, list(removals), updates)
 
     def list_tables(self, database_name):
-        names = _call(self._native.list_tables, database_name)
+        names = self._native.list_tables(database_name)
         return names if self._rest else sorted(name for name in names if not name.startswith('.'))
 
     def list_tables_paged(self, database_name, max_results=None, page_token=None,
                           table_name_pattern=None, table_type=None):
-        return _responses.PagedList(*_call(self._native.list_tables_paged, database_name, max_results,
-                                           page_token, table_name_pattern, table_type))
+        return _responses.PagedList(*self._native.list_tables_paged(
+            database_name, max_results, page_token, table_name_pattern, table_type))
 
     def get_database_path(self, name) -> str:
         warehouse = self.warehouse.rstrip('/')
@@ -232,7 +231,7 @@ class RustCatalog(Catalog):
 
     def _load_data_table(self, identifier):
         if self._rest:
-            native, response = _call(self._native.load_rest_table, identifier=identifier)
+            native, response = self._native.load_rest_table(identifier_pair(identifier))
             return self._rest_table(native, response, identifier)
         return self._filesystem_table(identifier)
 
@@ -244,7 +243,7 @@ class RustCatalog(Catalog):
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
-        native_table = _call(self._native.get_table, identifier=identifier)
+        native_table = self._native.get_table(identifier_pair(identifier))
         table_schema = TableSchema.from_json(native_table.schema_json())
         table_type = native_table.table_type()
         # Directory tables may use an external path. Workers also need a
@@ -310,7 +309,7 @@ class RustCatalog(Catalog):
             file_io, self.context.options, self._cache_manager)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
-        return TableSchema.from_json(_call(self._native.get_table, identifier=identifier).schema_json())
+        return TableSchema.from_json(self._native.get_table(identifier_pair(identifier)).schema_json())
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         if schema is None:
@@ -321,13 +320,13 @@ class RustCatalog(Catalog):
         identifier = _identifier(identifier)
         check_not_branch(identifier, "create_table")
         check_not_system_table(identifier, "create_table")
-        return _call(self._native.create_table, schema_json(schema), ignore_if_exists, identifier=identifier)
+        return self._native.create_table(identifier_pair(identifier), schema_json(schema), ignore_if_exists)
 
     def alter_table(self, identifier: Union[str, Identifier], changes: List[SchemaChange],
                     ignore_if_not_exists: bool = False) -> None:
         identifier = _identifier(identifier)
         check_not_system_table(identifier, "alter_table")
-        return _call(self._native.alter_table, json_array(changes), ignore_if_not_exists, identifier=identifier)
+        return self._native.alter_table(identifier_pair(identifier), json_array(changes), ignore_if_not_exists)
 
     def rename_table(self, source_identifier: Union[str, Identifier],
                      target_identifier: Union[str, Identifier]) -> None:
@@ -339,22 +338,21 @@ class RustCatalog(Catalog):
         check_not_system_table(target_identifier, "rename_table")
         if not self._rest:
             self.get_database(target_identifier.get_database_name())
-        return _call(self._native.rename_table, identifier_pair(target_identifier),
-                     identifier=source_identifier, target=target_identifier)
+        return self._native.rename_table(identifier_pair(source_identifier), identifier_pair(target_identifier))
 
     def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False) -> None:
         identifier = _identifier(identifier)
         check_not_branch(identifier, "drop_table")
         check_not_system_table(identifier, "drop_table")
-        return _call(self._native.drop_table, ignore_if_not_exists, identifier=identifier)
+        return self._native.drop_table(identifier_pair(identifier), ignore_if_not_exists)
 
     def create_partitions(self, identifier, partitions, ignore_if_exists=True):
-        _call(self._native.create_partitions, partitions, ignore_if_exists, identifier=identifier)
+        self._native.create_partitions(identifier_pair(identifier), partitions, ignore_if_exists)
 
     def drop_partitions(self, identifier, partitions):
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
-        _call(self._native.drop_partitions, partitions, identifier=identifier)
+        self._native.drop_partitions(identifier_pair(identifier), partitions)
 
     def list_partitions_paged(self, identifier, max_results=None, page_token=None, partition_name_pattern=None):
         identifier = _identifier(identifier)
@@ -362,8 +360,8 @@ class RustCatalog(Catalog):
             if partition_name_pattern is not None:
                 raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
             max_results = page_token = None
-        rows, token = _call(self._native.list_partitions_paged, max_results, page_token,
-                            partition_name_pattern, identifier=identifier)
+        rows, token = self._native.list_partitions_paged(
+            identifier_pair(identifier), max_results, page_token, partition_name_pattern)
         partitions = partition_rows(rows)
         if not self._rest and partitions and len(partitions[0].spec) > 1:
             keys = self.get_table_schema(identifier).partition_keys
@@ -374,7 +372,7 @@ class RustCatalog(Catalog):
     def load_snapshot(self, identifier):
         if not self._rest:
             raise NotImplementedError("Filesystem catalog does not support load_snapshot")
-        result = _call(self._native.load_snapshot, identifier=identifier)
+        result = self._native.load_snapshot(identifier_pair(identifier))
         return JSON.from_json(result.to_json(), TableSnapshot) if result is not None else None
 
     def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
@@ -382,8 +380,9 @@ class RustCatalog(Catalog):
             raise NotImplementedError("This catalog does not support commit catalog")
         if snapshot is None or statistics is None:
             raise ValueError("Snapshot and statistics cannot be None")
-        return _call(self._native.commit_snapshot, table_uuid, base_snapshot_uuid, JSON.to_json(snapshot),
-                     json_array(statistics), identifier=identifier)
+        return self._native.commit_snapshot(
+            identifier_pair(identifier), table_uuid, base_snapshot_uuid, JSON.to_json(snapshot),
+            json_array(statistics))
 
     def rollback_to(self, identifier, instant, from_snapshot=None, *, table_uuid=None):
         from pypaimon_rust.datafusion import Instant
@@ -397,65 +396,58 @@ class RustCatalog(Catalog):
 
     def create_tag(self, identifier, tag_name, snapshot_id=None, time_retained=None, ignore_if_exists=False):
         validate_tag_retention(time_retained)
-        return _call(self._native.create_tag, tag_name, snapshot_id, time_retained,
-                     ignore_if_exists, identifier=identifier)
+        return self._native.create_tag(
+            identifier_pair(identifier), tag_name, snapshot_id, time_retained, ignore_if_exists)
 
     def delete_tag(self, identifier, tag_name):
-        return _call(self._native.delete_tag, tag_name, identifier=identifier)
+        return self._native.delete_tag(identifier_pair(identifier), tag_name)
 
     def get_tag(self, identifier, tag_name):
-        response = _call(self._native.get_tag, tag_name, identifier=identifier)
+        response = self._native.get_tag(identifier_pair(identifier), tag_name)
         return JSON.from_json(response.to_json(), _responses.GetTagResponse)
 
     def list_tags_paged(self, identifier, max_results=None, page_token=None, tag_name_prefix=None):
-        return _responses.PagedList(*_call(
-            self._native.list_tags_paged, max_results, page_token, tag_name_prefix, identifier=identifier))
+        return _responses.PagedList(*self._native.list_tags_paged(
+            identifier_pair(identifier), max_results, page_token, tag_name_prefix))
 
     def rename_tag(self, identifier, tag_name, target_tag_name):
         if self._rest:
             raise NotImplementedError("REST catalog does not support rename_tag.")
-        table = _call(self._native.get_table, identifier=identifier)
-        return _call(table.rename_tag, tag_name, target_tag_name)
+        table = self._native.get_table(identifier_pair(identifier))
+        return table.rename_tag(tag_name, target_tag_name)
 
     def replace_tag(self, identifier, tag_name, snapshot_id=None, time_retained=None):
         if self._rest:
             raise NotImplementedError("REST catalog does not support replace_tag.")
         validate_tag_retention(time_retained)
-        table = _call(self._native.get_table, identifier=identifier)
-        return _call(table.replace_tag, tag_name, snapshot_id, time_retained)
+        table = self._native.get_table(identifier_pair(identifier))
+        return table.replace_tag(tag_name, snapshot_id, time_retained)
 
     def create_branch(self, identifier, branch_name, tag_name=None):
         identifier = _identifier(identifier)
         if not self._rest and identifier.get_branch_name() is not None:
-            source = _call(self._native.get_table, identifier=identifier)
-            return _call(source.create_branch, branch_name, tag_name)
-        return _call(self._native.create_branch, branch_name, tag_name, identifier=identifier)
+            source = self._native.get_table(identifier_pair(identifier))
+            return source.create_branch(branch_name, tag_name)
+        return self._native.create_branch(identifier_pair(identifier), branch_name, tag_name)
 
     def drop_branch(self, identifier, branch_name):
-        return _call(self._native.drop_branch, branch_name, identifier=identifier)
+        return self._native.drop_branch(identifier_pair(identifier), branch_name)
 
     def rename_branch(self, identifier, from_branch, to_branch):
         if self._rest:
             raise NotImplementedError('REST branch rename is not supported, matching Java RESTCatalog.')
-        table = _call(self._native.get_table, identifier=identifier)
-        try:
-            return _call(table.rename_branch, from_branch, to_branch)
-        except ValueError as e:
-            if "doesn't exist" in str(e):
-                raise errors.BranchNotExistException(from_branch) from e
-            if "already exists" in str(e):
-                raise errors.BranchAlreadyExistException(to_branch) from e
-            raise
+        table = self._native.get_table(identifier_pair(identifier))
+        return table.rename_branch(from_branch, to_branch)
 
     def fast_forward(self, identifier, branch_name):
         identifier = _identifier(identifier)
         check_not_system_table(identifier, "fast_forward")
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
-        return _call(self._native.fast_forward, branch_name, identifier=identifier)
+        return self._native.fast_forward(identifier_pair(identifier), branch_name)
 
     def list_branches(self, identifier):
-        return _call(self._native.list_branches, identifier=identifier)
+        return self._native.list_branches(identifier_pair(identifier))
 
     def auth_table_query(self, identifier, select=None):
         payload = self._native.auth_table_query(identifier_pair(identifier), select)
@@ -463,13 +455,14 @@ class RustCatalog(Catalog):
         return TableQueryAuthResult(response.filter, response.column_masking)
 
     def list_functions(self, database_name):
-        return _call(self._native.list_functions, database_name)
+        return self._native.list_functions(database_name)
 
     def get_function(self, identifier):
         identifier = _identifier(identifier)
         if not is_valid_function_name(identifier.get_object_name()):
-            raise errors.FunctionNotExistException(identifier)
-        raw = _call(self._native.get_function, identifier=identifier)
+            from pypaimon.catalog.catalog_exception import FunctionNotExistException
+            raise FunctionNotExistException(identifier)
+        raw = self._native.get_function(identifier_pair(identifier))
         return JSON.from_json(raw, _responses.GetFunctionResponse).to_function(identifier)
 
     def create_function(self, identifier, function, ignore_if_exists=False):
@@ -480,25 +473,26 @@ class RustCatalog(Catalog):
             name=function.name(), input_params=function.input_params(), return_params=function.return_params(),
             deterministic=function.is_deterministic(), definitions=function.definitions(),
             comment=function.comment(), options=function.options())
-        _call(self._native.create_function, JSON.to_json(request), ignore_if_exists, identifier=identifier)
+        self._native.create_function(identifier_pair(identifier), JSON.to_json(request), ignore_if_exists)
 
     def drop_function(self, identifier, ignore_if_not_exists=False):
         identifier = _identifier(identifier)
         check_function_name(identifier.get_object_name())
-        _call(self._native.drop_function, ignore_if_not_exists, identifier=identifier)
+        self._native.drop_function(identifier_pair(identifier), ignore_if_not_exists)
 
     def alter_function(self, identifier, changes, ignore_if_not_exists=False):
+        from pypaimon_rust import CatalogError
         identifier = _identifier(identifier)
         check_function_name(identifier.get_object_name())
         try:
-            _call(self._native.alter_function, json_array(changes), identifier=identifier)
-        except errors.FunctionNotExistException:
-            if not ignore_if_not_exists:
+            self._native.alter_function(identifier_pair(identifier), json_array(changes))
+        except CatalogError as error:
+            if not (ignore_if_not_exists and error.code == 404 and error.resource_type == 'FUNCTION'):
                 raise
 
     def list_functions_paged(self, database_name, max_results=None, page_token=None, function_name_pattern=None):
-        return _responses.PagedList(*_call(self._native.list_functions_paged, database_name, max_results,
-                                           page_token, function_name_pattern))
+        return _responses.PagedList(*self._native.list_functions_paged(
+            database_name, max_results, page_token, function_name_pattern))
 
     def list_functions_paged_globally(self, database_name_pattern=None, function_name_pattern=None,
                                       max_results=None, page_token=None):
@@ -508,19 +502,20 @@ class RustCatalog(Catalog):
         return _responses.PagedList(names, token)
 
     def list_function_details_paged(self, database_name, max_results=None, page_token=None, function_name_pattern=None):
-        raw, token = _call(self._native.list_function_details_paged, database_name, max_results,
-                           page_token, function_name_pattern)
+        raw, token = self._native.list_function_details_paged(
+            database_name, max_results, page_token, function_name_pattern)
         return _responses.PagedList([_responses.GetFunctionResponse.from_dict(item).to_function(
             Identifier.create(database_name, item['name'])) for item in json.loads(raw)], token)
 
     def create_model(self, identifier, definition, comment=None, ignore_if_exists=False):
+        from pypaimon_rust import CatalogError
         from pypaimon.api.model import CreateModelRequest, GetModelResponse
         identifier = _identifier(identifier)
         request = CreateModelRequest(name=identifier.get_object_name(), definition=definition, comment=comment)
         try:
-            raw = _call(self._native.create_model, JSON.to_json(request), identifier=identifier)
-        except errors.ModelAlreadyExistException:
-            if ignore_if_exists:
+            raw = self._native.create_model(identifier_pair(identifier), JSON.to_json(request))
+        except CatalogError as error:
+            if ignore_if_exists and error.code == 409 and error.resource_type == 'MODEL':
                 return self.get_model(identifier)
             raise
         return JSON.from_json(raw, GetModelResponse).to_model(identifier.get_database_name())
@@ -528,19 +523,20 @@ class RustCatalog(Catalog):
     def get_model(self, identifier):
         from pypaimon.api.model import GetModelResponse
         identifier = _identifier(identifier)
-        raw = _call(self._native.get_model, identifier=identifier)
+        raw = self._native.get_model(identifier_pair(identifier))
         return JSON.from_json(raw, GetModelResponse).to_model(identifier.get_database_name())
 
     def list_models(self, database_name):
         from pypaimon.api.model import GetModelResponse
-        raw = _call(self._native.list_models, database_name)
+        raw = self._native.list_models(database_name)
         return [GetModelResponse.from_dict(item).to_model(database_name) for item in json.loads(raw)]
 
     def drop_model(self, identifier, ignore_if_not_exists=False):
+        from pypaimon_rust import CatalogError
         try:
-            _call(self._native.drop_model, identifier=identifier)
-        except errors.ModelNotExistException:
-            if not ignore_if_not_exists:
+            self._native.drop_model(identifier_pair(identifier))
+        except CatalogError as error:
+            if not (ignore_if_not_exists and error.code == 404 and error.resource_type == 'MODEL'):
                 raise
 
     def upsert_semantic_view(self, identifier, definition):
@@ -687,39 +683,3 @@ def validate_tag_retention(retention):
         from pypaimon.common.time_utils import parse_duration_nanos
         if parse_duration_nanos(retention) % 1000:
             raise ValueError("PyPaimon cannot represent sub-microsecond tag retention")
-
-
-# The CLI, branch manager and catalog clients use these exceptions for control flow.
-_RESOURCE_ERRORS = {
-    'DATABASE': (errors.DatabaseNotExistException, errors.DatabaseAlreadyExistException),
-    'TABLE': (errors.TableNotExistException, errors.TableAlreadyExistException),
-    'BRANCH': (errors.BranchNotExistException, errors.BranchAlreadyExistException),
-    'TAG': (errors.TagNotExistException, errors.TagAlreadyExistException),
-    'FUNCTION': (errors.FunctionNotExistException, errors.FunctionAlreadyExistException),
-    'MODEL': (errors.ModelNotExistException, errors.ModelAlreadyExistException),
-}
-
-
-def _call(method, *args, identifier=None, target=None):
-    from pypaimon_rust.datafusion import CatalogError
-    try:
-        if identifier is not None:
-            return method(identifier_pair(identifier), *args)
-        return method(*args)
-    except CatalogError as err:
-        exceptions = _RESOURCE_ERRORS.get(err.resource_type)
-        if not exceptions or err.code not in (404, 409):
-            raise
-        name = err.resource_name
-        if identifier is not None:
-            identifier = _identifier(identifier)
-        if err.resource_type in ('TABLE', 'FUNCTION', 'MODEL'):
-            if identifier is None:
-                raise
-            name = target if target is not None and err.code == 409 else identifier
-        elif err.resource_type == 'DATABASE' and not name:
-            name = identifier.get_database_name() if identifier is not None else args[0]
-        missing, already_exists = exceptions
-        if err.code == 404:
-            raise missing(name) from err
-        raise already_exists(name) from err

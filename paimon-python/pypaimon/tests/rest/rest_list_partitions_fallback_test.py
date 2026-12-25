@@ -21,7 +21,7 @@ from pypaimon import Schema
 from pypaimon.api.rest_exception import NotImplementedException
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import Identifier
-from pypaimon.tests.rest.catalog_errors import raises_catalog_error
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 

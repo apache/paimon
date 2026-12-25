@@ -20,9 +20,9 @@
 
 from copy import copy
 
-from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot, _table_call
+from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
@@ -247,22 +247,22 @@ class RustTable(Table):
 
         self._require_file_store("tags")
         validate_tag_retention(time_retained)
-        return _table_call(self._native_table().create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
+        return self._native_table().create_tag(tag_name, snapshot_id, ignore_if_exists, time_retained)
 
     def replace_tag(self, tag_name, snapshot_id=None, time_retained=None):
         from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
 
         self._require_file_store("tags")
         validate_tag_retention(time_retained)
-        return _table_call(self._native_table().replace_tag, tag_name, snapshot_id, time_retained)
+        return self._native_table().replace_tag(tag_name, snapshot_id, time_retained)
 
     def rename_tag(self, old_name, new_name):
         self._require_file_store("tags")
-        return _table_call(self._native_table().rename_tag, old_name, new_name)
+        return self._native_table().rename_tag(old_name, new_name)
 
     def delete_tag(self, tag_name):
         self._require_file_store("tags")
-        return _table_call(self._native_table().delete_tag, tag_name)
+        return self._native_table().delete_tag(tag_name)
 
     def get_tag(self, tag_name):
         self._require_file_store("tags")
@@ -286,35 +286,28 @@ class RustTable(Table):
         if not isinstance(target, (int, str)):
             raise ValueError(f"Unsupported rollback target type: {type(target)}")
         instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
-        try:
-            return _table_call(self._native_table().rollback_to, instant)
-        except Exception as exc:
-            if not self.catalog_environment.supports_version_management:
-                raise
-            raise RuntimeError(f"Failed to rollback table {self.identifier}: {exc}") from exc
+        return self._native_table().rollback_to(instant)
 
     def rollback_to_timestamp(self, timestamp_millis):
         self._require_file_store("rollback")
-        return _table_call(self._native_table().rollback_to_timestamp, timestamp_millis)
+        return self._native_table().rollback_to_timestamp(timestamp_millis)
 
 
-class _RustFileSystemBranchManager(FileSystemBranchManager):
+class _RustFileSystemBranchManager(BranchManager):
     def __init__(self, table):
-        super().__init__(table.file_io, table.table_path, table.snapshot_manager(), table.tag_manager(),
-                         table.schema_manager, table.current_branch())
         self._table = table
 
     def create_branch(self, branch_name, tag_name=None, ignore_if_exists=False):
         table = self._table._native_table()
         if ignore_if_exists and table.branch_exists(branch_name):
             return
-        return _table_call(table.create_branch, branch_name, tag_name)
+        return table.create_branch(branch_name, tag_name)
 
     def drop_branch(self, branch_name):
-        return _table_call(self._table._native_table().drop_branch, branch_name)
+        return self._table._native_table().drop_branch(branch_name)
 
     def rename_branch(self, from_branch, to_branch):
-        return _table_call(self._table._native_table().rename_branch, from_branch, to_branch)
+        return self._table._native_table().rename_branch(from_branch, to_branch)
 
     def branches(self):
         return self._table._native_table().list_branches()
@@ -323,4 +316,4 @@ class _RustFileSystemBranchManager(FileSystemBranchManager):
         return self._table._native_table().branch_exists(branch_name)
 
     def fast_forward(self, branch_name):
-        return _table_call(self._table._native_table().fast_forward, branch_name)
+        return self._table._native_table().fast_forward(branch_name)

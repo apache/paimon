@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
                                                 DatabaseNotExistException,
@@ -53,12 +54,12 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.create_database("test_db", False)
         self.assertTrue(os.path.exists(self.warehouse + "/test_db.db"))
 
-        with self.assertRaises(DatabaseAlreadyExistException):
+        with raises_catalog_error(catalog, DatabaseAlreadyExistException, 409):
             catalog.create_database("test_db", False)
 
         catalog.create_database("test_db", True)
 
-        with self.assertRaises(DatabaseNotExistException):
+        with raises_catalog_error(catalog, DatabaseNotExistException, 404):
             catalog.get_database("test_db_x")
 
         database = catalog.get_database("test_db")
@@ -101,7 +102,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.create_table("test_db.test_table", Schema(fields=fields), False)
         self.assertTrue(os.path.exists(self.warehouse + "/test_db.db/test_table/schema/schema-0"))
 
-        with self.assertRaises(TableAlreadyExistException):
+        with raises_catalog_error(catalog, TableAlreadyExistException, 409):
             catalog.create_table("test_db.test_table", Schema(fields=fields), False)
 
         catalog.create_table("test_db.test_table", Schema(fields=fields), True)
@@ -109,7 +110,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         database = catalog.get_database("test_db")
         self.assertEqual(database.name, "test_db")
 
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(catalog, TableNotExistException, 404):
             catalog.get_table("test_db.test_table_x")
 
         table = catalog.get_table("test_db.test_table")
@@ -279,7 +280,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                     pa_schema, primary_keys=["id"], options={"bucket": "1", "merge-engine": value})
                 with self.assertRaisesRegex(ValueError, "merge-engine"):
                     catalog.create_table("db.t", schema, False)
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(catalog, TableNotExistException, 404):
                     catalog.get_table("db.t")
 
         schema = Schema.from_pyarrow_schema(

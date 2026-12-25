@@ -30,6 +30,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.rust_catalog import RustCatalog
@@ -109,7 +110,7 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
             self.catalog.get_table("db.t$definitely_not_a_system_table")
 
     def test_system_table_request_for_missing_base_propagates_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.get_table("db.does_not_exist$snapshots")
 
     def test_query_auth_rejects_physical_metadata_tables(self):

@@ -35,6 +35,20 @@ def check_function_name(name: str) -> None:
         raise IllegalArgumentError("Invalid function name: " + str(name))
 
 
+def get_table_if_exists(catalog, identifier):
+    """Return None only when the requested table or its database is missing."""
+    from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
+    from pypaimon.common.native_support import is_native_catalog_error
+    try:
+        return catalog.get_table(identifier)
+    except (DatabaseNotExistException, TableNotExistException):
+        return None
+    except ValueError as error:
+        if is_native_catalog_error(error, 404, 'TABLE', 'DATABASE'):
+            return None
+        raise
+
+
 def load_table(identifier, load_data_table) -> Table:
     """Resolve a system table against the selected backend's base table and branch."""
     if not isinstance(identifier, Identifier):

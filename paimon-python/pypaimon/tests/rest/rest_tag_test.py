@@ -23,6 +23,7 @@ from pypaimon.catalog.catalog_exception import (TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
 from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -112,7 +113,7 @@ class RESTCatalogTagCRUDTest(RESTBaseTest):
     def test_create_tag_already_exists_raises(self):
         identifier = self._identifier()
         self.rest_catalog.create_tag(identifier, "t1")
-        with self.assertRaises(TagAlreadyExistException):
+        with raises_catalog_error(self.rest_catalog, TagAlreadyExistException, 409):
             self.rest_catalog.create_tag(identifier, "t1")
 
     def test_create_tag_already_exists_ignore(self):
@@ -125,13 +126,13 @@ class RESTCatalogTagCRUDTest(RESTBaseTest):
         self.assertEqual(result.elements, ["t1"])
 
     def test_create_tag_table_not_exists(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_tag(
                 Identifier.from_string("default.no_such_table"), "t1")
 
     def test_get_tag_not_exists(self):
         identifier = self._identifier()
-        with self.assertRaises(TagNotExistException):
+        with raises_catalog_error(self.rest_catalog, TagNotExistException, 404):
             self.rest_catalog.get_tag(identifier, "absent")
 
     def test_delete_tag(self):
@@ -143,7 +144,7 @@ class RESTCatalogTagCRUDTest(RESTBaseTest):
 
     def test_delete_tag_not_exists(self):
         identifier = self._identifier()
-        with self.assertRaises(TagNotExistException):
+        with raises_catalog_error(self.rest_catalog, TagNotExistException, 404):
             self.rest_catalog.delete_tag(identifier, "absent")
 
     def test_rename_tag_not_supported(self):

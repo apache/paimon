@@ -30,6 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import Schema as PaimonSchema
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
@@ -215,7 +216,7 @@ def test_append_rejects_partial_group(setup, component):
     conn.load_from_lerobot("robot", sources[0])
     conn.drop_table("robot_" + component)
     remaining = set(conn.catalog.list_tables("default"))
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.append_to_lerobot("robot", sources[1])
     if component == "frames":
         with pytest.raises(ValueError, match="incomplete"):
@@ -628,7 +629,7 @@ def test_import_repair_still_rejects_conflicting_task_text(tmp_path):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     with pytest.raises(ValueError, match="Episode 1 tasks.*disagree with frame task labels"):
         conn.load_from_lerobot("robot", uri)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("robot_frames")
 
 
@@ -1233,7 +1234,7 @@ def test_merge_rejects_non_json_episode_fields_before_create(setup, name, values
         conn.load_from_lerobot("merged", sources)
 
     for suffix in ("_frames", "_datasets", "_episodes"):
-        with pytest.raises(TableNotExistException):
+        with raises_catalog_error(conn.catalog, TableNotExistException, 404):
             conn.get_table("merged" + suffix)
 
 
@@ -1407,7 +1408,7 @@ def test_incompatible_sources_fail_before_creation(setup, field):
     path.write_text(json.dumps(info))
     with pytest.raises(ValueError):
         conn.load_from_lerobot("merged", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -1416,7 +1417,7 @@ def test_missing_stats_and_existing_target(setup):
     for source in sources:
         (Path(source[7:]) / "meta/stats.json").unlink()
     conn.load_from_lerobot("merged", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_stats")
     with pytest.raises(ValueError, match="already exists"):
         conn.load_from_lerobot("merged", sources)
@@ -2164,7 +2165,7 @@ def test_invalid_episode_ranges_fail_before_creation(setup):
     pq.write_table(data, path)
     with pytest.raises(ValueError, match="source 1"):
         conn.load_from_lerobot("merged", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -2217,7 +2218,7 @@ def test_source_fps_conflicts_before_creation(setup, tmp_path, rate):
     pq.write_table(data, path)
     with pytest.raises(ValueError, match="fps"):
         conn.load_from_lerobot("invalid", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("invalid_frames")
 
 
@@ -2325,7 +2326,7 @@ def test_episode_fps_rejects_conflicting_video_feature(tmp_path):
     path.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="FPS"):
         conn.load_from_lerobot("invalid", [uri])
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("invalid_frames")
 
 
@@ -2646,7 +2647,7 @@ def test_merge_rejects_ambiguous_source_labels(setup, kind, import_parallelism):
     message = "repeats a name for used task IDs" if kind == "task" else "source 0 has duplicate subtask text"
     with pytest.raises(ValueError, match=message):
         conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -2784,7 +2785,7 @@ def test_merge_rejects_conflicting_episode_extension_types(setup):
         pq.write_table(data, path)
     with pytest.raises(ValueError, match="incompatible type.*vendor_value"):
         conn.load_from_lerobot("merged", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -2798,7 +2799,7 @@ def test_merge_rejects_episode_json_group_column_collision(setup):
         pq.write_table(data, path)
     with pytest.raises(ValueError, match="reserved columns:.*camera_intrinsics"):
         conn.load_from_lerobot("merged", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -2813,7 +2814,7 @@ def test_merge_rejects_unwritable_episode_extensions_before_create(setup, name, 
     with pytest.raises(ValueError, match=error):
         conn.load_from_lerobot("merged", sources)
     for component in ("frames", "episodes", "datasets"):
-        with pytest.raises(TableNotExistException):
+        with raises_catalog_error(conn.catalog, TableNotExistException, 404):
             conn.get_table("merged_" + component)
 
 
@@ -2825,7 +2826,7 @@ def test_merge_rejects_incompatible_episode_controls(setup):
     pq.write_table(data, path)
     with pytest.raises(ValueError, match="incompatible type.*length"):
         conn.load_from_lerobot("merged", sources)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -3114,7 +3115,7 @@ def test_invalid_extra_dataset_text_fails_before_table_creation(setup, failure):
     with pytest.raises(ValueError):
         conn.load_from_lerobot("merged", sources[0],
                                extra_dataset_fields=fields)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -3211,7 +3212,7 @@ def test_schema_evolution_disabled_keeps_first_source_schema(setup, add_new):
     if add_new:
         with pytest.raises(ValueError, match="schema_evolution disabled"):
             conn.load_from_lerobot("merged", sources, schema_evolution=False)
-        with pytest.raises(TableNotExistException):
+        with raises_catalog_error(conn.catalog, TableNotExistException, 404):
             conn.get_table("merged_frames")
     else:
         conn.load_from_lerobot("merged", sources, schema_evolution=False)
@@ -3225,7 +3226,7 @@ def test_schema_evolution_disabled_rejects_new_episode_json_group(setup):
         "camera_intrinsics/head_left", pa.array([[1.] * 8] * 2)), path)
     with pytest.raises(ValueError, match="schema_evolution disabled"):
         conn.load_from_lerobot("merged", sources, schema_evolution=False)
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 
@@ -3385,7 +3386,7 @@ def test_import_rejects_widening_storage_aliases(setup, append, narrow_dtype, wi
         assert conn.get_table("merged_frames").raw_table.table_schema.id == schema_id
         assert_dataset_uuids(conn, "merged", 1)
     else:
-        with pytest.raises(TableNotExistException):
+        with raises_catalog_error(conn.catalog, TableNotExistException, 404):
             conn.get_table("merged_frames")
 
 
@@ -3543,7 +3544,7 @@ def test_import_rejects_same_column_as_image_and_video(tmp_path, append):
     if append:
         assert rows(conn, "merged_frames").num_rows == 5
     else:
-        with pytest.raises(TableNotExistException):
+        with raises_catalog_error(conn.catalog, TableNotExistException, 404):
             conn.get_table("merged_frames")
 
 
@@ -3566,7 +3567,7 @@ def test_schema_evolution_rejects_type_changes(setup, kind):
                 add_frame_feature(uri, "temperature", dtype, [1.] * 5)
     with pytest.raises(ValueError, match="incompatible"):
         conn.load_from_lerobot("merged", sources, schema_evolution=kind != "disabled")
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.get_table("merged_frames")
 
 

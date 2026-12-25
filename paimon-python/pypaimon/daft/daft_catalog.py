@@ -27,6 +27,8 @@ from pypaimon.catalog.catalog_exception import (
     DatabaseNotExistException,
     TableNotExistException,
 )
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.common.native_support import is_native_catalog_error
 from pypaimon.table.table import Table as InnerTable
 
 from daft.catalog import Catalog, Function, Identifier, NotFoundError, Properties, Schema, Table
@@ -110,7 +112,9 @@ class PaimonCatalog(Catalog):
         db_name = _to_paimon_ident(ident)
         try:
             self._inner.drop_database(db_name, ignore_if_not_exists=False)
-        except DatabaseNotExistException as ex:
+        except (DatabaseNotExistException, ValueError) as ex:
+            if isinstance(ex, ValueError) and not is_native_catalog_error(ex, 404, 'DATABASE'):
+                raise
             raise NotFoundError(f"Namespace '{db_name}' not found.") from ex
 
     def _drop_table(self, ident: Identifier) -> None:
@@ -119,7 +123,9 @@ class PaimonCatalog(Catalog):
             raise NotFoundError(f"Table '{ident}' not found.")
         try:
             self._inner.drop_table(paimon_ident, ignore_if_not_exists=False)
-        except TableNotExistException as ex:
+        except (TableNotExistException, ValueError) as ex:
+            if isinstance(ex, ValueError) and not is_native_catalog_error(ex, 404, 'TABLE'):
+                raise
             raise NotFoundError(f"Table '{paimon_ident}' not found.") from ex
 
     ###
@@ -133,16 +139,16 @@ class PaimonCatalog(Catalog):
             return True
         except DatabaseNotExistException:
             return False
+        except ValueError as error:
+            if is_native_catalog_error(error, 404, 'DATABASE'):
+                return False
+            raise
 
     def _has_table(self, ident: Identifier) -> bool:
         paimon_ident = _to_paimon_table_ident(ident)
         if paimon_ident is None:
             return False
-        try:
-            self._inner.get_table(paimon_ident)
-            return True
-        except (TableNotExistException, DatabaseNotExistException):
-            return False
+        return get_table_if_exists(self._inner, paimon_ident) is not None
 
     ###
     # get_*
@@ -155,11 +161,10 @@ class PaimonCatalog(Catalog):
         paimon_ident = _to_paimon_table_ident(ident)
         if paimon_ident is None:
             raise NotFoundError(f"Table '{ident}' not found.")
-        try:
-            inner = self._inner.get_table(paimon_ident)
-            return PaimonTable(inner, catalog_options=self._catalog_options)
-        except TableNotExistException as ex:
-            raise NotFoundError() from ex
+        inner = get_table_if_exists(self._inner, paimon_ident)
+        if inner is None:
+            raise NotFoundError(f"Table '{paimon_ident}' not found.")
+        return PaimonTable(inner, catalog_options=self._catalog_options)
 
     ###
     # list_*
