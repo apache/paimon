@@ -3193,7 +3193,7 @@ class CliTableTest(unittest.TestCase):
                 # The per-split bullet uses "[0] partition=" as a prefix
                 self.assertIn('[0] partition=', output)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_cli_table_explain_where_partition_pruning(self):
         """A partition predicate fires the partition-pruning funnel."""
         self._create_partitioned_table()

@@ -99,7 +99,7 @@ def test_indexed_batch_and_raw_fallback_use_persisted_metric(table, ray_cluster,
     assert ("_search_batch_raw_split", 1) in dispatched
 
 
-def test_native_query_blocks_and_shared_final_lookup(table, ray_cluster):
+def test_query_blocks_and_shared_final_lookup(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)
     vectors = (QUERIES * 22)[:65]

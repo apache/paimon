@@ -70,16 +70,13 @@ def test_python_blob_view_lookup_keeps_upstream_in_python(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('picture', pa.large_binary())])
-    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-               'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'}
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     catalog.create_table('default.source', Schema.from_pyarrow_schema(schema, options=options), False)
     source = catalog.get_table('default.source')
-    _write(source.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}),
+    _write(source,
            pa.table({'id': [1], 'picture': [b'upstream payload']}, schema=schema))
     catalog.create_table('default.target', Schema.from_pyarrow_schema(schema, options={
-        **options, 'blob-view-field': 'picture', 'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false'}), False)
+        **options, 'blob-view-field': 'picture'}), False)
     target = catalog.get_table('default.target')
     _write(target, pa.table({'id': [2], 'picture': [
         BlobViewStruct.of(source, 'picture', 0).serialize()]}, schema=schema))
@@ -106,9 +103,7 @@ def search_table(tmp_path, request):
             'bucket': '1' if primary_key else '-1',
             'row-tracking.enabled': 'false' if primary_key else 'true',
             'data-evolution.enabled': 'false' if primary_key else 'true',
-            'deletion-vectors.enabled': 'true',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+            'deletion-vectors.enabled': 'true'}), False)
     table = catalog.get_table('default.search')
     _write(table, pa.table({'id': [1, 2], 'text': ['first', 'second'],
                            'embedding': [[0., 0.], [1., 0.]]}, schema=schema))
@@ -154,8 +149,7 @@ def test_python_primary_key_search_dependency_reads_keep_python(search_table, pa
     table = search_table
     if captured:
         table = table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
-    scan = table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}).new_read_builder().new_scan()
+    scan = table.copy_without_time_travel({}).new_read_builder().new_scan()
     splits = scan.plan_all().splits()
     plan = PrimaryKeyVectorScanPlan(1, [PrimaryKeyVectorSearchSplit(
         split, (), tuple(file.file_name for file in split.files), {}) for split in splits])

@@ -37,7 +37,6 @@ def _table(tmp_path, bucket):
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('p', pa.string())]),
         partition_keys=['p'], primary_keys=['id', 'p'], options={
             'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
-            'write.native.enabled': 'true',
         }), False)
     return catalog.get_table('default.t')
 
@@ -98,7 +97,7 @@ def test_daft_fixed_and_dynamic_routing_do_not_construct_python_extractors(tmp_p
 def _seed_snapshot(table):
     # Seed real data and complete HASH indexes before guarding every Pure
     # executor constructor, so an empty-table shortcut cannot hide the leak.
-    pure = table.copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    pure = table
     builder = pure.new_batch_write_builder()
     writer = builder.new_write()
     writer.write_arrow(pa.table({'id': [1], 'value': ['old'], 'p': ['p']}))
@@ -161,8 +160,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
 
 
 def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
-    table = _table(tmp_path, '-1').copy({
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    table = _table(tmp_path, '-1')
     snapshot, _ = _seed_snapshot(table)
     # A real data file without its HASH index must still fail validation. The
     # selected Python assigner obtains complete live metadata from its own

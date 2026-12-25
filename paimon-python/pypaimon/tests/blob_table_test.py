@@ -33,9 +33,6 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.write.commit_message import CommitMessage
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 class _StreamingOnlyBlob(Blob):
     def __init__(self, data: bytes):
         self.data = data
@@ -71,7 +68,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         cls.warehouse = os.path.join(cls.temp_dir, 'warehouse')
         # Create catalog for table operations
         cls.catalog = CatalogFactory.create({
-            'warehouse': cls.warehouse
+            'warehouse': cls.warehouse, 'native.enabled': False
         })
         cls.catalog.create_database('test_db', False)
 
@@ -301,7 +298,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         self.catalog.create_table('test_db.blob_detection_test', schema, False)
         # This test inspects the Python writer's internal column routing.
         table = self.catalog.get_table('test_db.blob_detection_test').copy(
-            {'write.native.enabled': 'false'})
+            {})
 
         # Use proper table API to create writer
         write_builder = table.new_batch_write_builder()
@@ -328,7 +325,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         blob_writer.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_dedicated_format_writer_no_blob_column(self):
         """Test that DedicatedFormatWriter raises error when no blob column is found."""
         from pypaimon import Schema
@@ -2497,7 +2494,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         expected[7] = b'updated-7'
         self.assertEqual(by_id, expected)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_blob_write_read_partition(self):
         """Test complete end-to-end blob functionality: write blob data and read it back to verify correctness."""
         from pypaimon import Schema
@@ -2751,7 +2748,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         self.assertEqual(result.column('pic1').to_pylist()[0], pic1_data)
         self.assertEqual(result.column('pic2').to_pylist()[0], pic2_data)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_blob_view_fields_resolve_upstream_blob(self):
         from unittest import mock
 
@@ -3320,7 +3317,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         limit = 3
         # This test inspects the Python preloader's input, including its size.
-        read_builder = target_table.copy({'read.native.enabled': 'false'}).new_read_builder()
+        read_builder = target_table.new_read_builder()
         read_builder.with_limit(limit)
         with mock.patch.object(BlobViewLookup, 'preload', autospec=True,
                                side_effect=capturing_preload):
@@ -5608,7 +5605,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         target_writer.close()
 
         # Exercise RawFileSplitRead and observe its Python split selection.
-        raw_table = target_table.copy({'data-evolution.enabled': 'false', 'read.native.enabled': 'false'})
+        raw_table = target_table.copy({'data-evolution.enabled': 'false'})
         self.assertFalse(raw_table.options.data_evolution_enabled())
 
         read_builder = raw_table.new_read_builder()
@@ -6075,8 +6072,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             pa_schema,
             primary_keys=['id'],
             options={
-                'bucket': '1',
-                'write.native.enabled': 'false',  # Force Python writer to test the guard
+                'bucket': '1',  # Force Python writer to test the guard
             },
         )
         self.catalog.create_table('test_db.pk_managed_blob_table', schema, False)
@@ -6118,7 +6114,6 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                     'bucket': '-2',
                     'postpone.batch-write-fixed-bucket': 'true',
                     'blob-descriptor-field': 'picture',
-                    'write.native.enabled': 'false',
                 },
             )
             self.catalog.create_table('test_db.pk_postpone_blob_descriptor', desc_schema, False)
@@ -6200,7 +6195,6 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                     'bucket': '-2',
                     'postpone.batch-write-fixed-bucket': 'true',
                     'blob-view-field': 'picture',
-                    'write.native.enabled': 'false',
                 },
             )
             self.catalog.create_table('test_db.pk_postpone_blob_view', view_schema, False)

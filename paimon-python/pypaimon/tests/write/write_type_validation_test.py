@@ -25,18 +25,15 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
-@pytest.fixture
-def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, native):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.columns', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('value', pa.int32())]), options={
             'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         }), False)
     return catalog.get_table('default.columns')
 
@@ -49,7 +46,8 @@ def table(tmp_path):
     ([], True, 'write columns must not be empty'),
 ])
 def test_invalid_write_type_preserves_prior_configuration_without_staging_files(
-        table, tmp_path, backend, columns, iterator, error):
+        tmp_path, backend, columns, iterator, error):
+    table = _table(tmp_path, backend == 'native')
     core = Mock()
     if backend == 'python':
         writer = table.new_batch_write_builder().new_write()
@@ -86,7 +84,8 @@ def test_invalid_write_type_preserves_prior_configuration_without_staging_files(
         writer.close()
 
 
-def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_python(table):
+def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_python(tmp_path):
+    table = _table(tmp_path, True)
     table.is_primary_key_table = True
     core = Mock()
     writer = NativeBatchTableWrite(table, 'user', None, core)

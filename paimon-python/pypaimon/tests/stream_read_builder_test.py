@@ -175,8 +175,8 @@ if __name__ == '__main__':
     pytest.main([__file__, '-v'])
 
 
-class TestNativeStreamFactory:
-    def test_native_initialization_failure_is_propagated(self, mock_scan_table):
+class TestStreamFactory:
+    def test_initialization_failure_is_propagated(self, mock_scan_table):
         mock_scan_table.options.native_plan_enabled.return_value = True
         builder = StreamReadBuilder(mock_scan_table)
         with patch('pypaimon.execution.native.read.streaming_table_scan.StreamTableScan',
@@ -184,7 +184,7 @@ class TestNativeStreamFactory:
             with pytest.raises(ImportError, match='optional native runtime unavailable'):
                 builder.new_streaming_scan()
 
-    def test_native_planning_failure_is_not_retried_with_python(self, mock_scan_table):
+    def test_planning_failure_is_not_retried_with_python(self, mock_scan_table):
         failure = LookupError('native planning failed')
         mock_scan_table.options.native_plan_enabled.return_value = True
         native = MagicMock()

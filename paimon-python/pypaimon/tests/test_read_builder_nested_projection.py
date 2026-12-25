@@ -313,7 +313,6 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         schema = Schema.from_pyarrow_schema(
             pa_schema, primary_keys=['pk'], options={
                 'bucket': '1', 'file.format': 'parquet',
-                'read.native.enabled': 'false',
             })
         self.catalog.create_table('default.rb_named_duplicate_pk', schema, False)
         table = self.catalog.get_table('default.rb_named_duplicate_pk')

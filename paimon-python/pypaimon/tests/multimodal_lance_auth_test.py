@@ -32,7 +32,7 @@ from pypaimon.table.row.blob import BlobDescriptor, VideoFrameDescriptor
 from pypaimon.tests import multimodal_lance_test as lance_tests
 
 pytest.importorskip("lance", minversion="13.0.0", reason="pylance >= 13.0.0 is required for Lance exports")
-pytestmark = pytest.mark.python_read
+pytestmark = pytest.mark.python_only
 conn = lance_tests.conn
 
 _AUTH_EXPORT_PROBE = textwrap.dedent("""

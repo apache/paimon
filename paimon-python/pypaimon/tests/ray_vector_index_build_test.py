@@ -99,7 +99,6 @@ def test_python_worker_failure_cleans_rotated_outputs(table, ray_cluster, tmp_pa
     add_rows(table, VECTORS)
     roots = [tmp_path / name for name in ('index-a', 'index-b')]
     writer_table = table.raw_table.copy({
-        'write.native.enabled': 'false',
         'global-index.external-paths': ','.join(root.as_uri() for root in roots),
     })
     before = table.raw_table.snapshot_manager().get_latest_snapshot().id

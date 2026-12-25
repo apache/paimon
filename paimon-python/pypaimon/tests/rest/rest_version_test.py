@@ -84,11 +84,10 @@ def version_server(transport_server, tmp_path):
     return server
 
 
-def make_catalog(server, native=True, native_catalog=False):
+def make_catalog(server, native_catalog=False):
     return branch_fixtures.transport_catalog(server, **{
         'token.provider': 'dlf', 'dlf.region': 'cn-hangzhou', 'dlf.signing-algorithm': 'openapi-v4',
         'dlf.access-key-id': 'test-key', 'dlf.access-key-secret': 'test-secret', 'dlf.security-token': 'test-sts',
-        'read.native.enabled': str(native).lower(), 'write.native.enabled': str(native).lower(),
         'native.enabled': str(native_catalog).lower(),
     })
 
@@ -148,11 +147,10 @@ def test_version_operations_use_python_with_v4_and_native_options(version_server
         assert result is None and method == 'DELETE'
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('tags,expected_token', [(None, None), ([], 'next +/%一')])
-def test_null_tag_page_ends_paging_but_empty_page_preserves_token(version_server, native, tags, expected_token):
+def test_null_tag_page_ends_paging_but_empty_page_preserves_token(version_server, tags, expected_token):
     server = version_server
-    catalog = make_catalog(server, native)
+    catalog = make_catalog(server)
     server.tags = tags
     server.requests.clear()
     page = catalog.list_tags_paged('db.table', 0, '', ' ')
@@ -161,11 +159,10 @@ def test_null_tag_page_ends_paging_but_empty_page_preserves_token(version_server
         'pageToken': [''], 'tagNamePrefix': [' ']}
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('instant', [Instant.snapshot(7), Instant.tag('release /一')])
-def test_optional_rollback_guards_are_omitted_on_both_paths(version_server, native, instant):
+def test_optional_rollback_guards_are_omitted_on_both_paths(version_server, instant):
     server = version_server
-    catalog = make_catalog(server, native)
+    catalog = make_catalog(server)
     server.bodies.clear()
     catalog.rollback_to('db.table', instant)
     assert server.bodies == [{'instant': instant.to_dict()}]
@@ -218,7 +215,7 @@ def test_failure_after_publication_has_no_request_replay_or_local_cleanup(versio
 
 
 @pytest.mark.parametrize('rejection', ['identity', 'head'])
-@pytest.mark.parametrize('native_catalog', [False, pytest.param(True, marks=pytest.mark.native_plan)])
+@pytest.mark.parametrize('native_catalog', [False, pytest.param(True, marks=pytest.mark.execution_defaults)])
 def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection(
         version_server, rejection, native_catalog):
     server = version_server
@@ -240,11 +237,10 @@ def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection
     assert server.head == 9
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('response', [None, {}, {'snapshot': None}])
-def test_empty_snapshot_responses_are_empty_views(version_server, native, response):
+def test_empty_snapshot_responses_are_empty_views(version_server, response):
     server = version_server
-    catalog = make_catalog(server, native)
+    catalog = make_catalog(server)
     server.snapshot_response = response
     assert catalog.load_snapshot('db.table') is None
 
@@ -268,11 +264,10 @@ def test_unimplemented_version_endpoints_keep_rest_exception_and_never_replay(ve
     assert len(server.requests) == 1
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('snapshot_name', ['null', None])
-def test_create_tag_on_empty_table_preserves_missing_snapshot(version_server, native, snapshot_name):
+def test_create_tag_on_empty_table_preserves_missing_snapshot(version_server, snapshot_name):
     server = version_server
-    catalog = make_catalog(server, native)
+    catalog = make_catalog(server)
     server.status, server.error_resource, server.error_name = 404, 'SNAPSHOT', snapshot_name
     server.requests.clear()
     with pytest.raises(ValueError, match='Snapshot'):
@@ -280,12 +275,11 @@ def test_create_tag_on_empty_table_preserves_missing_snapshot(version_server, na
     assert len(server.requests) == 1
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('operation', ['create_tag', 'get_tag', 'delete_tag'])
 @pytest.mark.parametrize('resource', ['tag', 'snapshot'])
-def test_resource_types_use_java_case_sensitive_names(version_server, native, operation, resource):
+def test_resource_types_use_java_case_sensitive_names(version_server, operation, resource):
     server = version_server
-    catalog = make_catalog(server, native)
+    catalog = make_catalog(server)
     server.status, server.error_resource, server.error_name = 404, resource, '7'
     with pytest.raises(TableNotExistException):
         invoke(catalog, operation)

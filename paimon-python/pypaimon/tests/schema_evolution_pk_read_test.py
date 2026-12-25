@@ -341,10 +341,6 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                             ('ts', pa.int64()), ('v', pa.string())])
         table = self._create('pk_rename_trailing_sequence', schema, 'partial-update', extra={
             'sequence.field': 'ts,',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
         })
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 'ts': [10], 'v': ['early']}, schema=schema))
@@ -370,10 +366,6 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                 name = 'pk_rename_conflicting_sequence_' + case
                 table = self._create(name, schema, 'partial-update', extra={
                     'sequence.field': sequence_field,
-                    'scan.native-plan.enabled': 'false',
-                    'read.native.enabled': 'false',
-                    'write.native.enabled': 'false',
-                    'commit.native.enabled': 'false',
                 })
                 for java_ts, python_ts, amount in [(10, 1, 100), (9, 99, 900)]:
                     self._write(table, pa.Table.from_pydict({
@@ -397,10 +389,6 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                             ('ts', pa.int64()), ('v', pa.string())])
         table = self._create('pk_rename_empty_sequence', schema, 'partial-update', extra={
             'sequence.field': 't0,ts',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
         })
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 't0': [5], 'ts': [10], 'v': ['high']}, schema=schema))
@@ -422,10 +410,6 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                             ('t0', pa.int64()), ('other_ts', pa.int64())])
         table = self._create(name, schema, 'partial-update', extra={
             'sequence.field': ' ts,t0',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
         })
         for ts, other_ts in [(10, 1), (9, 99)]:
             self._write(table, pa.Table.from_pydict(

@@ -29,22 +29,21 @@ from pypaimon.write.commit_message_serializer import (
 )
 
 
-def native_messages_supported(table, messages) -> bool:
+def validate_file_store_messages(table, messages):
+    from pypaimon.common.native_support import unsupported_native
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
                 or message.compact_index_adds or message.compact_index_deletes):
-            return False
+            unsupported_native("compaction commit messages")
         partition = tuple(message.partition)
         for file in message.new_files + message.changelog_files:
             if file.external_path:
                 continue
             expected = canonical_data_file_path(
                 table, partition, message.bucket, file.file_name)
-            if file.file_path:
-                if str(file.file_path) != expected:
-                    return False
-    return True
+            if file.file_path and str(file.file_path) != expected:
+                unsupported_native("non-canonical data file path")
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
@@ -139,16 +138,20 @@ def create_native_write_table(table):
     environment = table.catalog_environment
     if not is_rust_table(table) or type(environment) is not CatalogEnvironment:
         return None
-    if table.is_file_store_table and environment.catalog_loader and environment.supports_version_management:
+    from pypaimon_rust import TableType
+    if (environment.catalog_loader and environment.supports_version_management
+            and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
         return _native_rest_table(table) if _rest_catalog_supported(table) else None
     return _native_table(table, for_write=True)
 
 
 def to_native_commit_messages(table, messages):
-    if table.is_format_table:
+    from pypaimon_rust import TableType
+    if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import staged_files
         return staged_files(messages)
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
+    validate_file_store_messages(table, messages)
     # Convert the whole batch before any native mutation can begin.
     return [NativeCommitMessage.deserialize(
         serialize_commit_message(message, table.partition_keys_fields), version=14)
@@ -157,7 +160,8 @@ def to_native_commit_messages(table, messages):
 
 def from_native_commit_messages(table, messages):
     """Preserve staged files and decode file-store messages with Java v14."""
-    if table.is_format_table:
+    from pypaimon_rust import TableType
+    if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import format_messages
         return format_messages(messages)
     decoded = [deserialize_commit_message(
@@ -191,8 +195,6 @@ def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
     from pypaimon.execution.native.write.commit import NativeTableCommit
 
-    if not native_messages_supported(table, messages):
-        return None
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
     if native is None:
         return None

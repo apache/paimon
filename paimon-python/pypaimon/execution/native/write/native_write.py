@@ -73,7 +73,8 @@ class NativeTableWrite:
         self.static_partition = static_partition
         self._public_writer = None
         self._native_writer = native_writer
-        if table.is_format_table:
+        from pypaimon_rust import TableType
+        if table.table_type is TableType.FORMAT_TABLE:
             from pypaimon.execution.native.file_table import format_arrow_schema
             self._table_schema = format_arrow_schema(table.fields)
         else:
@@ -145,7 +146,8 @@ class NativeTableWrite:
         if isinstance(data, pa.RecordBatch):
             return writer.write_arrow_batch(data, bucket)
         # Cast a complete format table before writing its first batch.
-        if self.table.is_format_table or not data.num_rows:
+        from pypaimon_rust import TableType
+        if self.table.table_type is TableType.FORMAT_TABLE or not data.num_rows:
             data = self._prepare_native_arrow_data(data)
         for batch in data.to_batches():
             writer.write_arrow_batch(batch, bucket)
@@ -159,7 +161,8 @@ class NativeTableWrite:
         compatible = dict(check_top_level_nullability=False, allow_binary_compatibility=True,
                           check_nested_nullability=False)
         names = data.schema.names
-        if self.table.is_format_table:
+        from pypaimon_rust import TableType
+        if self.table.table_type is TableType.FORMAT_TABLE:
             if data.schema.equals(self._table_schema, check_metadata=True):
                 return data
             self.table.validate_write_columns(names)

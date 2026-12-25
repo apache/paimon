@@ -332,7 +332,7 @@ class DataEvolutionGlobalIndexCoverageTest(unittest.TestCase):
 
 class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_full_fallback_groups_are_pruned_before_split_packing(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (_GlobalIndexPlanningResult)
 
@@ -541,6 +541,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
 class PlanSnapshotFetchRegressionTest(
         BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+    catalog_options = {'native.enabled': False}
 
     table_options = {
         'row-tracking.enabled': 'true',
@@ -549,7 +550,7 @@ class PlanSnapshotFetchRegressionTest(
         'bucket': '-1',
     }
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_plan_accepts_row_ranges_without_bitmap(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -570,7 +571,7 @@ class PlanSnapshotFetchRegressionTest(
         self.assertEqual(
             [], read_builder.new_scan().with_row_ranges([]).plan().splits())
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_plan_fetches_latest_snapshot_only_once(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -599,7 +600,7 @@ class PlanSnapshotFetchRegressionTest(
                 "duplicate from #7513: manifest_scanner + "
                 "DataEvolutionGlobalIndexScanner.create both fetch independently.")
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_index_scan_rejects_missing_dynamic_snapshot(self):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             DataEvolutionGlobalIndexScanner)
@@ -609,7 +610,7 @@ class PlanSnapshotFetchRegressionTest(
         with self.assertRaisesRegex(ValueError, "Snapshot id '42'"):
             DataEvolutionGlobalIndexScanner.create(table, predicate=predicate)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_time_travel_plan(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(

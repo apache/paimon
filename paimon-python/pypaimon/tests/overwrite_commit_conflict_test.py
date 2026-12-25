@@ -89,7 +89,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.close()
         tc.close()
 
-    @pytest.mark.python_commit
+    @pytest.mark.python_only
     def test_repeated_file_delete_reports_partition_and_bucket(self):
         builder = self.table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()

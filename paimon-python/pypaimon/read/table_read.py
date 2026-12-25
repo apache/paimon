@@ -51,6 +51,8 @@ def _widened_numeric_type(old, new):
 class TableRead(source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
+    _schema_for_read = staticmethod(read_arrow_schema)
+
     # Cap peak concurrent BLOB range reads across the whole parallel read:
     # split workers (P) each allow blob_parallelism (B) in-flight reads, so
     # peak connections ~= P*B. Shrink per-reader B to keep the product bounded.
@@ -70,8 +72,14 @@ class TableRead(source.TableRead):
             check_sequence_field_valid(table)
         self.table: "Table" = table
         if table.options.native_read_enabled():
+            from pypaimon_rust import TableType
             from pypaimon.execution.native.read.table_read import NativeTableRead
+            from pypaimon.table.table_factory import is_rust_table
             self._reader_type = NativeTableRead
+            if is_rust_table(table) and table.table_type is TableType.OBJECT_TABLE:
+                # Directory entries have fixed metadata fields with no schema evolution.
+                from pypaimon.schema.data_types import PyarrowFieldParser
+                self._schema_for_read = PyarrowFieldParser.from_paimon_schema
         else:
             from pypaimon.execution.python.read.merge_engine_support import validate_read
             from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -351,12 +359,7 @@ class TableRead(source.TableRead):
     def _output_arrow_schema(self, splits=None, *, schema=None):
         """Apply authorization and projection to the supplied or default read schema."""
         if schema is None:
-            if self.table.is_object_table:
-                # Directory entries have fixed metadata fields with no schema evolution.
-                from pypaimon.schema.data_types import PyarrowFieldParser
-                schema = PyarrowFieldParser.from_paimon_schema(self.read_type)
-            else:
-                schema = read_arrow_schema(self.read_type)
+            schema = self._schema_for_read(self.read_type)
         masks = set()
         if splits:
             for split in splits:

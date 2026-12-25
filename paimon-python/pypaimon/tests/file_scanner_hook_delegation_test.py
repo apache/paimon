@@ -32,8 +32,7 @@ from pypaimon.tests import read_backend_retention_test as retention
 search_table = retention.search_table
 _forbid_native = retention._forbid_native
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _scanner(builder, method, wrapper, calls, before=None, after=None):
@@ -89,7 +88,7 @@ def _plan(result, method):
 def _table(search_table):
     # Planning remains opted into Native. The custom Python operation must
     # retain its backend even when it calls the ordinary public base method.
-    return search_table.copy_without_time_travel({'read.native.enabled': 'false'})
+    return search_table.copy_without_time_travel({})
 
 
 def _assert_rows(builder, result, method, expected_ids=(1, 2)):
@@ -172,7 +171,7 @@ def test_raw_base_delegate_still_requires_unrestricted_authorization(search_tabl
 def test_scanner_wrapper_can_reconfigure_limit_before_calling_base(search_table, method, wrapper, entry):
     table = _table(search_table).copy_without_time_travel({
         'deletion-vectors.enabled': 'false', 'source.split.target-size': '1 b'})
-    retention._write(table.copy_without_time_travel({'scan.native-plan.enabled': 'false'}), pa.table({
+    retention._write(table.copy_without_time_travel({}), pa.table({
         'id': pa.array([3], pa.int32()), 'text': ['third'],
         'embedding': pa.array([[2., 0.]], pa.list_(pa.float32())),
     }))

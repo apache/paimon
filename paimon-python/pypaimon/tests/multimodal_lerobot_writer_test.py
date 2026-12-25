@@ -90,7 +90,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_selects_companion_writers_on_create_and_reopen(self):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table

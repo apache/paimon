@@ -67,7 +67,7 @@ def test_structured_conflict_survives_worker_serialization(from_entry):
 
 
 @pytest.mark.parametrize('batch', [False, True])
-def test_native_commit_translates_only_typed_row_id_conflicts(batch):
+def test_commit_translates_only_typed_row_id_conflicts(batch):
     from pypaimon.execution.native.write.commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
@@ -92,7 +92,7 @@ def test_native_commit_translates_only_typed_row_id_conflicts(batch):
 
 @pytest.mark.parametrize('opaque_message', ['unknown commit result', 'Row ID existence conflict: not a typed error'])
 @pytest.mark.parametrize('native_available', [False, True])
-def test_native_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_available):
+def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_available):
     from pypaimon.execution.native.write.commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
@@ -110,7 +110,7 @@ def test_native_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_a
 
 
 @pytest.mark.parametrize('refuse', [False, True])
-def test_native_logical_check_never_constructs_python_commit_or_replays(refuse):
+def test_logical_check_never_constructs_python_commit_or_replays(refuse):
     message = CommitMessage((), 0, [_make_entry('staged.parquet', first_row_id=0).file], check_from_snapshot=1)
     table = Mock()
     table.options.native_commit_enabled.return_value = True
@@ -140,7 +140,7 @@ def test_native_logical_check_never_constructs_python_commit_or_replays(refuse):
 
 
 @pytest.mark.parametrize('failure', [PermissionError('grant refused'), ValueError('unknown transport failure')])
-def test_native_check_preparation_errors_are_never_replayed(failure):
+def test_check_preparation_errors_are_never_replayed(failure):
     table = Mock()
     table.options.native_commit_enabled.return_value = True
     message = CommitMessage((), 0, [], check_from_snapshot=1)
@@ -185,9 +185,7 @@ def test_pure_logical_check_uses_history_without_a_publisher(tmp_path):
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('name', pa.string())]), options={
-            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false'}), False)
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -260,7 +258,7 @@ import pypaimon.ray.row_id_conflict_rewriter
     subprocess.run([sys.executable, '-c', program], check=True)
 
 
-def test_native_logical_check_does_not_import_python_execution():
+def test_logical_check_does_not_import_python_execution():
     import subprocess
 
     program = '''
@@ -279,7 +277,9 @@ class NativeMessage:
     def deserialize(payload, version):
         assert isinstance(payload, bytes) and payload and version == 14
         return NativeMessage()
+from pypaimon_rust import TableType
 runtime = ModuleType('pypaimon_rust')
+runtime.TableType = TableType
 runtime.datafusion = ModuleType('pypaimon_rust.datafusion')
 runtime.datafusion.CommitMessage = NativeMessage
 sys.modules['pypaimon_rust'] = runtime

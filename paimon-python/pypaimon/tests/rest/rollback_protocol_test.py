@@ -73,9 +73,6 @@ def catalog(transport):
         'metastore': 'rest', 'uri': 'http://127.0.0.1:1', 'warehouse': 'warehouse',
         'prefix': 'rollback-test', 'token.provider': 'bear', 'token': 'test-token',
         'data-token.enabled': 'false',
-        # This suite spies on requests.Session.send. Native wire behavior is
-        # covered by the real HTTP Native version-management tests.
-        'read.native.enabled': 'false', 'write.native.enabled': 'false',
     })), config_required=False)
 
 

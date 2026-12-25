@@ -39,7 +39,7 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.write.commit_message import CommitMessage
 
 
-_PLANNERS = ['python', pytest.param('native', marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_PLANNERS = ['python', pytest.param('native', marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
     reason='pypaimon-rust>=0.4.0 required for native DV paths')])]
 
@@ -49,8 +49,7 @@ def _table(tmp_path, layout, first_partition='a', partition_type=None, legacy_pa
     catalog.create_database('db', True)
     options = {
         'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'scan.native-plan.enabled': 'false',
-        'index-file-in-data-file-dir': str(layout.startswith('bucket')).lower(),
+        'deletion-vectors.enabled': 'true', 'index-file-in-data-file-dir': str(layout.startswith('bucket')).lower(),
         'partition.legacy-name': str(legacy_partition_name).lower(),
     }
     if layout == 'bucket-external':
@@ -180,7 +179,7 @@ def test_bucket_dv_requires_java_directory(tmp_path, planner, wrong_directory):
 
 @pytest.mark.parametrize('file_uri', [False, True])
 @pytest.mark.parametrize('escaped_root', [False, True])
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_floating_bucket_dv_does_not_search_python_directory(tmp_path, file_uri, escaped_root):
     if escaped_root:
         tmp_path = tmp_path / 'root%2Fdir'

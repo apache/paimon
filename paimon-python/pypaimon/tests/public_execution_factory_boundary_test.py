@@ -27,27 +27,24 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
-def _search_table(path, native):
+def _search_table(path):
     catalog = CatalogFactory.create({'warehouse': str(path)})
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': str(native).lower()}), False)
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     return catalog.get_table('default.search')
 
 
 @pytest.mark.parametrize('kind', ['vector', 'batch-vector', 'full-text'])
 @pytest.mark.parametrize('phase', ['scan', 'read'])
-@pytest.mark.parametrize('native', [False, True])
-def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, native):
-    table = _search_table(tmp_path, native)
+def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
+    table = _search_table(tmp_path)
+    native = isinstance(table, RustTable)
     query = [1.0, 2.0]
     if kind == 'vector':
         builder = (VectorSearchBuilderImpl(table).with_vector_column('embedding')
@@ -100,7 +97,7 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, nat
             assert (captured._query_vector if kind == 'vector' else captured._query_vectors[0]) == [1.0, 2.0]
 
 
-def test_native_search_factories_do_not_import_python_execution(tmp_path):
+def test_search_factories_do_not_import_python_execution(tmp_path):
     source = r"""
 import importlib.abc
 import sys
@@ -182,8 +179,7 @@ def test_python_row_key_factory_preserves_per_row_contract(tmp_path, bucket, pri
     arrow_schema = pa.schema([('id', pa.int32()), ('p', pa.string())])
     catalog.create_table('default.keys', Schema.from_pyarrow_schema(
         arrow_schema, primary_keys=primary_keys, partition_keys=['p'], options={
-            'bucket': bucket, 'write.native.enabled': 'true', 'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'commit.native.enabled': 'false'}), False)
+            'bucket': bucket}), False)
     table = catalog.get_table('default.keys')
     rows = pa.record_batch([pa.array([1, 2], pa.int32()), pa.array(['a', 'a'])], schema=arrow_schema)
     with patch('pypaimon.execution.native.runtime.native_runtime_available',

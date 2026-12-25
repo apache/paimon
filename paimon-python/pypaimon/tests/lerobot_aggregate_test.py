@@ -3292,8 +3292,8 @@ def test_stale_read_rejects_widened_columns(setup, native, column):
         add_frame_feature(uri, "score", dtype, [value] * 5)
         add_frame_feature(uri, "joints", dtype, [[value, 2]] * 5, (2,))
     conn.load_from_lerobot("merged", narrow, tag_name="before")
-    backend = str(native).lower()
-    options = {"scan.native-plan.enabled": backend, "read.native.enabled": backend}
+    str(native).lower()
+    options = {}
     old = conn.get_table("merged_frames").copy(options)
     builder = old.raw_table.new_read_builder().with_projection([column])
     old_splits = builder.new_scan().plan().splits()

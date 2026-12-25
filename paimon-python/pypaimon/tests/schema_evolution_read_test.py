@@ -61,8 +61,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution(self):
         # schema 0
         pa_schema = pa.schema([
@@ -133,8 +132,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         }, schema=pa_schema)
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution_type(self):
         # schema 0
         pa_schema = pa.schema([
@@ -443,8 +441,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         entries = PythonTableScan(new_scan)._file_scanner().read_manifest_entries(manifest_files)
         self.assertEqual(1, len(entries))  # verify scan filter success for schema evolution
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution_with_read_filter(self):
         # schema 0
         pa_schema = pa.schema([
@@ -922,7 +919,7 @@ def test_cross_schema_filter_runs_after_field_id_mapping(tmp_path, file_format, 
         catalog.alter_table('default.t', [SchemaChange.drop_column('v')], False)
         catalog.alter_table('default.t', [SchemaChange.add_column('v', AtomicType('STRING'))], False)
         latest_rows = [{'k': 3, 'v': 'b'}, {'k': 4, 'v': None}]
-    table = catalog.get_table('default.t').copy({'scan.native-plan.enabled': 'false'})
+    table = catalog.get_table('default.t')
     write(table, latest_rows)
     # Read an unfiltered plan so manifest statistics cannot hide a reader bug.
     splits = table.new_read_builder().new_scan().plan().splits()

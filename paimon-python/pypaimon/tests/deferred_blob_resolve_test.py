@@ -111,7 +111,7 @@ class _PayloadAuthResult(TableQueryAuthResult):
             batch.column("payload"), self._expected_payload)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class DeferredBlobResolveTest(unittest.TestCase):
 
     @classmethod
@@ -615,7 +615,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         )
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize("options, expected_ranges", [
     ({}, [(0, 10)]),
     ({"file-io.read-coalesce.max-gap": "0b"}, [(0, 6), (8, 2)]),

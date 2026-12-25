@@ -337,7 +337,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_failed_changelog_write_leaves_nothing_to_commit(self):
         """A data file and its changelog are committed together or not at all.
 

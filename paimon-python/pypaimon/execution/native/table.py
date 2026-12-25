@@ -29,25 +29,29 @@ from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptio
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
-def _native_blob_view_supported(table, read_names) -> bool:
+def validate_native_blob_view(table, read_names):
     """A BLOB view needs a catalog that Rust can reconstruct on the worker."""
     if (not (table.options.blob_view_fields() & set(read_names))
             or not table.options.blob_view_resolve_enabled()):
-        return True
+        return
+
+    from pypaimon.common.native_support import unsupported_native
     environment = getattr(table, 'catalog_environment', None)
     loader = getattr(environment, 'catalog_loader', None)
-    if loader is not None:
-        metastore = _catalog_metastore(loader)
-        if metastore == 'filesystem':
-            from pypaimon.catalog.rust_catalog import native_file_io_supported
-            return native_file_io_supported(table.file_io)
-        return metastore == 'rest'
-    # A catalogless resolved table has no context to resolve views, so native and
-    # Python both retain the view struct values. If a catalog context is retained
-    # without a loader, Python can resolve through it but Rust from_resolved_schema
-    # cannot. Reject that execution mode.
-    catalog_context = getattr(environment, 'catalog_context', None)
-    return catalog_context() is None if callable(catalog_context) else True
+    if loader is None:
+        # With no catalog context, both readers retain the view struct.
+        context = getattr(environment, 'catalog_context', None)
+        if callable(context) and context() is not None:
+            unsupported_native("BLOB view resolution without a catalog loader")
+        return
+    metastore = _catalog_metastore(loader)
+    if metastore == 'rest':
+        return
+    if metastore == 'filesystem':
+        from pypaimon.catalog.rust_catalog import native_file_io_supported
+        if native_file_io_supported(table.file_io):
+            return
+    unsupported_native("BLOB view resolution with this catalog or FileIO")
 
 
 def _catalog_metastore(loader) -> Optional[str]:
@@ -133,7 +137,7 @@ def _native_option_changes(overrides):
 
 def copy_native_table(table, overrides, applied, *, resolve):
     """Apply overrides in Rust without reopening storage for a schema-only copy."""
-    from pypaimon_rust import TableSchema as NativeSchema
+    from pypaimon_rust import TableSchema as NativeSchema, TableType
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 
@@ -144,7 +148,7 @@ def copy_native_table(table, overrides, applied, *, resolve):
     if select_schema:
         overrides = applied
     changes = _native_option_changes(overrides)
-    if table.is_file_store_table and not select_schema:
+    if not select_schema and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
         schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
         return TableSchema.from_json(schema.to_json()), None
     native = _native_table(table).copy(changes)
@@ -160,7 +164,7 @@ def _resolved_schema(table, *, for_write=False) -> dict:
         # such as "on" unchanged would disable authorization in Rust.
         options['query-auth.enabled'] = _option_value_to_string(OptionsUtils.convert_to_boolean(
             table.table_schema.options['query-auth.enabled']))
-    if for_write and table.is_file_store_table:
+    if for_write:
         # Rust and Python have the same defaults. Only normalize explicit
         # boolean spellings such as "off" before handing them to the writer.
         for key in ('dynamic-partition-overwrite', 'snapshot.ignore-empty-commit',

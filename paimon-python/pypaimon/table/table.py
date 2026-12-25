@@ -69,9 +69,6 @@ class Table(ABC):
     options: TableOptions
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
-    is_file_store_table: bool = False
-    is_format_table: bool = False
-    is_object_table: bool = False
 
     def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment, *, native):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
@@ -168,8 +165,7 @@ class Table(ABC):
         return self.metadata_reader()._create_external_paths()
 
     def _require_file_store(self, operation):
-        if not self.is_file_store_table:
-            raise self._unsupported(operation)
+        raise self._unsupported(operation)
 
     def _unsupported(self, operation: str) -> NotImplementedError:
         return NotImplementedError("%s does not support %s." % (type(self).__name__, operation))

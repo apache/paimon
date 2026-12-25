@@ -398,16 +398,16 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
     assert_dataset_uuids(conn, "empty", 1)
 
 
-@pytest.mark.python_commit
+@pytest.mark.python_only
 @pytest.mark.parametrize("append_only", [False, True])
 @pytest.mark.parametrize("outcome", [
     "delayed", "published", "published-retry", "fence-rejected", "fence-lost-response", "rollback-failed",
 ])
-def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, native_rest_catalog, append_only, outcome):
+def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, rest_client, append_only, outcome):
     from pypaimon.multimodal.connection import MultimodalConnection
     from pypaimon.multimodal.lerobot.dataset import _read_arrow
 
-    conn, uri = precreated(tmp_path, connection=MultimodalConnection(native_rest_catalog))
+    conn, uri = precreated(tmp_path, connection=MultimodalConnection(rest_client))
     if append_only:
         for component in ("episodes", "datasets"):
             name = conn._identifier("empty_" + component)

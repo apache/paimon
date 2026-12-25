@@ -32,7 +32,7 @@ from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.generic_row import GenericRow
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.mark.parametrize('prefix_filter', [False, True], ids=['generic', 'filtered-block'])

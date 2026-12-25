@@ -23,200 +23,100 @@ from pathlib import Path
 import pytest
 
 
-_NATIVE_PLAN_ENV = "PYPAIMON_TEST_NATIVE_PLAN"
-_NATIVE_READ_ENV = "PYPAIMON_TEST_NATIVE_READ"
-_NATIVE_WRITE_ENV = "PYPAIMON_TEST_NATIVE_WRITE"
-_NATIVE_UPDATE_ENV = "PYPAIMON_TEST_NATIVE_UPDATE"
-_NATIVE_COMMIT_ENV = "PYPAIMON_TEST_NATIVE_COMMIT"
 _EXECUTION_ENV = "PYPAIMON_TEST_EXECUTION"
-_native_plan_count = 0
-_native_read_count = 0
-_native_write_count = 0
-_native_commit_count = 0
-_native_update_counts = dict.fromkeys(('row_id', 'grouped', 'predicate', 'upsert', 'incremental', 'merge', 'shard'), 0)
-_force_native_for_test = False
-_force_native_read_for_test = False
-_force_native_write_for_test = False
-_force_native_commit_for_test = False
-_force_native_update_for_test = False
+_counts = {}
 
 
 @pytest.fixture
-def native_rest_catalog(tmp_path):
-    """A local REST catalog for native writer and committer integration tests."""
-    import uuid
-
+def rest_catalog(tmp_path):
+    """Run client operations against the REST server using this session's catalog."""
     from pypaimon import CatalogFactory
     from pypaimon.api.api_response import ConfigResponse
     from pypaimon.api.auth import BearTokenAuthProvider
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
-    token = str(uuid.uuid4())
-    server = RESTCatalogServer(
-        data_path=str(tmp_path), auth_provider=BearTokenAuthProvider(token),
-        config=ConfigResponse(defaults={'prefix': 'native-test'}), warehouse='warehouse')
+    server = RESTCatalogServer(str(tmp_path), BearTokenAuthProvider('test-token'),
+                               ConfigResponse(defaults={'prefix': 'native-test'}), 'warehouse')
     server.start()
     try:
-        from pypaimon.execution.native.runtime import native_runtime_available
         catalog = CatalogFactory.create({
-            'native.enabled': native_runtime_available(),
             'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
-            'token.provider': 'bear', 'token': token, 'data-token.enabled': 'false'})
+            'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
         catalog.create_database('default', True)
-        yield catalog
+        yield catalog, server
     finally:
         server.shutdown()
 
 
-def _native_enabled(key):
-    return os.environ.get(key, "1" if os.environ.get(_EXECUTION_ENV) == "native" else "0") == "1"
-
-
-def _native_plan_enabled():
-    return _native_enabled(_NATIVE_PLAN_ENV)
-
-
-def _native_read_enabled():
-    return _native_enabled(_NATIVE_READ_ENV)
-
-
-def _native_write_enabled():
-    return _native_enabled(_NATIVE_WRITE_ENV)
-
-
-def _native_commit_enabled():
-    return _native_enabled(_NATIVE_COMMIT_ENV)
-
-
-def _native_update_enabled():
-    return _native_enabled(_NATIVE_UPDATE_ENV)
+@pytest.fixture
+def rest_client(rest_catalog):
+    return rest_catalog[0]
 
 
 def pytest_configure(config):
-    config.addinivalue_line(
-        "markers", "python_plan: keep Python planner assertions on the Python lane")
-    config.addinivalue_line(
-        "markers", "python_read: keep Python reader assertions on the Python lane")
-    config.addinivalue_line(
-        "markers", "native_plan: exercise the released Rust runtime in Native CI")
-    config.addinivalue_line(
-        "markers", "execution_defaults: exercise product defaults without CI backend overrides")
-    config.addinivalue_line(
-        "markers", "mixed_execution: choose backends independently in execution protocol tests")
-    config.addinivalue_line(
-        "markers", "python_write: keep Python writer assertions on the Python lane")
-    config.addinivalue_line(
-        "markers", "python_commit: keep Python committer assertions on the Python lane")
-    if _native_plan_enabled():
-        from pypaimon.execution.native.read.plan import NativeTableScan
+    config.addinivalue_line("markers", "python_only: exercise Python implementation details")
+    config.addinivalue_line("markers", "execution_defaults: exercise product defaults without CI overrides")
+    execution = os.environ.get(_EXECUTION_ENV)
+    if execution not in (None, "native", "python"):
+        raise pytest.UsageError("PYPAIMON_TEST_EXECUTION must be native or python")
+    if execution == "native" and "PYPAIMON_CI_SHARD" in os.environ:
+        _track_operations()
 
-        original_plan = NativeTableScan._plan
 
-        def tracked_plan(self, *args, **kwargs):
-            global _native_plan_count
-            plan = original_plan(self, *args, **kwargs)
-            if plan is not None and _force_native_for_test:
-                _native_plan_count += 1
-            return plan
+def _track(cls, method, operation, exercised):
+    original = getattr(cls, method)
 
-        NativeTableScan._plan = tracked_plan
+    @wraps(original)
+    def tracked(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if exercised(self, result, *args, **kwargs):
+            _counts[operation] = _counts.get(operation, 0) + 1
+        return result
 
-        from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+    setattr(cls, method, tracked)
 
-        original_stream_plan = StreamTableScan.plan
 
-        def tracked_stream_plan(self, *args, **kwargs):
-            global _native_plan_count
-            plan = original_stream_plan(self, *args, **kwargs)
-            if plan is not None and _force_native_for_test:
-                _native_plan_count += 1
-            return plan
+def _track_operations():
+    """Observe successful operations without changing the selected backend."""
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+    from pypaimon.execution.native.read.table_read import NativeTableRead
+    from pypaimon.execution.native.write.native_merge_into import NativeTableMergeInto
+    from pypaimon.execution.native.write.native_update import (
+        NativeBatchTableUpdate, NativePredicateTableUpdate, NativeTableUpdateByRowId,
+        NativeTableUpsert, NativeShardTableUpdator,
+    )
+    from pypaimon.execution.native.write.native_write import NativeTableWrite
+    from pypaimon.write.table_commit import TableCommit
 
-        StreamTableScan.plan = tracked_stream_plan
+    def prepared(owner, result, *args, **kwargs):
+        return result is not None
 
-    if _native_read_enabled():
-        from pypaimon.execution.native.read.table_read import NativeTableRead
+    def read(owner, result, splits, *args, **kwargs):
+        return result is not None and splits
 
-        original_read = NativeTableRead.read_batches
+    def written(owner, result, data, *args, **kwargs):
+        return owner._native_writer is not None and data.num_rows
 
-        @wraps(original_read)
-        def tracked_read(self, splits, *args, **kwargs):
-            global _native_read_count
-            batches = original_read(self, splits, *args, **kwargs)
-            if batches is not None and splits and _force_native_read_for_test:
-                _native_read_count += 1
-            return batches
+    def updated(owner, messages, *args, **kwargs):
+        return messages
 
-        NativeTableRead.read_batches = tracked_read
-
-    if _native_write_enabled():
-        from pypaimon.execution.native.write.native_write import NativeTableWrite
-
-        def track_write(method):
-            original_write = getattr(NativeTableWrite, method)
-
-            @wraps(original_write)
-            def tracked_write(self, data, *args, **kwargs):
-                global _native_write_count
-                native = self._native_writer is not None
-                result = original_write(self, data, *args, **kwargs)
-                if native and data.num_rows and _force_native_write_for_test:
-                    _native_write_count += 1
-                return result
-
-            setattr(NativeTableWrite, method, tracked_write)
-
-        track_write('write_arrow_batch')
-
-    if _native_commit_enabled():
-        from pypaimon.write.table_commit import TableCommit
-
-        original_prepare = TableCommit._prepare_native_commit
-
-        def tracked_prepare(self, messages, *args, **kwargs):
-            global _native_commit_count
-            prepared = original_prepare(self, messages, *args, **kwargs)
-            if prepared is not None and _force_native_commit_for_test:
-                _native_commit_count += 1
-            return prepared
-
-        TableCommit._prepare_native_commit = tracked_prepare
-
-    if _native_update_enabled():
-        from pypaimon.execution.native.write.native_merge_into import NativeTableMergeInto
-        from pypaimon.execution.native.write.native_update import (
-            NativeBatchTableUpdate, NativePredicateTableUpdate,
-            NativeTableUpdateByRowId, NativeTableUpsert, NativeShardTableUpdator,
-        )
-
-        def track_update(cls, method, kind):
-            original = getattr(cls, method)
-
-            def tracked(self, *args, **kwargs):
-                messages = original(self, *args, **kwargs)
-                if messages and _force_native_update_for_test:
-                    _native_update_counts[kind] += 1
-                return messages
-
-            setattr(cls, method, tracked)
-
-        track_update(NativeBatchTableUpdate, 'update_by_arrow_with_row_id', 'row_id')
-        track_update(NativeBatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'grouped')
-        track_update(NativePredicateTableUpdate, 'update', 'predicate')
-        track_update(NativeTableUpsert, 'upsert', 'upsert')
-        track_update(NativeTableUpdateByRowId, 'update_columns', 'incremental')
-        track_update(NativeTableMergeInto, 'prepare_commit', 'merge')
-        track_update(NativeShardTableUpdator, 'prepare_commit', 'shard')
+    _track(NativeTableScan, '_plan', 'plan', prepared)
+    _track(StreamTableScan, 'plan', 'plan', prepared)
+    _track(NativeTableRead, 'read_batches', 'read', read)
+    _track(NativeTableWrite, 'write_arrow_batch', 'write', written)
+    _track(TableCommit, '_prepare_native_commit', 'commit', prepared)
+    _track(NativeBatchTableUpdate, 'update_by_arrow_with_row_id', 'update.row_id', updated)
+    _track(NativeBatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', updated)
+    _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)
+    _track(NativeTableUpsert, 'upsert', 'update.upsert', updated)
+    _track(NativeTableUpdateByRowId, 'update_columns', 'update.incremental', updated)
+    _track(NativeTableMergeInto, 'prepare_commit', 'update.merge', updated)
+    _track(NativeShardTableUpdator, 'prepare_commit', 'update.shard', updated)
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_collection_modifyitems(config, items):
-    if not _native_plan_enabled():
-        skip_native = pytest.mark.skip(reason="native plan tests run in Native CI")
-        for item in items:
-            if item.get_closest_marker("native_plan") is not None:
-                item.add_marker(skip_native)
-
     # Shard the same set of test cases pytest would run after marker selection.
     yield
     shard = os.environ.get("PYPAIMON_CI_SHARD")
@@ -230,14 +130,19 @@ def pytest_collection_modifyitems(config, items):
         config.hook.pytest_deselected(items=deselected)
 
 
+def _catalog_default(execution):
+    from pypaimon.common.options.config_options import ConfigOptions
+    return ConfigOptions.key("native.enabled").boolean_type().default_value(execution == "native")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def catalog_execution_default():
-    # unittest.setUpClass may open a catalog before function fixtures run.
+    # unittest.setUpClass can open a catalog before function fixtures run.
     from pypaimon.common.options.config import CatalogOptions
-    from pypaimon.common.options.config_options import ConfigOptions
     default = CatalogOptions.NATIVE_ENABLED
-    if os.environ.get(_EXECUTION_ENV) == "python":
-        CatalogOptions.NATIVE_ENABLED = ConfigOptions.key("native.enabled").boolean_type().default_value(False)
+    execution = os.environ.get(_EXECUTION_ENV)
+    if execution:
+        CatalogOptions.NATIVE_ENABLED = _catalog_default(execution)
     try:
         yield default
     finally:
@@ -245,117 +150,27 @@ def catalog_execution_default():
 
 
 @pytest.fixture(autouse=True)
-def enable_native_backends(request, monkeypatch, catalog_execution_default):
-    global _force_native_for_test, _force_native_read_for_test
-    global _force_native_write_for_test, _force_native_commit_for_test
-    global _force_native_update_for_test
-    if request.node.get_closest_marker("execution_defaults") is not None:
-        from pypaimon.common.options.config import CatalogOptions
-        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", catalog_execution_default)
-        yield
-        return
-    python_plan = request.node.get_closest_marker("python_plan") is not None
-    python_read = request.node.get_closest_marker("python_read") is not None
-    python_write = request.node.get_closest_marker("python_write") is not None
-    python_commit = request.node.get_closest_marker("python_commit") is not None
-    if python_plan or python_read or python_write or python_commit:
-        # Python hooks must be selected before the catalog constructs its tables.
-        from pypaimon.common.options.config import CatalogOptions
-        from pypaimon.common.options.config_options import ConfigOptions
-        python_default = ConfigOptions.key("native.enabled").boolean_type().default_value(False)
-        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", python_default)
-    # request.path requires pytest 7; Python 3.6 uses pytest 6.
-    native_plan_test = os.path.basename(request.node.location[0]) in (
-        "native_plan_test.py", "native_plan_integration_test.py",
-        "native_plan_capabilities_test.py")
-    force_plan = _native_plan_enabled() and not python_plan and not native_plan_test
-    force_read = (_native_read_enabled() and not python_plan and not python_read
-                  and not native_plan_test)
-    force_write = _native_write_enabled() and not python_write
-    force_commit = _native_commit_enabled() and not python_commit
-    force_update = _native_update_enabled() and not python_write
-    from pypaimon.common.options.core_options import CoreOptions
+def catalog_for_test(request, monkeypatch, catalog_execution_default):
+    from pypaimon.common.options.config import CatalogOptions
+    for marker in request.node.iter_markers():
+        if marker.name == "python_only":
+            monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", _catalog_default("python"))
+            break
+        if marker.name == "execution_defaults":
+            monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", catalog_execution_default)
+            break
 
-    python_execution = os.environ.get(_EXECUTION_ENV) == "python"
-    # Backend tests exercise combinations such as a Python writer and a Rust committer.
-    # Keep the per-stage switches local to those tests. Product defaults are tested
-    # separately with execution_defaults, including tables carrying old options.
-    mixed = (python_plan or python_read or python_write or python_commit
-             or request.node.get_closest_marker("native_plan") is not None
-             or request.node.get_closest_marker("mixed_execution") is not None)
 
-    def select_backend(stage, key, python_only):
-        if not mixed and not python_execution:
-            return
-        from pypaimon.common.options.config_options import ConfigOptions
-        option = ConfigOptions.key(key).boolean_type().default_value(False)
-        original = getattr(CoreOptions, "native_" + stage + "_enabled")
-
-        def enabled(self, default=None):
-            if mixed and self.options.contains(option):
-                return self.options.get(option)
-            if python_only:
-                return False
-            if python_execution and self._native_execution is None:
-                return False
-            return original(self, default)
-
-        monkeypatch.setattr(CoreOptions, "native_" + stage + "_enabled", enabled)
-
-    select_backend("plan", "scan.native-plan.enabled", python_plan)
-    select_backend("read", "read.native.enabled", python_plan or python_read)
-    select_backend("write", "write.native.enabled", python_write)
-    select_backend("commit", "commit.native.enabled", python_commit)
-    _force_native_for_test = force_plan
-    _force_native_read_for_test = force_read
-    _force_native_write_for_test = force_write
-    _force_native_commit_for_test = force_commit
-    _force_native_update_for_test = force_update
-    try:
-        yield
-    finally:
-        _force_native_for_test = False
-        _force_native_read_for_test = False
-        _force_native_write_for_test = False
-        _force_native_commit_for_test = False
-        _force_native_update_for_test = False
+@pytest.fixture
+def python_catalog(request):
+    """Reopen a unittest class's shared warehouse for Python implementation tests."""
+    from pypaimon import CatalogFactory
+    options = request.instance.catalog.catalog_context.options.to_map()
+    request.instance.catalog = CatalogFactory.create({**options, 'native.enabled': False})
 
 
 def pytest_sessionfinish(session, exitstatus):
-    if exitstatus == 0:
-        report = getattr(session.config, "paimon_shard_report", None)
-        if report is not None:
-            report["native"] = {
-                "plan": _native_plan_count,
-                "read": _native_read_count,
-                "write": _native_write_count,
-                "commit": _native_commit_count,
-            }
-            report["native"].update(("update." + kind, count) for kind, count in _native_update_counts.items())
-            Path(os.environ["PYPAIMON_CI_SHARD_REPORT"]).write_text(json.dumps(report), encoding="utf-8")
-            return
-        if ((_native_plan_enabled() and _native_plan_count == 0)
-                or (_native_read_enabled() and _native_read_count == 0)
-                or (_native_write_enabled() and _native_write_count == 0)
-                or (_native_update_enabled() and not all(_native_update_counts.values()))
-                or (_native_commit_enabled() and _native_commit_count == 0)):
-            session.exitstatus = pytest.ExitCode.TESTS_FAILED
-
-
-def pytest_terminal_summary(terminalreporter):
-    if _native_plan_enabled():
-        terminalreporter.write_line(
-            "native plans exercised: %d" % _native_plan_count)
-    if _native_read_enabled():
-        terminalreporter.write_line(
-            "native reads exercised: %d" % _native_read_count)
-    if _native_write_enabled():
-        terminalreporter.write_line(
-            "native writes exercised: %d" % _native_write_count)
-    if _native_commit_enabled():
-        terminalreporter.write_line(
-            "native commits exercised: %d" % _native_commit_count)
-    if _native_update_enabled():
-        terminalreporter.write_line(
-            "native updates exercised: " + ', '.join(
-                '%s=%d' % item for item in _native_update_counts.items()))
+    report = getattr(session.config, "paimon_shard_report", None)
+    if report is not None and exitstatus == 0:
+        report["native"] = _counts
+        Path(os.environ["PYPAIMON_CI_SHARD_REPORT"]).write_text(json.dumps(report), encoding="utf-8")

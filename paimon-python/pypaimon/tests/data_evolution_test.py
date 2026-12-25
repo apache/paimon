@@ -415,7 +415,7 @@ class DataEvolutionTest(unittest.TestCase):
             "Full set b mismatch",
         )
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_multiple_appends(self):
         simple_pa_schema = pa.schema([
             ('f0', pa.int32()),
@@ -669,7 +669,7 @@ class DataEvolutionTest(unittest.TestCase):
 
     def test_empty_projection_after_partial_write(self):
         table = self._create_filter_test_table("default.empty_projection")
-        rb = table.copy({"read.native.enabled": "false"}).new_read_builder().with_projection([])
+        rb = table.new_read_builder().with_projection([])
         self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (3, 0))
 
     def test_with_filter(self):

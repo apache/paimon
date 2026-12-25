@@ -131,9 +131,6 @@ class TestTimeTravelSchemaEvolution:
         table = self._create(fields, {
             'row-tracking.enabled': 'false',
             'data-evolution.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
         })
         self._write(table, row)
         table.create_tag('base', 1)
@@ -376,11 +373,11 @@ class TestTimeTravelSchemaEvolution:
         assert main.table_schema.options['file.compression'] == 'none'
 
     @pytest.mark.parametrize('external', [False, True])
-    def test_branch_copy_loads_rest_branch_metadata(self, native_rest_catalog, external):
+    def test_branch_copy_loads_rest_branch_metadata(self, rest_client, external):
         from pypaimon.common.file_io import FileIO
         from pypaimon.schema.schema_manager import SchemaManager
 
-        catalog = native_rest_catalog
+        catalog = rest_client
         name = 'default.branch_copy'
         fields = [DataField(0, 'id', AtomicType('INT'))]
         options = {}
@@ -408,8 +405,8 @@ class TestTimeTravelSchemaEvolution:
         assert switched.catalog_environment.uuid is None
         assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 
-    def test_branch_copy_rejects_relocated_rest_table(self, native_rest_catalog):
-        catalog = native_rest_catalog
+    def test_branch_copy_rejects_relocated_rest_table(self, rest_client):
+        catalog = rest_client
         name = 'default.relocated'
         fields = [DataField(0, 'id', AtomicType('INT'))]
         catalog.create_table(name, Schema(fields=fields), False)

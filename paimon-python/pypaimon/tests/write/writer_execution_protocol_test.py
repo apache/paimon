@@ -33,8 +33,7 @@ from pypaimon.execution.native.write.native_write import (
     NativeStreamTableWrite, NativeTableWrite, create_native_write,
 )
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _parameters(method):
@@ -61,20 +60,17 @@ def test_public_writer_prepare_signatures_match(python, native):
         BatchTableWrite.prepare_commit)
 
 
-def _table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, native=False):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.writer', Schema.from_pyarrow_schema(
-        pa.schema([('id', pa.int32())]), options={
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-        }), False)
+        pa.schema([('id', pa.int32())])), False)
     return catalog.get_table('default.writer')
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
-    table = _table(tmp_path)
+def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
+    table = _table(tmp_path, native=True)
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
@@ -99,7 +95,7 @@ def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(
 ])
 def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
         tmp_path, native, args, kwargs):
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     core = Mock()
     writer = (NativeBatchTableWrite(table, 'writer', None, core) if native else
               table.new_batch_write_builder().new_write())
@@ -121,7 +117,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('args', [(), (None,), ('1',), (1.5,), (1 << 63,), (1, 2)])
 def test_stream_prepare_requires_one_signed_identifier_before_io(tmp_path, native, args):
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     core = Mock()
     writer = (NativeStreamTableWrite(table, 'writer', None, core) if native else
               table.new_stream_write_builder().new_write())
@@ -178,11 +174,11 @@ def test_internal_prepare_validates_the_identifier_before_file_preparation(nativ
 def row_table(tmp_path):
     schema = pa.schema([('pt', pa.int32()), ('id', pa.int32()),
                         pa.field('value', pa.int32(), nullable=False), ('unused', pa.large_binary())])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.rows', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'ignore-update-before': 'true', 'write.native.enabled': 'false',
+        'ignore-update-before': 'true',
     }), False)
     return catalog.get_table('default.rows')
 
@@ -206,7 +202,7 @@ def _selected_writer(table, columns=None):
     return writer, core
 
 
-def test_native_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouched(row_table):
+def test_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouched(row_table):
     from pypaimon.table.row.blob import Blob
     blob = Mock(spec=Blob)
     blob.new_input_stream.side_effect = AssertionError('unwritten Blob was opened')
@@ -225,7 +221,7 @@ def test_native_full_named_row_encodes_selected_columns_and_leaves_unused_blob_u
         writer.close()
 
 
-def test_native_partial_named_row_omits_unselected_non_null_payload(row_table):
+def test_partial_named_row_omits_unselected_non_null_payload(row_table):
     writer, core = _selected_writer(row_table)
     try:
         writer.write_row(_named_row(row_table, {'id': 222, 'pt': 1}))
@@ -236,7 +232,7 @@ def test_native_partial_named_row_omits_unselected_non_null_payload(row_table):
         writer.close()
 
 
-def test_native_type_change_rejected_by_core_preserves_adapter_configuration(row_table):
+def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table):
     writer, core = _selected_writer(row_table)
     try:
         failure = ValueError('with_write_type must be called before any write operation')
@@ -252,7 +248,7 @@ def test_native_type_change_rejected_by_core_preserves_adapter_configuration(row
 
 
 @pytest.mark.parametrize('columns', [['id', 'pt'], ['pt', 'id']])
-def test_native_named_row_preserves_selected_column_order(row_table, columns):
+def test_named_row_preserves_selected_column_order(row_table, columns):
     writer, core = _selected_writer(row_table, columns)
     try:
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
@@ -263,7 +259,7 @@ def test_native_named_row_preserves_selected_column_order(row_table, columns):
         writer.close()
 
 
-def test_native_selected_not_null_validation_precedes_encoding(row_table):
+def test_selected_not_null_validation_precedes_encoding(row_table):
     writer, core = _selected_writer(row_table, ['value'])
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
@@ -274,7 +270,7 @@ def test_native_selected_not_null_validation_precedes_encoding(row_table):
         writer.close()
 
 
-def test_native_row_missing_selected_value_fails_before_encoding_or_staging(row_table):
+def test_row_missing_selected_value_fails_before_encoding_or_staging(row_table):
     writer, core = _selected_writer(row_table)
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
@@ -285,7 +281,7 @@ def test_native_row_missing_selected_value_fails_before_encoding_or_staging(row_
         writer.close()
 
 
-def test_native_ignored_row_does_not_encode_or_stage_payloads(row_table):
+def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
     from pypaimon.table.row.row_kind import RowKind
     writer, core = _selected_writer(row_table)
     try:
@@ -296,8 +292,8 @@ def test_native_ignored_row_does_not_encode_or_stage_payloads(row_table):
         writer.close()
 
 
-def test_native_unpartitioned_rows_only_call_the_write_interface(tmp_path):
-    table = _table(tmp_path)
+def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
+    table = _table(tmp_path, True)
     core = Mock(spec_set=['with_write_type', 'write_arrow', 'close'])
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
@@ -328,8 +324,6 @@ def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone,
         schema, primary_keys=['id', 'pt'] if postpone else [], partition_keys=['pt'], options={
             'bucket': '-2' if postpone else '1',
             'postpone.target-row-num-per-bucket': '1',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
         }), False)
     table = catalog.get_table('default.input')
     builder = table.new_batch_write_builder()

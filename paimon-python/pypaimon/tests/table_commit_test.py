@@ -44,8 +44,7 @@ class TestTableCommit(unittest.TestCase):
         with TemporaryDirectory(prefix='paimon-uncertain-commit-') as warehouse:
             catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': warehouse})
             catalog.create_database('default', True)
-            options = {'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                       'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+            options = {}
             primary_keys = []
             if mode != 'append':
                 primary_keys = ['id']

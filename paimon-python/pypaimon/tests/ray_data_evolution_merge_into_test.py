@@ -34,7 +34,7 @@ import ray
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.tests import native_authorized_update_test as auth_test
+from pypaimon.tests.write import authorized_update_test as auth_test
 from pypaimon.tests.commit_utils import python_commit
 from pypaimon.ray import (
     WhenMatched, WhenNotMatched, merge_into, read_paimon,
@@ -51,7 +51,6 @@ _SKIP_CONDITION = not _HAS_DATAFUSION
 _SKIP_REASON = "pypaimon[datafusion] is required for condition expressions"
 
 _TEST_NUM_PARTITIONS = 2
-rest_catalog = auth_test.rest_catalog
 
 
 class RayDataEvolutionMergeIntoTest(unittest.TestCase):
@@ -4507,9 +4506,8 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
     assert auth_test._files(table) == before
 
 
-@pytest.mark.parametrize('native', auth_test._ENGINES)
 @pytest.mark.parametrize('seed', [False, True])
-def test_merge_with_full_source_and_target_grants(rest_catalog, seed, native):
+def test_merge_with_full_source_and_target_grants(rest_catalog, seed):
     catalog, server = rest_catalog
     table = auth_test._table(catalog, seed=seed)
     options = {key: value for key, value in table.table_schema.options.items()
@@ -4521,7 +4519,7 @@ def test_merge_with_full_source_and_target_grants(rest_catalog, seed, native):
     assert source.snapshot_manager().get_latest_snapshot() is None
     rows = [dict(id=2, value=22, name='B'), dict(id=4, value=40, name='d')]
     auth_test._append(source, rows)
-    catalog_options = {**catalog.context.options.to_map(), 'native.enabled': native}
+    catalog_options = {**catalog.context.options.to_map(), 'native.enabled': table.options.native_enabled()}
 
     ray.init(ignore_reinit_error=True, num_cpus=4)
     try:

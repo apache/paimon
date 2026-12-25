@@ -25,10 +25,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.write.row_id_plan import capture_row_id_plan
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -115,13 +115,14 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     assert submitted == plan.row_id_plan.first_row_ids
 
 
-def test_native_captured_plan_does_not_construct_python_index(table):
+@pytest.mark.execution_defaults
+def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
     split = plan.splits()[0]
     native_plan = Mock()
     native_plan.groups.return_value = [(0, 1, split)]
-    table = table.copy_without_time_travel({'write.native.enabled': 'true'})
+    table = table.copy_without_time_travel({})
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan', return_value=native_plan), \
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, split)]) as core_groups, \
@@ -195,6 +196,7 @@ def test_captured_split_requires_the_complete_group(table):
         captured.for_split(split)
 
 
+@pytest.mark.execution_defaults
 def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.plan import Plan
@@ -205,7 +207,7 @@ def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
     original = plan.splits()[0]
     indexed = Plan([IndexedSplit(original, [Range(1, 1)])], plan.snapshot_id)
     native = object()
-    table = table.copy_without_time_travel({'write.native.enabled': 'true'})
+    table = table.copy_without_time_travel({})
 
     def prepare(table, routing):
         assert routing.snapshot_id == plan.snapshot_id
@@ -222,8 +224,7 @@ def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
     assert indexed.splits()[0].row_ranges() == [Range(1, 1)]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, native):
+def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.plan import Plan
@@ -235,18 +236,18 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, nat
     original = plan.splits()[0]
     grant = TableQueryAuthResult(['restricted-row-filter'], {})
     indexed = Plan([QueryAuthSplit(IndexedSplit(original, [Range(1, 1)]), grant)], plan.snapshot_id)
-    table = table.copy_without_time_travel({'write.native.enabled': str(native).lower()})
+    table = table.copy_without_time_travel({})
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
-               return_value=object() if native else None) as prepare, \
+               return_value=object() if isinstance(table, RustTable) else None) as prepare, \
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, QueryAuthSplit(original, grant))]) as native_groups:
         captured = capture_row_id_plan(table, indexed)
-    assert prepare.call_count == int(native)
-    routed = (prepare.call_args[0][1] if native else captured.plan).splits()[0]
+    assert prepare.call_count == int(isinstance(table, RustTable))
+    routed = (prepare.call_args[0][1] if isinstance(table, RustTable) else captured.plan).splits()[0]
     assert isinstance(routed, QueryAuthSplit)
     assert routed.auth_result is grant
     assert routed.split is original
-    assert native_groups.call_count == int(native)
+    assert native_groups.call_count == int(isinstance(table, RustTable))
     complete = captured.plan.splits()[0]
     assert isinstance(complete, QueryAuthSplit)
     assert complete.auth_result is grant
@@ -263,7 +264,7 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, nat
 @pytest.mark.parametrize('layout', ['external', 'dedicated'])
 @pytest.mark.parametrize('authorized', [False, True])
 @pytest.mark.parametrize('bucket_path', [None, '', 'memory:/foreign/bucket-0'])
-def test_native_mutation_transport_retains_canonical_bucket_and_external_layout(
+def test_mutation_transport_retains_canonical_bucket_and_external_layout(
         table, layout, authorized, bucket_path):
     from dataclasses import replace
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult

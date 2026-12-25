@@ -27,7 +27,7 @@ from pypaimon.schema.schema_change import SchemaChange
 
 SQLContext = pytest.importorskip('pypaimon_rust.datafusion').SQLContext
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 WAREHOUSE = os.environ.get("PAIMON_TEST_WAREHOUSE", "/tmp/paimon-warehouse")
@@ -220,10 +220,7 @@ def test_rename_control_character_column_preserves_python_sequence_order(tmp_pat
         SchemaChange.rename_column(other_column, " ts"),
         SchemaChange.rename_column(" ts", "backup"),
     ])
-    table = catalog.get_table("db.t").copy({
-        "scan.native-plan.enabled": "false",
-        "read.native.enabled": "false",
-    })
+    table = catalog.get_table("db.t")
     read = table.new_read_builder().with_projection(["ts", "amount"])
     splits = read.new_scan().plan().splits()
     assert read.new_read().to_arrow(splits).to_pylist() == [{"ts": 10, "amount": 100}]

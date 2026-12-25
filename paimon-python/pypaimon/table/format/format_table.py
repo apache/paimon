@@ -45,8 +45,6 @@ class Format(str, Enum):
 
 
 class FormatTable(SimpleTable):
-    is_format_table = True
-
     def __init__(
         self,
         file_io: FileIO,

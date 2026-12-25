@@ -31,7 +31,7 @@ from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
@@ -41,9 +41,7 @@ def test_prepared_file_creation_times_have_millisecond_precision(tmp_path, strea
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     rows = [dict(id=1, value=10), dict(id=2, value=20)]
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false',
-               'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false'}
+    options = {'file.format': 'parquet'}
     if mode in ('pk-input', 'postpone'):
         options.update({'bucket': '-2' if mode == 'postpone' else '1',
                         'changelog-producer': 'input'})
@@ -109,9 +107,7 @@ def test_input_changelog_creation_time_is_taken_after_its_write(tmp_path, stream
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
-            'bucket': '1', 'changelog-producer': 'input',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+            'bucket': '1', 'changelog-producer': 'input'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

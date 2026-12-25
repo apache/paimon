@@ -32,7 +32,7 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 _CREATION_STEP_MILLIS = 3_600_000
 
 
-@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.execution_defaults)])
 def native_plan(request):
     if request.param:
         pytest.importorskip('pypaimon_rust.datafusion')
