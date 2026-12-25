@@ -41,7 +41,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
 import static org.apache.paimon.flink.action.cdc.ComputedColumnUtils.buildComputedColumns;
@@ -304,11 +306,21 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
         List<String> suffixList = new ArrayList<>(dbSuffix.values());
         suffixList.add(tableSuffix);
 
+        // The type of a computed column is decided by the destination table when the fields of the
+        // source table are only known from its records.
+        Set<String> computedColumnNames =
+                supportsDeferredComputedColumns()
+                        ? computedColumns.stream()
+                                .map(ComputedColumn::columnName)
+                                .collect(Collectors.toSet())
+                        : Collections.emptySet();
+
         new FlinkCdcSyncDatabaseSinkBuilder<RichCdcMultiplexRecord>()
                 .withInput(input)
                 .withParserFactory(parserFactory)
                 .withCatalogLoader(catalogLoader())
                 .withTypeMapping(typeMapping)
+                .withComputedColumns(computedColumnNames)
                 .withDatabase(database)
                 .withTables(tables)
                 .withMode(mode)

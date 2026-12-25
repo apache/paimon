@@ -288,10 +288,10 @@ have the field.
 If such a column is also a partition key, a row which omits the referenced field gets a null
 partition value.
 
-A computed column may also have the name of a source field. In that case the field keeps its type,
-the computed value replaces the source value and must be convertible to that type; a value which
-cannot be converted fails the job. So a `BIGINT` partition column can be recomputed from a
-`STRING` timestamp without changing the table schema:
+A computed column may also have the name of a column of the synchronized table. That column keeps
+its type: the computed value replaces the stored value and must be convertible to the type of the
+column, and a value which cannot be converted fails the job. So a `BIGINT` partition column can be
+recomputed from a `STRING` timestamp without changing the table schema:
 
 ```bash
 --computed_column 'dt=date_format(create_time,yyyyMMdd)'

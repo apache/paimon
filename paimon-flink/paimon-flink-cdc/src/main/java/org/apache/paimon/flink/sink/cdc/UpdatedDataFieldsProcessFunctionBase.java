@@ -43,6 +43,8 @@ import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -63,6 +65,7 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
 
     protected Catalog catalog;
     private boolean caseSensitive;
+    private Set<String> computedColumns = Collections.emptySet();
 
     private static final List<DataTypeRoot> STRING_TYPES =
             Arrays.asList(DataTypeRoot.CHAR, DataTypeRoot.VARCHAR);
@@ -89,6 +92,25 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
             CatalogLoader catalogLoader, TypeMapping typeMapping) {
         this.catalogLoader = catalogLoader;
         this.typeMapping = typeMapping;
+    }
+
+    /**
+     * Declares the columns computed by the action. A computed column keeps the type of the same
+     * column in the destination table - the computed value is converted to that type when the
+     * record is written - so a different expression type must not change the table schema.
+     */
+    public void withComputedColumns(@Nullable Set<String> computedColumns) {
+        this.computedColumns = computedColumns == null ? Collections.emptySet() : computedColumns;
+    }
+
+    private boolean isComputedColumn(String normalizedName) {
+        for (String computedColumn : computedColumns) {
+            if (StringUtils.toLowerCaseIfNeed(computedColumn, caseSensitive)
+                    .equals(normalizedName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -393,6 +415,9 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                                         new String[] {newFieldName}, newField.description()));
                     }
                 } else {
+                    if (isComputedColumn(newFieldName)) {
+                        continue;
+                    }
                     if (oldField.type().is(DataTypeRoot.DECIMAL) && !allowDecimalTypeChange) {
                         continue;
                     }
