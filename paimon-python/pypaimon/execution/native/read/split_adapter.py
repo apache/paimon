@@ -19,38 +19,11 @@
 
 from functools import cached_property
 
+from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.utils.path import to_file_io_path
-
-
-def data_file(value, key_fields, bucket_path=None):
-    from pypaimon.data.timestamp import Timestamp
-    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    from pypaimon.manifest.schema.simple_stats import SimpleStats
-    from pypaimon.table.row.binary_row import BinaryRow
-
-    def stats(raw):
-        return SimpleStats(BinaryRow(raw.min_values, []), BinaryRow(raw.max_values, []), raw.null_counts)
-
-    created = value.creation_time
-    file = DataFileMeta(
-        value.file_name, value.file_size, value.row_count,
-        split_serializer._decode_key(value.min_key, key_fields),
-        split_serializer._decode_key(value.max_key, key_fields),
-        stats(value.key_stats), stats(value.value_stats), value.min_sequence_number,
-        value.max_sequence_number, value.schema_id, value.level, value.extra_files,
-        creation_time=None if created is None else Timestamp(round(created.timestamp() * 1000)),
-        delete_row_count=value.delete_row_count, embedded_index=value.embedded_index,
-        file_source=value.file_source, value_stats_cols=value.value_stats_cols,
-        external_path=value.external_path, first_row_id=value.first_row_id,
-        write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers)
-    if file.external_path:
-        file.file_path = file.physical_path()
-    elif bucket_path is not None:
-        file.file_path = to_file_io_path(bucket_path.rstrip('/') + '/' + file.file_name)
-    return file
 
 
 class _DataSplit(DataSplit):
@@ -88,7 +61,7 @@ def from_native_split(table, native):
         split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
     auth = native.auth_result()
     if auth is not None:
-        split = QueryAuthSplit(split, TableQueryAuthResult(*auth))
+        split = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
     split._native_split = native
     return split
 

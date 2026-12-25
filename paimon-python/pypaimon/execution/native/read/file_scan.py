@@ -18,7 +18,7 @@
 
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
-from pypaimon.execution.native.read.split_adapter import data_file
+from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 

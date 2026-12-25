@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Optional native commits using the Java CommitMessage v14 bridge."""
+"""Keep prepared commits in Rust until Python accesses their mutable fields."""
 
 import json
 
@@ -23,9 +23,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.table import _catalog_metastore
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import (
-    deserialize_commit_message, serialize_commit_message,
-)
+from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
 def validate_file_store_messages(table, messages):
@@ -155,17 +153,47 @@ class _PreparedMessage(CommitMessage):
     def _materialize(self):
         if self._native is None:
             return
-        table = self._table
-        message = deserialize_commit_message(
-            self._native.serialize(), table.partition_keys_fields, table.trimmed_primary_keys_fields)
-        for file in message.new_files + message.changelog_files:
-            file.file_path = file.physical_path() if file.external_path else canonical_data_file_path(
-                table, message.partition, message.bucket, file.file_name)
-        vars(self).update(vars(message))
+        from pypaimon.execution.native.file_metadata import data_file, index_file
+        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.table.row.generic_row import GenericRow
+
+        table, message = self._table, self._native
+        partition, bucket = self.partition, message.bucket()
+        data = message.new_files_increment()
+        compact = message.compact_increment()
+
+        def files(values):
+            return [data_file(file, table.trimmed_primary_keys_fields) for file in values]
+
+        def indexes(kind, values):
+            return [IndexManifestEntry(kind, GenericRow(list(partition), table.partition_keys_fields),
+                                       bucket, index_file(file)) for file in values]
+
+        new_files = files(data.new_files())
+        changelog_files = files(data.changelog_files())
+        for file in new_files + changelog_files:
+            if not file.external_path:
+                file.file_path = canonical_data_file_path(table, partition, bucket, file.file_name)
+        converted = CommitMessage(
+            partition=partition, bucket=bucket, total_buckets=message.total_buckets(),
+            check_from_snapshot=message.check_from_snapshot(), new_files=new_files,
+            deleted_files=files(data.deleted_files()), changelog_files=changelog_files,
+            index_adds=indexes(0, data.new_index_files()), index_deletes=indexes(1, data.deleted_index_files()),
+            compact_before=files(compact.compact_before()), compact_after=files(compact.compact_after()),
+            compact_changelog_files=files(compact.changelog_files()),
+            compact_index_adds=indexes(0, compact.new_index_files()),
+            compact_index_deletes=indexes(1, compact.deleted_index_files()))
+        vars(self).update(vars(converted))
         self._native = self._table = None
 
     def __getattribute__(self, name):
-        if name in CommitMessage.__dataclass_fields__:
+        if name in CommitMessage.__dataclass_fields__ and self._native is not None:
+            if name in ('bucket', 'total_buckets', 'check_from_snapshot'):
+                return getattr(self._native, name)()
+            if name == 'partition':
+                from pypaimon.table.row.generic_row import GenericRowDeserializer
+                row = GenericRowDeserializer.from_bytes(self._native.partition(), self._table.partition_keys_fields)
+                return tuple(row.values)
             self._materialize()
         return super().__getattribute__(name)
 
@@ -185,7 +213,8 @@ class _PreparedMessage(CommitMessage):
         if self._native is None:
             return super().written_files()
         from pypaimon.table.sink import WrittenFile
-        return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self._native.new_files()]
+        files = self._native.new_files_increment().new_files()
+        return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in files]
 
 
 def from_native_commit_messages(table, messages):

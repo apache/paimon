@@ -102,7 +102,10 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
     commit = table.new_batch_write_builder().new_commit()
     try:
         with patch.object(native_commit, 'serialize_commit_message', side_effect=AssertionError('serialized')), \
-                patch.object(native_commit, 'deserialize_commit_message', side_effect=AssertionError('decoded')):
+                patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
+                      side_effect=AssertionError('decoded')):
+            assert messages[0].partition == ('a',)
+            assert messages[0].bucket == 0
             assert not messages[0].is_empty()
             assert messages[0].written_files()
             other = _table(tmp_path / 'other').new_batch_write_builder().new_commit()
@@ -120,6 +123,35 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
     message.new_files[0].file_path = '/wrong/path'
     with pytest.raises(NotImplementedError, match='non-canonical'):
         native_commit.to_native_commit_messages(table, [message])
+
+
+@requires_native
+def test_commit_increment_metadata_matches_v14(tmp_path):
+    from dataclasses import replace
+    from pypaimon_rust import CommitMessage as NativeMessage
+    from pypaimon.execution.native.write.native_commit import from_native_commit_messages
+    from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
+    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+
+    table = _table(tmp_path, 'unpartitioned')
+    prepared, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    file, = prepared.new_files
+    message = deserialize_commit_message(_JAVA_RICH_INDEXED, [])
+    for field in ('new_files', 'deleted_files', 'changelog_files',
+                  'compact_before', 'compact_after', 'compact_changelog_files'):
+        setattr(message, field, [replace(file, file_name=field + '.parquet')])
+    entry, = message.index_adds
+    for field in ('index_deletes', 'compact_index_adds', 'compact_index_deletes'):
+        index = replace(entry.index_file, file_name=field)
+        setattr(message, field, [replace(entry, kind=int(field.endswith('deletes')), index_file=index)])
+
+    body = serialize_commit_message(message, [])
+    native = Mock(wraps=NativeMessage.deserialize(body))
+    native.serialize.side_effect = AssertionError('reading metadata should not serialize the message')
+    converted, = from_native_commit_messages(table, [native])
+    assert converted.index_adds == message.index_adds
+    assert converted.compact_index_deletes == message.compact_index_deletes
+    assert serialize_commit_message(converted, []) == body
 
 
 def _seed(table):

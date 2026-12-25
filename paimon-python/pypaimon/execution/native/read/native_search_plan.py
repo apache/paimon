@@ -34,7 +34,8 @@ from pypaimon.table.source.search_types import (
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
+from pypaimon.execution.native.file_metadata import index_file
+from pypaimon.write.commit_message_serializer import _index_row
 
 
 def _range(value):
@@ -42,7 +43,7 @@ def _range(value):
 
 
 def _files(values):
-    return [_index_from_row(bytes(value._serialize())) for value in values]
+    return [index_file(value) for value in values]
 
 
 def _split_from_native(table, split, full_text):

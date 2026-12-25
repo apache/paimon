@@ -26,7 +26,7 @@ from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRowDeserializer
-from pypaimon.write.commit_message_serializer import _index_from_row
+from pypaimon.execution.native.file_metadata import index_file
 
 
 class ManifestLists(ManifestListReader):
@@ -103,5 +103,5 @@ class IndexManifests(IndexManifestFileReader):
         except Exception as exc:
             raise RuntimeError(f"Failed to read index manifest {index_manifest_name}: {exc}") from exc
         return [IndexManifestEntry(kind, GenericRowDeserializer.from_bytes(partition, self.table.partition_keys_fields),
-                                   bucket, _index_from_row(file._serialize()))
+                                   bucket, index_file(file))
                 for kind, partition, bucket, file in entries]

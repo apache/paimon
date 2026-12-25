@@ -581,18 +581,7 @@ def _typed_native_sdk():
         def id(self):
             return self.value['id']
 
-    class NativeIndexFileMeta:
-        @classmethod
-        def _deserialize(cls, value):
-            assert isinstance(value, bytes)
-            result = cls()
-            result.value = value
-            return result
-
-        def _serialize(self):
-            return self.value
-
-    from pypaimon_rust.datafusion import Split as NativeSplit
+    from pypaimon_rust.datafusion import IndexFileMeta as NativeIndexFileMeta, Split as NativeSplit
 
     class IndexSplit:
         def __init__(self, start, end, files, scalar=()):
