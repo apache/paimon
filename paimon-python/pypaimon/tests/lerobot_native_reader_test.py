@@ -33,8 +33,8 @@ pytest.importorskip("torch")
 def _read_in_worker(reader, output):
     try:
         assert reader._table.options.native_read_enabled()
-        with patch.object(reader._locator, "locate", side_effect=AssertionError("Python frame lookup")):
-            output.put(reader.read_indices([10, 40], ["index"])["index"].to_pylist())
+        assert reader._locator is None
+        output.put(reader.read_indices([10, 40], ["index"])["index"].to_pylist())
     finally:
         reader.close()
 
@@ -78,9 +78,8 @@ def test_native_frame_lookup_keeps_residual_and_snapshot(frames, option):
         return plan
 
     try:
-        with patch.object(current._locator, "locate",
-                          side_effect=AssertionError("Python frame lookup")), \
-                patch("pypaimon.execution.native.read.plan.native_plan", side_effect=checked_plan):
+        assert current._locator is None
+        with patch("pypaimon.execution.native.read.plan.native_plan", side_effect=checked_plan):
             for indices, expected in [([40, 20, 40], [20, 40]),
                                       ([60, 99], []), ([], [])]:
                 result = current.read_indices(indices, ["value", "index"])
@@ -151,7 +150,7 @@ def test_native_plan_failure_does_not_restart_python_lookup(frames):
     try:
         with patch("pypaimon.execution.native.read.plan.native_plan",
                    side_effect=RuntimeError("unavailable")), \
-                patch.object(current._locator, "locate") as locate:
+                patch("pypaimon.multimodal.lerobot.reader._FrameLocator") as locate:
             with pytest.raises(RuntimeError, match="unavailable"):
                 current.read_indices([20], ["value"])
             locate.assert_not_called()
@@ -231,7 +230,7 @@ def test_native_lookup_preserves_query_authorization(frames, denied):
         with patch("pypaimon.execution.native.read.plan.native_plan",
                    side_effect=PermissionError("denied") if denied else native_plan) as plan, \
                 patch("pypaimon.read.table_scan.authorize", side_effect=AssertionError("Python authorization")), \
-                patch.object(current._locator, "locate", side_effect=AssertionError("authorization bypass")):
+                patch("pypaimon.multimodal.lerobot.reader._FrameLocator", side_effect=AssertionError("auth bypass")):
             if denied:
                 with pytest.raises(PermissionError, match="denied"):
                     current.read_indices([20], ["value"])
@@ -248,15 +247,14 @@ def test_pickled_native_reader_retains_snapshot_and_projection(frames):
     frames.add(pa.table({"index": [40], "value": [4]}))
     current = reader(frames)
     restored = pickle.loads(pickle.dumps(current))
-    assert restored._locator._splits is None
+    assert restored._locator is None
     frames.add(pa.table({"index": [60], "value": [6]}))
     try:
-        with patch.object(restored._locator, "locate", side_effect=AssertionError("Python frame lookup")):
-            for unused in range(3):
-                result = restored.read_indices([10, 40, 60], ["value", "index"])
-                assert result.column_names == ["value", "index"]
-                assert sorted(result["index"].to_pylist()) == [10, 40]
-                assert sorted(result["value"].to_pylist()) == [1, 4]
+        for unused in range(3):
+            result = restored.read_indices([10, 40, 60], ["value", "index"])
+            assert result.column_names == ["value", "index"]
+            assert sorted(result["index"].to_pylist()) == [10, 40]
+            assert sorted(result["value"].to_pylist()) == [1, 4]
     finally:
         current.close()
         restored.close()
@@ -301,7 +299,7 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
         })
     restored = pickle.loads(pickle.dumps(current))
     try:
-        assert restored._locator._splits is None
+        assert restored._locator is None
         with patch.object(TableScan, "__init__", init_with_auth), \
                 patch("pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported",
                       return_value=False):
@@ -314,7 +312,7 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
 
 
 @pytest.mark.python_read
-def test_pickled_python_locator_keeps_fallback_splits(frames):
+def test_pickled_python_locator_keeps_planned_splits(frames):
     current = reader(frames)
     restored = pickle.loads(pickle.dumps(current))
     try:

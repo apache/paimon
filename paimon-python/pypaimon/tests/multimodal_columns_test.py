@@ -1401,6 +1401,7 @@ def test_update_columns_by_row_id_preserves_commit_state_when_close_fails(frames
         {"id": i, "label": "zero" if i == 0 else "three" if i == 3 else "old"} for i in range(5)]
 
 
+@pytest.mark.native_plan
 def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames):
     from unittest.mock import Mock
 

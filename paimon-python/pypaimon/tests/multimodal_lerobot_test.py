@@ -4873,7 +4873,14 @@ class LeRobotImportTest(unittest.TestCase):
                 "pypaimon.multimodal.blob_read.fetch_blob_bodies",
                 wraps=fetch_blob_bodies) as fetch:
             last, first = dataset.__getitems__([4, 0])
-        self.assertEqual(0, len(scan_calls))
+        # Rust plans one filtered lookup for the whole batch. The Python
+        # reader reuses the file index captured when the dataset was opened.
+        if table.raw_table.options.native_plan_enabled():
+            self.assertEqual(1, len(scan_calls))
+            self.assertIsNotNone(scan_calls[0].predicate)
+            self.assertIsNone(dataset.reader._frame_locator)
+        else:
+            self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)
         self.assertEqual([0, 1, 3, 4], read.call_args.args[0])
         self.assertEqual(1, fetch.call_count)
