@@ -124,6 +124,32 @@ class PVFSTest(unittest.TestCase):
         print(ds.count())
         self.assertEqual(ds.count(), 5)
 
+    def test_glob_table_files(self):
+        root = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(root)
+        directory = self.temp_path / self.catalog / self.database / self.table
+        for name in ('a.csv', 'b.csv', 'other.txt'):
+            (directory / name).write_bytes(name.encode())
+
+        expected = [self.pvfs._strip_protocol(f"{root}/{name}") for name in ('a.csv', 'b.csv')]
+        self.assertEqual(self.pvfs.glob(f"{root}/*.csv"), expected)
+        details = self.pvfs.glob(f"{root}/[ab].csv", detail=True)
+        self.assertEqual(sorted(details), expected)
+        self.assertEqual([details[path]['name'] for path in expected], [f"{root}/a.csv", f"{root}/b.csv"])
+        self.assertEqual(self.pvfs.glob(f"{root}/*.json"), [])
+        self.assertEqual(self.pvfs.cat(f"{root}/*.csv"),
+                         {expected[0]: b'a.csv', expected[1]: b'b.csv'})
+        self.assertEqual(self.pvfs.cat(f"{root}/a.csv"), b'a.csv')
+
+    def test_walk_literal_brackets(self):
+        root = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(root)
+        directory = self.temp_path / self.catalog / self.database / self.table / 'partition[2026]'
+        directory.mkdir()
+        (directory / 'data.csv').write_bytes(b'data')
+        paths = [path for path, _, _ in self.pvfs.walk(root)]
+        self.assertIn(f"{self.catalog}/{self.database}/{self.table}/partition[2026]", paths)
+
     def test_makedirs_database(self):
         catalog_path = f"pvfs://{self.catalog}"
         path = f"{catalog_path}/analytics"
