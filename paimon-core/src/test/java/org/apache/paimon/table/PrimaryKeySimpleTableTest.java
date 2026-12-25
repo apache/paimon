@@ -2146,6 +2146,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                         options -> {
                             options.set("merge-engine", "partial-update");
                             options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("partial-update.reset-on-delete", "true");
                         },
                         rowType);
         Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
@@ -2175,6 +2176,288 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
 
         write.close();
         commit.close();
+    }
+
+    @Test
+    public void testPartialUpdateResetOnDelete() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        // flush: -D and +I meet in the write buffer, compact: they meet in a minor compaction
+        for (boolean compactBeforeInsert : new boolean[] {false, true}) {
+            for (boolean deleteAndInsert : new boolean[] {false, true}) {
+                FileStoreTable table =
+                        createFileStoreTable(
+                                options -> {
+                                    options.set("merge-engine", "partial-update");
+                                    options.set("partial-update.remove-record-on-delete", "true");
+                                    options.set("partial-update.reset-on-delete", "true");
+                                    // only compact the newest runs, so a minor compaction may
+                                    // merge the new records before meeting the old file
+                                    options.set("num-sorted-run.compaction-trigger", "2");
+                                },
+                                rowType);
+                Function<InternalRow, String> rowToString =
+                        row -> internalRowToString(row, rowType);
+                StreamTableWrite write = table.newWrite("");
+                StreamTableCommit commit = table.newCommit("");
+                String message =
+                        "compactBeforeInsert="
+                                + compactBeforeInsert
+                                + ", deleteAndInsert="
+                                + deleteAndInsert;
+
+                // 1. An old file holding the values of b and c
+                for (int i = 0; i < 3000; i++) {
+                    write.write(GenericRow.of(1, i, 10, 10));
+                }
+                write.compact(binaryRow(1), 0, true);
+                commit.commit(0, write.prepareCommit(true, 0));
+
+                // 2. Either an ordinary insert, or a delete and an insert again
+                int commitId = 1;
+                if (deleteAndInsert) {
+                    write.write(GenericRow.ofKind(RowKind.DELETE, 1, 0, 10, 10));
+                    if (compactBeforeInsert) {
+                        write.compact(binaryRow(1), 0, false);
+                    }
+                    commit.commit(commitId, write.prepareCommit(compactBeforeInsert, commitId));
+                    commitId++;
+                }
+                write.write(GenericRow.of(1, 0, 20, null));
+                commit.commit(commitId, write.prepareCommit(false, commitId));
+                commitId++;
+                assertThat(readKey0(table, rowToString))
+                        .as(message)
+                        .containsExactly(
+                                deleteAndInsert ? "+I[1, 0, 20, NULL]" : "+I[1, 0, 20, 10]");
+
+                // 3. A later merge must give the same result, the old file may stay at a higher
+                // level instead of being merged
+                List<DataFileMeta> oldFiles = dataFiles(table);
+                write.compact(binaryRow(1), 0, false);
+                commit.commit(commitId, write.prepareCommit(true, commitId));
+                assertThat(readKey0(table, rowToString))
+                        .as(message)
+                        .containsExactly(
+                                deleteAndInsert ? "+I[1, 0, 20, NULL]" : "+I[1, 0, 20, 10]");
+                if (compactBeforeInsert) {
+                    List<DataFileMeta> remaining = dataFiles(table);
+                    assertThat(remaining)
+                            .as(message)
+                            .anyMatch(
+                                    file ->
+                                            file.level() > 0
+                                                    && oldFiles.stream()
+                                                            .anyMatch(
+                                                                    old ->
+                                                                            old.fileName()
+                                                                                    .equals(
+                                                                                            file
+                                                                                                    .fileName())));
+                }
+
+                write.close();
+                commit.close();
+            }
+        }
+    }
+
+    @Test
+    public void testPartialUpdateResetOnDeleteInSameWriteBuffer() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("partial-update.reset-on-delete", "true");
+                            options.set("num-sorted-run.compaction-trigger", "15");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        write.write(GenericRow.of(1, 0, 10, 10));
+        commit.commit(0, write.prepareCommit(false, 0));
+
+        // the delete and the insert stay in the same write buffer and are flushed in one commit
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 0, 10, 10));
+        write.write(GenericRow.of(1, 0, 20, null));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        assertThat(readKey0(table, rowToString)).containsExactly("+I[1, 0, 20, NULL]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testPartialUpdateResetOnDeleteRawRead() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("partial-update.reset-on-delete", "true");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        write.write(GenericRow.of(1, 0, 10, 10));
+        commit.commit(0, write.prepareCommit(false, 0));
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 0, 10, 10));
+        write.write(GenericRow.of(1, 0, 20, null));
+        write.compact(binaryRow(1), 0, true);
+        commit.commit(1, write.prepareCommit(true, 1));
+
+        // the reset marker is kept in a single file read by the raw path, it must not leak
+        List<DataSplit> splits = table.newSnapshotReader().read().dataSplits();
+        assertThat(splits)
+                .singleElement()
+                .satisfies(split -> assertThat(split.rawConvertible()).isTrue());
+        assertThat(splits.get(0).dataFiles()).hasSize(1);
+        assertThat(getResult(table.newRead(), toSplits(splits), rowToString))
+                .containsExactly("+I[1, 0, 20, NULL]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testPartialUpdateResetOnDeleteIgnoredUpdateBefore() throws Exception {
+        for (boolean compactAfterDelete : new boolean[] {false, true}) {
+            RowType rowType =
+                    RowType.of(
+                            new DataType[] {
+                                DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                            },
+                            new String[] {"pt", "a", "b", "c"});
+            FileStoreTable table =
+                    createFileStoreTable(
+                            options -> {
+                                options.set("merge-engine", "partial-update");
+                                options.set("partial-update.remove-record-on-delete", "true");
+                                options.set("partial-update.reset-on-delete", "true");
+                                options.set("num-sorted-run.compaction-trigger", "15");
+                            },
+                            rowType);
+            Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+            StreamTableWrite write = table.newWrite("");
+            StreamTableCommit commit = table.newCommit("");
+
+            int commitId = 0;
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 0, 10, 10));
+            commit.commit(commitId, write.prepareCommit(false, commitId));
+            commitId++;
+            if (compactAfterDelete) {
+                write.compact(binaryRow(1), 0, true);
+                commit.commit(commitId, write.prepareCommit(true, commitId));
+                commitId++;
+            }
+
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 0, 10, 99));
+            commit.commit(commitId, write.prepareCommit(false, commitId));
+            commitId++;
+            write.write(GenericRow.of(1, 0, 20, null));
+            commit.commit(commitId, write.prepareCommit(false, commitId));
+
+            assertThat(readKey0(table, rowToString))
+                    .as("compactAfterDelete=%s", compactAfterDelete)
+                    .containsExactly("+I[1, 0, 20, NULL]");
+
+            write.close();
+            commit.close();
+        }
+    }
+
+    @Test
+    public void testPartialUpdateResetOnDeleteCannotBeChangedDynamically() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                        });
+        assertThatThrownBy(
+                        () ->
+                                table.copy(
+                                        Collections.singletonMap(
+                                                "partial-update.reset-on-delete", "true")))
+                .hasMessageContaining("is not supported yet");
+    }
+
+    @Test
+    public void testPartialUpdateResetOnDeleteTreatsUserUpdateAfterAsPatch() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("partial-update.reset-on-delete", "true");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        write.write(GenericRow.of(1, 1, 10, 10));
+        commit.commit(0, write.prepareCommit(false, 0));
+        // a user supplied UPDATE_AFTER is an ordinary patch, it must not reset the row
+        write.write(GenericRow.ofKind(RowKind.UPDATE_AFTER, 1, 1, 20, null));
+        commit.commit(1, write.prepareCommit(false, 1));
+
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        assertThat(result).containsExactly("+I[1, 1, 20, 10]");
+
+        write.close();
+        commit.close();
+    }
+
+    private List<DataFileMeta> dataFiles(FileStoreTable table) throws Exception {
+        List<DataFileMeta> files = new ArrayList<>();
+        for (DataSplit split : table.newSnapshotReader().read().dataSplits()) {
+            files.addAll(split.dataFiles());
+        }
+        return files;
+    }
+
+    private List<String> readKey0(FileStoreTable table, Function<InternalRow, String> rowToString)
+            throws Exception {
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        result.removeIf(row -> !row.startsWith("+I[1, 0,"));
+        return result;
     }
 
     @Test

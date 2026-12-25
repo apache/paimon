@@ -1590,7 +1590,7 @@ public class PartialUpdateMergeFunctionTest {
     }
 
     @Test
-    public void testRemoveRecordOnDeleteStartsANewRowAfterDelete() {
+    public void testRemoveRecordOnDeleteWithoutResetOnDelete() {
         Options options = new Options();
         options.set("partial-update.remove-record-on-delete", "true");
         MergeFunction<KeyValue> function =
@@ -1603,9 +1603,32 @@ public class PartialUpdateMergeFunctionTest {
         add(function, 1, 10, 100);
         add(function, RowKind.DELETE, 1, 10, 100);
         add(function, 1, null, 200);
-        validate(function, 1, null, 200);
+        // without reset-on-delete, the inserted row still inherits the deleted values
+        validate(function, 1, 10, 200);
 
         add(function, RowKind.UPDATE_AFTER, 1, 30, null);
+        validate(function, 1, 30, 200);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteStartsWithResetOnDelete() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("partial-update.reset-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, 1, null, 200);
+        validate(function, 1, null, 200);
+
+        // user written UPDATE_AFTER is normalized to INSERT before reaching this merge function
+        add(function, RowKind.INSERT, 1, 30, null);
         validate(function, 1, 30, 200);
     }
 
@@ -1703,6 +1726,98 @@ public class PartialUpdateMergeFunctionTest {
         assertThat(function.getResult().valueKind())
                 .as("delete record %s", deleted)
                 .isEqualTo(expectedKind);
+    }
+
+    @Test
+    public void testResetOnDeleteStartsNewRowAfterDelete() {
+        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        for (boolean resetOnDelete : new boolean[] {true, false}) {
+            Options options = new Options();
+            options.set("partial-update.remove-record-on-delete", "true");
+            options.set("partial-update.reset-on-delete", String.valueOf(resetOnDelete));
+            MergeFunction<KeyValue> func =
+                    PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"))
+                            .create();
+            func.reset();
+
+            add(func, RowKind.INSERT, 1, 1, 1);
+            add(func, RowKind.DELETE, 1, 2, 2);
+            add(func, RowKind.INSERT, 1, 3, null);
+
+            // with the option, the rebuilt row is marked with an internal UPDATE_AFTER
+            assertThat(func.getResult().valueKind())
+                    .isEqualTo(resetOnDelete ? RowKind.UPDATE_AFTER : RowKind.INSERT);
+            // without the option, the record still inherits the values of the -D record
+            validate(func, 1, 3, resetOnDelete ? null : 2);
+        }
+    }
+
+    @Test
+    public void testResetMarkerClearsOlderData() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("partial-update.reset-on-delete", "true");
+        MergeFunction<KeyValue> func =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+
+        // the -D and +I were merged into a reset marker first, then meet the old (1, 10, 10)
+        func.reset();
+        add(func, RowKind.DELETE, 1, 10, 10);
+        add(func, RowKind.INSERT, 1, 20, null);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.UPDATE_AFTER);
+        validate(func, 1, 20, null);
+
+        func.reset();
+        add(func, RowKind.INSERT, 1, 10, 10);
+        add(func, RowKind.UPDATE_AFTER, 1, 20, null);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.UPDATE_AFTER);
+        validate(func, 1, 20, null);
+
+        // a later patch keeps the marker so that an even older file is reset too
+        func.reset();
+        add(func, RowKind.UPDATE_AFTER, 1, 20, null);
+        add(func, RowKind.INSERT, 1, 30, null);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.UPDATE_AFTER);
+        validate(func, 1, 30, null);
+
+        // an ordinary insert does not reset
+        func.reset();
+        add(func, RowKind.INSERT, 1, 10, 10);
+        add(func, RowKind.INSERT, 1, 20, null);
+        validate(func, 1, 20, 10);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+    }
+
+    @Test
+    public void testIgnoredUpdateBeforeDoesNotSeedRow() {
+        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        for (boolean resetOnDelete : new boolean[] {true, false}) {
+            Options options = new Options();
+            options.set("partial-update.remove-record-on-delete", "true");
+            options.set("partial-update.reset-on-delete", String.valueOf(resetOnDelete));
+            MergeFunction<KeyValue> func =
+                    PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"))
+                            .create();
+            func.reset();
+
+            add(func, RowKind.UPDATE_BEFORE, 1, 10, 99);
+            // user written UPDATE_AFTER is normalized to INSERT before reaching this merge
+            // function, so the reset marker does not interfere with the ignored -U handling
+            add(func, RowKind.INSERT, 1, 20, null);
+
+            assertThat(func.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+            validate(func, 1, 20, null);
+
+            // a lone -U still results in a delete row carrying its values
+            func.reset();
+            add(func, RowKind.UPDATE_BEFORE, 1, 10, 99);
+            assertThat(func.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+            validate(func, 1, 10, 99);
+        }
     }
 
     private void add(MergeFunction<KeyValue> function, Integer... f) {

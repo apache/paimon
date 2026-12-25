@@ -1640,6 +1640,34 @@ public class SchemaManagerTest {
     }
 
     @Test
+    public void testResetOnDeleteImmutableBeforeFirstSnapshot() throws Exception {
+        Map<String, String> tableOptions = new HashMap<>();
+        tableOptions.put("merge-engine", "partial-update");
+        tableOptions.put("partial-update.remove-record-on-delete", "true");
+        Schema schema =
+                new Schema(rowType.getFields(), partitionKeys, primaryKeys, tableOptions, "");
+        Path tableRoot = new Path(tempDir.toString(), "reset_on_delete");
+        SchemaManager schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        schemaManager.createTable(schema);
+
+        // even before the first snapshot, the option cannot be changed in place
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.setOption(
+                                                "partial-update.reset-on-delete", "true")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partial-update.reset-on-delete' is not supported yet.");
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.removeOption(
+                                                "partial-update.reset-on-delete")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partial-update.reset-on-delete' is not supported yet.");
+    }
+
+    @Test
     public void testCopyWithPrimaryKeyInOptions() throws Exception {
         // Table created with primary-key in options — normalizePrimaryKeys strips it from the
         // options map and stores it in the dedicated primaryKeys field. When the same value

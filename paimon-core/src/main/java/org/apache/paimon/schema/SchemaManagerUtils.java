@@ -92,6 +92,7 @@ import static org.apache.paimon.CoreOptions.MERGE_MAP_TS_FIELD;
 import static org.apache.paimon.CoreOptions.NESTED_KEY;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_RESET_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.PRODUCT_FAIL_ON_OVERFLOW;
 import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
@@ -162,7 +163,9 @@ final class SchemaManagerUtils {
                 if (!unchanged && CoreOptions.TYPE.key().equals(setOption.key())) {
                     throw new UnsupportedOperationException("Change 'type' is not supported yet.");
                 }
-                if (hasSnapshots.get() && !unchanged) {
+                if (!unchanged
+                        && (hasSnapshots.get()
+                                || PARTIAL_UPDATE_RESET_ON_DELETE.key().equals(setOption.key()))) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
                 if (!unchanged) {
@@ -173,7 +176,8 @@ final class SchemaManagerUtils {
                 if (CoreOptions.TYPE.key().equals(removeOption.key())) {
                     throw new UnsupportedOperationException("Change 'type' is not supported yet.");
                 }
-                if (hasSnapshots.get()) {
+                if (hasSnapshots.get()
+                        || PARTIAL_UPDATE_RESET_ON_DELETE.key().equals(removeOption.key())) {
                     checkResetTableOption(oldOptions, removeOption.key());
                 }
                 newOptions.remove(removeOption.key());

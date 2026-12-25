@@ -269,11 +269,16 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
                                         CoreOptions.KEY_VALUE_SEQUENCE_NUMBER_ENABLED.key(),
                                         "false"));
 
+                boolean resetOnDelete =
+                        Boolean.parseBoolean(
+                                schemaOptions.getOrDefault(
+                                        CoreOptions.PARTIAL_UPDATE_RESET_ON_DELETE.key(), "false"));
+
                 RecordIterator<KeyValue> batch = reader.readBatch();
                 return batch == null
                         ? null
                         : new ValueContentRowDataRecordIterator(
-                                batch, keyValueSequenceNumberEnabled);
+                                batch, keyValueSequenceNumberEnabled, resetOnDelete);
             }
 
             @Override
