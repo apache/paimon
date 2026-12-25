@@ -935,10 +935,10 @@ class PyarrowFieldParser:
                 pyarrow.types.is_list(field_type) or \
                 pyarrow.types.is_large_list(field_type):
             value_field = field_type.value_field
-            return {
-                "type": "array",
-                "items": PyarrowFieldParser.to_avro_type(value_field.type, value_field.name, parent_name)
-            }
+            items = PyarrowFieldParser.to_avro_type(value_field.type, value_field.name, parent_name)
+            if value_field.nullable and not pyarrow.types.is_fixed_size_list(field_type):
+                items = ["null", items]
+            return {"type": "array", "items": items}
         elif pyarrow.types.is_struct(field_type):
             nested_name = "{}_{}".format(parent_name, field_name)
             return PyarrowFieldParser.to_avro_schema(field_type, name=nested_name)

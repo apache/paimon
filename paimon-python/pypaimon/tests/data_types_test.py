@@ -399,6 +399,39 @@ class DataTypesTest(unittest.TestCase):
                 rows = list(fastavro.reader(f))
         self.assertEqual(rows[0]["ts"].replace(tzinfo=None), ts)
 
+    @parameterized.expand([
+        ("nullable", pa.list_(pa.string()), ["null", "string"]),
+        ("required", pa.list_(pa.field("item", pa.string(), nullable=False)), "string"),
+        ("large_nullable", pa.large_list(pa.string()), ["null", "string"]),
+        ("large_required", pa.large_list(pa.field("item", pa.string(), nullable=False)), "string"),
+    ])
+    def test_avro_array_element_nullability(self, _, list_type, items):
+        self.assertEqual(PyarrowFieldParser.to_avro_type(list_type, "tags"),
+                         {"type": "array", "items": items})
+
+    @parameterized.expand([
+        ("strings", pa.list_(pa.string()), [["a", None], None, [], [None], ["b", "c"]]),
+        ("nested_lists", pa.list_(pa.list_(pa.string())), [[["a", None], None, []], None]),
+        ("rows", pa.list_(pa.struct([pa.field("label", pa.string())])),
+         [[{"label": "a"}, None, {"label": None}], None]),
+    ])
+    def test_avro_nullable_array_elements_roundtrip(self, _, list_type, values):
+        import os
+        import tempfile
+
+        import fastavro
+
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+
+        table = pa.table({"values": pa.array(values, type=list_type)})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data.avro")
+            LocalFileIO().write_avro(path, table)
+            with open(path, "rb") as stream:
+                rows = list(fastavro.reader(stream))
+
+        self.assertEqual([row["values"] for row in rows], values)
+
     def test_avro_nested_timestamp_roundtrips_on_non_utc_host(self):
         # A naive TIMESTAMP(0) nested in a ROW or ARRAY must survive a write on
         # a non-UTC host. fastavro converts a naive datetime using the host
