@@ -88,7 +88,7 @@ def reject_search_under_query_auth(table) -> None:
     """Reject Python searches on protected tables. Core handles native searches."""
     from pypaimon.table.table import Table
 
-    if isinstance(table, Table) and not table.options.native_read_enabled() and table.options.query_auth_enabled:
+    if isinstance(table, Table) and not table.options.native_enabled() and table.options.query_auth_enabled:
         raise ValueError(
             "Search is not supported on a query-auth table: the index ranks raw values, "
             "which a column mask invalidates.")

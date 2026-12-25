@@ -71,7 +71,7 @@ class TableRead(source.TableRead):
         if table.is_primary_key_table:
             check_sequence_field_valid(table)
         self.table: "Table" = table
-        if table.options.native_read_enabled():
+        if table.options.native_enabled():
             from pypaimon_rust import TableType
             from pypaimon.execution.native.read.table_read import NativeTableRead
             from pypaimon.table.table_factory import is_rust_table

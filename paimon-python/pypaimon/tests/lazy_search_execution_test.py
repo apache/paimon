@@ -91,7 +91,6 @@ def test_search_routes_use_shared_index_options(search_table, tmp_path, family, 
     module = native_hybrid_search if family == 'hybrid' else (
         native_full_text_search if family == 'text' else native_vector_search)
     with ExitStack() as stack:
-        stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         bridge = stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family in ('vector', 'batch'):
             module._native_vector_builder(_builder(table, family), family == 'batch')
@@ -139,7 +138,6 @@ def test_vector_query_options_preserve_explicit_metric_scope(search_table, famil
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
     original = dict(query_options)
     with ExitStack() as stack:
-        stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         bridge = stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
             builder = (table.new_hybrid_search_builder().with_limit(2)
@@ -178,7 +176,6 @@ def test_configuration_needs_only_standard_builder_api(search_table, tmp_path, f
                             new_hybrid_search_builder=lambda: core)
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
     with ExitStack() as stack:
-        stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
@@ -210,7 +207,6 @@ def test_option_errors_never_select_python(search_table, family, entry):
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
     with ExitStack() as stack:
         stack.enter_context(_forbid_python_execution())
-        stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
@@ -240,7 +236,6 @@ def test_search_keeps_uninterpreted_options(search_table, family, key):
                             new_hybrid_search_builder=lambda: core)
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
     with ExitStack() as stack:
-        stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
         if family == 'hybrid':
             builder = (table.new_hybrid_search_builder().with_limit(2)
@@ -261,7 +256,6 @@ def test_table_configuration_errors_propagate(search_table, family):
     core = Mock()
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
     with ExitStack() as stack:
-        stack.enter_context(patch.object(module, 'native_runtime_available', return_value=True))
         stack.enter_context(patch.object(
             module, '_native_table', side_effect=ValueError('unsupported native index configuration')))
         stack.enter_context(pytest.raises(ValueError, match='unsupported native index configuration'))
@@ -290,8 +284,7 @@ def test_hybrid_vector_columns_keep_independent_types(tmp_path):
     core = Mock()
     core.with_limit.return_value = core
     proxy = SimpleNamespace(new_hybrid_search_builder=lambda: core)
-    with patch.object(native_hybrid_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
+    with patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
         assert native_hybrid_search._native_builder(builder) is not None
     assert bridge.call_args[0][0] is table
     assert table.table_schema.options['global-index.ivf-pq.index-columns'] == 'embedding'
@@ -319,8 +312,7 @@ def test_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, same_ana
     core.with_limit.return_value = core
     core.add_full_text_route.side_effect = HybridSearchRoute.full_text_route
     proxy = SimpleNamespace(new_hybrid_search_builder=lambda: core)
-    with patch.object(native_hybrid_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
+    with patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
         configured = native_hybrid_search._native_builder(builder)
     assert configured is not None
     assert bridge.call_args[0][0] is table
@@ -338,8 +330,7 @@ def test_vector_passes_field_options_without_knowing_type(search_table):
     core = Mock(spec=['with_limit', 'with_options', 'with_vector_column'])
     core.with_limit.return_value = core
     proxy = SimpleNamespace(new_vector_search_builder=lambda: core)
-    with patch.object(native_vector_search, 'native_runtime_available', return_value=True), \
-            patch.object(native_vector_search, '_native_table', return_value=proxy) as bridge:
+    with patch.object(native_vector_search, '_native_table', return_value=proxy) as bridge:
         assert native_vector_search._native_vector_builder(_builder(table, 'vector')) is core
     bridge.assert_called_once_with(table)
     assert table.table_schema.options['fields.embedding.index-options'] == '{"nlist":64}'
@@ -354,7 +345,7 @@ def _factories(builder, family):
 
 
 def _native_builder(family):
-    plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [])
+    plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [], scalar_prefilter_ranges=lambda: [])
     result = SimpleNamespace(row_ids=lambda: {7: 0.5})
     reader = SimpleNamespace(read_plan=Mock(return_value=result), read_batch_plan=Mock(return_value=[result, result]))
     scan = SimpleNamespace(scan=Mock(return_value=plan))
@@ -401,12 +392,14 @@ def test_search_prepares_plain_plans_and_transports_readers_without_python(searc
         scan, reader = scan_factory(), read_factory()
         plan = scan.scan()
         assert type(plan) is (FullTextScanPlan if family == 'text' else VectorSearchScanPlan)
-        assert not hasattr(plan, '_native_plan')
+        assert plan._native_plan is core_scan.scan.return_value
         results = reader.read_batch_plan(plan) if family == 'batch' else [reader.read_plan(plan)]
         assert [list(result.results()) for result in results] == [[7]] * (2 if family == 'batch' else 1)
         # The transported reader reconstructs only the selected Native backend.
         transported = pickle.loads(pickle.dumps(reader))
         assert transported._native is None
+        assert plan.splits() == []
+        assert not hasattr(plan, '_native_plan')
         copied_plan = pickle.loads(pickle.dumps(plan))
         copied_results = (transported.read_batch_plan(copied_plan) if family == 'batch'
                           else [transported.read_plan(copied_plan)])
@@ -588,27 +581,7 @@ def _typed_native_sdk():
         def id(self):
             return self.value['id']
 
-    class NativeIndexFileMeta:
-        @classmethod
-        def _deserialize(cls, value):
-            assert isinstance(value, bytes)
-            result = cls()
-            result.value = value
-            return result
-
-        def _serialize(self):
-            return self.value
-
-    class NativeSplit:
-        @classmethod
-        def deserialize(cls, value):
-            assert isinstance(value, bytes)
-            result = cls()
-            result.value = value
-            return result
-
-        def serialize(self):
-            return self.value
+    from pypaimon_rust.datafusion import IndexFileMeta as NativeIndexFileMeta, Split as NativeSplit
 
     class IndexSplit:
         def __init__(self, start, end, files, scalar=()):
@@ -686,7 +659,8 @@ def _typed_native_sdk():
         pass
 
     class Plan:
-        def __init__(self, splits, snapshot=None):
+        def __init__(self, splits, snapshot=None, *, scalar_prefilter_ranges=()):
+            self.scalar_prefilter_ranges = lambda: scalar_prefilter_ranges
             assert isinstance(splits, (list, tuple))
             assert snapshot is None or isinstance(snapshot, NativeSnapshot)
             assert all(type(split) in self.split_types for split in splits)
@@ -738,6 +712,8 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
     with patch.dict('sys.modules', {'pypaimon_rust': sdk, 'pypaimon_rust.datafusion': datafusion}):
         native = _plan_to_native(source, full_text)
         restored = _plan_from_native(search_table, native, full_text, False)
+        assert _plan_to_native(restored, full_text) is native
+        assert restored.splits()
         copied = _plan_to_native(pickle.loads(pickle.dumps(restored)), full_text)
         empty = _plan_to_native(_ordinary_plan(family), full_text)
     assert json.loads(native.snapshot()._to_json())['schemaId'] == 2
@@ -767,7 +743,7 @@ def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(ful
         snapshot=Mock(return_value=snapshot),
         get_latest_snapshot=Mock(side_effect=AssertionError('Resolved latest instead of the requested snapshot')))
     table = SimpleNamespace(metadata_reader=Mock(return_value=manager))
-    core_result = SimpleNamespace(snapshot_id=lambda: 7, positions=lambda: [], splits=lambda: [])
+    core_result = SimpleNamespace(snapshot_id=lambda: 7, positions=lambda: [], data_splits=lambda: [])
     core = SimpleNamespace(read_plan=Mock(return_value=core_result))
     reader = NativeSearchRead(table, core, True, full_text=full_text)
     sources = [object()]
@@ -843,6 +819,7 @@ def test_primary_key_sources_round_trip_as_typed_splits(search_table, full_text,
     with patch.dict('sys.modules', {'pypaimon_rust': sdk, 'pypaimon_rust.datafusion': datafusion}):
         native = _plan_to_native(pickle.loads(pickle.dumps(source)), full_text)
         restored = _plan_from_native(search_table, native, full_text, True)
+        assert restored.splits()
     expected_type = datafusion.PrimaryKeyFullTextSearchSplit if full_text else datafusion.PrimaryKeyVectorSearchSplit
     assert type(native.splits()[0]) is expected_type
     assert type(native.splits()[0].data_split()) is datafusion.Split
@@ -880,7 +857,7 @@ def test_search_plan_conversion_rejects_splits_from_the_other_search_family(sear
         with pytest.raises(TypeError, match='search split'):
             _plan_to_native(source, full_text)
         with pytest.raises(TypeError, match='search split'):
-            _plan_from_native(search_table, native, full_text, False)
+            _plan_from_native(search_table, native, full_text, False).splits()
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
@@ -938,7 +915,6 @@ def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
             stack.enter_context(patch.object(native_full_text_search, '_native_full_text_builder', return_value=core))
             operation = lambda: native_full_text_search.try_native_full_text_search(_builder(search_table, 'text'))
         else:
-            stack.enter_context(patch.object(native_hybrid_search, 'native_runtime_available', return_value=True))
             stack.enter_context(patch.object(native_hybrid_search, '_native_table', return_value=SimpleNamespace(
                 new_hybrid_search_builder=Mock(return_value=core))))
             builder = search_table.new_hybrid_search_builder().with_limit(2)

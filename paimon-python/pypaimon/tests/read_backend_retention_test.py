@@ -85,10 +85,8 @@ def test_python_blob_view_lookup_keeps_upstream_in_python(tmp_path):
         builder = target.new_read_builder()
         result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
     assert result.to_pylist() == [{'id': 2, 'picture': b'upstream payload'}]
-    assert not source.options.native_read_enabled()
-    assert not source.options.native_plan_enabled()
-    assert not target.options.native_read_enabled()
-    assert not target.options.native_plan_enabled()
+    assert not source.options.native_enabled()
+    assert not target.options.native_enabled()
 
 
 @pytest.fixture
@@ -138,8 +136,7 @@ def test_python_search_dependency_reads_keep_real_rows_in_python(search_table, p
             assert matching_rows(table, predicate, candidates).to_list() == [1]
         else:
             assert global_index_live_row_filter.live_rows(table).to_list() == [0, 1]
-    assert not table.options.native_read_enabled()
-    assert not table.options.native_plan_enabled()
+    assert not table.options.native_enabled()
 
 
 @pytest.mark.parametrize('search_table', [True], indirect=True)
@@ -178,8 +175,7 @@ def test_python_primary_key_search_dependency_reads_keep_python(search_table, pa
             with patch.object(text_reader, '_build_raw_index', return_value=None) as build_index:
                 assert text_reader._raw_candidates(plan) == []
             build_index.assert_called_once_with([0, 1], ['first', 'second'], 0)
-    assert not table.options.native_read_enabled()
-    assert not table.options.native_plan_enabled()
+    assert not table.options.native_enabled()
 
 
 @pytest.mark.parametrize('empty', [False, True])
@@ -192,5 +188,4 @@ def test_pinned_view_copies_do_not_load_backend(search_table, empty):
     assert copied._read_snapshot is snapshot
     assert copied.table_schema.fields == pinned.table_schema.fields
     assert copied.current_branch() == pinned.current_branch()
-    assert not copied.options.native_read_enabled()
-    assert not copied.options.native_plan_enabled()
+    assert not copied.options.native_enabled()

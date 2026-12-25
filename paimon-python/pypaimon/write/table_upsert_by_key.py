@@ -78,7 +78,7 @@ class TableUpsertByKey:
     def _upsert(self, data, upsert_keys, update_cols, *, rows=False):
         if update_cols is not None and len(update_cols) == len(self.table.field_names):
             update_cols = None
-        if self.table.options.native_write_enabled():
+        if self.table.options.native_enabled():
             columns = list(update_cols if update_cols is not None else self.table.field_names)
             operation = self._create_native_upsert(
                 [values for _, values in data] if rows else data, upsert_keys, columns)

@@ -17,7 +17,6 @@
 
 """Helpers shared across catalog implementations."""
 
-import re
 from typing import Optional
 
 from pypaimon.catalog.catalog import Catalog, _responses
@@ -63,12 +62,7 @@ def check_not_system_table(identifier: Identifier, method: str) -> None:
             .format(method, identifier.get_full_name()))
 
 
-def list_partitions_from_file_system(
-        table: Table,
-        max_results: Optional[int] = None,
-        page_token: Optional[str] = None,
-        partition_name_pattern: Optional[str] = None,
-) -> '_responses.PagedList[_responses.Partition]':
+def list_partitions_from_file_system(table: Table) -> '_responses.PagedList[_responses.Partition]':
     """Compute partitions from a table's own metadata (manifest entries).
 
     Mirrors Java ``CatalogUtils.listPartitionsFromFileSystem``: the aggregation
@@ -109,9 +103,6 @@ def list_partitions_from_file_system(
                 stats['last_file_creation_time'] = ct
         stats['buckets'].add(entry.bucket)
 
-    # Break display-name ties with the raw partition key for stable pagination.
-    sorted_partitions = sorted(partition_map.items(), key=lambda item: (
-        ','.join(f'{k}={v}' for k, v in sorted(item[1]['spec'].items())), item[0]))
     partitions = [
         Partition(
             spec=stats['spec'],
@@ -121,39 +112,6 @@ def list_partitions_from_file_system(
             last_file_creation_time=stats['last_file_creation_time'],
             total_buckets=len(stats['buckets']),
         )
-        for _, stats in sorted_partitions
+        for stats in partition_map.values()
     ]
-
-    return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
-
-
-def _page_partitions(partitions, max_results, page_token, partition_name_pattern):
-    # Apply pattern filter with proper regex escaping.
-    if partition_name_pattern:
-        # Escape special regex chars except '*', then replace '*' with '.*'.
-        escaped_pattern = re.escape(partition_name_pattern).replace(r'\*', '.*')
-        regex = re.compile(escaped_pattern)
-        partitions = [
-            p for p in partitions
-            if regex.fullmatch(','.join(f'{k}={v}' for k, v in p.spec.items()))
-        ]
-
-    # Apply pagination.
-    start_index = 0
-    if page_token is not None:
-        try:
-            start_index = int(page_token)
-        except ValueError:
-            # Invalid token, start from beginning.
-            start_index = 0
-
-    end_index = len(partitions)
-    if max_results is not None and max_results > 0:
-        end_index = min(start_index + max_results, len(partitions))
-
-    result_partitions = partitions[start_index:end_index]
-    next_page_token = None
-    if max_results is not None and end_index < len(partitions):
-        next_page_token = str(end_index)
-
-    return _responses.PagedList(elements=result_partitions, next_page_token=next_page_token)
+    return PagedList(elements=partitions)

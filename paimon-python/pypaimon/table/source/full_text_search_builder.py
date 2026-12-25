@@ -85,7 +85,7 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         return self
 
     def execute_local(self) -> GlobalIndexResult:
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_full_text_search import try_native_full_text_search
             return require_native(try_native_full_text_search(self), 'this full-text search')
         return self.new_full_text_read().read_plan(self.new_full_text_scan().scan())
@@ -147,7 +147,7 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
     def new_full_text_scan(self) -> FullTextScan:
         reject_search_under_query_auth(self._table)
         self._primary_key_full_text_definition()
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_search_plan import native_full_text_scan
             return require_native(native_full_text_scan(self), 'this full-text search scan')
         from pypaimon.execution.python.read.search.factories import new_full_text_scan
@@ -168,7 +168,7 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
                     "Primary-key full-text search only supports the FAST "
                     "full-text index search mode; FULL and DETAIL require "
                     "merge-aware logical-row fallback.")
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_search_plan import native_full_text_read
             return require_native(native_full_text_read(self), 'this full-text search read')
         from pypaimon.execution.python.read.search.factories import new_full_text_read

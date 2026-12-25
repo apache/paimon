@@ -60,8 +60,8 @@ def _rows(table):
 
 @pytest.mark.execution_defaults
 def test_write_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_write_enabled() == (sys.version_info >= (3, 10))
-    assert not CoreOptions(Options({'native.enabled': 'false'})).native_write_enabled()
+    assert CoreOptions(Options({})).native_enabled() == (sys.version_info >= (3, 10))
+    assert not CoreOptions(Options({'native.enabled': 'false'})).native_enabled()
 
 
 @pytest.mark.parametrize('streaming', [False, True])
@@ -90,8 +90,7 @@ def test_sequence_write_capabilities(tmp_path, type_, order, supported):
     table = _table(tmp_path, primary_key=True, id_type=type_, table_options={
         'sequence.field': 'id', 'sequence.field.sort-order': order,
     })
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table') as native:
+    with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as native:
         writer = create_native_write(table, 'test')
         if supported:
             assert isinstance(writer, RawNativeWrite)
@@ -538,16 +537,6 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
     with pytest.raises(RuntimeError, match='before any write'):
         native.with_write_type(['id'])
     native.abort()
-
-
-@requires_native
-def test_unavailable_native_writer_fails_before_table_reconstruction(tmp_path):
-    table = _table(tmp_path)
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=False), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            table.new_batch_write_builder().new_write()
 
 
 @requires_native

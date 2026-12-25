@@ -161,7 +161,7 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         for message in messages)
     if (not baselines or invalid_baseline or min(baselines) != check_from_snapshot or missing_baseline):
         raise ValueError('Row-ID conflict check baseline must match the commit messages')
-    if table.options.native_commit_enabled():
+    if table.options.native_enabled():
         from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
         commit, native_messages = require_native(
             prepare_native_row_id_conflict_check(table, messages), 'row ID conflict check')

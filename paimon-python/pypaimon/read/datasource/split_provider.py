@@ -197,7 +197,7 @@ class CatalogSplitProvider(SplitProvider):
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
-        if self._for_merge and rb.table.options.native_plan_enabled():
+        if self._for_merge and rb.table.options.native_enabled():
             from pypaimon.execution.native.read.plan import plan_for_merge
             self._splits_cached = plan_for_merge(rb).splits()
         else:
@@ -232,7 +232,7 @@ class CatalogSplitProvider(SplitProvider):
         builder = self._read_builder
         if limit is not None:
             builder = copy(builder).with_limit(limit)
-        if self._for_merge and builder.table.options.native_read_enabled():
+        if self._for_merge and builder.table.options.native_enabled():
             def new_merge_read():
                 read = builder.new_read()
                 read._for_merge = True

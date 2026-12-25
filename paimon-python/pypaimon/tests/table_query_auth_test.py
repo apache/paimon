@@ -73,14 +73,13 @@ class _FakeTable:
     def __init__(self, identifier=None):
         self.identifier = identifier or Identifier("db", "table")
         self.options = SimpleNamespace(
-            native_plan_enabled=lambda: False, native_read_enabled=lambda: False, query_auth_enabled=False)
+            native_enabled=lambda: False, query_auth_enabled=False)
 
 
 class _FakeScan(TableScan):
     def __init__(self, plan, identifier=None, auth_result=None):
         self._plan = plan
         self._query_auth_fn = None
-        self._planner_type = None
         self.table = _FakeTable(identifier)
         self.file_scanner = _FakeFileScanner(plan)
         self._auth_result = auth_result
@@ -519,7 +518,7 @@ def test_query_auth_cannot_be_disabled_dynamically(rest_catalog, copy_method, en
         read = copied.new_read_builder()
         result = read.new_read().to_arrow(read.new_scan().plan().splits())
         assert result.to_pydict() == {"dept": ["eng"], "secret": [None]}
-        if not copied.options.native_read_enabled():
+        if not copied.options.native_enabled():
             with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
                 copied.new_vector_search_builder().new_vector_search_scan()
     assert table.options.query_auth_enabled

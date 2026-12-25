@@ -47,7 +47,7 @@ core = Mock()
 core.prepare_commit.return_value = ['prepared']
 core.update_by_arrow_batch.side_effect = failure if sys.argv[1] == 'True' else None
 with patch('pypaimon.execution.native.write.native_update.create_native_shard_updator', return_value=core) as prepare:
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True), identifier=object(),
+    table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True), identifier=object(),
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
     shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 2)
     prepare.assert_called_once_with(table, 'writer', ['value'], ['value'], 0, 2, plan=None)

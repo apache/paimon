@@ -99,7 +99,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     core_builder.with_filter.return_value = core_builder
     core_builder.with_projection.return_value = core_builder
     core_builder.new_scan.return_value = core_scan
-    stack.enter_context(patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
     stack.enter_context(patch('pypaimon.execution.native.read.builder._native_read_builder',
                               return_value=core_builder))
     scan = table.new_read_builder().with_filter(predicate).new_scan()
@@ -111,8 +110,8 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     core_scan.plan.assert_called_once_with()
 
     # Use the same Core Scan/Plan/Read protocol as the Native search adapters.
-    search_plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [])
-    result = SimpleNamespace(snapshot_id=lambda: None, positions=lambda: [], splits=lambda: [])
+    search_plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [], scalar_prefilter_ranges=lambda: [])
+    result = SimpleNamespace(snapshot_id=lambda: None, positions=lambda: [], data_splits=lambda: [])
     reader = SimpleNamespace(read_plan=Mock(return_value=result))
     search_builder = Mock()
     search_builder.with_limit.return_value = search_builder
@@ -125,7 +124,6 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     native_table.new_full_text_search_builder.return_value = search_builder
     for module in ('native_vector_search', 'native_full_text_search'):
         prefix = 'pypaimon.execution.native.read.' + module
-        stack.enter_context(patch(prefix + '.native_runtime_available', return_value=True))
         stack.enter_context(patch(prefix + '._native_table', return_value=native_table))
     wire_plan = object()
     convert = stack.enter_context(patch(

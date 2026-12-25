@@ -18,8 +18,6 @@
 
 """Typed split transport for Core's captured row-ID plans."""
 
-from pypaimon.execution.native.runtime import native_runtime_available
-
 
 def _with_bucket_path(table, split):
     from copy import copy
@@ -52,7 +50,7 @@ def native_plan(table, plan):
 
 def create_native_row_id_plan(table, plan):
     from pypaimon.table.table_factory import is_rust_table
-    if not is_rust_table(table) or not native_runtime_available():
+    if not is_rust_table(table):
         return None
     from pypaimon_rust.datafusion import RowIdPlan
     return RowIdPlan(native_plan(table, plan))

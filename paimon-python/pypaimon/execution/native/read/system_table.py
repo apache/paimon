@@ -15,29 +15,61 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Materialize table metadata through the Rust core system reader."""
+"""Read system tables with Rust's projection, filter and limit pushdown."""
 
 import pyarrow
 
-from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.read.builder import _with_snapshot
+from pypaimon.common.predicate import _unwrap_encoded_scalar
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.table_factory import is_rust_table
-
-_NATIVE_TABLES = frozenset((
-    'snapshots', 'schemas', 'options', 'manifests', 'files', 'buckets',
-    'tags', 'branches', 'file_key_ranges', 'file_indexes', 'table_indexes', 'consumers', 'partitions',
-))
+from pypaimon.schema.data_types import PyarrowFieldParser
 
 
-def try_read_native_system_table(system_table):
-    base = system_table.base_table
-    name = system_table.system_table_name()
-    if name not in _NATIVE_TABLES or not is_rust_table(base) or not native_runtime_available():
-        return None
-    # Capture the result in the in-memory SystemSplit without transporting FileIO.
-    batch = _with_snapshot(base, _native_table(base).new_system_read(name)).read()
-    table = pyarrow.Table.from_batches([batch])
-    schema = PyarrowFieldParser.from_paimon_schema(system_table.row_type().fields)
-    return table.cast(schema)
+def read_system_table(read):
+    table = read.system_table
+    base = table.base_table
+    reader = _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
+    if read.predicate is not None:
+        schema = PyarrowFieldParser.from_paimon_schema(table.row_type().fields)
+        reader.with_filter(_predicate(read.predicate, schema))
+    output = PyarrowFieldParser.from_paimon_schema(read.read_type)
+    reader.with_projection(output.names)
+    if read.limit is not None:
+        reader.with_limit(read.limit)
+    return pyarrow.Table.from_batches([reader.read()]).cast(output)
+
+
+def _predicate(predicate, schema):
+    """Normalize Arrow scalar literals and flatten associative predicates before binding."""
+    method = predicate.method
+    if method in ('and', 'or'):
+        children, pending = [], [predicate]
+        while pending:
+            child = pending.pop()
+            if child.method == method:
+                pending.extend(reversed(child.literals))
+            else:
+                children.append(_predicate(child, schema))
+        return {'method': method, 'children': children}
+    result = _predicate_to_native(predicate)
+    if not result.get('literals'):
+        return result
+    if method == 'notIn' and None in result['literals']:
+        return {'method': 'alwaysFalse'}
+    field = schema.field(predicate.field)
+    literals = []
+    for item in result['literals']:
+        item = _unwrap_encoded_scalar(item)
+        value = item.as_py() if isinstance(item, pyarrow.Scalar) else item
+        if value is None and method == 'notIn':
+            return {'method': 'alwaysFalse'}
+        if pyarrow.types.is_timestamp(field.type):
+            if isinstance(value, str):
+                value = pyarrow.scalar(value).cast(field.type).as_py()
+            if getattr(value, 'tzinfo', None) is not None and field.type.tz is None:
+                if method in ('in', 'notIn'):
+                    continue
+                return {'method': 'alwaysFalse'}
+        literals.append(value)
+    result['literals'] = literals
+    return result

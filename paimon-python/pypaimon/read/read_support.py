@@ -277,7 +277,7 @@ def _deferred_blob_limit_may_prune(self, splits: List[Split]) -> bool:
 def _requires_batch_iterator_cleanup(self, splits: List[Split], effective: int) -> bool:
     # A serial Core stream owns resources too. PyArrow's reader does not
     # close the Python iterator supplied to from_batches on an early close.
-    return (self.table.options.native_read_enabled()
+    return (self.table.options.native_enabled()
             or self._should_run_parallel(splits, effective)
             or self._deferred_blob_limit_may_prune(splits))
 

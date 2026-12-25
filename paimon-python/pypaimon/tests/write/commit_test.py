@@ -31,9 +31,9 @@ from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.rust_table import RustTable
 from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
     create_native_commit,
-    native_runtime_available,
     validate_file_store_messages,
 )
 from pypaimon.write.table_write import StreamTableWrite
@@ -92,6 +92,68 @@ def _must_not_fallback(commit, method='commit'):
                  side_effect=AssertionError('Python fallback'))
 
 
+@requires_native
+def test_commit_keeps_prepared_messages_until_access(tmp_path):
+    import pickle
+    from pypaimon.execution.native.write import native_commit
+
+    table = _table(tmp_path)
+    messages = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    commit = table.new_batch_write_builder().new_commit()
+    try:
+        with patch.object(native_commit, 'serialize_commit_message', side_effect=AssertionError('serialized')), \
+                patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
+                      side_effect=AssertionError('decoded')):
+            assert messages[0].partition == ('a',)
+            assert messages[0].bucket == 0
+            assert not messages[0].is_empty()
+            assert messages[0].written_files()
+            other = _table(tmp_path / 'other').new_batch_write_builder().new_commit()
+            try:
+                with pytest.raises(ValueError, match='different table'):
+                    other.commit(messages)
+            finally:
+                other.close()
+            commit.commit(messages)
+    finally:
+        commit.close()
+
+    message = pickle.loads(pickle.dumps(messages[0]))
+    assert message.partition == messages[0].partition
+    message.new_files[0].file_path = '/wrong/path'
+    with pytest.raises(NotImplementedError, match='non-canonical'):
+        native_commit.to_native_commit_messages(table, [message])
+
+
+@requires_native
+def test_commit_increment_metadata_matches_v14(tmp_path):
+    from dataclasses import replace
+    from pypaimon_rust import CommitMessage as NativeMessage
+    from pypaimon.execution.native.write.native_commit import from_native_commit_messages
+    from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
+    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+
+    table = _table(tmp_path, 'unpartitioned')
+    prepared, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    file, = prepared.new_files
+    message = deserialize_commit_message(_JAVA_RICH_INDEXED, [])
+    for field in ('new_files', 'deleted_files', 'changelog_files',
+                  'compact_before', 'compact_after', 'compact_changelog_files'):
+        setattr(message, field, [replace(file, file_name=field + '.parquet')])
+    entry, = message.index_adds
+    for field in ('index_deletes', 'compact_index_adds', 'compact_index_deletes'):
+        index = replace(entry.index_file, file_name=field)
+        setattr(message, field, [replace(entry, kind=int(field.endswith('deletes')), index_file=index)])
+
+    body = serialize_commit_message(message, [])
+    native = Mock(wraps=NativeMessage.deserialize(body))
+    native.serialize.side_effect = AssertionError('reading metadata should not serialize the message')
+    converted, = from_native_commit_messages(table, [native])
+    assert converted.index_adds == message.index_adds
+    assert converted.compact_index_deletes == message.compact_index_deletes
+    assert serialize_commit_message(converted, []) == body
+
+
 def _seed(table):
     builder = table.new_batch_write_builder()
     commit = builder.new_commit()
@@ -104,8 +166,8 @@ def _seed(table):
 
 @pytest.mark.execution_defaults
 def test_commit_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_commit_enabled() == (sys.version_info >= (3, 10))
-    assert not CoreOptions(Options({'native.enabled': 'false'})).native_commit_enabled()
+    assert CoreOptions(Options({})).native_enabled() == (sys.version_info >= (3, 10))
+    assert not CoreOptions(Options({'native.enabled': 'false'})).native_enabled()
 
 
 @pytest.mark.parametrize('backend', ['filesystem', 'path', 'jdbc'])
@@ -581,8 +643,7 @@ def test_incompatible_publication_environment_is_not_reconstructed(
         table.catalog_environment = CustomEnvironment()
     else:
         table.file_io = Mock()
-    with patch('pypaimon.execution.native.write.native_commit.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
+    with patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
         assert create_native_commit(table, 'job') is None
         resolve.assert_not_called()
 
@@ -596,15 +657,6 @@ def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, r
     from pypaimon.table.rust_table import RustTable
     assert _rest_catalog_supported(table) == isinstance(table, RustTable)
     unused.assert_not_called()
-
-
-def test_missing_runtime_declines_commit_without_reconstructing_table(
-        tmp_path, rest_client):
-    table = _table(tmp_path, catalog=rest_client)
-    with patch('pypaimon.execution.native.write.native_commit.native_runtime_available', return_value=False), \
-            patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
-        assert create_native_commit(table, 'job') is None
-        resolve.assert_not_called()
 
 
 @pytest.mark.parametrize('write_cols', [None, ['id']])

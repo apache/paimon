@@ -574,18 +574,18 @@ def test_index_maintenance_authorizes_build_and_drop(rest_catalog, kind, restric
             server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'name': '{"name":"NULL"}'})
             with pytest.raises(RuntimeError, match='unrestricted'):
                 table.create_global_index('name', index_type=kind)
-            assert not _files(table)
+            assert not table.latest_snapshot().index_manifest
             server.table_query_auth_store[name] = AuthTableQueryResponse()
         assert table.create_global_index('name', index_type=kind)
-        assert _files(table)
+        assert table.latest_snapshot().index_manifest
         if restricted:
             server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'name': '{"name":"NULL"}'})
             with pytest.raises(RuntimeError, match='unrestricted'):
                 table.drop_global_index('name', index_type=kind)
-            assert _files(table)
+            assert table.latest_snapshot().index_manifest
         else:
             assert table.drop_global_index('name', index_type=kind)
-            assert not _files(table)
+            assert not table.latest_snapshot().index_manifest
 
 
 @pytest.mark.parametrize('restricted', [False, True])

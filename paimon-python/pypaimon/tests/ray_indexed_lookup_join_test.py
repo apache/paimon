@@ -364,7 +364,7 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
             with patch.object(self.scanner, "scan", record):
                 yield from super().__call__(batch)
 
-    if not table.options.native_read_enabled():
+    if not table.options.native_enabled():
         monkeypatch.setattr(module, "_LookupBatch", ObservedLookup)
     source = ray_cluster.data.from_arrow(SOURCE)
     result = indexed_lookup_join(source, "default.A", options,
@@ -375,7 +375,7 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
     expected = SOURCE.join(pa.Table.from_pylist(ROWS, schema=SCHEMA),
                            keys="col00", right_keys="col0", join_type="inner")
     assert Counter(tuple(row.values()) for row in result.take_all()) == records([expected])
-    if table.options.native_read_enabled():
+    if table.options.native_enabled():
         return
     calls = [json.loads(line) for line in (tmp_path / "index-calls").read_text().splitlines()]
     assert calls

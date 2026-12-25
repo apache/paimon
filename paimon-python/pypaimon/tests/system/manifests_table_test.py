@@ -167,7 +167,7 @@ class ManifestsTableTest(unittest.TestCase):
         rows = _read(system)
         self.assertEqual(1, rows.num_rows)
         # Only the Rust reader renders this partition type in manifest statistics.
-        native = system.base_table.options.native_read_enabled()
+        native = system.base_table.options.native_enabled()
         self.assertEqual(["{1.5}" if native else None], rows.column("min_partition_stats").to_pylist())
         self.assertEqual(["{2.5}" if native else None], rows.column("max_partition_stats").to_pylist())
 
@@ -178,7 +178,7 @@ class ManifestsTableTest(unittest.TestCase):
         rows = _read(system)
         self.assertEqual(1, rows.num_rows)
         # Only the Rust reader renders this partition type in manifest statistics.
-        native = system.base_table.options.native_read_enabled()
+        native = system.base_table.options.native_enabled()
         self.assertEqual(["{a}" if native else None], rows.column("min_partition_stats").to_pylist())
         self.assertEqual(["{b}" if native else None], rows.column("max_partition_stats").to_pylist())
 

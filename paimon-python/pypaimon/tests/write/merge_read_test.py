@@ -17,6 +17,7 @@
 
 """Each backend validates and executes primary-key merge reads independently."""
 
+import pickle
 import sys
 from unittest.mock import patch
 
@@ -106,6 +107,8 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(
     read = table.copy(_ADVANCED).new_read_builder().new_read()
     splits = splits * parallelism
     if backend == 'missing_binding':
+        # A worker restores the reader without the driver's cached Rust handles.
+        read = pickle.loads(pickle.dumps(read))
         failure = patch.dict(sys.modules, {
             'pypaimon_rust': None, 'pypaimon_rust.datafusion': None})
     else:
@@ -114,8 +117,9 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(
     with failure, patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read'
     ) as dispatch:
-        message = 'needs the pypaimon-rust extension' if backend == 'missing_binding' else 'native setup failed'
-        with pytest.raises(RuntimeError, match=message):
+        error = ImportError if backend == 'missing_binding' else RuntimeError
+        message = 'pypaimon_rust' if backend == 'missing_binding' else 'native setup failed'
+        with pytest.raises(error, match=message):
             if api == 'arrow':
                 read.to_arrow(splits, parallelism=parallelism)
             elif api == 'streaming':

@@ -15,18 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Optional native commits using the Java CommitMessage v14 bridge."""
+"""Keep prepared commits in Rust until Python accesses their mutable fields."""
 
 import json
 
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import (
-    _catalog_metastore, _catalog_options, _native_write_options, _resolved_schema_json)
+from pypaimon.execution.native.table import _catalog_metastore
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
-from pypaimon.write.commit_message_serializer import (
-    deserialize_commit_message, serialize_commit_message,
-)
+from pypaimon.write.commit_message import CommitMessage
+from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
 def validate_file_store_messages(table, messages):
@@ -48,8 +45,6 @@ def validate_file_store_messages(table, messages):
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Use the same table and snapshot publisher as the native writer."""
-    if not native_runtime_available():
-        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
@@ -104,29 +99,15 @@ def _rest_source_uuid(table):
 
 
 def _native_rest_table(table):
-    from pypaimon.execution.native.table import _native_table, _table_catalog, _validate_native_fuse_binding
+    from pypaimon.execution.native.table import _native_table
 
-    identifier = _validate_native_fuse_binding(table) or table.identifier
-    catalog_options = _native_write_options(table, _catalog_options(table))
-    catalog = _table_catalog(table, catalog_options)
-    native_table = catalog.get_table((
-        identifier.get_database_name(), identifier.get_object_name()))
-    source_uuid = _rest_source_uuid(table)
-    if native_table.location() != table.table_path or native_table.uuid() != source_uuid:
+    # RESTSnapshotCommit publishes with the captured UUID. Opening the table
+    # again here would bind a different schema, FileIO and authorization session.
+    native = _native_table(table, for_write=True)
+    if (native.location() != table.table_path or native.uuid() != _rest_source_uuid(table)
+            or native.branch() != table.current_branch()):
         return None
-    if identifier != table.identifier:
-        native_table = native_table.copy({'branch': table.current_branch()})
-    if native_table.location() != table.table_path or native_table.branch() != table.current_branch():
-        return None
-    if table.options.query_auth_enabled:
-        # The captured handle already carries the resolved schema and its
-        # authorization session, even if the catalog schema has evolved.
-        captured = _native_table(table, for_write=True)
-        if (captured.location() != table.table_path or captured.uuid() != source_uuid
-                or captured.branch() != table.current_branch()):
-            return None
-        return captured
-    return native_table.copy_with_resolved_schema(_resolved_schema_json(table, for_write=True))
+    return native
 
 
 def create_native_write_table(table):
@@ -151,27 +132,104 @@ def to_native_commit_messages(table, messages):
         from pypaimon.execution.native.file_table import staged_files
         return staged_files(messages)
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
-    validate_file_store_messages(table, messages)
-    # Convert the whole batch before any native mutation can begin.
-    return [NativeCommitMessage.deserialize(
-        serialize_commit_message(message, table.partition_keys_fields), version=14)
-        for message in messages]
+
+    def convert(message):
+        if isinstance(message, _PreparedMessage) and message._native is not None:
+            return message._native
+        validate_file_store_messages(table, [message])
+        payload = serialize_commit_message(message, table.partition_keys_fields)
+        return NativeCommitMessage.deserialize(payload, version=14)
+
+    return [convert(message) for message in messages]
+
+
+class _PreparedMessage(CommitMessage):
+    """Keep the original message until the mutable Python fields escape."""
+
+    # dataclasses.replace reconstructs a message from its public fields.
+    # Keep CommitMessage.__init__ for that path.
+    _native = None
+
+    @classmethod
+    def from_native(cls, table, message):
+        prepared = cls.__new__(cls)
+        prepared._table = table
+        prepared._native = message
+        return prepared
+
+    def _materialize(self):
+        if self._native is None:
+            return
+        from pypaimon.execution.native.file_metadata import data_file, index_file
+        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.table.row.generic_row import GenericRow
+
+        table, message = self._table, self._native
+        partition, bucket = self.partition, message.bucket()
+        data = message.new_files_increment()
+        compact = message.compact_increment()
+
+        def files(values):
+            return [data_file(file, table.trimmed_primary_keys_fields) for file in values]
+
+        def indexes(kind, values):
+            return [IndexManifestEntry(kind, GenericRow(list(partition), table.partition_keys_fields),
+                                       bucket, index_file(file)) for file in values]
+
+        new_files = files(data.new_files())
+        changelog_files = files(data.changelog_files())
+        for file in new_files + changelog_files:
+            if not file.external_path:
+                file.file_path = canonical_data_file_path(table, partition, bucket, file.file_name)
+        converted = CommitMessage(
+            partition=partition, bucket=bucket, total_buckets=message.total_buckets(),
+            check_from_snapshot=message.check_from_snapshot(), new_files=new_files,
+            deleted_files=files(data.deleted_files()), changelog_files=changelog_files,
+            index_adds=indexes(0, data.new_index_files()), index_deletes=indexes(1, data.deleted_index_files()),
+            compact_before=files(compact.compact_before()), compact_after=files(compact.compact_after()),
+            compact_changelog_files=files(compact.changelog_files()),
+            compact_index_adds=indexes(0, compact.new_index_files()),
+            compact_index_deletes=indexes(1, compact.deleted_index_files()))
+        vars(self).update(vars(converted))
+        self._native = self._table = None
+
+    def __getattribute__(self, name):
+        if name in CommitMessage.__dataclass_fields__ and self._native is not None:
+            if name in ('bucket', 'total_buckets', 'check_from_snapshot'):
+                return getattr(self._native, name)()
+            if name == 'partition':
+                from pypaimon.table.row.generic_row import GenericRowDeserializer
+                row = GenericRowDeserializer.from_bytes(self._native.partition(), self._table.partition_keys_fields)
+                return tuple(row.values)
+            self._materialize()
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name, value):
+        if name in CommitMessage.__dataclass_fields__:
+            self._materialize()
+        super().__setattr__(name, value)
+
+    def __getstate__(self):
+        self._materialize()
+        return vars(self).copy()
+
+    def is_empty(self):
+        return self._native.is_empty() if self._native is not None else super().is_empty()
+
+    def written_files(self):
+        if self._native is None:
+            return super().written_files()
+        from pypaimon.table.sink import WrittenFile
+        files = self._native.new_files_increment().new_files()
+        return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in files]
 
 
 def from_native_commit_messages(table, messages):
-    """Preserve staged files and decode file-store messages with Java v14."""
     from pypaimon_rust import TableType
     if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import format_messages
         return format_messages(messages)
-    decoded = [deserialize_commit_message(
-        message.serialize(), table.partition_keys_fields,
-        table.trimmed_primary_keys_fields) for message in messages]
-    for message in decoded:
-        for file in message.new_files + message.changelog_files:
-            file.file_path = file.physical_path() if file.external_path else canonical_data_file_path(
-                table, message.partition, message.bucket, file.file_name)
-    return decoded
+    return [_PreparedMessage.from_native(table, message) for message in messages]
 
 
 def native_commit_error(error):
@@ -211,18 +269,12 @@ def prepare_native_row_id_conflict_check(table, messages):
 
 def native_commit_callback(table, callbacks):
     """Translate the native notification into the existing Python context."""
-    from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+    from pypaimon.execution.native.read.file_scan import manifest_entry
     from pypaimon.snapshot.snapshot import Snapshot
-    from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.write.commit_callback import CommitCallbackContext
 
     def notify(native_context):
-        entries = []
-        for entry in native_context.commit_entries:
-            message = from_native_commit_messages(table, [entry._to_commit_message()])[0]
-            entries.append(ManifestEntry(
-                entry.kind, GenericRow(list(message.partition), table.partition_keys_fields),
-                entry.bucket, entry.total_buckets, message.new_files[0]))
+        entries = [manifest_entry(table, entry) for entry in native_context.commit_entries]
         context = CommitCallbackContext(
             JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
         for callback in callbacks:

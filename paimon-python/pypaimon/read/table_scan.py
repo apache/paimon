@@ -49,13 +49,7 @@ class TableScan(source.TableScan):
         self.limit = limit
         self.partition_predicate = partition_predicate
         self._read_type = None
-        if table.options.native_plan_enabled():
-            from pypaimon.execution.native.read.plan import NativeTableScan
-            self._planner_type = NativeTableScan
-            self._query_auth_fn = None
-        else:
-            self._planner_type = None
-            self._query_auth_fn = table_query_auth(table)
+        self._query_auth_fn = None if table.options.native_enabled() else table_query_auth(table)
         self._file_scanner = None
         self._execution = None
         validate_scan_options(self.table)
@@ -124,18 +118,18 @@ class TableScan(source.TableScan):
             type(scanner) is not FileScanner or bool(FileScanner._EXECUTION_HOOKS & vars(scanner).keys()))
 
     def _planner(self):
-        if self._planner_type is None:
-            if self._execution is None:
-                from pypaimon.execution.python.read.table_scan import PythonTableScan
-                self._execution = PythonTableScan(self)
-            return self._execution
-        if self._has_scanner_hooks():
-            unsupported_native('custom Python scanner hooks')
-        execution = self._execution or self._planner_type(self)
-        if not execution._is_native or not execution._native_plan_supported():
-            unsupported_native('this scan configuration')
-        self._execution = execution
-        return execution
+        if self.table.options.native_enabled():
+            from pypaimon.execution.native.read.plan import NativeTableScan
+            if self._has_scanner_hooks():
+                unsupported_native('custom Python scanner hooks')
+            execution = self._execution or NativeTableScan(self)
+            if not execution._native_plan_supported():
+                unsupported_native('this scan configuration')
+            self._execution = execution
+        elif self._execution is None:
+            from pypaimon.execution.python.read.table_scan import PythonTableScan
+            self._execution = PythonTableScan(self)
+        return self._execution
 
     def plan(self, *, _file_scanner_base=False) -> Plan:
         return self._planner().plan(base=_file_scanner_base)

@@ -53,10 +53,9 @@ def test_inactive_changelog_format_qualifies_for_native_write(
         rest_client, primary_key, stream, partition, producer):
     table = _table(rest_client, primary_key, producer)
     native_table = Mock()
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch(
-                'pypaimon.execution.native.write.native_write.create_native_write_table',
-                return_value=native_table) as create:
+    with patch(
+            'pypaimon.execution.native.write.native_write.create_native_write_table',
+            return_value=native_table) as create:
         writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
     from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
     assert isinstance(writer, NativeWrite)
@@ -74,8 +73,7 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 def test_active_avro_input_changelog_uses_native_writer(
         rest_client, stream, partition):
     table = _table(rest_client, True, 'input')
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as create:
         writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
         assert writer is not None
     create.assert_called_once_with(table)
@@ -85,7 +83,7 @@ def _write(table, rows, stream=False, overwrite=None):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     if overwrite is not None:
         builder.overwrite(overwrite)
-    native = table.options.native_write_enabled()
+    native = table.options.native_enabled()
     with ExitStack() as stack:
         if native:
             stack.enter_context(patch(

@@ -37,7 +37,7 @@ class ShardUpdateValidationTest(unittest.TestCase):
                 with self.subTest(update_type=update_type.__name__, native=native):
                     table = SimpleNamespace(
                         field_names=['value'],
-                        options=SimpleNamespace(native_write_enabled=lambda: native))
+                        options=SimpleNamespace(native_enabled=lambda: native))
                     update = update_type(table, 'writer').with_update_type([])
                     with patch('pypaimon.write.table_update.prepare_native',
                                side_effect=AssertionError('Prepared a backend for invalid columns')) as prepare, \

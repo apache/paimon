@@ -152,7 +152,7 @@ def test_builtin_fuse_is_accepted_without_relaxing_custom_file_io(tmp_path, rest
 
 
 @pytest.mark.parametrize('cached', [False, True])
-@pytest.mark.parametrize('invalid', [None, 'source-uuid', 'source-path', 'target-path', 'target-branch'])
+@pytest.mark.parametrize('invalid', [None, 'source-uuid', 'target-path', 'target-branch'])
 def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
         tmp_path, rest_client, cached, invalid):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -166,30 +166,26 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     module.PaimonCatalog = Mock()
-    source = Mock(spec=['location', 'uuid', 'copy'])
-    target = Mock(spec=['location', 'branch', 'copy_with_resolved_schema'])
-    source.location.return_value = original.table_path if invalid != 'source-path' else '/different'
-    source.uuid.return_value = (
-        original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement-uuid')
+    source = Mock(spec=['copy'])
+    target = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
     source.copy.return_value = target
     target.location.return_value = table.table_path if invalid != 'target-path' else '/different'
+    target.uuid.return_value = original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement'
     target.branch.return_value = 'dev' if invalid != 'target-branch' else 'main'
     target.copy_with_resolved_schema.return_value = target
-    module.PaimonCatalog.return_value.get_table.return_value = source
+    module.PaimonCatalog.return_value.table_from_rest_response.return_value = source
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
+        if invalid == 'target-branch':
+            with pytest.raises(RuntimeError, match='requested branch'):
+                create_native_write_table(table)
+            return
         result = create_native_write_table(table)
-    module.PaimonCatalog.return_value.get_table.assert_called_once_with(('default', 't'))
-    if invalid is None:
-        assert result is target
-        source.copy.assert_called_once_with({'branch': 'dev'})
-        target.copy_with_resolved_schema.assert_called_once()
-        schema = json.loads(target.copy_with_resolved_schema.call_args[0][0])
-        assert schema['options']['branch'] == 'dev'
-    else:
-        assert result is None
-        target.copy_with_resolved_schema.assert_not_called()
-        if invalid.startswith('source-'):
-            source.copy.assert_not_called()
+    module.PaimonCatalog.return_value.get_table.assert_not_called()
+    assert result is (target if invalid is None else None)
+    source.copy.assert_called_once_with({'branch': 'dev'})
+    target.copy_with_resolved_schema.assert_called_once()
+    schema = json.loads(target.copy_with_resolved_schema.call_args[0][0])
+    assert schema['options']['branch'] == 'dev'
 
 
 @pytest.mark.parametrize('identity', [None, '', 123])
@@ -485,17 +481,16 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
         options=CoreOptions(Options({'bucket': '-2', 'postpone.target-row-num-per-bucket': '1'})))
     backend = Mock()
     staged, payloads = [], []
-    backend.write_arrow.side_effect = lambda batch, bucket: staged.append(batch)
+    backend.write_row.side_effect = lambda values, kind: staged.append(pa.array(values['payload'])[0].as_py())
     writer = NativePostponeFixedBucketTableWrite(table, 'job', None, None, backend)
     factory = backend.with_blob_uri_reader_factory.call_args[0][0]
     error = RuntimeError('prepare failed')
 
     def prepare():
-        for batch in staged:
-            for encoded in batch.column('payload').to_pylist():
-                uri = BlobDescriptor.deserialize(encoded).uri
-                with factory.create(uri).new_input_stream(uri) as stream:
-                    payloads.append(stream.read())
+        for encoded in staged:
+            uri = BlobDescriptor.deserialize(encoded).uri
+            with factory.create(uri).new_input_stream(uri) as stream:
+                payloads.append(stream.read())
         if fail:
             raise error
         return []

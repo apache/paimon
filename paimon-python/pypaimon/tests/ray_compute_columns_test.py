@@ -73,7 +73,7 @@ def _prepare_without_replanning(context, splits):
     from pypaimon.ray.compute_columns import _prepare_shard
 
     other = ("pypaimon.write.table_update.create_python_shard_updator"
-             if context[0].options.native_write_enabled()
+             if context[0].options.native_enabled()
              else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
@@ -353,7 +353,7 @@ def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, mon
     def prepare_with_failing_writer(context, splits):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        if context[0].options.native_write_enabled():
+        if context[0].options.native_enabled():
             from pypaimon.execution.native.write.native_update import NativeShardTableUpdator as Updater
         else:
             from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater

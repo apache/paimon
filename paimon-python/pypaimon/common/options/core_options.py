@@ -1764,11 +1764,6 @@ class CoreOptions:
             return self._native_execution
         return self.options.get(CatalogOptions.NATIVE_ENABLED, default)
 
-    native_plan_enabled = native_enabled
-    native_read_enabled = native_enabled
-    native_write_enabled = native_enabled
-    native_commit_enabled = native_enabled
-
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)
 

@@ -155,7 +155,7 @@ def validate_scan_options(table):
     if options.contains(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE):
         table.options.incremental_between_scan_mode()
     time_travel_keys = [key for key in SCAN_KEYS if options.contains_key(key)]
-    if len(time_travel_keys) > 1 and not table.options.native_plan_enabled():
+    if len(time_travel_keys) > 1 and not table.options.native_enabled():
         # Core resolves scan.version and checks selector conflicts for Rust tables.
         resolve_time_travel_options(options, table.tag_manager())
     if not options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP):

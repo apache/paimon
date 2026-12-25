@@ -155,6 +155,10 @@ def copy_native_table(table, overrides, applied, *, resolve):
     return TableSchema.from_json(native.schema_json()), native
 
 
+_WRITE_BOOLEAN_OPTIONS = ('dynamic-partition-overwrite', 'snapshot.ignore-empty-commit',
+                          'row-tracking.partition-group-on-commit', 'data-evolution.row-sidecar.enabled')
+
+
 def _resolved_schema(table, *, for_write=False) -> dict:
     """Preserve all effective table options as strings for Rust."""
     from pypaimon.common.json_util import JSON
@@ -165,10 +169,7 @@ def _resolved_schema(table, *, for_write=False) -> dict:
         options['query-auth.enabled'] = _option_value_to_string(OptionsUtils.convert_to_boolean(
             table.table_schema.options['query-auth.enabled']))
     if for_write:
-        # Rust and Python have the same defaults. Only normalize explicit
-        # boolean spellings such as "off" before handing them to the writer.
-        for key in ('dynamic-partition-overwrite', 'snapshot.ignore-empty-commit',
-                    'row-tracking.partition-group-on-commit', 'data-evolution.row-sidecar.enabled'):
+        for key in _WRITE_BOOLEAN_OPTIONS:
             if key in options:
                 options[key] = _option_value_to_string(OptionsUtils.convert_to_boolean(table.table_schema.options[key]))
     schema = JSON.to_dict(table.table_schema)
@@ -294,21 +295,26 @@ def _native_table(table, *, for_write=False, resolved=None):
 
     catalog = _table_catalog(table, options)
     storage = _storage_key(table, catalog, options)
-    # Compare the effective schema structurally. Only encode JSON when Rust needs it.
-    schema = _resolved_schema(table, for_write=for_write)
+    # Only noncanonical boolean spellings need a different schema for writing.
+    schema = table.table_schema
+    normalize = for_write and any(schema.options.get(k, 'false') not in ('true', 'false')
+                                  for k in _WRITE_BOOLEAN_OPTIONS)
 
     def load():
         if resolved is not None:
             return resolved
+        wire = _resolved_schema(table, for_write=normalize)
         if file_io_options is None:
-            return _load_rest_table(table, identifier, catalog, json.dumps(schema))
-        return _load_filesystem_table(table, catalog, options, schema, storage)
+            return _load_rest_table(table, identifier, catalog, json.dumps(wire))
+        return _load_filesystem_table(table, catalog, options, wire, storage)
 
     if storage is None:
         native = load()
     else:
-        key = (storage, identifier.get_full_name(), environment.uuid, environment.rest_table_response, schema)
-        native = table._native_handle.get_or_create(key, load)
+        # Options may be edited in place. Capture them independently of the schema object.
+        key = (storage, identifier.get_full_name(), environment.uuid, environment.rest_table_response,
+               schema, schema.options.copy())
+        native = table._native_handle.get_or_create(key, load, variant=normalize)
     if table.current_branch() != 'main' and native.branch() != table.current_branch():
         raise RuntimeError("Native table did not resolve the requested branch")
     return native

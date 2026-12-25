@@ -285,6 +285,10 @@ class Catalog(ABC):
     ) -> '_responses.PagedList[_responses.Partition]':
         """List partitions of a table with pagination.
 
+        Filesystem catalogs return all partitions in one page, ignore the page
+        size and token, and reject partition name patterns. REST catalogs pass
+        these options to the server.
+
         Args:
             identifier: Path of the table.
             max_results: Maximum number of results to return per page.

@@ -108,7 +108,7 @@ def read_episode_spans(table, splits, predicate, names):
     normal = table.new_read_builder().with_filter(predicate).with_projection(control + list(names)).new_read()
     indexed = None
     video_indexes = None
-    if not table.options.native_read_enabled():
+    if not table.options.native_enabled():
         from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
         video_indexes = DataEvolutionSplitRead.video_indexes
     for split in splits:

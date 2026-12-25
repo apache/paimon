@@ -184,7 +184,7 @@ def initialize_write(owner, table, commit_user, static_partition=None, stream=Fa
     # Direct public constructors and subclasses keep their own hooks.
     from pypaimon.read.merge_engine_support import check_sequence_field_supported
     check_sequence_field_supported(table)
-    if not table.options.native_write_enabled():
+    if not table.options.native_enabled():
         return _initialize_python_write(owner, table, commit_user, static_partition, stream,
                                         restore_snapshot_id, fixed_bucket, bucket_plan)
     owner.table = table

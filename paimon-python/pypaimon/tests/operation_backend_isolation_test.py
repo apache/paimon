@@ -67,15 +67,13 @@ def test_python_hybrid_keeps_routes_and_fusion_in_python(search_table, routes, d
         with _forbid_native():
             return original_execute(builder, executor)
 
-    with patch('pypaimon.execution.native.read.native_hybrid_search.native_runtime_available', return_value=True), \
-            patch.object(hybrid_search, 'execute', side_effect=python_only) as selected:
+    with patch.object(hybrid_search, 'execute', side_effect=python_only) as selected:
         actual = _hybrid(table, routes).execute(executor)
     assert selected.call_count == 1
     assert actual.results().to_list() == expected.results().to_list() == [0, 1]
     assert {row: actual.score_getter()(row) for row in actual.results()} == pytest.approx({
         row: expected.score_getter()(row) for row in expected.results()})
-    assert not table.options.native_read_enabled()
-    assert not table.options.native_plan_enabled()
+    assert not table.options.native_enabled()
     assert table._read_snapshot is python_table._read_snapshot
 
 
@@ -165,7 +163,7 @@ def test_partial_hybrid_hook_does_not_reenable_default_native_phases(search_tabl
         result = builder.execute_local()
     assert result.results().to_list() == [0, 1]
     assert calls == [builder]
-    assert not search_table.options.native_read_enabled()
+    assert not search_table.options.native_enabled()
 
 
 @pytest.mark.parametrize('hook', ['rank', 'route_builders'])

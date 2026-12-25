@@ -30,8 +30,7 @@ from pypaimon.write.commit_message import CommitMessage
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
-    not native_runtime_available()
-    or not native_runtime_available(),
+    not native_runtime_available(),
     reason='pypaimon-rust not installed')]
 
 
@@ -116,67 +115,58 @@ def row_tracking_append_table(tmp_path):
     return _create_chunk_table('append-row-tracking', tmp_path)
 
 
-def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=None,
-            runtimes=((False, False), (True, True))):
-    results = []
-    for native_plan_enabled, native_read_enabled in runtimes:
-        plan_builder = table.new_read_builder()
-        if predicate is not None:
-            plan_builder.with_filter(predicate)
-        if projection is not None:
-            plan_builder.with_projection(projection)
-        scan = plan_builder.new_scan().with_chunk_shuffle(seed, chunk_size)
-        if shard is not None:
-            scan.with_shard(*shard)
-        if native_plan_enabled:
-            with patch(
-                    'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
-                    side_effect=AssertionError('native fallback')), \
-                    patch(
-                        'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.plan_files',
-                        side_effect=AssertionError('Python manifest scan')):
-                plan = scan.plan()
-        else:
+def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=None):
+    native = table.options.native_enabled()
+    plan_builder = table.new_read_builder()
+    if predicate is not None:
+        plan_builder.with_filter(predicate)
+    if projection is not None:
+        plan_builder.with_projection(projection)
+    scan = plan_builder.new_scan().with_chunk_shuffle(seed, chunk_size)
+    if shard is not None:
+        scan.with_shard(*shard)
+    if native:
+        with patch(
+                'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
+                side_effect=AssertionError('native fallback')), \
+                patch(
+                    'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.plan_files',
+                    side_effect=AssertionError('Python manifest scan')):
             plan = scan.plan()
+    else:
+        plan = scan.plan()
 
-        read_builder = table.new_read_builder()
-        if predicate is not None:
-            read_builder.with_filter(predicate)
-        if projection is not None:
-            read_builder.with_projection(projection)
-        assert all(
-            split.snapshot_id == plan.snapshot_id for split in plan.splits())
-        chunks = []
-        for split in plan.splits():
-            if table.options.options.contains_key('incremental-between-timestamp'):
-                assert split.is_streaming
-            if native_plan_enabled:
-                assert getattr(split, '_native_split', None) is not None
-            if native_read_enabled:
-                assert native_runtime_available()
-                with patch(
-                        'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-                        side_effect=AssertionError('Python reader was used')):
-                    rows = read_builder.new_read().to_arrow([split]).to_pylist()
-            else:
+    read_builder = table.new_read_builder()
+    if predicate is not None:
+        read_builder.with_filter(predicate)
+    if projection is not None:
+        read_builder.with_projection(projection)
+    assert all(
+        split.snapshot_id == plan.snapshot_id for split in plan.splits())
+    chunks = []
+    for split in plan.splits():
+        if table.options.options.contains_key('incremental-between-timestamp'):
+            assert split.is_streaming
+        if native:
+            assert getattr(split, '_native_split', None) is not None
+        if native:
+            with patch(
+                    'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+                    side_effect=AssertionError('Python reader was used')):
                 rows = read_builder.new_read().to_arrow([split]).to_pylist()
-            assert 0 < len(rows) <= chunk_size
-            assert split.merged_row_count() == len(rows)
-            if rows and 'p' in rows[0]:
-                assert len({row['p'] for row in rows}) == 1
-            chunks.append(sorted(rows, key=lambda row: row['id']))
-        results.append((plan.snapshot_id, chunks))
-    assert all(result == results[0] for result in results[1:])
-    return results[-1]
+        else:
+            rows = read_builder.new_read().to_arrow([split]).to_pylist()
+        assert 0 < len(rows) <= chunk_size
+        assert split.merged_row_count() == len(rows)
+        if rows and 'p' in rows[0]:
+            assert len({row['p'] for row in rows}) == 1
+        chunks.append(sorted(rows, key=lambda row: row['id']))
+    return plan.snapshot_id, chunks
 
 
-def test_row_tracking_append_chunks_cross_runtime(row_tracking_append_table):
+def test_row_tracking_append_chunks(row_tracking_append_table):
     table, expected, _ = row_tracking_append_table
-    _, chunks = _chunks(
-        table,
-        seed=42,
-        runtimes=((False, False), (True, False), (False, True), (True, True)),
-    )
+    _, chunks = _chunks(table, seed=42)
     assert sorted(
         (row for chunk in chunks for row in chunk),
         key=lambda row: row['id'],

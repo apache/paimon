@@ -78,9 +78,7 @@ class PrimaryKeyScoredResult(GlobalIndexSplitResult):
         # Python metadata. copy.copy also uses this protocol and shares the
         # mutable splits, so the original must stop using its native cache too.
         self._native_result = None
-        state = self.__dict__.copy()
-        state.pop('_native_result', None)
-        return state
+        return self.__dict__.copy()
 
 
 def _materialize(source_splits, positions, snapshot_id):

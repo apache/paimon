@@ -62,10 +62,7 @@ def test_decimal256_backend_and_merge(catalog, primary_key):
         options={'bucket': '1'} if primary_key else {}), False)
     table = catalog.get_table('default.t')
     native = isinstance(table, RustTable)
-    assert table.options.native_plan_enabled() == native
-    assert table.options.native_read_enabled() == native
-    assert table.options.native_write_enabled() == native
-    assert table.options.native_commit_enabled() == native
+    assert table.options.native_enabled() == native
     value = Decimal('9' * 38 + '.' + '9' * 38)
     data = pa.table({'id': [1], 'amount': [value]}, schema=schema)
     _append(table, data)

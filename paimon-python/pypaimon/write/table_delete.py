@@ -61,9 +61,9 @@ def create_row_id_delete_execution(table, precomputed=None):
     from pypaimon.write.row_id_plan import CapturedRowIdPlan, _validate_captured_row_id_plan
     if isinstance(precomputed, CapturedRowIdPlan):
         _validate_captured_row_id_plan(table, precomputed)
-    elif precomputed is not None and table.options.native_write_enabled():
+    elif precomputed is not None and table.options.native_enabled():
         unsupported_native('row ID delete with Python file metadata')
-    if table.options.native_write_enabled():
+    if table.options.native_enabled():
         from pypaimon.execution.native.write.native_update import create_native_row_id_delete
         return prepare_native('row ID delete', create_native_row_id_delete, table, precomputed)
     from pypaimon.write.update_validation import _authorize_update

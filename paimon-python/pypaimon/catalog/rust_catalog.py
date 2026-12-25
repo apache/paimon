@@ -239,28 +239,15 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
         check_not_system_table(identifier, "drop_table")
         return filesystem_call(self._native.drop_table, ignore_if_not_exists, identifier=identifier)
 
-    def list_partitions_paged(
-            self,
-            identifier: Union[str, Identifier],
-            max_results: Optional[int] = None,
-            page_token: Optional[str] = None,
-            partition_name_pattern: Optional[str] = None,
-    ) -> '_responses.PagedList[_responses.Partition]':
-        from pypaimon.catalog.catalog_utils import _page_partitions
-
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-
-        # Filesystem catalogs return all manifest partitions in a single page.
-        rows, _ = filesystem_call(self._native.list_partitions_paged, identifier=identifier)
+    def _list_partitions(self, identifier: Identifier) -> '_responses.PagedList[_responses.Partition]':
+        rows, token = filesystem_call(self._native.list_partitions_paged, identifier=identifier)
         partitions = partition_rows(rows)
         if partitions and len(partitions[0].spec) > 1:
+            # The Rust binding serializes specs as maps. Keep the declared key order.
             keys = self.get_table_schema(identifier).partition_keys
             for part in partitions:
                 part.spec = {key: part.spec[key] for key in keys}
-        # Preserve the binary-key order for colliding display names.
-        partitions.sort(key=lambda part: ','.join(f'{k}={v}' for k, v in sorted(part.spec.items())))
-        return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
+        return _responses.PagedList(elements=partitions, next_page_token=token)
 
     def create_tag(
             self,

@@ -20,7 +20,6 @@
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.table import _native_table, _options_to_native
 from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.native_search_plan import _result
 
 
@@ -32,8 +31,6 @@ def _native_vector_builder(builder, batch=False):
     """
     table = builder._table
     if not is_rust_table(table):
-        return None
-    if not native_runtime_available():
         return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else

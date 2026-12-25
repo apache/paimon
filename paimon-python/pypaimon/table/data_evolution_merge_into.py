@@ -62,7 +62,7 @@ def merge_into(
 
     if _is_table_like(source) and is_rust_table(target_table) != is_rust_table(source):
         raise ValueError('MERGE source and target tables must use the same execution backend')
-    if target_table.options.native_write_enabled():
+    if target_table.options.native_enabled():
         from pypaimon.common.native_support import require_native
         from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
         operation = require_native(create_native_merge_into(

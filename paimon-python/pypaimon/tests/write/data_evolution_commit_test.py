@@ -51,7 +51,7 @@ def _table(catalog, options=None):
 def _prepare(builder, ids, partition='a', identifier=None):
     writer = builder.new_write()
     try:
-        assert isinstance(writer, NativeTableWrite) == builder.table.options.native_write_enabled()
+        assert isinstance(writer, NativeTableWrite) == builder.table.options.native_enabled()
         writer.write_arrow(pa.table({'id': ids, 'v': ids, 'w': ids,
                                     'p': [partition] * len(ids)}, schema=_SCHEMA))
         return writer.prepare_commit() if identifier is None else writer.prepare_commit(identifier)

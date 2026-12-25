@@ -16,7 +16,6 @@
 # limitations under the License.
 ################################################################################
 
-from pypaimon.common.native_support import unsupported_native
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import pyarrow as pa
@@ -184,9 +183,6 @@ def _resolve_spec_array(
 def create_merge_batch_transform(operation, *args, native_enabled=False, **kwargs):
     """Select the joined-batch executor before a Ray task consumes input."""
     if native_enabled:
-        from pypaimon.execution.native.runtime import native_runtime_available
-        if not native_runtime_available():
-            unsupported_native('MERGE INTO requires pypaimon-rust')
         from pypaimon.execution.native.write import merge_transform
     else:
         from pypaimon.execution.python.write import merge_transform

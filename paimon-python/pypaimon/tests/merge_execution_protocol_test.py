@@ -381,7 +381,7 @@ def test_ray_merge_seals_table_backend_for_every_action(native_enabled, self_mer
     from pypaimon.ray import data_evolution_merge_into as merge
 
     requested = Mock(return_value=native_enabled)
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=requested))
+    table = SimpleNamespace(options=SimpleNamespace(native_enabled=requested))
     ctx = SimpleNamespace(
         is_self_merge=self_merge, full_target_field_names=['id', 'value'],
         settable_field_names=['id', 'value'], target_on_cols=['id'], source_on_cols=['source_id'],
@@ -404,13 +404,9 @@ def test_ray_merge_seals_table_backend_for_every_action(native_enabled, self_mer
         assert builder.call_args.kwargs['native_enabled'] is native_enabled
 
 
-def test_missing_native_runtime_fails_before_consuming_input():
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False) as available, \
-            patch('pypaimon.execution.native.write.merge_transform._build_matched_transform') as native:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            _native_update([_NormalizedClause({'value': LiteralValue(5)})])
-    available.assert_called_once_with()
-    native.assert_not_called()
+def test_native_merge_does_not_probe_the_runtime_again(native_protocol):
+    with patch('pypaimon.execution.native.runtime.native_runtime_available', side_effect=AssertionError('probe')):
+        _native_update([_NormalizedClause({'value': LiteralValue(5)})])
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert', 'self-update', 'self-delete'])
@@ -443,7 +439,7 @@ def test_ray_preparation_does_not_require_python_datafusion(
             'default.t', 'default.t' if self_merge else object(), catalog_options,
             matched, not_matched, ['_ROW_ID'] if self_merge else ['id'],
         )
-    assert table.options.native_write_enabled()
+    assert table.options.native_enabled()
     assert ctx.is_self_merge is self_merge
     assert ctx.self_merge_scan_predicate is None
     if operation == 'update':
@@ -471,34 +467,27 @@ def test_ray_preparation_does_not_require_python_datafusion(
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])
-@pytest.mark.parametrize('native_requested', [False, True])
 def test_python_conditional_merge_requires_datafusion_before_batch_execution(
-        monkeypatch, operation, native_requested):
+        monkeypatch, operation):
     monkeypatch.setitem(sys.modules, 'datafusion', None)
     clauses = [_NormalizedClause(
         {} if operation == 'delete' else {'value': LiteralValue(5)},
         's.value > 0', delete=operation == 'delete',
     )]
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False):
-        error = NotImplementedError if native_requested else ImportError
-        message = 'native.enabled=false' if native_requested else 'require DataFusion'
-        with pytest.raises(error, match=message):
-            if operation == 'update':
-                create_merge_batch_transform(
-                    'update', clauses, {}, [], ['value'], '_ROW_ID', _update_schema(),
-                    native_enabled=native_requested,
-                )
-            elif operation == 'delete':
-                create_merge_batch_transform(
-                    'delete', clauses, {}, '_ROW_ID',
-                    pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)]),
-                    native_enabled=native_requested,
-                )
-            else:
-                create_merge_batch_transform(
-                    'insert', clauses, ['value'], pa.schema([('value', pa.int32())]),
-                    native_enabled=native_requested,
-                )
+    with pytest.raises(ImportError, match='require DataFusion'):
+        if operation == 'update':
+            create_merge_batch_transform(
+                'update', clauses, {}, [], ['value'], '_ROW_ID', _update_schema(),
+            )
+        elif operation == 'delete':
+            create_merge_batch_transform(
+                'delete', clauses, {}, '_ROW_ID',
+                pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)]),
+            )
+        else:
+            create_merge_batch_transform(
+                'insert', clauses, ['value'], pa.schema([('value', pa.int32())]),
+            )
 
 
 def test_incompatible_installed_runtime_is_not_replayed_in_python(native_protocol):

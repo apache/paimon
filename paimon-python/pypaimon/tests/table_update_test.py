@@ -52,7 +52,7 @@ from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 def test_write_builder_creates_row_id_updater_with_commit_identity(
         stream, commit_identifier):
     table = mock.Mock()
-    table.options.native_write_enabled.return_value = False
+    table.options.native_enabled.return_value = False
     table.options.commit_user_prefix.return_value = None
     table.catalog_environment.table_query_auth.return_value = None
     files_info = mock.Mock(
@@ -87,7 +87,7 @@ def test_python_row_id_delete_reports_unsupported_table_capabilities(missing_met
     from pypaimon.write.table_delete import TableDeleteByRowId
 
     table = mock.Mock()
-    table.options.native_write_enabled.return_value = False
+    table.options.native_enabled.return_value = False
     table.catalog_environment.table_query_auth.return_value = None
     table.options.data_evolution_enabled.return_value = True
     table.options.row_tracking_enabled.return_value = True
@@ -102,7 +102,7 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
     from pypaimon.write.table_delete import TableDeleteByRowId
 
     table = mock.Mock()
-    table.options.native_write_enabled.return_value = False
+    table.options.native_enabled.return_value = False
     table.catalog_environment.table_query_auth.return_value = None
     table.options.data_evolution_enabled.return_value = True
     table.options.row_tracking_enabled.return_value = True
@@ -114,7 +114,7 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
 
 def test_batch_row_id_update_batches_reuse_file_index():
     table = mock.MagicMock()
-    table.options.native_write_enabled.return_value = False
+    table.options.native_enabled.return_value = False
     table.field_names = ["value"]
     batches = [
         pa.table({"_ROW_ID": [0], "value": [10]}),

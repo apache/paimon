@@ -394,7 +394,7 @@ def _build_datasets(
     insert_ds = None
     update_cols_union: List[str] = []
     target_empty = _is_target_empty(base_snapshot)
-    native_enabled = table.options.native_write_enabled()
+    native_enabled = table.options.native_enabled()
 
     if ctx.is_self_merge:
         if matched_specs and not target_empty:

@@ -175,8 +175,7 @@ def test_row_transport_qualifies_keys_before_constructing_a_core_updater(
     _, target = _tables(rest_client, key_type, None, False)
     native_table = Mock()
     rows = [{'key': key, 'value': 99} for key in keys]
-    with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
         upsert = TableUpsertByKey(target, 'row-key-identity', BATCH_COMMIT_IDENTIFIER)
         if not accepted:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -225,8 +224,7 @@ def test_row_transport_checks_partition_keys_even_when_they_are_not_upsert_keys(
         }), False)
     table = rest_client.get_table('default.partition_key_identity')
     native_table = Mock()
-    with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
         writer = create_native_upsert(table, 'row-partition-identity',
                                       [{'key': 1, 'p': 1.5, 'value': 99}], ['key'], ['value'])
     assert writer is None

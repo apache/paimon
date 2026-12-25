@@ -31,7 +31,7 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
         self.table = table
-        self._writer = (table_write.new_native_write if table.options.native_write_enabled()
+        self._writer = (table_write.new_native_write if table.options.native_enabled()
                         else table_write.create_python_write)
         self.commit_user = self._create_commit_user()
         self.restore_snapshot_id = None

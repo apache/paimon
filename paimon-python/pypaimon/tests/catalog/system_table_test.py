@@ -30,8 +30,7 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.execution.native.read.system_table import _NATIVE_TABLES
-from pypaimon.table.system.system_table_loader import load
+from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 pytestmark = [pytest.mark.execution_defaults,
               pytest.mark.skipif(not native_runtime_available(), reason='Native system-table reader required')]
@@ -95,7 +94,7 @@ def _canonical(table, name):
     return sorted(json.dumps(row, sort_keys=True, default=str) for row in rows)
 
 
-@pytest.mark.parametrize('name', sorted(_NATIVE_TABLES))
+@pytest.mark.parametrize('name', sorted(SYSTEM_TABLES))
 @pytest.mark.parametrize('empty', [True, False])
 def test_system_table_parity_and_no_python_materialization(source, name, empty):
     catalog, table, _ = source
@@ -129,7 +128,7 @@ def test_projection_filter_limit_and_pickled_split(source):
     builder = system.new_read_builder().with_projection(['snapshot_id'])
     splits = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
     _append(table, [{'id': 3, 'value': 'c', 'pt': 'later'}])
-    assert builder.new_read().to_arrow(splits).to_pylist() == [{'snapshot_id': 1}, {'snapshot_id': 2}]
+    assert builder.new_read().to_arrow(splits).to_pydict() == {'snapshot_id': [1, 2, 3]}
 
 
 @pytest.mark.parametrize('name', ['files', 'file_key_ranges', 'buckets', 'manifests', 'table_indexes', 'partitions'])
@@ -370,7 +369,7 @@ def test_system_read_filters_before_projection_without_python_arrow_filter(sourc
     assert empty.schema == result.schema
 
 
-def test_captured_native_split_can_be_reused_with_another_read_configuration(source):
+def test_system_split_can_be_reused_with_another_read_configuration(source):
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
     system = _system(table, 'snapshots', True)
@@ -381,15 +380,17 @@ def test_captured_native_split_can_be_reused_with_another_read_configuration(sou
     assert other.to_arrow(splits).num_rows == 1
 
 
-def test_captured_native_split_reads_without_recreating_rest_environment(source):
+def test_system_scan_defers_metadata_access_until_read(source):
     _, table, _ = source
-    _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
     system = _system(table, 'snapshots', True)
-    splits = pickle.loads(pickle.dumps(system.new_read_builder().new_scan().plan().splits()))
-    reader = system.new_read_builder().with_projection(['snapshot_id']).new_read()
+    builder = system.new_read_builder().with_projection(['snapshot_id'])
     with patch('pypaimon.execution.native.read.system_table._native_table',
-               side_effect=AssertionError('REST environment recreated')):
-        assert reader.to_arrow(splits).to_pylist() == [{'snapshot_id': 1}]
+               side_effect=AssertionError('metadata accessed before read')):
+        splits = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
+        reader = builder.new_read()
+        assert reader.to_arrow([]).num_rows == 0
+    _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
+    assert reader.to_arrow(splits).to_pylist() == [{'snapshot_id': 1}]
 
 
 def test_system_read_repeated_and_empty_projections(source):
