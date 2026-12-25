@@ -30,7 +30,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.backend_dispatch import native_row_id_update_selected
+from pypaimon.write.row_id_plan import native_row_id_update_selected
 from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId

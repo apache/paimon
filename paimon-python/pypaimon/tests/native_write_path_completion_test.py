@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
@@ -92,11 +92,11 @@ def test_native_truncate_publication_error_never_retries_or_aborts(tmp_path, ope
 def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_path):
     table = _table(tmp_path)
     commit = table.new_batch_write_builder().new_commit()
-    stream, batch = Mock(), Mock()
+    batch = Mock()
     try:
         with patch(
                 'pypaimon.execution.native.write.native_commit.create_native_commit',
-                side_effect=[stream, batch]) as create, \
+                return_value=batch) as create, \
                 patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages', return_value=[]), \
                 patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=True), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
@@ -106,16 +106,17 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
             # Java truncatePartitions does not consume the one-shot batch commit.
             commit.table = table.copy({'snapshot.ignore-empty-commit': 'false'})
             commit.commit([])
-        stream.abort.assert_called_once_with([])
-        stream.close.assert_called_once_with()
+        batch.abort.assert_called_once_with([])
+        batch.close.assert_not_called()
         batch.truncate_partitions.assert_called_once_with([{'pt': 'a'}])
         batch.commit.assert_called_once_with([])
-        assert create.call_args_list[1][1] == {'batch': True}
+        create.assert_called_once_with(table, commit.commit_user, None, batch=True)
         fallback.assert_not_called()
         with pytest.raises(RuntimeError, match='one-time'):
             commit.commit([])
     finally:
         commit.close()
+    batch.close.assert_called_once_with()
 
 
 def _bind_fuse(table, root, cached=False):
@@ -399,7 +400,7 @@ def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
 
 @pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path, use_native):
-    from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
+    from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
     schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'postpone')})
     catalog.create_database('default', True)
@@ -477,7 +478,7 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
     from pypaimon.schema.data_types import AtomicType, DataField
     from pypaimon.table.row.blob import Blob, BlobDescriptor
     from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
+    from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
 
     # Exercise the bridge's deferred input lifetime without creating a table:
     # Python catalog validation does not allow a primary-key BLOB schema.

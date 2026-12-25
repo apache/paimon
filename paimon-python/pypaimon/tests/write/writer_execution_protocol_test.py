@@ -25,13 +25,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-from pypaimon.write.write_dispatch import (
+from pypaimon.execution.native.write.native_write import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite,
-    NativeStreamTableWrite, NativeTableWrite,
+    NativeStreamTableWrite, NativeTableWrite, create_native_write,
 )
 
 pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
@@ -49,7 +48,7 @@ def _parameters(method):
     'roll_before_group_if_needed', 'prepare_commit', 'close', 'abort',
 ])
 def test_bound_writer_executors_share_operation_parameters(operation):
-    assert _parameters(getattr(PythonTableWrite, operation)) == _parameters(getattr(NativeWrite, operation))
+    assert _parameters(getattr(PythonTableWrite, operation)) == _parameters(getattr(NativeStreamTableWrite, operation))
 
 
 @pytest.mark.parametrize('python, native', [
@@ -79,7 +78,13 @@ def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        writer = NativeTableWrite(table, 'writer', None, stream, core)
+        with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
+                patch('pypaimon.execution.native.write.native_write.create_native_write_table') as load:
+            handle = load.return_value
+            builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
+            builder.return_value.with_commit_user.return_value.new_write.return_value = core
+            writer = create_native_write(table, 'writer', stream=stream)
+        assert not hasattr(writer, '_execution')
         assert type(writer) is (NativeStreamTableWrite if stream else NativeBatchTableWrite)
         assert isinstance(writer, NativeTableWrite)
         assert writer._native_writer is not None
@@ -96,7 +101,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
         tmp_path, native, args, kwargs):
     table = _table(tmp_path)
     core = Mock()
-    writer = (NativeTableWrite(table, 'writer', None, False, core) if native else
+    writer = (NativeBatchTableWrite(table, 'writer', None, core) if native else
               table.new_batch_write_builder().new_write())
     try:
         prepare = Mock(side_effect=AssertionError('invalid prepare started'))
@@ -108,10 +113,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
             writer.prepare_commit(*args, **kwargs)
         prepare.assert_not_called()
         assert not hasattr(writer, 'batch_committed')
-        if native:
-            assert writer._execution._batch_committed is False
-        else:
-            assert writer._batch_committed is False
+        assert writer._batch_committed is False
     finally:
         writer.close()
 
@@ -121,7 +123,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
 def test_stream_prepare_requires_one_signed_identifier_before_io(tmp_path, native, args):
     table = _table(tmp_path)
     core = Mock()
-    writer = (NativeTableWrite(table, 'writer', None, True, core) if native else
+    writer = (NativeStreamTableWrite(table, 'writer', None, core) if native else
               table.new_stream_write_builder().new_write())
     try:
         with pytest.raises((TypeError, OverflowError)):
@@ -161,8 +163,7 @@ def test_bound_python_writer_uses_executor_helpers_and_live_context():
 def test_internal_prepare_validates_the_identifier_before_file_preparation(native, identifier):
     source = Mock()
     if native:
-        execution = object.__new__(NativeWrite)
-        execution.stream = True
+        execution = object.__new__(NativeStreamTableWrite)
         execution._native_writer = source
     else:
         execution = PythonTableWrite(SimpleNamespace())
@@ -196,7 +197,7 @@ def _named_row(table, values, kind=None):
 
 def _selected_writer(table, columns=None):
     core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
-    writer = NativeWrite(table, 'rows', None, True, core)
+    writer = NativeStreamTableWrite(table, 'rows', None, core)
     columns = columns if columns is not None else ['id']
     writer.with_write_type(columns)
     values = {'id': 111, 'pt': 1, 'value': 222}
@@ -298,7 +299,7 @@ def test_native_ignored_row_does_not_encode_or_stage_payloads(row_table):
 def test_native_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path)
     core = Mock(spec_set=['with_write_type', 'write_arrow', 'close'])
-    writer = NativeWrite(table, 'rows', None, True, core)
+    writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(table, {'id': 1}))

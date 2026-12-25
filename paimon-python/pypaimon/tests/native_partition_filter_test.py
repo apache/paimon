@@ -28,7 +28,6 @@ from pypaimon import Schema
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import native_plan_rest_test
@@ -199,8 +198,8 @@ def test_native_plan_rejects_masked_selector_before_any_data_is_read(source):
         column_masking={'p': json.dumps({'name': 'CONCAT', 'inputs': ['masked']})})
     for limit in (0, 1):
         with pytest.raises(NotImplementedError, match="partition key 'p' is masked"):
-            native_plan(table, projection=['id'], limit=limit,
-                        partition_predicate=PredicateBuilder(table.fields).equal('p', 'missing'))
+            builder = table.new_read_builder().with_projection(['id']).with_limit(limit)
+            builder.with_partition_filter(PredicateBuilder(table.fields).equal('p', 'missing')).new_scan().plan()
 
 
 def test_native_authorization_includes_scan_only_partition_operands(source):

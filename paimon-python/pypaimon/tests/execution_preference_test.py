@@ -25,8 +25,7 @@ import pytest
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.read.plan import Plan
-from pypaimon.read.read_dispatch import native_plan_requested
-from pypaimon.write.backend_dispatch import create_row_id_plan_execution
+from pypaimon.write.row_id_plan import create_row_id_plan_execution
 
 
 @pytest.mark.execution_defaults
@@ -53,7 +52,7 @@ def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     for table in tables:
         assert isinstance(table, RustTable) == enabled
         assert "native.enabled" not in table.options()
-        assert native_plan_requested(SimpleNamespace(table=table)) == enabled
+        assert table.options.native_plan_enabled() == enabled
         assert table.options.native_read_enabled() == enabled
         assert table.options.native_write_enabled() == enabled
         assert table.options.native_commit_enabled() == enabled
@@ -85,7 +84,7 @@ def test_table_bound_operations_reject_mixed_backends(tmp_path, native_target):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema
     from pypaimon.table.data_evolution_merge_into import merge_into
-    from pypaimon.write.backend_dispatch import create_row_id_delete_execution
+    from pypaimon.write.table_delete import create_row_id_delete_execution
     from pypaimon.write.row_id_plan import capture_row_id_plan
 
     pytest.importorskip('pypaimon_rust.datafusion')

@@ -193,7 +193,7 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
             # Native read delegates every split to one serial Core stream.
             # The writer may also read individual files to fill unchanged rows.
             scans = [call for call in native_calls.call_args_list
-                     if 'id' in [field.name for field in call.kwargs['read_type']]]
+                     if 'id' in [field.name for field in call.args[0].read_type]]
             assert len(scans) == 1
             assert scans[0].kwargs['parallelism'] == 1
             assert scans[0].kwargs['ordered'] is False

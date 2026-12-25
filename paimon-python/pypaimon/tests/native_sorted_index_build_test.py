@@ -36,6 +36,7 @@ from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSo
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
@@ -436,7 +437,8 @@ def test_native_query_reads_index_with_version_two_source_meta(rest_catalog, kin
     assert all(file.global_index_meta.source_meta == struct.pack('>iiqq', 0x44454958, 2, 1, source_schema_id)
                for file in files)
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'a')
-    assert any(isinstance(split, IndexedSplit) for split in native_plan(table, predicate=predicate).splits())
+    plan = native_plan(table, ScanRequest(read_predicate=predicate))
+    assert any(isinstance(split, IndexedSplit) for split in plan.splits())
     assert _ids(table, predicate) == [1, 5]
 
 

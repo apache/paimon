@@ -151,14 +151,14 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
 
 
 def test_planned_native_authorization_error_is_not_replayed(table):
-    from pypaimon.write.backend_dispatch import create_row_id_update_execution
+    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
     with patch.object(table.options, 'native_write_enabled', return_value=True), \
             patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                   side_effect=failure), \
-            patch('pypaimon.write.backend_dispatch.create_python_row_id_update',
+            patch('pypaimon.write.table_update_by_row_id.create_python_row_id_update',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(PermissionError) as raised:
             create_row_id_update_execution(table, 'user', 1, captured)
@@ -168,7 +168,8 @@ def test_planned_native_authorization_error_is_not_replayed(table):
 @pytest.mark.parametrize('operation', ['update', 'delete'])
 def test_foreign_captured_table_is_rejected_before_backend_preparation(table, operation):
     from dataclasses import replace
-    from pypaimon.write.backend_dispatch import create_row_id_update_execution, create_row_id_delete_execution
+    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
+    from pypaimon.write.table_delete import create_row_id_delete_execution
     _append(table, [1])
     captured = capture_row_id_plan(table)
     foreign = table.copy_without_time_travel({})

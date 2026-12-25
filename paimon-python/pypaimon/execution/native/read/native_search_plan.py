@@ -238,7 +238,7 @@ class NativeSearchRead:
     def _plan(self, plan):
         if (self._primary_key and isinstance(plan, (PrimaryKeyVectorScanPlan, PrimaryKeyFullTextScanPlan))
                 and plan.snapshot() is None and plan.snapshot_id):
-            snapshot = self._table.snapshot_manager().get_snapshot_by_id(plan.snapshot_id)
+            snapshot = self._table.metadata_reader().snapshot(plan.snapshot_id)
             if snapshot is None:
                 raise ValueError('Captured search snapshot %s is unavailable' % plan.snapshot_id)
             plan = copy(plan)

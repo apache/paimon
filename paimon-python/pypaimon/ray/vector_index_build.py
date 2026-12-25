@@ -71,5 +71,5 @@ def build_native_vector_index(table, plan, concurrency, remote_args):
 
 
 def _build_native_shard(table, shard):
-    from pypaimon.globalindex.index_dispatch import build_native_vector_index_shard
-    return build_native_vector_index_shard(table, shard)
+    from pypaimon.execution.native.write.native_index_build import build_native_index_shard
+    return build_native_index_shard(table, shard)

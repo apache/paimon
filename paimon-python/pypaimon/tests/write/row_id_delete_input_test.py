@@ -137,17 +137,17 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table, na
 
 
 @pytest.mark.parametrize('row_ids', [pa.array([], type=pa.int32()), pa.chunked_array([], type=pa.int64()), []])
-def test_empty_delete_keeps_native_execution_selected(table, row_ids):
-    from pypaimon.write import update_dispatch
+@pytest.mark.parametrize('native', [_ENGINES[1]])
+def test_empty_delete_keeps_native_execution_selected(table, row_ids, native):
 
     class EmptyNativeDelete:
         def delete_by_row_id(self, ids):
             assert len(ids) == 0
             return []
 
-    with patch.object(update_dispatch, 'prepare_native_write_operation', return_value=EmptyNativeDelete()), \
-            patch.object(update_dispatch, 'create_python_update_operation',
-                         side_effect=AssertionError('Python loaded')):
+    with patch('pypaimon.write.table_update.prepare_native', return_value=EmptyNativeDelete()), \
+            patch('pypaimon.execution.python.write.table_update.PythonTableUpdate',
+                  side_effect=AssertionError('Python loaded')):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
 
 

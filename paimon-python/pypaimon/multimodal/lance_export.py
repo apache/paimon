@@ -90,7 +90,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
     # Include predicate-only columns internally, then remove them before
     # materializing payloads and writing the requested projection.
-    builder, file_io, _ = query._blob_descriptor_query_read_builder()
+    builder, read_table, _ = query._blob_descriptor_query_read_builder()
     predicate_fields = query._predicate_fields()
     payload_predicate = any(
         field.name in predicate_fields and is_blob_file_type(field.type)
@@ -122,7 +122,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
                 })
             export_fields.append(output_field)
         schema = pa.schema(export_fields, metadata=reader.schema.metadata)
-        batches = _export_batches(reader, names, schema, file_io, blob_columns,
+        batches = _export_batches(reader, names, schema, read_table, blob_columns,
                                   map_blobs, array_blobs, descriptor_columns, unresolved_views, blob_parallelism)
         # Use the validated format for native Blobs and nullable structures.
         return lance.write_dataset(
@@ -187,7 +187,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
     return result
 
 
-def _export_batches(reader, names, schema, file_io, blob_columns, map_blobs,
+def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
                     array_blobs, descriptor_columns, unresolved_views, parallelism):
     for batch in reader:
         batch = batch.select(names)
@@ -203,7 +203,7 @@ def _export_batches(reader, names, schema, file_io, blob_columns, map_blobs,
                 # payloads that resemble legacy references remain unchanged.
                 data[column] = [_export_descriptor(value, column) for value in data[column]]
             bodies = fetch_blob_bodies(
-                file_io, data, blob_columns, parallelism, map_blobs, array_blobs)
+                read_table, data, blob_columns, parallelism, map_blobs, array_blobs, stream=True)
         arrays = []
         for index, field in enumerate(schema):
             if field.name in bodies:

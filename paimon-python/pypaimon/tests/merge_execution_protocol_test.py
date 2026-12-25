@@ -27,7 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.merge_sdk_test_support import MergeAssignment, WhenMatched, WhenNotMatched, merge_sdk_module
-from pypaimon.write.backend_dispatch import create_merge_batch_transform
+from pypaimon.write.merge_transform import create_merge_batch_transform
 from pypaimon.write.merge_types import (
     LiteralValue, SourceColumnRef, TargetColumnRef, _NormalizedClause,
 )

@@ -27,7 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
+from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
@@ -197,7 +197,7 @@ def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python
 
 
 def test_native_metadata_preparation_failure_propagates_before_input(tmp_path):
-    from pypaimon.write.backend_dispatch import create_postpone_bucket_planner
+    from pypaimon.write.input_adapter import create_postpone_bucket_planner
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
     table = _table(tmp_path)

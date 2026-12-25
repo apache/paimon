@@ -63,7 +63,7 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonExecution())
 from pypaimon import CatalogFactory
 from pypaimon.index import dynamic_bucket as shared
-from pypaimon.write.backend_dispatch import (
+from pypaimon.write.input_adapter import (
     create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router,
 )
 

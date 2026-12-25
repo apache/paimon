@@ -91,6 +91,15 @@ jobs:
             c021c6230bf252f14d7d457f2e4c4179a27d1cfd  # paimon-rust #1838
             d8b76b5d8613e23c2a33796398154d1e9b778411  # paimon-rust #1839
             b2b67dc5f983f7b5ebaef1ee19716c09f78e85e9  # paimon-rust #1842
+            cb058e8b34064ead592e7bcc5117c5a2d6480f94  # paimon-rust #1843
+            d34e1fa5800b5ab29c32eab5692385ebc89a34a4  # paimon-rust #1844
+            e7838cf1d2d640b89de438aa03b412c8cf4d7d39  # paimon-rust #1762
+            33ac7c4f09a9631336193424af64f15cd355e020  # paimon-rust #1845
+            09f07b9a637bbd80fd1f30890081afc2f302b22d  # paimon-rust #1846
+            97ce495be51cdb026a4720922f50b5b9cecfb943  # paimon-rust #1848
+            ae2218667ae50336bfc75a3fe8ad0d3c5b72d2d7  # paimon-rust #1850
+            73526eab9537737b2abbfcc12b0b0be0abbffcbd  # paimon-rust #1851
+            4c48b9242445beeb99a280df871c8299b6fae075  # paimon-rust #1849
           )
           # The container runs as a different user from the checkout owner.
           git config --global --add safe.directory "$PWD"
@@ -147,7 +156,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           java-version: ${{ env.JDK_VERSION }}
-          distribution: 'temurin'
+          distribution: 'zulu'
 
       - name: Cache Maven dependencies
         uses: actions/cache@v5

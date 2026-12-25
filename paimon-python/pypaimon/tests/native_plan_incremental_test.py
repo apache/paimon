@@ -713,7 +713,7 @@ def test_native_event_window_does_not_use_python_scanner(catalog, options):
     table.create_tag('lo')
     _write(table, 200, [{'k': 2, 'v': 'change'}])
     table.create_tag('hi')
-    with patch('pypaimon.read.read_dispatch._python_scan_execution',
+    with patch('pypaimon.execution.python.read.table_scan.PythonTableScan',
                side_effect=AssertionError('native event window fell back to Python')):
         plan, rows = _read_incremental_options(table, options)
     assert plan.snapshot_id == 2

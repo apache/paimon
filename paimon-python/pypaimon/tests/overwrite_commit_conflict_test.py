@@ -21,7 +21,7 @@ The first attempt full-scans the changed partitions; later retries reuse that
 base and read only the incremental changes since (read_incremental_changes).
 """
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
 import tempfile

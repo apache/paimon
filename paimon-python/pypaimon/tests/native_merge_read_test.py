@@ -109,7 +109,7 @@ def test_native_merge_setup_failure_does_not_dispatch_raw_splits(
         failure = patch.dict(sys.modules, {
             'pypaimon_rust': None, 'pypaimon_rust.datafusion': None})
     else:
-        failure = patch('pypaimon.execution.native.read.table_read._prepare_native_read',
+        failure = patch('pypaimon.execution.native.read.builder._native_read_builder',
                         side_effect=RuntimeError('native setup failed'))
     with failure, patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read'

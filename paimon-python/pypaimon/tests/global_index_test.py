@@ -33,9 +33,7 @@ from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalI
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.read.read_dispatch import _python_scan_execution
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
     DataEvolutionTestBase,
@@ -380,17 +378,17 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             )
 
             baseline_scan = read_builder.new_scan()
-            baseline_scanner = _python_scan_execution(baseline_scan)._file_scanner()
+            baseline_scanner = baseline_scan._planner()._file_scanner()
             baseline_scanner._global_index_result = index_plan
             baseline_scanner.predicate_for_stats = None
             baseline_plan = baseline_scan.plan()
 
             scan = read_builder.new_scan()
-            _python_scan_execution(scan)._file_scanner()._global_index_result = index_plan
+            scan._planner()._file_scanner()._global_index_result = index_plan
             plan = scan.plan()
 
             stats_scan = read_builder.new_scan()
-            _python_scan_execution(stats_scan)._file_scanner()._global_index_result = index_plan
+            stats_scan._planner()._file_scanner()._global_index_result = index_plan
             stats_plan, stats = stats_scan.scan_with_stats()
 
             self.assertEqual(
@@ -584,14 +582,15 @@ class PlanSnapshotFetchRegressionTest(
         rb = fresh_table.new_read_builder()
         rb = rb.with_filter(rb.new_predicate_builder().equal('id', 1))
 
-        orig_get_latest = SnapshotManager.get_latest_snapshot
+        manager_type = type(fresh_table.snapshot_manager())
+        orig_get_latest = manager_type.get_latest_snapshot
         call_count = [0]
 
         def counting(self_sm, *args, **kwargs):
             call_count[0] += 1
             return orig_get_latest(self_sm, *args, **kwargs)
 
-        with patch.object(SnapshotManager, 'get_latest_snapshot', counting):
+        with patch.object(manager_type, 'get_latest_snapshot', counting):
             rb.new_scan().plan().splits()
 
         self.assertEqual(

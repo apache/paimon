@@ -16,7 +16,7 @@
 # under the License.
 
 import uuid as uuid_module
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Optional
 
 from pypaimon.common.json_util import json_field, optional_json_field
@@ -58,3 +58,10 @@ class Snapshot:
         },
     )
     writer_version: Optional[str] = optional_json_field("writerVersion", "non_null")
+    log_offsets: Optional[dict] = optional_json_field("logOffsets", "non_null")
+    operation: Optional[str] = optional_json_field("operation", "non_null")
+    refresh_state: Optional[dict] = optional_json_field("refreshState", "non_null")
+
+    def _snapshot_fields(self):
+        """Copy only snapshot fields, including when the source is a tag."""
+        return {f.name: getattr(self, f.name) for f in fields(Snapshot)}

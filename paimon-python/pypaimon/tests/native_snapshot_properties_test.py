@@ -136,7 +136,8 @@ def test_properties_survive_publication_response_loss(tmp_path, native_rest_cata
     if overwrite:
         builder.overwrite({'pt': 'a'})
     messages = native_commit_test._prepare(builder, [{'id': 1, 'pt': 'a'}])
-    native = native_commit_test.create_native_commit(table, builder.commit_user, builder.static_partition)
+    native = native_commit_test.create_native_commit(
+        table, builder.commit_user, builder.static_partition, batch=True)
     proxy = Mock(wraps=native)
 
     def publish_then_fail(*args, **kwargs):

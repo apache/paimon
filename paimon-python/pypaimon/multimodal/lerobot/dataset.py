@@ -336,7 +336,9 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
-        video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        from pypaimon.table.rust_table import RustTable
+        video_source = (self._read_table if isinstance(self._read_table, RustTable)
+                        else SimpleNamespace(file_io=self._file_io, options=table_options))
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
@@ -509,7 +511,7 @@ class PaimonDatasetReader(ABC):
                     _restore_image_blob_sources(image_sources)
                 try:
                     _resolve_image_blobs(
-                        self._file_io,
+                        self._read_table if self._read_table is not None else self._file_io,
                         row_groups,
                         self._image_keys,
                         self.blob_parallelism,
@@ -2401,7 +2403,7 @@ def _duplicate_indices(plans):
 
 
 def _resolve_image_blobs(
-        file_io, row_groups, image_keys, parallelism):
+        source, row_groups, image_keys, parallelism):
     from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
     values = {key: [] for key in image_keys}
@@ -2416,7 +2418,7 @@ def _resolve_image_blobs(
     if not used:
         return
     bodies = fetch_blob_bodies(
-        file_io, values, used, parallelism)
+        source, values, used, parallelism)
     for key in used:
         for row, body in zip(targets[key], bodies[key]):
             row[key] = body

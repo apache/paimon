@@ -17,6 +17,8 @@
 
 import pyarrow as pa
 
+from pypaimon.common.native_support import prepare_native, require_native
+
 
 def _pandas_write_schema(table, schema):
     """Keep ignored events available for the normal row-kind NULL checks."""
@@ -78,7 +80,59 @@ def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_ar
 
 def postpone_distributed_write_options(table, bucket_plan, overwrite):
     """Build a distributed bucket plan before worker writers receive data."""
-    from pypaimon.write.backend_dispatch import create_postpone_bucket_planner
     return {'postpone_bucket_planner': create_postpone_bucket_planner(
         table, known_num_buckets=(bucket_plan.as_dict() if bucket_plan is not None
                                   else {} if overwrite else None))}
+
+
+def create_postpone_bucket_planner(table, known_num_buckets=None):
+    """Resolve metadata before Ray materializes or writes any input."""
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
+        return prepare_native(
+            'postpone bucket planning', create_native_postpone_bucket_planner, table, known_num_buckets)
+    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
+    return PythonPostponeBucketPlanner(table, known_num_buckets=known_num_buckets)
+
+
+def create_input_router(table, bucket_plan=None):
+    """Select bucket routing before a distributed task receives input rows."""
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.input_routing import create_native_input_router
+        return prepare_native('fixed bucket routing', create_native_input_router, table, bucket_plan)
+    if bucket_plan is not None:
+        from pypaimon.execution.python.write.input_routing import PostponeFixedBucketInputRouter
+        return PostponeFixedBucketInputRouter(table, bucket_plan)
+    from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
+    return FixedBucketInputRouter(table.schema())
+
+
+def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
+    """Select routing to dynamic bucket assigners before a task receives rows."""
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner_router
+        return require_native(create_native_dynamic_bucket_assigner_router(
+            table, num_channels, num_assigners), 'dynamic bucket routing')
+    from pypaimon.execution.python.write.input_routing import PythonDynamicBucketAssignerRouter
+    return PythonDynamicBucketAssignerRouter(table, num_channels, num_assigners)
+
+
+def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
+                                   ignore_existing=False, base_snapshot_id=None):
+    """Select restoration before assignment; authorization failures are terminal."""
+    if table.options.native_write_enabled():
+        from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner
+        native = create_native_dynamic_bucket_assigner(
+            table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
+        return require_native(native, 'dynamic bucket assignment')
+    from pypaimon.execution.python.write.input_routing import PythonDynamicBucketAssigner
+    return PythonDynamicBucketAssigner(
+        table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
+
+
+def load_postpone_bucket_metadata(table):
+    """Select metadata planning before public bucket arithmetic consumes input."""
+    if table.options.native_write_enabled():
+        return create_postpone_bucket_planner(table).current_plan().as_dict()
+    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
+    return PythonPostponeBucketPlanner._load_bucket_metadata(table)

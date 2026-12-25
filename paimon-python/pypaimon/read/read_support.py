@@ -193,21 +193,11 @@ def close_read_source(source, primary_error=None):
             raise
 
 
-def _batches_to_arrow(batches, schema, allow_type_cast: bool = False):
-    """Materialize batches and close their source, preserving read failures."""
+def _batches_to_arrow(batches, schema):
+    """Both readers yield aligned batches. Retain the schema for empty streams."""
     failure = None
     try:
-        collected = [
-            _try_to_pad_batch_by_schema(
-                batch, schema, allow_type_cast=allow_type_cast)
-            for batch in batches
-            if batch.num_rows > 0
-        ]
-        if not collected:
-            return pyarrow.Table.from_arrays(
-                [pyarrow.array([], type=field.type) for field in schema],
-                schema=schema)
-        return pyarrow.Table.from_batches(collected)
+        return pyarrow.Table.from_batches(batches, schema=schema)
     except BaseException as error:
         failure = error
         raise

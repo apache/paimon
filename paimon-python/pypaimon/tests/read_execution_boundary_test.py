@@ -29,6 +29,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.read.read_support import _batches_to_arrow
 
 
 def _run(script):
@@ -191,7 +192,7 @@ def test_native_stream_failure_does_not_create_a_python_reader(failure):
     read._deferred_blob_fields = set()
     read._output_arrow_schema = lambda splits: schema
     native = SimpleNamespace(read_batches=Mock(return_value=batches()))
-    with patch('pypaimon.read.read_dispatch._native_read_execution', return_value=native), \
+    with patch.object(read, '_reader_type', return_value=native, create=True), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         reader = read.to_arrow_batch_reader([], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
@@ -255,8 +256,11 @@ def test_native_materialization_always_closes_a_retained_batch_source(outcome, c
     read._read_parallelism = 1
     read.include_row_kind = False
     read._output_arrow_schema = lambda splits: schema
-    native = SimpleNamespace(read_batches=Mock(return_value=source))
-    with patch('pypaimon.read.read_dispatch._native_read_execution', return_value=native), \
+    read.output_projection = None
+    read._project_batch_to_output = lambda batch: batch
+    native = NativeTableRead(read)
+    native.read_batches = Mock(return_value=native.convert_batches(source, schema))
+    with patch.object(read, '_reader_type', return_value=native, create=True), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         if outcome == 'schema-error':
             with pytest.raises(TypeError, match="has type int64, expected int32"):
@@ -270,7 +274,11 @@ def test_native_materialization_always_closes_a_retained_batch_source(outcome, c
                 read.to_arrow([], parallelism=1)
             assert caught.value is cleanup
         else:
-            assert read.to_arrow([], parallelism=1).to_pydict() == {'id': [1]}
+            from pypaimon.read import read_support
+            with patch.object(read_support, '_try_to_pad_batch_by_schema',
+                              wraps=read_support._try_to_pad_batch_by_schema) as align:
+                assert read.to_arrow([], parallelism=1).to_pydict() == {'id': [1]}
+            align.assert_called_once()
     # Keep source and its generator reachable: cleanup must not depend on GC.
     assert source.close_count == 1
     assert source.stream.gi_frame is None
@@ -320,10 +328,10 @@ def test_native_converter_preserves_primary_failure_when_retained_source_close_f
     with patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         if failure == 'schema':
             with pytest.raises(TypeError, match='has type int64, expected int32'):
-                read._batches_to_arrow(converted, schema)
+                _batches_to_arrow(converted, schema)
         else:
             with pytest.raises(OSError) as caught:
-                read._batches_to_arrow(converted, schema)
+                _batches_to_arrow(converted, schema)
             assert caught.value is primary
     assert source.close_count == 1
     assert source.stream.gi_frame is None

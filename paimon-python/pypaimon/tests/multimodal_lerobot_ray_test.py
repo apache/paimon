@@ -705,7 +705,7 @@ class LeRobotRayImportTest(unittest.TestCase):
                 def prepare(*args):
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
                     from pypaimon.write.table_write import BatchTableWrite
-                    from pypaimon.write.write_dispatch import NativeBatchTableWrite
+                    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
                     def failing_close(original):
                         def fail_close(write):
@@ -799,7 +799,7 @@ class LeRobotRayImportTest(unittest.TestCase):
                 time.sleep(0.01)
             # Record actual file creation before handing ownership over.
             from pypaimon.write.table_write import BatchTableWrite
-            from pypaimon.write.write_dispatch import NativeBatchTableWrite
+            from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
             def recorded(original):
                 def commit(write):

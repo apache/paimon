@@ -102,7 +102,7 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
             # changing the process-wide DataContext or unrelated Datasets.
             dataset.context.execution_options.preserve_order = True
 
-    setattr(dataset, "_paimon_blob_file_io", lookup._table.file_io)
+    setattr(dataset, "_paimon_blob_table", lookup._table)
     setattr(dataset, "_paimon_blob_columns", query._readable_blob_columns())
     maps, arrays = query._nested_blob_columns()
     setattr(dataset, "_paimon_map_blob_columns", maps)

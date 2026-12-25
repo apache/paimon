@@ -28,7 +28,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.input_routing import NativeInputRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
-from pypaimon.write.backend_dispatch import create_input_router, create_postpone_bucket_planner
+from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 from pypaimon.write.bucket_planning import PostponeBucketPlanning
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter

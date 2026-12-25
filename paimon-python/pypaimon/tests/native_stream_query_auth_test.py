@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.consumer.consumer_manager import ConsumerManager
@@ -270,23 +270,28 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     _, table, _, _ = source
-    base = table.catalog_environment
     policy = TableQueryAuthResult([_filter('EQUAL', 2)], None)
 
     class CustomEnvironment(CatalogEnvironment):
         def table_query_auth(self, options, identifier):
             return lambda read_type: policy
 
-    custom = CustomEnvironment() if custom_policy == 'subclass' else CatalogEnvironment()
-    custom.__dict__.update(vars(base))
-    if custom_policy == 'instance':
-        custom.table_query_auth = lambda options, identifier: lambda select: policy
+    def install_policy(selected):
+        custom = CustomEnvironment() if custom_policy == 'subclass' else CatalogEnvironment()
+        custom.__dict__.update(vars(selected.catalog_environment))
+        if custom_policy == 'instance':
+            custom.table_query_auth = lambda options, identifier: lambda select: policy
+        selected.catalog_environment = custom
+
     selected = table.copy({'scan.native-plan.enabled': 'true'})
-    selected.catalog_environment = custom
+    install_policy(selected)
     with pytest.raises(NotImplementedError, match='native.enabled=false'):
         selected.new_stream_read_builder().with_projection(['id']).new_streaming_scan()
-    selected = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
-    selected.catalog_environment = custom
+
+    context = table.catalog_environment.catalog_loader.context()
+    python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
+    selected = python.get_table(table.identifier)
+    install_policy(selected)
     builder = selected.new_stream_read_builder().with_projection(['id'])
     scan = builder.new_streaming_scan()
     assert isinstance(scan, StreamTableScan)

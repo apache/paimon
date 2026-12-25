@@ -23,8 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
 pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 
@@ -42,7 +41,7 @@ def table(tmp_path):
     return catalog.get_table('default.columns')
 
 
-@pytest.mark.parametrize('backend', ['python', 'native-adapter', 'native-coordinator'])
+@pytest.mark.parametrize('backend', ['python', 'native'])
 @pytest.mark.parametrize('columns, iterator, error', [
     (['id', 'id'], False, 'Duplicate write column'),
     (['id', 'id'], True, 'Duplicate write column'),
@@ -52,12 +51,10 @@ def table(tmp_path):
 def test_invalid_write_type_preserves_prior_configuration_without_staging_files(
         table, tmp_path, backend, columns, iterator, error):
     core = Mock()
-    native = None
     if backend == 'python':
         writer = table.new_batch_write_builder().new_write()
     else:
-        native = NativeWrite(table, 'user', None, False, core)
-        writer = NativeTableWrite.from_native(native) if backend == 'native-coordinator' else native
+        writer = NativeBatchTableWrite(table, 'user', None, core)
     try:
         writer.with_write_type(['value'])
         before = sorted(tmp_path.rglob('*.parquet'))
@@ -80,25 +77,21 @@ def test_invalid_write_type_preserves_prior_configuration_without_staging_files(
             assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pydict() == {
                 'id': [None, None], 'value': [10, 20]}
         else:
-            assert native._write_cols == ['value']
-            assert native._schema.names == ['value']
+            assert writer._write_cols == ['value']
+            assert writer._schema.names == ['value']
             core.with_write_type.assert_called_once_with(['value'])
             core.write_arrow.assert_called_once_with(batch, None)
-            if backend == 'native-coordinator':
-                assert writer._native_writer is not None
+            assert writer._native_writer is core
     finally:
         writer.close()
 
 
 def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_python(table):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
-
     table.is_primary_key_table = True
     core = Mock()
-    native = NativeWrite(table, 'user', None, False, core)
-    writer = NativeTableWrite.from_native(native)
+    writer = NativeBatchTableWrite(table, 'user', None, core)
     try:
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('selected Python')) as pure:
             with pytest.raises(ValueError, match='Duplicate write column'):
                 writer.with_write_type(['id', 'id'])

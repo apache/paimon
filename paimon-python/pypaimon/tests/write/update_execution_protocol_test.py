@@ -181,7 +181,8 @@ method, args = {
 backend_method = {'predicate': 'update', 'delete-predicate': 'delete',
                   'upsert-arrow': 'upsert', 'upsert-rows': 'upsert'}.get(operation, method)
 backend = SimpleNamespace(**{backend_method: execute})
-with patch('pypaimon.write.update_dispatch.prepare_native_write_operation', return_value=backend):
+with patch('pypaimon.write.table_update.prepare_native', return_value=backend), \
+        patch('pypaimon.common.native_support.prepare_native', return_value=backend):
     try:
         result = getattr(update, method)(*args)
     except OSError as caught:

@@ -87,7 +87,8 @@ def test_stream_update_rejects_invalid_identifiers_before_delegation(native, ide
 @pytest.mark.parametrize('identifier', [-(1 << 63), (1 << 63) - 1, _IndexValue(37)])
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
 def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identifier, method, hook, position):
-    update = StreamTableUpdate(object(), 'writer')
+    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: False))
+    update = StreamTableUpdate(table, 'writer')
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
     with patch.object(update, hook, return_value=['prepared']) as execute:
         assert _invoke(update, method, identifier) == ['prepared']

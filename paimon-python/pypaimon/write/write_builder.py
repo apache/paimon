@@ -20,7 +20,7 @@ from abc import ABC
 from typing import Optional
 
 from pypaimon.table import Table, sink
-from pypaimon.write.backend_dispatch import create_write
+from pypaimon.write import table_write
 from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
 from pypaimon.write.table_update import (BatchTableUpdate, StreamTableUpdate,
@@ -31,6 +31,8 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
         self.table = table
+        self._writer = (table_write.new_native_write if table.options.native_write_enabled()
+                        else table_write.create_python_write)
         self.commit_user = self._create_commit_user()
         self.restore_snapshot_id = None
 
@@ -71,6 +73,11 @@ class WriteBuilder(ABC):
         else:
             return str(uuid.uuid4())
 
+    def _new_writer(self, *args, **kwargs):
+        from pypaimon.read.merge_engine_support import check_sequence_field_supported
+        check_sequence_field_supported(self.table)
+        return self._writer(self.table, self.commit_user, *args, **kwargs)
+
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 
@@ -87,31 +94,25 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         return self
 
     def new_write(self) -> sink.BatchTableWrite:
-        return create_write(
-            self.table, self.commit_user, self.static_partition,
-            restore_snapshot_id=self.restore_snapshot_id)
+        return self._new_writer(self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> BatchTableUpdate:
         return BatchTableUpdate(self.table, self.commit_user)
 
     def new_commit(self) -> BatchTableCommit:
-        commit = BatchTableCommit(self.table, self.commit_user, self.static_partition)
-        return commit
+        return BatchTableCommit(self.table, self.commit_user, self.static_partition)
 
 
 class StreamWriteBuilder(WriteBuilder):
 
     def new_write(self) -> StreamTableWrite:
-        return create_write(
-            self.table, self.commit_user, stream=True,
-            restore_snapshot_id=self.restore_snapshot_id)
+        return self._new_writer(stream=True, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> StreamTableUpdate:
         return StreamTableUpdate(self.table, self.commit_user)
 
     def new_commit(self) -> StreamTableCommit:
-        commit = StreamTableCommit(self.table, self.commit_user)
-        return commit
+        return StreamTableCommit(self.table, self.commit_user)
 
 
 def _new_update_by_row_id(

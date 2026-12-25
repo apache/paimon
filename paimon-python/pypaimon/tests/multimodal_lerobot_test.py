@@ -3826,9 +3826,14 @@ class LeRobotValidationTest(unittest.TestCase):
                 delta_timestamps={"camera": [0.0, 0.1]},
             )
             try:
+                from pypaimon.table.rust_table import RustTable
                 transferred = []
                 file_io = table.raw_table.file_io
-                read_ranges = file_io.read_ranges_coalesced
+                if isinstance(dataset._read_table, RustTable):
+                    storage, method = dataset._read_table, "_read_blob_ranges"
+                else:
+                    storage, method = file_io, "read_ranges_coalesced"
+                read_ranges = getattr(storage, method)
                 read_file_range = file_io.read_file_range
                 selected = [descriptors[2], camera_b_descriptors[2]]
                 tracked = []
@@ -3858,8 +3863,8 @@ class LeRobotValidationTest(unittest.TestCase):
                     return read_file_range(path, offset, length)
 
                 with patch.object(
-                        file_io,
-                        "read_ranges_coalesced",
+                        storage,
+                        method,
                         side_effect=track_ranges), patch.object(
                             file_io,
                             "read_file_range",
@@ -4873,7 +4878,14 @@ class LeRobotImportTest(unittest.TestCase):
                 "pypaimon.multimodal.blob_read.fetch_blob_bodies",
                 wraps=fetch_blob_bodies) as fetch:
             last, first = dataset.__getitems__([4, 0])
-        self.assertEqual(0, len(scan_calls))
+        # Rust plans one filtered lookup for the whole batch. The Python
+        # reader reuses the file index captured when the dataset was opened.
+        if table.raw_table.options.native_plan_enabled():
+            self.assertEqual(1, len(scan_calls))
+            self.assertIsNotNone(scan_calls[0].predicate)
+            self.assertIsNone(dataset.reader._frame_locator)
+        else:
+            self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)
         self.assertEqual([0, 1, 3, 4], read.call_args.args[0])
         self.assertEqual(1, fetch.call_count)

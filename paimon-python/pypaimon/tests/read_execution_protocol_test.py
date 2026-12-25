@@ -81,10 +81,10 @@ def test_bound_read_uses_live_configuration_and_selected_executor(table, backend
     schema = read._output_arrow_schema(splits)
     closed = []
 
-    def native_batches(*args, **kwargs):
-        values = [1, 2, 3][:kwargs['limit']]
+    def native_batches(config, splits, **kwargs):
+        values = [1, 2, 3][:config.limit]
         batch = pa.record_batch([pa.array(values, type=pa.int32())], names=['id'])
-        if kwargs.get('include_row_kind'):
+        if config.include_row_kind:
             batch = pa.record_batch(
                 [pa.array(['+I'] * len(values)), batch.column(0)], names=['rowkind', 'id'])
 
@@ -107,7 +107,7 @@ def test_bound_read_uses_live_configuration_and_selected_executor(table, backend
     assert read.limit == 2 and not read.include_row_kind and read._row_kind_column == '_row_kind'
     if backend == 'native':
         native.assert_called_once()
-        assert native.call_args[1]['limit'] == 2
+        assert native.call_args[0][0].limit == 2
         python.assert_not_called()
         assert closed == [True]
     else:
@@ -144,7 +144,8 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
         return expected
 
     scanner.scan = scan
-    execution = PythonTableScan(SimpleNamespace(_file_scanner=scanner, _query_auth_fn=None))
+    execution = PythonTableScan(SimpleNamespace(
+        _file_scanner=scanner, _query_auth_fn=None, _authorize=lambda **kwargs: None))
     if failure:
         with pytest.raises(OSError, match='planning failed'):
             execution.plan_all()
@@ -163,7 +164,7 @@ def test_native_bound_scan_uses_live_configuration_without_creating_a_python_sca
             patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = getattr(execution, method)()
     assert (result[0] if method == 'scan_with_stats' else result).snapshot_id == 9
-    assert native.call_args[1]['limit'] == 1
+    assert native.call_args[0][1].read_limit == 1
     assert bool(native.call_args[1].get('all_files')) is (method == 'plan_all')
     assert scan._file_scanner is None
 

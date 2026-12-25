@@ -88,7 +88,6 @@ class GlobalIndexDropper:
 
     def build(self) -> List[CommitMessage]:
         partition_filter = self._resolve_partition_filter()
-        from pypaimon.globalindex.index_dispatch import build_global_index_drop
         return build_global_index_drop(self, partition_filter)
 
     def _resolve_partition_filter(self) -> Optional[Predicate]:
@@ -129,3 +128,19 @@ def _normalize_index_columns(index_column: Union[str, Sequence[str]]) -> List[st
     if isinstance(index_column, str):
         return [c.strip() for c in index_column.split(",") if c.strip()]
     return [str(c).strip() for c in index_column if str(c).strip()]
+
+
+def build_global_index_drop(request, partition_filter):
+    if partition_filter is not None:
+        constant = partition_filter.constant_value()
+        if constant is False:
+            return []
+        if constant is True:
+            partition_filter = None
+
+    if request._table.options.native_write_enabled():
+        from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
+        from pypaimon.execution.native.write.native_index_build import native_index_messages
+        return native_index_messages('drop', build_native_global_index_drop, request, partition_filter)
+    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
+    return execute(request, partition_filter)

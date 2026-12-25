@@ -46,9 +46,10 @@ from pypaimon.multimodal.lerobot.metadata import (
     _companion_identifier, _companion_table_identifiers, _dataset_fps,
     _validate_tag_name,
 )
+from pypaimon.multimodal.blob_read import fetch_blob_bodies, open_blob
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
+from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 _V2_DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
@@ -534,14 +535,17 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     raise ValueError("LeRobot source Frame keys are inconsistent.")
                 for name, stats in missing_stats.items():
                     stats.update([row[name] for row in rows])
-                for row in rows:
+                if image_keys:
+                    images = fetch_blob_bodies(
+                        reader._table, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
+                for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]
                     for key in video_keys:
                         video_frames[key].append(
                             VideoFrameDescriptor.deserialize(row.pop(key)))
                     for key in image_keys:
-                        row[key] = {"bytes": _blob_bytes(reader.file_io, row[key]),
+                        row[key] = {"bytes": images[key][position],
                                     "path": None}
                         if key in missing_image_stats \
                                 and row["index"] - begin in media_samples:
@@ -566,7 +570,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         (payload.uri + "\0" + str(payload.offset) + "\0" +
                          str(payload.length)).encode("utf-8")).hexdigest()
                     if not cached.exists():
-                        _copy_video(reader.file_io, payload, cached)
+                        _copy_video(reader._table, payload, cached)
                     pixel_format = _encode_episode_video(
                         cached, video_path, descriptors, info["fps"],
                         (video_stats.get(key) if version == "v2.1"
@@ -590,7 +594,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         video_path = _safe_path(stage, output_info["video_path"].format(
                             video_key=key, chunk_index=chunk_index,
                             file_index=file_index))
-                        _copy_video(reader.file_io, payload, video_path)
+                        _copy_video(reader._table, payload, video_path)
                         key_files[identity] = (chunk_index, file_index, video_path)
                     chunk_index, file_index, video_path = key_files[identity]
                     prefix = "videos/%s/" % key
@@ -896,17 +900,10 @@ def _write_jsonl(path, rows):
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def _copy_video(file_io, descriptor, path):
+def _copy_video(table, descriptor, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    reader = file_io.uri_reader_factory.create(descriptor.uri)
-    with Blob.from_descriptor(reader, descriptor).new_input_stream() as source, \
-            path.open("wb") as target:
+    with open_blob(table, descriptor) as source, path.open("wb") as target:
         shutil.copyfileobj(source, target, length=1024 * 1024)
-
-
-def _blob_bytes(file_io, value):
-    with Blob.from_bytes(value, file_io=file_io).new_input_stream() as source:
-        return source.read()
 
 
 def _video_frame_times(path):

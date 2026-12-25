@@ -23,7 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.tests.native_blob_write_test import _read, _physical_files
 
 pytestmark = pytest.mark.native_plan
@@ -113,7 +113,8 @@ def test_collection_blob_descriptors_are_payload_ranges(tmp_path, native_rest_ca
         normal = [file for message in messages for file in message.new_files if file.file_name.endswith('.parquet')]
         assert all(file.write_cols == (None if optimize else ['id']) for file in normal)
         commit.commit(messages)
-        assert (commit._native_commit is not None) == native_commit
+        from pypaimon.execution.native.write.commit import NativeTableCommit
+        assert isinstance(commit._execution, NativeTableCommit) == native_commit
         for reader in (False, True):
             rows = _read(table.copy({'blob-as-descriptor': 'true'}), True, reader)
             assert rows[1]['items'] is None and rows[2]['items'] == []
@@ -226,10 +227,8 @@ def test_collection_commit_exception_preserves_files(
             proxy = Mock(wraps=native)
             publish = native.commit
         else:
-            from pypaimon.execution.python.write.table_commit import create_python_commit
-            if commit._python_commit is None:
-                commit._python_commit = create_python_commit(commit)
-            publish = commit._python_commit.file_store_commit.commit
+            from pypaimon.tests.commit_utils import python_commit
+            publish = python_commit(commit).file_store_commit.commit
 
         def fail_commit(*args, **kwargs):
             if published:
