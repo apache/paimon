@@ -32,6 +32,7 @@ from pypaimon.table.row.blob import BlobDescriptor, VideoFrameDescriptor
 from pypaimon.tests import multimodal_lance_test as lance_tests
 
 pytest.importorskip("lance", minversion="13.0.0", reason="pylance >= 13.0.0 is required for Lance exports")
+pytestmark = pytest.mark.python_read
 conn = lance_tests.conn
 
 _AUTH_EXPORT_PROBE = textwrap.dedent("""
@@ -47,7 +48,7 @@ _AUTH_EXPORT_PROBE = textwrap.dedent("""
     from pypaimon.table.row.blob import BlobDescriptor
 
     root, kind, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-    conn = pmm.connect(options={"warehouse": str(root / "warehouse")})
+    conn = pmm.connect(options={"warehouse": str(root / "warehouse"), "native.enabled": False})
     source = root / "external.bin"
     source.write_bytes(b"secret")
     blob = kind in ("blob", "copy_blob", "copy_legacy_blob", "copy_binary")

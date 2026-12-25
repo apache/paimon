@@ -36,6 +36,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+import pytest
 
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -3220,6 +3221,7 @@ class LeRobotValidationTest(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    @pytest.mark.python_write
     def test_episode_aware_multi_video_import(self):
         import pandas as pd
 
@@ -4980,16 +4982,14 @@ class LeRobotImportTest(unittest.TestCase):
         self.assertEqual(1, episode.num_episodes)
         self.assertEqual(2, int(episode[0]["index"]))
 
+    @pytest.mark.python_read
     def test_paimon_dataset_rejects_unavailable_frame_index(self):
         self.connection.load_from_lerobot(
             "missing_frame_index", self.image_source)
         # Exercise the Python locator's failures explicitly; Native lookup
         # does not open this scanner or invoke its internal hooks.
         dataset = pmm.PaimonLeRobotDataset(
-            self.connection.get_table("missing_frame_index_frames").copy({
-                "read.native.enabled": "false",
-                "scan.native-plan.enabled": "false",
-            }))
+            self.connection.get_table("missing_frame_index_frames"))
 
         with patch.object(
                 dataset._frame_locator, "_index_scanner",
@@ -5014,6 +5014,7 @@ class LeRobotImportTest(unittest.TestCase):
                     RuntimeError, "Failed to query the Paimon global index"):
                 dataset[0]
 
+    @pytest.mark.python_read
     def test_paimon_dataset_rejects_query_authorization(self):
         self.connection.load_from_lerobot(
             "authorized_frames", self.image_source)

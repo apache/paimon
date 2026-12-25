@@ -66,6 +66,7 @@ from pypaimon.api.typedef import T
 from pypaimon.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.identifier import Identifier
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_permissions_request import \
@@ -75,6 +76,7 @@ from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.policy_type import PolicyType
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import SchemaChange, SetOption
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 
@@ -303,6 +305,8 @@ class RESTApi:
         database_name, _ = self.__validate_identifier(identifier)
         if not schema:
             raise ValueError("Schema cannot be None")
+        for key in schema.options:
+            CoreOptions.validate_schema_option(key)
 
         request = CreateTableRequest(identifier, schema)
         return self.client.post(
@@ -355,11 +359,16 @@ class RESTApi:
             request,
             self.rest_auth_function)
 
-    def alter_table(self, identifier: Identifier, changes: List):
+    def alter_table(self, identifier: Identifier, changes: List[SchemaChange]):
         database_name, table_name = self.__validate_identifier(identifier)
         if not changes:
             raise ValueError("Changes cannot be empty")
 
+        for change in changes:
+            if not isinstance(change, SchemaChange):
+                raise TypeError("Each table change must be a SchemaChange")
+            if isinstance(change, SetOption):
+                CoreOptions.validate_schema_option(change.key)
         request = AlterTableRequest(changes)
         return self.client.post(
             self.resource_paths.table(database_name, table_name),

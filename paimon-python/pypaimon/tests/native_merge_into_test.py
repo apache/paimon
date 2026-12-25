@@ -426,28 +426,31 @@ def test_native_table_source_rejects_invalid_scan_options(tmp_path):
     source = _table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
     source = source.copy({'scan.mode': 'compacted-full'})
     before = set(tmp_path.rglob('*.parquet'))
-    with pytest.raises(ValueError, match='not yet supported|conflicts'):
+    with pytest.raises(NotImplementedError, match='scan.mode=compacted-full'):
         target.new_batch_write_builder().new_update().merge_into(
             source, on=['id'], when_matched=[WhenMatched.update({'value': source_col('value')})])
     assert set(tmp_path.rglob('*.parquet')) == before
     assert _rows(target) == [dict(id=1, value=10, name='old')]
 
 
-def test_native_merge_falls_back_for_creation_time_source(tmp_path):
-    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+@pytest.mark.parametrize('options,expected', [
+    ({'scan.file-creation-time-millis': '1'}, [1, 2]),
+    ({'scan.creation-time-millis': '4102444800000'}, []),
+    ({'scan.mode': 'latest-delta'}, [2]),
+    ({'incremental-between': '1,3'}, [2]),
+])
+def test_native_merge_uses_captured_source_scan(tmp_path, options, expected):
+    target = _table(tmp_path / 'target')
+    source = _append_table(tmp_path / 'source', [dict(id=1, value=11, name='first')])
+    _write_rows(source, _SCHEMA, [dict(id=2, value=22, name='second')])
+    captured = source.copy(options).copy_with_snapshot(source.latest_snapshot())
+    _write_rows(source, _SCHEMA, [dict(id=3, value=33, name='later')])
 
-    target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
-    source = _append_table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
-
-    assert create_native_merge_into(
-        target, source, ['id'], [], [WhenNotMatched('*')],
-        'merge', BATCH_COMMIT_IDENTIFIER) is not None
-
-    source = source.copy({'scan.file-creation-time-millis': '1'})
-    assert create_native_merge_into(
-        target, source, ['id'], [], [WhenNotMatched('*')],
-        'merge', BATCH_COMMIT_IDENTIFIER) is None
+    builder = target.new_batch_write_builder()
+    messages = builder.new_update().merge_into(captured, on=['id'], when_not_matched=[WhenNotMatched('*')])
+    if messages:
+        builder.new_commit().commit(messages)
+    assert [row['id'] for row in _rows(target)] == expected
 
 
 def test_native_table_source_keeps_its_selected_branch(tmp_path):
@@ -472,7 +475,7 @@ def test_native_table_source_keeps_its_selected_branch(tmp_path):
     assert _rows(source) == [dict(id=1, value=11, name='base'), dict(id=3, value=33, name='main')]
 
 
-@pytest.mark.python_write
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('source_mode', ['append', 'pk', 'evolution'])
 @pytest.mark.parametrize('location', ['local', 'file-uri', 'directory', 'external'])
@@ -482,10 +485,11 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
 
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     warehouse = tmp_path / 'source'
-    catalog = CatalogFactory.create({'warehouse': warehouse.as_uri() if location == 'file-uri' else str(warehouse)})
+    path = warehouse.as_uri() if location == 'file-uri' else str(warehouse)
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
     catalog.create_database('db', True)
     schema = pa.schema(list(_SCHEMA) + [pa.field('pa#rt', pa.string())])
-    options = {'write.native.enabled': 'false'}
+    options = {}
     if source_mode == 'pk':
         options.update({'bucket': '1', 'changelog-producer': 'input'})
     if source_mode == 'evolution':
@@ -529,6 +533,8 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
             if not file.external_path:
                 with source.file_io.new_output_stream(wrong_bucket + '/' + file.file_name) as output:
                     output.write(b'wrong partition directory')
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': True})
+    source = catalog.get_table('db.source')
     assert _rows(source) == values
     ranges = catalog.get_table('db.source$file_key_ranges').new_read_builder()
     reported = ranges.new_read().to_arrow(ranges.new_scan().plan().splits())['file_path'].to_pylist()

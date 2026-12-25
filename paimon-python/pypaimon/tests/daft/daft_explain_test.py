@@ -373,7 +373,7 @@ def test_explain_scan_applies_partition_filters_to_reader_counts(catalog_options
         "explain_partition_filter",
         pa_schema,
         partition_keys=["dt"],
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     _write_arrow(
         table,

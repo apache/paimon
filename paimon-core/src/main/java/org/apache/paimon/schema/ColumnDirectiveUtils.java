@@ -25,7 +25,10 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.Preconditions;
@@ -42,7 +45,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-/** Utilities for column comment directives (BLOB / VECTOR type conversion via ADD COLUMN). */
+/** Column comment directives for CREATE TABLE and ADD COLUMN. */
 public final class ColumnDirectiveUtils {
 
     public static final String BLOB_FIELD_DIRECTIVE = "__BLOB_FIELD";
@@ -50,15 +53,28 @@ public final class ColumnDirectiveUtils {
     public static final String BLOB_VIEW_FIELD_DIRECTIVE = "__BLOB_VIEW_FIELD";
     public static final String VIDEO_FRAME_FIELD_DIRECTIVE = "__VIDEO_FRAME_FIELD";
     public static final String VECTOR_FIELD_DIRECTIVE = "__VECTOR_FIELD";
+    public static final String DECIMAL_FIELD_DIRECTIVE = "__DECIMAL_FIELD";
 
     private ColumnDirectiveUtils() {}
+
+    /** Restore the decimal type in SQL catalogs that expose wide decimals as STRING. */
+    @Nullable
+    public static String columnCommentForSql(DataField field) {
+        if (!DataTypeChecks.isDecimal256(field.type())) {
+            return field.description();
+        }
+        DecimalType type = (DecimalType) field.type();
+        String directive =
+                DECIMAL_FIELD_DIRECTIVE + ";" + type.getPrecision() + "," + type.getScale();
+        return field.description() == null ? directive : directive + "; " + field.description();
+    }
 
     /**
      * Parses the comment of an {@code ALTER TABLE ADD COLUMN} statement. Returns {@code null} when
      * the comment is a regular user comment; returns a {@link ParsedDirective} when the comment
      * begins with a supported directive. Throws {@link IllegalArgumentException} when the comment
-     * begins with {@code __BLOB}, {@code __VIDEO} or {@code __VECTOR} but is not one of the
-     * supported directives.
+     * begins with {@code __BLOB}, {@code __VIDEO}, {@code __VECTOR} or {@code __DECIMAL} but is not
+     * one of the supported directives.
      */
     @Nullable
     public static ParsedDirective parseAddColumnComment(@Nullable String comment) {
@@ -66,6 +82,9 @@ public final class ColumnDirectiveUtils {
             return null;
         }
         comment = StringUtils.trim(comment);
+        if (comment.startsWith("__DECIMAL")) {
+            return parseDecimalDirective(comment);
+        }
         if (comment.startsWith("__VECTOR")) {
             return parseVectorDirective(comment);
         }
@@ -103,7 +122,37 @@ public final class ColumnDirectiveUtils {
         if (realComment != null && realComment.isEmpty()) {
             realComment = null;
         }
-        return new ParsedDirective(optionKey, realComment, false, 0);
+        return new ParsedDirective(optionKey, realComment, 0, null);
+    }
+
+    private static ParsedDirective parseDecimalDirective(String comment) {
+        String[] parts = comment.split(";", 3);
+        String[] params = parts.length > 1 ? parts[1].split(",", -1) : new String[0];
+        Preconditions.checkArgument(
+                DECIMAL_FIELD_DIRECTIVE.equals(parts[0]) && params.length == 2,
+                "Invalid DECIMAL directive '%s'. Expected '%s;precision,scale[; comment]'.",
+                comment,
+                DECIMAL_FIELD_DIRECTIVE);
+        int precision;
+        int scale;
+        try {
+            precision = Integer.parseInt(params[0].trim());
+            scale = Integer.parseInt(params[1].trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Expected integer precision and scale in DECIMAL directive: " + comment, e);
+        }
+        Preconditions.checkArgument(
+                precision > DecimalType.MAX_DECIMAL128_PRECISION
+                        && precision <= DecimalType.MAX_PRECISION,
+                "DECIMAL directive precision must be between %s and %s, but was %s.",
+                DecimalType.MAX_DECIMAL128_PRECISION + 1,
+                DecimalType.MAX_PRECISION,
+                precision);
+        DecimalType decimalType = new DecimalType(precision, scale);
+        String realComment = parts.length == 3 ? parts[2].trim() : "";
+        return new ParsedDirective(
+                null, realComment.isEmpty() ? null : realComment, 0, decimalType);
     }
 
     private static ParsedDirective parseVectorDirective(String comment) {
@@ -143,7 +192,7 @@ public final class ColumnDirectiveUtils {
                             VECTOR_FIELD_DIRECTIVE, dimStr));
         }
         Preconditions.checkArgument(dim >= 1, "Vector dimension must be >= 1, but got: %s.", dim);
-        return new ParsedDirective(optionKey, realComment, true, dim);
+        return new ParsedDirective(optionKey, realComment, dim, null);
     }
 
     @Nullable
@@ -174,8 +223,8 @@ public final class ColumnDirectiveUtils {
     }
 
     /**
-     * One-stop method for ADD COLUMN: parses the comment, converts the type, and appends the field
-     * to the corresponding option. Returns {@code null} when the comment is not a directive.
+     * Parses the comment, converts the type, and updates the corresponding option if needed.
+     * Returns {@code null} when the comment is not a directive.
      */
     @Nullable
     public static ConvertedColumn applyAddColumnDirective(
@@ -188,14 +237,16 @@ public final class ColumnDirectiveUtils {
             return null;
         }
         DataType newType = convertType(directive, fieldName, sourceType);
-        modifyFieldOptions(directive.optionKey(), fieldName, options);
+        if (directive.optionKey() != null) {
+            modifyFieldOptions(directive.optionKey(), fieldName, options);
+        }
         return new ConvertedColumn(newType, directive.realComment());
     }
 
     /**
      * Process comment directives on every field of a {@link Schema} used for CREATE TABLE. Fields
-     * whose comment matches a directive get their type converted and the corresponding option
-     * appended; the directive prefix is stripped from the stored comment.
+     * whose comment matches a directive get their type converted and the directive prefix stripped
+     * from the stored comment.
      */
     public static Schema applyDirectives(Schema schema) {
         List<DataField> fields = schema.fields();
@@ -211,9 +262,7 @@ public final class ColumnDirectiveUtils {
                 newFields.add(field);
             } else {
                 changed = true;
-                newFields.add(
-                        new DataField(
-                                field.id(), field.name(), converted.type(), converted.comment()));
+                newFields.add(field.newType(converted.type()).newDescription(converted.comment()));
             }
         }
 
@@ -226,7 +275,14 @@ public final class ColumnDirectiveUtils {
 
     private static DataType convertType(
             ParsedDirective directive, String fieldName, DataType sourceType) {
-        if (directive.isVector()) {
+        if (directive.decimalType != null) {
+            Preconditions.checkArgument(
+                    sourceType.equalsIgnoreNullable(DataTypes.STRING()),
+                    "Column %s declared with a DECIMAL directive must be of STRING type, but was %s.",
+                    fieldName,
+                    sourceType);
+            return directive.decimalType.copy(sourceType.isNullable());
+        } else if (directive.isVector()) {
             Preconditions.checkArgument(
                     sourceType.getTypeRoot() == DataTypeRoot.ARRAY,
                     "Column %s declared with a VECTOR directive must be of ARRAY type, but was %s.",
@@ -439,21 +495,25 @@ public final class ColumnDirectiveUtils {
         }
     }
 
-    /** Parsed directive: the option key to update, user-facing comment, and vector metadata. */
+    /** Parsed column directive with its optional table option and type parameters. */
     public static final class ParsedDirective {
-        private final String optionKey;
+        @Nullable private final String optionKey;
         @Nullable private final String realComment;
-        private final boolean isVector;
         private final int vectorDim;
+        @Nullable private final DecimalType decimalType;
 
         private ParsedDirective(
-                String optionKey, @Nullable String realComment, boolean isVector, int vectorDim) {
+                @Nullable String optionKey,
+                @Nullable String realComment,
+                int vectorDim,
+                @Nullable DecimalType decimalType) {
             this.optionKey = optionKey;
             this.realComment = realComment;
-            this.isVector = isVector;
             this.vectorDim = vectorDim;
+            this.decimalType = decimalType;
         }
 
+        @Nullable
         public String optionKey() {
             return optionKey;
         }
@@ -464,7 +524,7 @@ public final class ColumnDirectiveUtils {
         }
 
         public boolean isVector() {
-            return isVector;
+            return vectorDim > 0;
         }
 
         public int vectorDim() {

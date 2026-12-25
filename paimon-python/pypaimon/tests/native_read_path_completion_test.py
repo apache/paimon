@@ -21,7 +21,7 @@ import json
 import shutil
 from pathlib import Path
 from contextlib import ExitStack
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock, patch
 from urllib.parse import urlparse
 
@@ -29,13 +29,13 @@ import pytest
 
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.table.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import (
     _NativeRestTableCache,
     _catalog_context_options,
-    _with_native_resolved_schema,
 )
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.schema_change import SchemaChange
@@ -51,51 +51,39 @@ completion_api = pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')
 
 
-@pytest.mark.parametrize('schema_id', [0, 1])
-def test_historical_schema_resolution_reuses_the_captured_snapshot(schema_id):
-    table = Mock()
-    table.current_branch.return_value = 'main'
-    table._read_snapshot = SimpleNamespace(schema_id=0)
-    table.table_schema.id = schema_id
-    native = Mock()
-    native.copy.return_value = native
-    native.copy_with_pinned_snapshot.return_value = native
-    resolved = json.dumps({'options': {'query-auth.enabled': 'true', 'scan.snapshot-id': '1'}})
-    with patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved), \
-            patch('pypaimon.common.json_util.JSON.to_json', return_value='captured'):
-        _with_native_resolved_schema(table, native)
-    native.copy.assert_not_called()
-    native.copy_with_pinned_snapshot.assert_called_once_with('captured', with_schema=schema_id == 0)
+def _rest_loader(context):
+    from pypaimon.catalog.rust_catalog import RustCatalogLoader
+
+    context.options.data['metastore'] = 'rest'
+    return RustCatalogLoader(context, config_required=False)
 
 
 def test_copied_branch_does_not_rebind_an_existing_fuse_mount(tmp_path):
     from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't')
     options = {'fuse.enabled': 'true', 'fuse.root': str(tmp_path), 'fuse.validation-mode': 'none'}
-    loader = RESTCatalogLoader(CatalogContext.create_from_options(options))
+    loader = _rest_loader(CatalogContext.create_from_options(options))
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
     location = 'oss://bucket/warehouse/default/t'
     file_io = FuseLocalFileIO(location, str(tmp_path / 'default/t'))
-    table = FileStoreTable(file_io, identifier, location, TableSchema(), environment)
+    table = RustTable(file_io, identifier, location, TableSchema(), environment)
     branch = table.copy_without_time_travel({'branch': 'dev'})
     assert branch.file_io is table.file_io
     assert branch.identifier.get_object_name() == 't$branch_dev'
     module = ModuleType('pypaimon_rust.datafusion')
     module.PaimonCatalog = Mock()
-    native_table = Mock(spec=['location', 'branch', 'copy'])
+    native_table = Mock(spec=['location', 'branch', 'copy', 'copy_with_resolved_schema'])
     module.PaimonCatalog.return_value.get_table.return_value = native_table
     native_table.location.return_value = location
     native_table.branch.return_value = 'dev'
     native_table.copy.return_value = native_table
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
-            patch('pypaimon.execution.native.table._with_native_resolved_schema', return_value=native_table):
+    native_table.copy_with_resolved_schema.return_value = native_table
+    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
         assert _native_table(branch) is native_table
     native_table.copy.assert_called_once_with({'branch': 'dev'})
     module.PaimonCatalog.return_value.get_table.assert_called_once_with(('default', 't'))
@@ -106,56 +94,54 @@ def test_copied_branch_does_not_rebind_an_existing_fuse_mount(tmp_path):
 def test_copied_fuse_view_reconstructs_original_non_main_binding(tmp_path, target_branch, mode):
     from pypaimon.catalog.catalog_context import CatalogContext
     from pypaimon.catalog.rest.fuse_support import FusePathResolver
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options.options import Options
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't', branch='dev')
     options = Options({'fuse.enabled': 'true', 'fuse.root': tmp_path.as_uri(),
                        'fuse.mode': mode, 'fuse.validation-mode': 'none'})
-    loader = RESTCatalogLoader(CatalogContext.create_from_options(options))
+    loader = _rest_loader(CatalogContext.create_from_options(options))
     location = 'oss://bucket/warehouse/default/t'
     response = json.dumps({'database': 'default', 'name': 't$branch_dev',
                            'path': location, 'id': 'original-uuid'})
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader,
                                      uuid='original-uuid', rest_table_response=response)
     mount = FusePathResolver(options, None).resolve_local_path(location, identifier)
-    table = FileStoreTable(FuseLocalFileIO(location, mount), identifier, location, TableSchema(), environment)
+    table = RustTable(FuseLocalFileIO(location, mount), identifier, location, TableSchema(), environment)
     table = table.copy_without_time_travel({'branch': target_branch})
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
-    native_table = Mock(spec=['copy', 'branch'])
+    native_table = Mock(spec=['copy', 'branch', 'copy_with_resolved_schema'])
     native_table.copy.return_value = native_table
     native_table.branch.return_value = target_branch
-    module.Table.from_rest_response.return_value = native_table
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
-            patch('pypaimon.execution.native.table._with_native_resolved_schema', return_value=native_table):
+    module.PaimonCatalog = Mock()
+    module.PaimonCatalog.return_value.table_from_rest_response.return_value = native_table
+    native_table.copy_with_resolved_schema.return_value = native_table
+    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
         assert _native_table(table) is native_table
-    assert module.Table.from_rest_response.call_args[1]['table'] == 't$branch_dev'
+    restore = module.PaimonCatalog.return_value.table_from_rest_response
+    assert restore.call_args[0][0] == ('default', 't$branch_dev')
     native_table.copy.assert_called_once_with({'branch': target_branch})
 
 
 def test_native_fuse_binding_rejects_unreconstructible_mount_before_catalog_io(tmp_path):
     from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't')
-    loader = RESTCatalogLoader(CatalogContext.create_from_options({
+    loader = _rest_loader(CatalogContext.create_from_options({
         'fuse.enabled': 'true', 'fuse.root': str(tmp_path / 'configured')}))
     location = 'oss://bucket/warehouse/default/t'
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
-    table = FileStoreTable(FuseLocalFileIO(location, str(tmp_path / 'custom')), identifier,
-                           location, TableSchema(), environment)
-    with patch('pypaimon.execution.native.table._load_native_table') as load:
+    table = RustTable(FuseLocalFileIO(location, str(tmp_path / 'custom')), identifier,
+                      location, TableSchema(), environment)
+    with patch.object(loader, 'native_catalog') as load:
         with pytest.raises(RuntimeError, match='cannot reconstruct'):
             _native_table(table)
     load.assert_not_called()
@@ -166,26 +152,24 @@ def test_native_fuse_binding_rejects_unreconstructible_mount_before_catalog_io(t
 def test_native_catalog_preserves_a_reconstructible_fuse_binding(tmp_path, mode, branch, cached):
     from pypaimon.catalog.catalog_context import CatalogContext
     from pypaimon.catalog.rest.fuse_support import FusePathResolver
-    from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options.options import Options
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
     from pypaimon.execution.native.table import _native_table
     from pypaimon.schema.table_schema import TableSchema
-    from pypaimon.table.file_store_table import FileStoreTable
 
     identifier = Identifier.create('default', 't', branch='main' if mode == 'raw' else branch)
     options = Options({'fuse.enabled': 'on', 'fuse.root': tmp_path.as_uri(),
                        'fuse.mode': mode, 'fuse.validation-mode': 'none'})
-    loader = RESTCatalogLoader(CatalogContext.create_from_options(options))
+    loader = _rest_loader(CatalogContext.create_from_options(options))
     environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
     location = 'oss://bucket/warehouse/default/t'
     mount = FusePathResolver(options, None).resolve_local_path(location, identifier)
     file_io = FuseLocalFileIO(location, mount)
     if cached:
         file_io = CachingFileIO(file_io, Mock())
-    table = FileStoreTable(file_io, identifier, location, TableSchema(), environment)
+    table = RustTable(file_io, identifier, location, TableSchema(), environment)
     if mode == 'raw':
         table = table.copy_without_time_travel({'branch': branch})
     module = ModuleType('pypaimon_rust.datafusion')
@@ -193,8 +177,8 @@ def test_native_catalog_preserves_a_reconstructible_fuse_binding(tmp_path, mode,
     native_table = module.PaimonCatalog.return_value.get_table.return_value
     native_table.location.return_value = location
     native_table.branch.return_value = branch
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
-            patch('pypaimon.execution.native.table._with_native_resolved_schema', return_value=native_table):
+    native_table.copy_with_resolved_schema.return_value = native_table
+    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
         assert _native_table(table) is native_table
     module.PaimonCatalog.return_value.get_table.assert_called_once_with(
         ('default', table.identifier.get_object_name()))
@@ -204,43 +188,41 @@ def test_native_catalog_preserves_a_reconstructible_fuse_binding(tmp_path, mode,
     assert module.PaimonCatalog.call_args[0][0]['fuse.enabled'] == 'true'
 
 
-@pytest.mark.parametrize('transport', ['same-view', 'copy-before', 'copy', 'pickle'])
-def test_pinned_rest_view_reuses_core_snapshot_validation(guarded_table, transport):
+def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
     import pickle
-    from pypaimon.execution.native.table import _native_table
+    from pypaimon.execution.native.read.builder import _with_snapshot
 
     table, _ = guarded_table
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
-    fixed = table._copy_with_snapshot(snapshot)
-    with patch('pypaimon.execution.native.table._load_native_table') as load, \
-            patch('pypaimon.execution.native.table._with_native_resolved_schema',
-                  side_effect=lambda table, native: native), \
-            patch('pypaimon.execution.native.table._with_native_read_snapshot',
-                  side_effect=lambda table, native: native):
-        first_view = fixed.copy({'read.batch-size': '64'}) if transport == 'copy-before' else fixed
-        native = _native_table(first_view)
-        if transport == 'copy':
-            fixed = fixed.copy({'read.batch-size': '64'})
-        elif transport == 'pickle':
-            fixed = pickle.loads(pickle.dumps(fixed))
-        assert _native_table(fixed) is native
-        assert load.call_count == (2 if transport == 'pickle' else 1)
-        # A different captured snapshot must not inherit the previous view.
-        _native_table(fixed._copy_with_snapshot(None))
-        assert load.call_count == (3 if transport == 'pickle' else 2)
+    fixed = table.copy_with_snapshot(snapshot)
+
+    def head(view):
+        builder = Mock()
+        _with_snapshot(view, builder)
+        return builder.with_snapshot.call_args.args[0]
+
+    captured = head(fixed)
+    assert captured.id() == snapshot.id
+    assert head(fixed.copy({'read.batch-size': '64'})) is captured
+    restored = head(pickle.loads(pickle.dumps(fixed)))
+    assert restored is not captured
+    assert restored.id() == captured.id()
+    assert head(fixed._copy_with_snapshot(None)) is None
 
 
 def test_mount_cache_is_keyed_by_catalog_fuse_options():
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    tokens = Mock(return_value=None)
+    from pypaimon.catalog.catalog_context import CatalogContext
+
+    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': 'true'}))
     cache = _NativeRestTableCache()
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
+    first, second = Mock(), Mock()
+    with patch('pypaimon_rust.datafusion.PaimonCatalog', side_effect=[first, second]) as create:
         for mount in ['/mnt/one', '/mnt/one', '/mnt/two']:
-            cache.get('response', 'db', 't', {'fuse.enabled': 'true', 'fuse.root': mount}, token_loader=tokens)
-    assert module.Table.from_rest_response.call_count == 2
-    module.Table.from_rest_response.assert_called_with(
-        'response', database='db', table='t', rest_options={'fuse.enabled': 'true', 'fuse.root': '/mnt/two'})
+            loader.context().options.data['fuse.root'] = mount
+            cache.get('response', 'db', 't', loader.native_catalog())
+    assert create.call_count == 2
+    for catalog in (first, second):
+        catalog.table_from_rest_response.assert_called_once_with(('db', 't'), 'response', initial_data_token=None)
 
 
 @pytest.mark.parametrize('enabled,expected', [
@@ -278,13 +260,50 @@ def test_authorized_python_and_serialized_splits_use_native_reader(guarded_table
 
 
 @completion_api
-def test_authorized_historical_schema_reads_natively(guarded_table):
+def test_authorized_full_read_preserves_scan_mode_across_transport(guarded_table):
+    import pickle
+
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'EQUAL', [2])])
+    table = table.copy({'scan.file-creation-time-millis': '4102444800000'})
+    _, full = table.metadata_reader().snapshot_view(None)
+    splits = full.new_read_builder().new_scan().plan().splits()
+    wire = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
+            for split in splits]
+    worker = pickle.loads(pickle.dumps(full))
+    read = worker.new_read_builder().with_projection(['id']).new_read()
+    assert read.to_arrow(wire).to_pylist() == [{'id': 2}]
+    assert not table.new_read_builder().new_scan().plan().splits()
+
+
+@completion_api
+@pytest.mark.parametrize('pinned', [False, True])
+def test_authorized_historical_schema_reads_natively(guarded_table, pinned):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
     view = table.copy({'scan.snapshot-id': '1'})
+    if pinned:
+        view = view.pin_read_view()
     assert view.table_schema.id < table.table_schema.id
     assert _read(view, True, ['id']).to_pylist() == [{'id': 2}]
+
+
+@completion_api
+def test_authorized_worker_restores_historical_schema_without_scan_options(guarded_table):
+    import pickle
+
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'EQUAL', [2])])
+    snapshot = table.snapshot(1)
+    historical = table.copy({'scan.snapshot-id': '1'})
+    view = historical.copy_without_time_travel({'scan.snapshot-id': None}).copy_with_snapshot(snapshot)
+    worker = pickle.loads(pickle.dumps(view))
+    assert worker.table_schema.id == snapshot.schema_id < table.table_schema.id
+    assert 'scan.snapshot-id' not in worker.table_schema.options
+    assert _read(worker, True, ['id']).to_pylist() == [{'id': 2}]
 
 
 @completion_api
@@ -293,7 +312,7 @@ def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded
     table, server = guarded_table
     batch = _read(table, False)
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
-    fixed = table._copy_with_snapshot(snapshot)
+    fixed = table.copy_with_snapshot(snapshot)
     assert fixed.table_schema.id != snapshot.schema_id
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
@@ -341,12 +360,14 @@ def test_native_write_plan_preserves_custom_authorization(guarded_table):
                                    rest_table_response=environment.rest_table_response)
     table.catalog_environment = custom
     scan = table.new_read_builder().new_scan()
-    from pypaimon.read.plan import Plan
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([])) as planner, \
-            patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True):
-        with pytest.raises(TableNoPermissionException):
+    with patch.object(custom, 'table_query_auth', wraps=custom.table_query_auth) as authorize:
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
             scan.plan_all()
-        planner.assert_not_called()
+        authorize.assert_not_called()
+        python = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+        python.catalog_environment = custom
+        with pytest.raises(TableNoPermissionException):
+            python.new_read_builder().new_scan().plan_all()
 
 
 @pytest.mark.parametrize('mode', ['pvfs', 'raw'])

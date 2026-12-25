@@ -31,6 +31,9 @@ from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 def test_public_postpone_input_planning_does_not_load_either_backend(tmp_path):
     source = r'''
 import importlib.abc
@@ -46,7 +49,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': False})
 catalog.create_database('default', True)
 catalog.create_table('default.data', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int32()), ('p', pa.string()), ('value', pa.int64())]),
@@ -83,7 +86,7 @@ assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon.execution
 
 
 def _table(tmp_path, partition_name='p'):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), (partition_name, pa.string()), ('value', pa.int64())]),
@@ -168,7 +171,7 @@ def test_native_ray_planning_uses_native_metadata_and_input_routing(
             native_table.new_postpone_fixed_bucket_write_builder.assert_not_called()
         else:
             native_table.new_postpone_fixed_bucket_write_builder.return_value.resolve_bucket_plan.assert_called_once()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         core.write_arrow.assert_not_called()
     writer.close()
 
@@ -183,6 +186,8 @@ def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python
     with patch('pypaimon.execution.native.write.postpone_bucket.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
                   return_value=native_table), \
+            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+                  return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups') as write:
         writer.write_ray(dataset)
@@ -191,7 +196,7 @@ def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python
     writer.close()
 
 
-def test_native_metadata_preparation_failure_selects_python_before_input(tmp_path):
+def test_native_metadata_preparation_failure_propagates_before_input(tmp_path):
     from pypaimon.write.backend_dispatch import create_postpone_bucket_planner
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
@@ -203,11 +208,10 @@ def test_native_metadata_preparation_failure_selects_python_before_input(tmp_pat
                          return_value={('existing',): 3}) as load, \
             patch('pypaimon.execution.python.write.postpone_bucket.PythonPostponeBucketPlanner',
                   wraps=PythonPostponeBucketPlanner) as pure:
-        planner = create_postpone_bucket_planner(table)
-        assert planner.plan({('existing',): (100, 0), ('new',): (3, 0)}).as_dict() == {
-            ('existing',): 3, ('new',): 2}
-        pure.assert_called_once_with(table, known_num_buckets=None)
-        load.assert_called_once_with(table)
+        with pytest.raises(RuntimeError, match='native metadata unavailable'):
+            create_postpone_bucket_planner(table)
+        pure.assert_not_called()
+        load.assert_not_called()
 
 
 def test_native_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_python_execution):
@@ -219,13 +223,15 @@ def test_native_ray_execution_failure_does_not_replay_python_planning(tmp_path, 
     with patch('pypaimon.execution.native.write.postpone_bucket.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
                   return_value=_native_table(table)), \
+            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+                  return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups', side_effect=failure) as write:
         with pytest.raises(TimeoutError) as raised:
             writer.write_ray(dataset)
         assert raised.value is failure
         write.assert_called_once()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     writer.close()
 
 

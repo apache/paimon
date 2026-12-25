@@ -84,11 +84,12 @@ def version_server(transport_server, tmp_path):
     return server
 
 
-def make_catalog(server, native=True):
+def make_catalog(server, native=True, native_catalog=False):
     return branch_fixtures.transport_catalog(server, **{
         'token.provider': 'dlf', 'dlf.region': 'cn-hangzhou', 'dlf.signing-algorithm': 'openapi-v4',
         'dlf.access-key-id': 'test-key', 'dlf.access-key-secret': 'test-secret', 'dlf.security-token': 'test-sts',
         'read.native.enabled': str(native).lower(), 'write.native.enabled': str(native).lower(),
+        'native.enabled': str(native_catalog).lower(),
     })
 
 
@@ -217,15 +218,17 @@ def test_failure_after_publication_has_no_request_replay_or_local_cleanup(versio
 
 
 @pytest.mark.parametrize('rejection', ['identity', 'head'])
-def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection(version_server, rejection):
+@pytest.mark.parametrize('native_catalog', [False, pytest.param(True, marks=pytest.mark.native_plan)])
+def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection(
+        version_server, rejection, native_catalog):
     server = version_server
-    catalog = make_catalog(server)
+    catalog = make_catalog(server, native_catalog=native_catalog)
     table = catalog.get_table('db.table')
     server.requests.clear()
     server.bodies.clear()
     if rejection == 'identity':
         server.uuid = 'incarnation-B'
-    with patch.object(table, 'rollback_helper', side_effect=AssertionError('local cleanup')):
+    with patch('pypaimon.table.rollback_helper.RollbackHelper', side_effect=AssertionError('local cleanup')):
         if rejection == 'identity':
             with pytest.raises(RuntimeError, match='table UUID mismatch'):
                 table.rollback_to(7)

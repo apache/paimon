@@ -20,43 +20,23 @@ from typing import List, Optional, Set
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.table.table import Table
-from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
+from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class FileStoreTable(Table):
+    is_file_store_table = True
+
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
-        self.file_io = file_io
-        self.identifier = identifier
-        self.table_path = table_path
-        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
-
-        self.table_schema = table_schema
-        self.fields = table_schema.fields
-        self.field_names = [field.name for field in table_schema.fields]
-        self.field_dict = {field.name: field for field in self.fields}
-        self.primary_keys = table_schema.primary_keys
-        self.primary_keys_fields = [self.field_dict[name] for name in self.primary_keys]
-        self.partition_keys = table_schema.partition_keys
-        self.partition_keys_fields = [self.field_dict[name] for name in self.partition_keys]
-        self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
-        self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
-
-        self.options = CoreOptions(Options(table_schema.options))
-        self.cross_partition_update = self.table_schema.cross_partition_update()
-        self.is_primary_key_table = bool(self.primary_keys)
-        self.total_buckets = self.options.bucket()
-
-        self.schema_manager = SchemaManager(
-            file_io, table_path, branch=self.current_branch())
+        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=False)
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
@@ -65,6 +45,7 @@ class FileStoreTable(Table):
         This is useful for reading tables created by Java without going through a catalog.
         ``file_io_options`` configures storage access; use ``copy`` for table read options.
         """
+        table_path = str(table_path).rstrip("/")
         file_io = FileIO.get(table_path, Options(file_io_options or {}))
         schema_manager = SchemaManager(file_io, table_path)
         table_schema = schema_manager.latest()
@@ -72,42 +53,33 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
-        # Create a placeholder identifier
-        identifier = Identifier("default", "table")
+        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
 
-        return cls(file_io, identifier, table_path, table_schema)
+    def location(self) -> str:
+        return self.table_path
+
+    def uuid(self) -> str:
+        if self.catalog_environment.uuid:
+            return self.catalog_environment.uuid
+        return f"{self.full_name()}.{self.schema_manager.earliest_creation_time()}"
 
     def schema(self) -> TableSchema:
         """Get the table schema."""
         return self.table_schema
 
-    def current_branch(self) -> str:
-        """Get the current branch name from the identifier."""
-        return self.identifier.get_branch_name_or_default()
-
     def comment(self) -> Optional[str]:
         """Get the table comment."""
         return self.table_schema.comment
 
-    def consumer_manager(self):
-        """Get the consumer manager for this table."""
-        from pypaimon.consumer.consumer_manager import ConsumerManager
-        return ConsumerManager(self.file_io, self.table_path, self.current_branch())
+    def latest_snapshot(self):
+        return self.snapshot_manager().get_latest_snapshot()
 
-    def snapshot_manager(self):
-        """Get the snapshot manager for this table."""
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
-        return SnapshotManager(
-            self.file_io,
-            self.table_path,
-            self.current_branch(),
-            self.catalog_environment.snapshot_loader(),
-        )
+    def resolve_snapshot(self):
+        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        return TimeTravelUtil.resolve_snapshot(self)
 
-    def tag_manager(self):
-        """Get the tag manager for this table."""
-        from pypaimon import TagManager
-        return TagManager(self.file_io, self.table_path, self.current_branch())
+    def metadata_reader(self):
+        return FileStoreTableMetadata(self)
 
     def branch_manager(self):
         """Get the branch manager for this table."""
@@ -133,26 +105,6 @@ class FileStoreTable(Table):
             current_branch
         )
 
-    def changelog_manager(self):
-        """Get the changelog manager for this table."""
-        from pypaimon.changelog.changelog_manager import ChangelogManager
-        return ChangelogManager(self.file_io, self.table_path, self.current_branch())
-
-    def rename_branch(self, from_branch: str, to_branch: str) -> None:
-        """
-        Rename a branch.
-
-        Args:
-            from_branch: Current name of the branch
-            to_branch: New name for the branch
-
-        Raises:
-            ValueError: If from_branch or to_branch is blank, from_branch doesn't exist,
-                       or to_branch already exists
-        """
-        branch_mgr = self.branch_manager()
-        branch_mgr.rename_branch(from_branch, to_branch)
-
     def create_tag(
             self,
             tag_name: str,
@@ -174,14 +126,12 @@ class FileStoreTable(Table):
             ValueError: If no snapshot exists or tag already exists (when ignore_if_exists=False)
         """
 
-        snapshot_mgr = self.snapshot_manager()
-
         if snapshot_id is not None:
-            snapshot = snapshot_mgr.get_snapshot_by_id(snapshot_id)
+            snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
             if snapshot is None:
                 raise ValueError(f"Snapshot with id {snapshot_id} doesn't exist.")
         else:
-            snapshot = snapshot_mgr.get_latest_snapshot()
+            snapshot = self.latest_snapshot()
             if snapshot is None:
                 raise ValueError("No snapshot exists in this table.")
 
@@ -201,7 +151,10 @@ class FileStoreTable(Table):
         tag_mgr = self.tag_manager()
         return tag_mgr.delete_tag(tag_name)
 
-    def list_tags(self):
+    def get_tag(self, tag_name: str):
+        return self.tag_manager().get(tag_name)
+
+    def list_tags(self) -> List[str]:
         """
         List all tags.
 
@@ -323,7 +276,7 @@ class FileStoreTable(Table):
             ValueError: If tag doesn't exist, or snapshot doesn't exist
         """
         if snapshot_id is None:
-            snapshot = self.snapshot_manager().get_latest_snapshot()
+            snapshot = self.latest_snapshot()
             if snapshot is None:
                 raise ValueError("Cannot replace tag because latest snapshot doesn't exist.")
         else:
@@ -332,125 +285,14 @@ class FileStoreTable(Table):
                 raise ValueError(f"Snapshot id '{snapshot_id}' doesn't exist.")
         self.tag_manager().replace_tag(snapshot, tag_name, time_retained)
 
-    def path_factory(self) -> 'FileStorePathFactory':
-        from pypaimon.utils.file_store_path_factory import FileStorePathFactory
-
-        # Get external paths
-        external_paths = self._create_external_paths()
-
-        # Get format identifier
-        format_identifier = self.options.file_format()
-
-        file_compression = self.options.file_compression()
-
-        return FileStorePathFactory(
-            root=str(self.table_path),
-            partition_keys=self.partition_keys,
-            partition_types=[field.type for field in self.partition_keys_fields],
-            default_part_value=self.options.options.get(
-                CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__"),
-            format_identifier=format_identifier,
-            data_file_prefix="data-",
-            changelog_file_prefix="changelog-",
-            legacy_partition_name=self.options.options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME),
-            file_suffix_include_compression=False,
-            file_compression=file_compression,
-            data_file_path_directory=self.options.data_file_path_directory(),
-            external_paths=external_paths,
-            external_path_strategy=self.options.data_file_external_paths_strategy(),
-            external_path_weights=self.options.data_file_external_paths_weights(),
-            index_file_in_data_file_dir=self.options.index_file_in_data_file_dir(),
-            global_index_external_paths=self.options.global_index_external_paths(),
-        )
-
-    def new_snapshot_commit(self):
-        """Create a new SnapshotCommit instance using the catalog environment."""
-        return self.catalog_environment.snapshot_commit(self.snapshot_manager())
-
     def bucket_mode(self) -> BucketMode:
-        if self.is_primary_key_table:
-            if self.options.bucket() == -2:
-                return BucketMode.POSTPONE_MODE
-            elif self.options.bucket() == -1:
-                if self.cross_partition_update:
-                    return BucketMode.CROSS_PARTITION
-                else:
-                    return BucketMode.HASH_DYNAMIC
-            else:
-                return BucketMode.HASH_FIXED
-        else:
-            if self.options.bucket() == -1:
-                return BucketMode.BUCKET_UNAWARE
-            else:
-                return BucketMode.HASH_FIXED
+        return BucketMode.from_table(self)
 
     def new_read_builder(self) -> 'ReadBuilder':
         return ReadBuilder(self)
 
-    def new_stream_read_builder(self) -> 'StreamReadBuilder':
-        return StreamReadBuilder(self)
-
     def new_batch_write_builder(self) -> BatchWriteBuilder:
         return BatchWriteBuilder(self)
-
-    def new_postpone_fixed_bucket_write_builder(self):
-        from pypaimon.write.postpone_batch_table_write import (
-            PostponeFixedBucketWriteBuilder,
-        )
-        return PostponeFixedBucketWriteBuilder(self)
-
-    def new_stream_write_builder(self) -> StreamWriteBuilder:
-        return StreamWriteBuilder(self)
-
-    def new_full_text_search_builder(self) -> 'FullTextSearchBuilder':
-        from pypaimon.table.source.full_text_search_builder import \
-            FullTextSearchBuilderImpl
-        return FullTextSearchBuilderImpl(self)
-
-    def new_vector_search_builder(self) -> 'VectorSearchBuilder':
-        from pypaimon.table.source.vector_search_builder import \
-            VectorSearchBuilderImpl
-        return VectorSearchBuilderImpl(self)
-
-    def new_hybrid_search_builder(self) -> 'HybridSearchBuilder':
-        from pypaimon.table.source.hybrid_search_builder import \
-            HybridSearchBuilderImpl
-        return HybridSearchBuilderImpl(self)
-
-    def new_batch_vector_search_builder(self) -> 'BatchVectorSearchBuilder':
-        from pypaimon.table.source.batch_vector_search_builder import \
-            BatchVectorSearchBuilderImpl
-        return BatchVectorSearchBuilderImpl(self)
-
-    def create_global_index(self, index_column, index_type: str = "btree",
-                            partition_filter=None, partitions=None,
-                            options: Optional[dict] = None, *, extra_fields=None, execution="local",
-                            concurrency=None, ray_remote_args=None) -> int:
-        from pypaimon.globalindex.create_global_index import \
-            create_global_index
-        return create_global_index(
-            self,
-            index_column,
-            index_type=index_type,
-            partition_filter=partition_filter,
-            partitions=partitions,
-            options=options,
-            extra_fields=extra_fields,
-            execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args,
-        )
-
-    def drop_global_index(self, index_column, index_type: str = "btree",
-                          partition_filter=None, partitions=None,
-                          dry_run: bool = False) -> int:
-        from pypaimon.globalindex.drop_global_index import drop_global_index
-        return drop_global_index(
-            self,
-            index_column,
-            index_type=index_type,
-            partition_filter=partition_filter,
-            partitions=partitions,
-            dry_run=dry_run,
-        )
 
     def copy(self, options: dict) -> 'FileStoreTable':
         table = self._copy(options, resolve_time_travel=True)
@@ -486,27 +328,51 @@ class FileStoreTable(Table):
                         and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
                     raise ValueError("REST resolved a different table location. Reopen the table.")
         else:
-            schema = table.schema_manager.latest()
+            schema = table.metadata_reader().latest_schema()
             if schema is None:
                 return table
 
         # Refresh the schema while retaining the copy's FileIO and catalog binding.
-        target = FileStoreTable(table.file_io, table.identifier, table.table_path, schema, env)
+        target = type(self)(table.file_io, table.identifier, table.table_path, schema, env)
         return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
 
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
         """Copy this table while preserving its already resolved schema."""
         return self._copy(options, resolve_time_travel=False)
 
+    def _copy_read_state(self, view):
+        view._read_snapshot = self._read_snapshot
+
+    def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
+        """Pin the snapshot without widening delta or file-filtered scans to full reads."""
+        from pypaimon.read.scan_config import validate_scan_options
+        # Validate the user's selectors before a snapshot id replaces them.
+        validate_scan_options(self)
+        if snapshot is None:
+            return self._copy_with_snapshot(None)
+        mode = self.options.startup_mode()
+        if mode == StartupMode.FROM_CREATION_TIMESTAMP:
+            from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+            cutoff = self.options.scan_creation_time_millis()
+            start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
+            if start is None or start.id > snapshot.id:
+                # The timestamp fell outside the retained snapshots. Freeze the
+                # fallback file filter even if a later commit changes that range.
+                return self.copy_without_time_travel({
+                    CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
+                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): None,
+                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
+                }).copy_with_snapshot(snapshot)
+        if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
+            table = self.copy_without_time_travel({})
+            table._read_snapshot = snapshot
+            return table
+        return self._copy_with_snapshot(snapshot)
+
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
-        options = {key: None for key in selectors if key in self.table_schema.options}
-        options[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
-        if snapshot is not None:
-            options[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot.id)
-        table = self.copy_without_time_travel(options)
+        from pypaimon.snapshot.time_travel_util import full_snapshot_options
+        table = self.copy_without_time_travel(full_snapshot_options(self.table_schema.options, snapshot))
         table._read_snapshot = snapshot
         return table
 
@@ -566,22 +432,23 @@ class FileStoreTable(Table):
             )
             catalog_env = self.catalog_environment.copy(new_identifier)
 
-        new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                   new_table_schema, catalog_env)
-        if resolve_time_travel and not preserve_snapshot:
+        new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                               new_table_schema, catalog_env)
+        if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
-                new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                           time_travel_schema, catalog_env)
+                new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                                       time_travel_schema, catalog_env)
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
-            new_table._read_snapshot = self._read_snapshot
-            # Copies of one pinned view share lazily allocated backend
-            # resources. Copying a Python table must not initialize a backend.
-            new_table._pinned_read_resources = vars(self).setdefault('_pinned_read_resources', {})
+            self._copy_read_state(new_table)
         return new_table
+
+    def _travel_to_snapshot(self, options: Options):
+        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
 
     def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
         """
@@ -596,31 +463,40 @@ class FileStoreTable(Table):
         """
 
         try:
-            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-            snapshot = TimeTravelUtil.try_travel_to_snapshot(
-                options, self.tag_manager(), self.snapshot_manager()
-            )
+            snapshot = self._travel_to_snapshot(options)
             if snapshot is None:
                 return None
-            historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
+            historical_schema = self.metadata_reader().schema(snapshot.schema_id)
             return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
                 historical_schema, options, dynamic_option_keys))
         except Exception:
             return None
 
+    def copy_with_latest_schema(self) -> Table:
+        latest = self.metadata_reader().latest_schema()
+        if latest is None:
+            return self
+        options = {**latest.options, **self.table_schema.options}
+        if latest.id == self.table_schema.id and options == self.table_schema.options:
+            return self
+        view = self._with_schema(latest.copy(new_options=options))
+        if self.is_snapshot_pinned():
+            self._copy_read_state(view)
+        return view
+
     @staticmethod
     def _exclude_current_schema_field_options(
             historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
-        # Keep scan and runtime options, but restore column declarations to match historical fields.
-        historical_options = dict(options.to_map())
+        historical_options = options.to_map()
+        # Sequence column names follow renames. Runtime options such as sort order stay current.
         for keys in (
+                (CoreOptions.SEQUENCE_FIELD.key(),),
                 (CoreOptions.VECTOR_FIELD.key(),),
                 (CoreOptions.BLOB_FIELD.key(),),
                 (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
                 (CoreOptions.BLOB_VIEW_FIELD.key(),),
                 (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
-            if any(key in dynamic_option_keys for key in keys):
-                # Preserve explicit overrides and removals, including those from earlier copies.
+            if dynamic_option_keys.intersection(keys):
                 continue
             for key in keys:
                 if key in historical_schema.options:
@@ -628,6 +504,66 @@ class FileStoreTable(Table):
                 else:
                     historical_options.pop(key, None)
         return historical_options
+
+
+class FileStoreTableMetadata(TableMetadataReader):
+    """Managers, paths and read views shared by both file-store backends."""
+
+    def __init__(self, table: Table):
+        super().__init__(table)
+        self.options = table.options
+
+    def consumer_manager(self):
+        """Get the consumer manager for this table."""
+        from pypaimon.consumer.consumer_manager import ConsumerManager
+        return ConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+
+    def snapshot_manager(self):
+        """Get the snapshot manager for this table."""
+        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        return SnapshotManager(
+            self._table.file_io,
+            self._table.table_path,
+            self._table.current_branch(),
+            self._table.catalog_environment.snapshot_loader(),
+        )
+
+    def tag_manager(self):
+        """Get the tag manager for this table."""
+        from pypaimon import TagManager
+        return TagManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+
+    def changelog_manager(self):
+        """Get the changelog manager for this table."""
+        from pypaimon.changelog.changelog_manager import ChangelogManager
+        return ChangelogManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+
+    def new_snapshot_commit(self):
+        """Create a new SnapshotCommit instance using the catalog environment."""
+        return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
+
+    def path_factory(self) -> 'FileStorePathFactory':
+        from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+
+        return FileStorePathFactory(
+            root=str(self._table.table_path),
+            partition_keys=self._table.partition_keys,
+            partition_types=[field.type for field in self._table.partition_keys_fields],
+            default_part_value=self.options.options.get(
+                CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__"),
+            format_identifier=self.options.file_format(),
+            data_file_prefix="data-",
+            changelog_file_prefix="changelog-",
+            legacy_partition_name=self.options.options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME),
+            file_suffix_include_compression=False,
+            file_compression=self.options.file_compression(),
+            data_file_path_directory=self.options.data_file_path_directory(),
+            external_paths=self._create_external_paths(),
+            external_path_strategy=self.options.data_file_external_paths_strategy(),
+            external_path_weights=self.options.data_file_external_paths_weights(),
+            index_file_in_data_file_dir=self.options.index_file_in_data_file_dir(),
+            global_index_external_paths=self.options.global_index_external_paths(),
+        )
 
     def _create_external_paths(self) -> List[str]:
         from urllib.parse import urlparse

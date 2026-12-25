@@ -168,10 +168,10 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
             sorted(self.rest_catalog.list_branches(identifier)), ["b1", "b2"])
 
     def test_rename_branch_is_unsupported_without_a_request(self):
-        with patch.object(self.rest_catalog.rest_api.client, 'post',
-                          side_effect=AssertionError('REST rename must not send a request')):
+        with patch.object(self.server, '_route_request', wraps=self.server._route_request) as requests:
             with self.assertRaises(NotImplementedError):
                 self.rest_catalog.rename_branch(self._identifier(), 'old', 'new')
+            requests.assert_not_called()
 
     def test_drop_branch_happy(self):
         identifier = self._identifier()

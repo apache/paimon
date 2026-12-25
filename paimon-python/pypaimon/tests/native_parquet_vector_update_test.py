@@ -191,9 +191,12 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
         if native_read and not native:
             # Pure shard writers consume their ranges in split order. Their
             # Native read delegates every split to one serial Core stream.
-            native_calls.assert_called_once()
-            assert native_calls.call_args.kwargs['parallelism'] == 1
-            assert native_calls.call_args.kwargs['ordered'] is False
+            # The writer may also read individual files to fill unchanged rows.
+            scans = [call for call in native_calls.call_args_list
+                     if 'id' in [field.name for field in call.kwargs['read_type']]]
+            assert len(scans) == 1
+            assert scans[0].kwargs['parallelism'] == 1
+            assert scans[0].kwargs['ordered'] is False
     _commit(builder, messages, stream)
     for rows in _rows(table):
         assert rows == [dict(row, score=row['score'] + 10) for row in before]

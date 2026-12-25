@@ -18,7 +18,6 @@
 """Stream identifiers obey Java long and Rust i64 before execution starts."""
 
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -119,13 +118,12 @@ def test_native_stream_prepare_transports_the_normalized_index_value():
     assert identifier.calls == 1
 
 
-def test_batch_writer_keeps_its_signature_when_explicit_diagnostics_select_python():
+def test_native_batch_writer_keeps_its_signature():
     writer = object.__new__(NativeBatchTableWrite)
-    writer._execution = SimpleNamespace(stream=False)
-    writer._python_writer = Mock()
+    writer._execution = Mock(stream=False)
     with pytest.raises(TypeError):
         writer.prepare_commit(42)
-    writer._python_writer.prepare_commit.assert_not_called()
+    writer._execution.prepare_commit.assert_not_called()
 
 
 @pytest.mark.parametrize('identifier', [-(1 << 63), 42, (1 << 63) - 1])

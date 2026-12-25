@@ -139,5 +139,5 @@ def test_invalid_decimal_old_file_fails_in_both_readers(rest_catalog, mode):
     _table(catalog, mode, pa.string(), [None, '1.2.3'])
     catalog.alter_table('default.t', [SchemaChange.update_column_type('v', AtomicType('DECIMAL(5,2)'))], False)
     for native in (False, True):
-        with pytest.raises(Exception, match='Invalid decimal schema-evolution value'):
+        with pytest.raises(ValueError, match=r'Invalid decimal(?: schema-evolution)? value: 1\.2\.3'):
             _read(catalog.get_table('default.t'), native)

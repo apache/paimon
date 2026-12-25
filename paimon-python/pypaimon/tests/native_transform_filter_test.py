@@ -123,7 +123,7 @@ def test_transformed_auth_filter_precedes_mask_user_filter_and_limit(guarded_tab
 
 
 @pytest.mark.parametrize('mode', ['disable-native', 'setup-failure', 'wire-roundtrip'])
-def test_transformed_filter_fallback_retains_captured_policy(guarded_table, mode):
+def test_transformed_filter_retains_captured_policy(guarded_table, mode):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[json.dumps(_leaf(_UPPER, 'EQUAL', ['ABCABC']))])
@@ -139,9 +139,13 @@ def test_transformed_filter_fallback_retains_captured_policy(guarded_table, mode
     if mode == 'disable-native':
         builder = table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(['id'])
     elif mode == 'wire-roundtrip':
-        splits = [deserialize_split_v1(serialize_split_v1(split), []) for split in splits]
+        splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
+                  for split in splits]
     with ExitStack() as stack:
         if mode == 'setup-failure':
             stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read',
                                       side_effect=RuntimeError('setup failed')))
+            with pytest.raises(RuntimeError, match='setup failed'):
+                builder.new_read().to_arrow(splits)
+            return
         assert builder.new_read().to_arrow(splits).to_pylist() == [{'id': 2}]

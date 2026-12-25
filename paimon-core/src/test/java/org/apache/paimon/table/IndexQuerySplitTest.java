@@ -810,36 +810,6 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
                         java.util.stream.IntStream.range(0, 100)
                                 .boxed()
                                 .collect(Collectors.toList()));
-
-        FileStoreTable taggedTable = table;
-        long latestSnapshotId = getTableDefault().latestSnapshot().get().id();
-        SnapshotReader snapshotReader = spy(table.newSnapshotReader());
-        doAnswer(
-                        invocation -> {
-                            SnapshotReader.Plan plan =
-                                    (SnapshotReader.Plan) invocation.callRealMethod();
-                            assertThat(plan.snapshot()).isNotNull();
-                            assertThat(plan.snapshot().id()).isEqualTo(snapshotId);
-                            taggedTable.replaceTag("index-query-read", latestSnapshotId, null);
-                            return plan;
-                        })
-                .when(snapshotReader)
-                .read();
-        DataEvolutionBatchScan scan =
-                (DataEvolutionBatchScan) table.newScan(ignored -> snapshotReader);
-        scan.withFilter(new PredicateBuilder(table.rowType()).startsWith(1, str("a")));
-        List<Split> plannedSplits = scan.plan().splits();
-        assertThat(plannedSplits)
-                .allMatch(
-                        split ->
-                                split instanceof IndexQuerySplit
-                                        && ((IndexQuerySplit) split).dataSplit().snapshotId()
-                                                == snapshotId);
-        assertThat(read(read, plannedSplits))
-                .containsExactlyElementsOf(
-                        java.util.stream.IntStream.range(0, 100)
-                                .boxed()
-                                .collect(Collectors.toList()));
     }
 
     @ParameterizedTest

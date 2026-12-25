@@ -161,7 +161,7 @@ def test_native_nested_and_fixed_binary_input(tmp_path, primary_key):
     try:
         # A sliced batch checks offsets and null parents in nested Arrow input.
         writer.write_arrow(pa.Table.from_pylist(rows, schema=input_schema).slice(1))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         # Fixed binary must also work after native data has already been written.
         writer.write_arrow(pa.Table.from_pylist(rows[:1], schema=input_schema))
         commit.commit(writer.prepare_commit())

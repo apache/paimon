@@ -85,7 +85,7 @@ def test_invalid_write_type_preserves_prior_configuration_without_staging_files(
             core.with_write_type.assert_called_once_with(['value'])
             core.write_arrow.assert_called_once_with(batch, None)
             if backend == 'native-coordinator':
-                assert writer._python_writer is None
+                assert writer._native_writer is not None
     finally:
         writer.close()
 
@@ -98,12 +98,13 @@ def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_pyth
     native = NativeWrite(table, 'user', None, False, core)
     writer = NativeTableWrite.from_native(native)
     try:
-        with patch.object(writer, '_new_python_writer', side_effect=AssertionError('selected Python')) as pure:
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('selected Python')) as pure:
             with pytest.raises(ValueError, match='Duplicate write column'):
                 writer.with_write_type(['id', 'id'])
             pure.assert_not_called()
         core.close.assert_not_called()
         core.with_write_type.assert_not_called()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     finally:
         writer.close()

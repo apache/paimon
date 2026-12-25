@@ -18,7 +18,7 @@
 """Compare committed timestamp windows, including cross-snapshot change events."""
 
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -203,7 +203,8 @@ def test_primary_key_shards_preserve_all_selected_commits(native, catalog):
 @pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
 def test_raw_primary_key_incremental_shards_preserve_file_events(native, catalog, engine, dv):
     table = _table(catalog, 'raw_pk_shards', True, {
-        'bucket': '1', 'merge-engine': engine,
+        # Keep the raw L0 events and snapshot IDs stable across backends.
+        'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
         'deletion-vectors.enabled': str(dv).lower(),
         'source.split.target-size': '1b',
     })
@@ -303,7 +304,8 @@ def test_invalid_timestamp_window_is_rejected_even_for_empty_tables(catalog, win
     ('partial-update', False), ('first-row', False)])
 def test_incremental_includes_l0_across_merge_engines(catalog, native, engine, dv):
     table = _table(catalog, 'engines', True, {
-        'bucket': '1', 'merge-engine': engine,
+        # Keep the raw L0 events and snapshot IDs stable across backends.
+        'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
         'deletion-vectors.enabled': str(dv).lower(), 'source.split.target-size': '1b'})
     _write(table, 100, [{'k': 1, 'v': 'old'}])
     _write(table, 200, [{'k': 1, 'v': 'new'}])
@@ -637,6 +639,56 @@ def test_timestamp_auto_reads_physical_changelog(native, catalog):
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'new'), (2, 'insert')]
 
 
+def test_blob_sequence_tracks_the_selected_value(catalog, native):
+    data = pa.table({'id': [1, 2, 3], 'image': pa.array([b'a', b'b', b'c'], pa.large_binary())})
+    catalog.create_table('default.images', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.images')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    for ids, values in [([0, 1, 2], [b'x', b'y', b'z']), ([0, 2], [b'last', None])]:
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_commit()) as commit:
+            update = builder.new_update().new_update_by_row_id()
+            changes = pa.table({'_ROW_ID': ids, 'image': pa.array(values, pa.large_binary())})
+            commit.commit(update.update_columns(changes, ['image']))
+
+    delta = table.copy({'incremental-between': '1,3'})
+    for fields in [['_SEQUENCE_NUMBER'], ['image', '_SEQUENCE_NUMBER']]:
+        reader = delta.new_read_builder().with_projection(fields)
+        result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        assert result['_SEQUENCE_NUMBER'].to_pylist() == [3, 2, 3]
+        if 'image' in fields:
+            assert result['image'].to_pylist() == [b'last', b'y', None]
+
+
+def test_sequence_source_after_blob_bunch_map_growth(catalog, native):
+    # With a capacity of 16 field 16 comes first. After growth field 4 comes first.
+    data = pa.table({str(i): [0] if i < 4 else pa.array([b'x'], pa.large_binary()) for i in range(17)})
+    catalog.create_table('default.wide', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.wide')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    for fields in [[16], [4], range(5, 17)]:
+        columns = [str(i) for i in fields]
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_commit()) as commit:
+            update = builder.new_update().new_update_by_row_id()
+            changes = pa.table({'_ROW_ID': [0], **{col: pa.array([b'v'], pa.large_binary()) for col in columns}})
+            commit.commit(update.update_columns(changes, columns))
+    reader = table.copy({'incremental-between': '1,4'}).new_read_builder().with_projection(['_SEQUENCE_NUMBER'])
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'_SEQUENCE_NUMBER': 3}]
+
+
 def _read_incremental_options(table, options, configure_scanner=False):
     builder = table.copy(options).new_read_builder()
     scan = builder.new_scan()
@@ -645,6 +697,28 @@ def _read_incremental_options(table, options, configure_scanner=False):
         assert not scan.file_scanner.skip_level0
     plan = scan.plan()
     return plan, builder.new_read().to_arrow(plan.splits()).to_pylist()
+
+
+@pytest.mark.native_plan
+@pytest.mark.parametrize('options', [
+    {'incremental-between': '1,2'},
+    {'incremental-between': 'lo,hi', 'incremental-between-tag-to-snapshot': 'true'},
+    {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'delta'},
+])
+def test_native_event_window_does_not_use_python_scanner(catalog, options):
+    pytest.importorskip('pypaimon_rust')
+    table = _table(catalog, 'native_window', options={
+        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    _write(table, 100, [{'k': 1, 'v': 'base'}])
+    table.create_tag('lo')
+    _write(table, 200, [{'k': 2, 'v': 'change'}])
+    table.create_tag('hi')
+    with patch('pypaimon.read.read_dispatch._python_scan_execution',
+               side_effect=AssertionError('native event window fell back to Python')):
+        plan, rows = _read_incremental_options(table, options)
+    assert plan.snapshot_id == 2
+    assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+    assert rows == [{'k': 2, 'v': 'change'}]
 
 
 @pytest.mark.parametrize('primary_key', [False, True])

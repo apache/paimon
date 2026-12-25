@@ -43,14 +43,13 @@ from pypaimon.multimodal.lerobot.dataset import (
 from pypaimon.multimodal.lerobot.loader import _commit_messages, _validate_frame_controls
 from pypaimon.multimodal.lerobot.metadata import (
     _commit_metadata, _companion_identifier, _companion_table_identifiers, _dataset_fps,
-    _COMPANION_OPTION_KEYS, _episode_task_indices,
-    _metadata_write_tables, _plan_metadata_tables, _prepare_metadata_tables, _validate_tag_name,
+    _COMPANION_OPTION_KEYS, _episode_task_indices, _initial_import_table,
+    _plan_metadata_tables, _prepare_metadata_tables, _validate_tag_name,
 )
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.lerobot.schema import _video_feature_names, _widen_frame_feature
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 _QUANTILES = ("q01", "q10", "q50", "q90", "q99")
@@ -90,7 +89,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     ranges = _source_dataset_ranges(sources)
     if not ranges:
         raise ValueError("Source group has no Datasets.")
-    if TimeTravelUtil.resolve_snapshot(source["frames"]).next_row_id != ranges[-1][4]:
+    if source["frames"].resolve_snapshot().next_row_id != ranges[-1][4]:
         raise ValueError("Source frames and Dataset metadata disagree; finish or recover its append.")
     by_id = {row["id"]: row for row in sources}
     ids = list(dataset_ids) if dataset_ids is not None else list(by_id)
@@ -135,7 +134,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             raise ValueError("Merged Dataset extension %r differs between sources." % field)
     dataset["info"] = json.dumps(info, ensure_ascii=False)
     global_stats = _source_stats(selected)
-    if TimeTravelUtil.resolve_snapshot(source["episodes"]).total_record_count != ranges[-1][2]:
+    if source["episodes"].resolve_snapshot().total_record_count != ranges[-1][2]:
         raise ValueError("Source Episodes and Dataset metadata disagree.")
     frame_fields = set(info["features"]) | {"dataset_id"}
     if not frame_fields.issubset(source_schema.names):
@@ -164,9 +163,8 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         for name, definition in companions.items():
             table = _prepare_metadata_tables(connection, {name: definition})[name]
             tables[name] = table
-        tables = _metadata_write_tables(tables)
-        frame_builder = frames.raw_table.new_batch_write_builder()
-        episode_builder = tables["episodes"].new_batch_write_builder()
+        frame_builder = _initial_import_table(frames.raw_table).new_batch_write_builder()
+        episode_builder = _initial_import_table(tables["episodes"]).new_batch_write_builder()
         frame_commit = frame_builder.new_commit()
         stack.callback(frame_commit.close)
         episode_commit = episode_builder.new_commit()
@@ -215,7 +213,7 @@ def _source_tables(connection, name, tag):
         candidate = connection.catalog.get_table(connection._identifier(name))
     except TableNotExistException:
         candidate = None
-    if candidate is not None and all(candidate.table_schema.options.get(key)
+    if candidate is not None and all(candidate.options().get(key)
                                      for key in _COMPANION_OPTION_KEYS.values()):
         frames = connection.get_table(name).raw_table
     else:
@@ -228,10 +226,10 @@ def _source_tables(connection, name, tag):
         table = _component_table(connection.catalog, table, tag)
         if key in ("frames", "episodes") and "dataset_id" not in _target_schema(table).names:
             raise ValueError("LeRobot merge requires a source-local table group with dataset_id.")
-        snapshot = TimeTravelUtil.resolve_snapshot(table)
+        snapshot = table.resolve_snapshot()
         if snapshot is None:
             raise ValueError("Source LeRobot %s table has no snapshot." % key)
-        pinned[key] = table._copy_with_snapshot(snapshot) \
+        pinned[key] = table.copy_with_snapshot(snapshot) \
             .copy_without_time_travel({"blob-as-descriptor": "true"})
     return pinned
 

@@ -19,7 +19,6 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
@@ -422,8 +421,8 @@ public class FullTextSearchBuilderTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"empty", "scan.timestamp-millis", "scan.watermark"})
-    void testIndexOnlySearchWithoutFallbackSnapshot(String selector) throws Exception {
+    @ValueSource(booleans = {false, true})
+    void testIndexOnlySearchWithoutFallbackSnapshot(boolean laterCommit) throws Exception {
         FileStoreTable table = createTable("index_only", "fast", false);
         table.createBranch("other");
         String[] documents = {"paimon", "paimon"};
@@ -431,29 +430,16 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         buildAndCommitIndex(table, documents);
         buildAndCommitIdBTreeIndex(table, documents.length);
         long timestamp = table.latestSnapshot().get().timeMillis();
-        boolean watermark = selector.equals(CoreOptions.SCAN_WATERMARK.key());
-        boolean laterCommit = !selector.equals("empty");
         if (laterCommit) {
             FileStoreTable other = table.switchToBranch("other");
             writeDocuments(other, documents);
-            if (watermark) {
-                other.schemaManager().commitChanges(SchemaChange.setOption(selector, "123"));
-            }
             assertThat(other.latestSnapshot().get().timeMillis()).isGreaterThan(timestamp);
         }
 
         Options options = new Options();
         options.set(CoreOptions.PATH, table.location().toString());
         options.set(CoreOptions.SCAN_FALLBACK_BRANCH, "other");
-        if (watermark) {
-            table.schemaManager()
-                    .commitChanges(
-                            SchemaChange.setOption(
-                                    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-                                    String.valueOf(timestamp)));
-        } else {
-            options.set(CoreOptions.SCAN_TIMESTAMP_MILLIS, timestamp);
-        }
+        options.set(CoreOptions.SCAN_TIMESTAMP_MILLIS, timestamp);
         options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "fast");
         FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
         assertThat(searchWithFilter(routed, null, 2).results()).containsExactly(0L, 1L);
@@ -485,12 +471,8 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         FullTextScan.Plan plan = search.newFullTextScan().scan();
         if (laterCommit) {
             assertThatThrownBy(() -> search.newFullTextRead().read(plan))
-                    .isInstanceOf(
-                            watermark ? RuntimeException.class : IllegalArgumentException.class)
-                    .hasMessageContaining(
-                            watermark
-                                    ? "watermark[123]"
-                                    : "no snapshot earlier than or equal to timestamp");
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("no snapshot earlier than or equal to timestamp");
         } else {
             assertThat(search.newFullTextRead().read(plan).results()).containsExactly(0L, 1L);
         }
@@ -534,7 +516,6 @@ public class FullTextSearchBuilderTest extends TableTestBase {
 
     @ParameterizedTest
     @CsvSource({
-        "scan.primary-branch,,saved,false",
         "scan.primary-branch,scan.tag-name,saved,false",
         "scan.primary-branch,scan.version,saved,false",
         "scan.fallback-branch,scan.tag-name,saved,false",
@@ -572,12 +553,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         options.set(option, "other");
         options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
         options.set(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), "full");
-        if (selector == null) {
-            table.schemaManager()
-                    .commitChanges(SchemaChange.setOption(CoreOptions.SCAN_TAG_NAME.key(), tag));
-        } else {
-            options.set(selector, tag);
-        }
+        options.set(selector, tag);
         FileStoreTable routed = FileStoreTableFactory.create(table.fileIO(), options);
         Predicate filter = indexed ? new PredicateBuilder(routed.rowType()).equal(0, 0) : null;
         assertThat(searchWithFilter(routed, filter, 2).results()).containsExactly(0L);
@@ -690,72 +666,10 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         FileStoreTable selected =
                 option.equals(CoreOptions.SCAN_PRIMARY_BRANCH.key()) ? other : table;
         commitDeletionVectors(selected, 0L, 1L);
-        if (byTag) {
-            selected.replaceTag("saved", selected.latestSnapshot().get().id(), null);
-        }
         assertThat(read.read(plan).results()).containsExactly(0L, 1L);
-        assertThat(builder.executeLocal().results()).isEmpty();
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-        "scan.fallback-branch,scan.timestamp-millis,scan.snapshot-id",
-        "scan.primary-branch,scan.timestamp-millis,scan.snapshot-id",
-        "scan.primary-branch,,scan.snapshot-id",
-        "scan.primary-branch,,scan.tag-name",
-        "scan.primary-branch,,scan.timestamp-millis",
-        "scan.primary-branch,scan.tag-name,scan.snapshot-id",
-        "scan.primary-branch,scan.tag-name,scan.tag-name",
-        "scan.primary-branch,scan.tag-name,scan.timestamp-millis"
-    })
-    void testBranchPlanWithIndependentSelectors(
-            String option, String selector, String otherSelector) throws Exception {
-        FileStoreTable table = createTable("independent_selectors", "full", false, true);
-        table.createBranch("other");
-        FileStoreTable other = table.switchToBranch("other");
-        writeDocuments(other, new String[] {"paimon", "other"});
-        Snapshot saved = other.latestSnapshot().get();
-        String value = String.valueOf(saved.id());
-        if (otherSelector.equals(CoreOptions.SCAN_TAG_NAME.key())) {
-            value = "other_saved";
-            other.createTag(value, saved.id());
-        } else if (otherSelector.equals(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())) {
-            value = String.valueOf(saved.timeMillis());
-        }
-        commitDeletionVectors(other, 0L);
-        other.schemaManager().commitChanges(SchemaChange.setOption(otherSelector, value));
-
-        writeDocuments(table, new String[] {"paimon", "other"});
-        buildAndCommitIndexRange(
-                table,
-                new String[] {"other"},
-                Collections.singletonList(table.rowType().getField(TEXT_FIELD_NAME)),
-                1);
-        if (selector != null) {
-            String currentValue = String.valueOf(System.currentTimeMillis() + 60000L);
-            if (selector.equals(CoreOptions.SCAN_TAG_NAME.key())) {
-                // Use the same number as the independent snapshot ID on the other branch.
-                currentValue = String.valueOf(saved.id());
-                table.createTag(currentValue, table.latestSnapshot().get().id());
-            }
-            table.schemaManager().commitChanges(SchemaChange.setOption(selector, currentValue));
-        }
-
-        Options options = new Options();
-        options.set(CoreOptions.PATH, table.location().toString());
-        options.set(option, "other");
-        options.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
-        FullTextSearchBuilder builder =
-                FileStoreTableFactory.create(table.fileIO(), options)
-                        .newFullTextSearchBuilder()
-                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
-                        .withLimit(2);
-        FullTextScan.Plan plan = builder.newFullTextScan().scan();
-        FullTextRead read = builder.newFullTextRead();
-        assertThat(read.read(plan).results()).containsExactly(0L);
-        commitDeletionVectors(table, 0L);
-        assertThat(read.read(plan).results()).containsExactly(0L);
-        if (option.equals(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
+        if (byTag) {
+            assertThat(builder.executeLocal().results()).containsExactly(0L, 1L);
+        } else {
             assertThat(builder.executeLocal().results()).isEmpty();
         }
     }

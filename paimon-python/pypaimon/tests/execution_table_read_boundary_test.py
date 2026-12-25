@@ -59,6 +59,7 @@ def test_native_system_scan_never_materializes_the_python_provider():
 
     rows = pa.table({'id': [7, 11]})
     provider = SimpleNamespace(
+        system_table_name=lambda: 'snapshots',
         _build_arrow_table=Mock(side_effect=AssertionError('Python provider')),
         base_table=SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: True)),
     )

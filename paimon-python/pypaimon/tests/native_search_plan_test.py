@@ -26,7 +26,6 @@ import pytest
 import pyarrow as pa
 
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.source.search_dispatch import python_search_reader
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan
 from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
@@ -82,6 +81,13 @@ def _builder(table, family, *, native=False, filtered=False, partition=False, li
 
 def _scan(builder, family):
     return builder.new_full_text_scan() if family == 'full-text' else builder.new_vector_search_scan()
+
+
+def _python_reader(builder, family):
+    # Use the captured query with an explicitly selected Python reader.
+    builder = pickle.loads(pickle.dumps(builder))
+    builder._table = builder._table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    return _reader(builder, family)
 
 
 def _reader(builder, family):
@@ -254,7 +260,7 @@ def test_raw_native_plans_use_java_configured_indexer_default(rest_catalog, fami
         plan = _scan(builder, family).scan()
         actual = _read(_reader(builder, family), family, plan)
     assert all(split.index_type == index_type.strip().lower() for split in plan.splits())
-    expected = _read(python_search_reader(_reader(builder, family)), family, pickle.loads(pickle.dumps(plan)))
+    expected = _read(_python_reader(builder, family), family, pickle.loads(pickle.dumps(plan)))
     _assert_results(actual, expected)
     assert all(set(_scores(result)) == ({6, 7} if metric is None else {1, 2}) for result in actual)
 
@@ -282,7 +288,7 @@ def test_persisted_vector_family_ignores_other_columns_metric(table, family):
         plan = _scan(builder, family).scan()
         actual = _read(_reader(builder, family), family, plan)
         implicit = builder.execute_batch_local() if family == 'batch' else [builder.execute_local()]
-    expected = _read(python_search_reader(_reader(builder, family)), family, pickle.loads(pickle.dumps(plan)))
+    expected = _read(_python_reader(builder, family), family, pickle.loads(pickle.dumps(plan)))
     _assert_results(actual, expected)
     _assert_results(implicit, expected)
 
@@ -338,7 +344,7 @@ def test_native_plan_is_query_independent_and_pickle_keeps_plain_sources(table, 
     else:
         builder.with_query_vector([7., 0.]).with_options({'ivf.nprobe': '1'})
     builder.with_limit(4)
-    classic = python_search_reader(_reader(builder, family))
+    classic = _python_reader(builder, family)
     expected = _read(classic, family, pickle.loads(pickle.dumps(plan)))
     with _native_only():
         actual = _read(_reader(builder, family), family, plan)
@@ -404,11 +410,28 @@ def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, f
     _assert_results(_read(_reader(classic, family), family, transported), expected)
 
 
+def test_pk_native_search_uses_one_metric(pk_vector_table):
+    from pypaimon.tests.primary_key_global_index_golden_test import _append_unindexed_vector
+
+    table = pk_vector_table.copy({
+        'write.native.enabled': 'false', 'read.native.enabled': 'true', 'vector-index.search-mode': 'full'})
+    _append_unindexed_vector(table)
+    predicate = table.new_read_builder().new_predicate_builder().is_in('id', [2, 5])
+    search = vectors._single(table, [.1, 0., 0., 0.], 2).with_filter(predicate)
+    with _native_only():
+        plan = search.new_vector_search_scan().scan()
+        assert any(s.uncovered_data_files for s in plan.splits())
+        direct = search.execute_local()
+        captured = search.new_vector_search_read().read_plan(plan)
+    for result in [direct, captured]:
+        assert sorted(vectors._rows(table, result).column('id').to_pylist()) == [2, 5]
+        assert [p.score for p in result.positions] == pytest.approx([0.09, 0.0])
+
+
 @pytest.mark.parametrize('mode', ['fast', 'detail'])
 def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
         pk_vector_table, mode, monkeypatch):
     import sys
-    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
     from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
     from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.table.source.search_types import (
@@ -458,17 +481,6 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
 
     expected = classic.new_vector_search_read().read_plan(transported)
     assert vectors._rows(pk_vector_table, expected).column('id').to_pylist() == [3]
-    uncovered_expected = None
-    if mode == 'detail' and not native_pk_vector_pruned_sources_supported():
-        uncovered_split = PrimaryKeyVectorSearchSplit(
-            base_split.data_split,
-            (),
-            tuple(f.file_name for f in base_split.data_split.files),
-            base_split.row_ranges_by_file,
-        )
-        uncovered_expected = classic.new_vector_search_read().read_plan(
-            PrimaryKeyVectorScanPlan(
-                base_plan.snapshot_id, [uncovered_split], base_plan.snapshot()))
 
     # Native consumer must work without optional paimon_vindex installed or repeating the filter.
     for name in [k for k in sys.modules if k == 'paimon_vindex' or k.startswith('paimon_vindex.')]:
@@ -478,17 +490,9 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     with _native_only():
         actual = native_reader.read_plan(transported)
         actual_from_splits = native_reader.read(transported.splits())
-    if native_pk_vector_pruned_sources_supported():
-        _assert_results([actual], [expected])
-        _assert_results([actual_from_splits], [expected])
-        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
-    elif mode == 'detail':
-        _assert_results([actual], [uncovered_expected])
-        _assert_results([actual_from_splits], [uncovered_expected])
-        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
-    else:
-        assert actual.positions == ()
-        assert actual_from_splits.positions == ()
+    _assert_results([actual], [expected])
+    _assert_results([actual_from_splits], [expected])
+    assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
 
 
 @pytest.mark.parametrize('family', ['vector', 'full-text'])

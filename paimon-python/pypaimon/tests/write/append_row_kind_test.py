@@ -25,7 +25,6 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
@@ -33,14 +32,12 @@ _NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark
 def _table(tmp_path, native=False, evolution=False, generated=True, **options):
     schema = pa.schema([pa.field('id', pa.int32(), nullable=False), ('op', pa.string()),
                         ('pt', pa.string())])
-    config = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-              'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-              'data-evolution.enabled': str(evolution).lower(),
+    config = {'data-evolution.enabled': str(evolution).lower(),
               'row-tracking.enabled': str(evolution).lower()}
     if generated:
         config['rowkind.field'] = 'op'
     config.update(options)
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['pt'], options=config), False)
@@ -182,10 +179,10 @@ def test_append_write_type_checks_only_written_not_null_fields(tmp_path, native,
 def test_append_retract_never_opens_blob_input(tmp_path, native, ignored, monkeypatch):
     from pypaimon.table.row.blob import BlobData
     schema = pa.schema([('id', pa.int32()), ('op', pa.string()), ('payload', pa.large_binary())])
-    options = {'write.native.enabled': str(native).lower(), 'rowkind.field': 'op',
+    options = {'rowkind.field': 'op',
                'ignore-delete': str(ignored).lower(), 'row-tracking.enabled': 'true',
                'data-evolution.enabled': 'true'}
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options=options), False)
     table = catalog.get_table('default.t')
@@ -214,10 +211,8 @@ def test_append_retract_never_opens_blob_input(tmp_path, native, ignored, monkey
 def test_generated_primary_key_kinds_preserve_input_changelog(tmp_path, native, stream):
     import pyarrow.parquet as pq
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('op', pa.string())])
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-               'bucket': '1', 'rowkind.field': 'op', 'changelog-producer': 'input'}
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    options = {'bucket': '1', 'rowkind.field': 'op', 'changelog-producer': 'input'}
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options=options), False)
     table = catalog.get_table('default.t')
@@ -270,11 +265,9 @@ def test_pandas_partial_event_transport_does_not_convert_unwritten_blob(tmp_path
     import pandas as pd
     from pypaimon.table.row.blob import BlobData
     schema = pa.schema([('id', pa.int32()), ('op', pa.string()), ('payload', pa.large_binary())])
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-               'rowkind.field': 'op', 'ignore-delete': 'true',
+    options = {'rowkind.field': 'op', 'ignore-delete': 'true',
                'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options=options), False)
     table = catalog.get_table('default.t')
@@ -301,11 +294,10 @@ def test_pandas_partial_event_transport_does_not_convert_unwritten_blob(tmp_path
 
 def _pandas_subset_table(tmp_path, native):
     schema = pa.schema([('id', pa.int32()), ('payload', pa.int32()), ('op', pa.string()), ('pt', pa.string())])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false', 'rowkind.field': 'op',
+        'rowkind.field': 'op',
     }), False)
     return catalog.get_table('default.t')
 
@@ -349,13 +341,11 @@ def test_pandas_partial_write_keeps_selected_named_index(tmp_path, native):
 @pytest.mark.parametrize('input_', ['row', 'batch', 'table', 'pandas'])
 def test_partial_write_keeps_bucket_key_until_routing(tmp_path, buckets, stream, input_):
     schema = pa.schema([('id', pa.int32()), ('payload', pa.int32()), ('pt', pa.string())])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['pt'], options={
-            'bucket': str(buckets), 'bucket-key': 'id', 'write.native.enabled': 'false',
-            'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
+            'bucket': str(buckets), 'bucket-key': 'id',
         }), False)
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()

@@ -17,12 +17,10 @@
 
 """Global-index builds delegated to Rust, retaining Python's commit API."""
 
-from pypaimon.execution.native.table import (_filesystem_vector_table_supported, _native_table, _options_to_native)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported, from_native_commit_messages
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
+from pypaimon.execution.native.read.builder import _predicate_to_native
+from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.execution.native.table import _native_table, _options_to_native
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
 
 def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
@@ -34,39 +32,19 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
     table = builder._table
     from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
     if (builder._index_type not in ('btree', 'bitmap', 'full-text') + tuple(VINDEX_IDENTIFIERS)
-            or not table.options.native_write_enabled()
-            or (table.options.deletion_vectors_enabled() and builder._index_type == 'full-text')
-            or table.options.query_auth_enabled
             or table.is_primary_key_table
-            or table.options.file_format() != 'parquet'
             or not native_runtime_available()):
-        return None
-    native_vector = builder._centroid_sharding or builder._multi_vector
-    if not (_rest_catalog_supported(table) or (native_vector and _filesystem_vector_table_supported(table))):
         return None
     from pypaimon_rust.datafusion import GlobalIndexBuildBuilder
     if not GlobalIndexBuildBuilder.supports_index_type(builder._index_type):
         return None
-    if builder._centroid_sharding:
-        from pypaimon_rust.datafusion import GlobalIndexBuildPlan
-        if not hasattr(GlobalIndexBuildPlan, 'replacement_messages'):
-            return None
-    if builder._multi_vector:
-        from pypaimon_rust.datafusion import VectorSearchBuilder
-        if not hasattr(VectorSearchBuilder, 'with_multi_vector'):
-            return None
     # Keep build parameters separate from schema defaults: alias precedence is
     # resolved within each source, then explicit build parameters win.
-    options = _build_options_to_native(builder._user_options)
+    options = _options_to_native(builder._user_options)
     table_overrides = {key: None for key, value in builder._user_options.items() if value is None}
-    parallelism = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key()
-    table_values = table.options.options.to_map()
-    if not builder._centroid_sharding and 'extra_fields' in table_values:
+    if not builder._centroid_sharding and table.options.options.contains_key('extra_fields'):
         table_overrides['extra_fields'] = None
-    if parallelism not in builder._user_options and isinstance(table_values.get(parallelism), (bool, float)):
-        table_overrides[parallelism] = _build_options_to_native(
-            {parallelism: table_values[parallelism]})[parallelism]
-    native_table = table.copy_without_time_travel(table_overrides)
+    native_table = table.copy_without_time_travel(table_overrides) if table_overrides else table
     native = _native_table(native_table, for_write=True).new_global_index_build_builder()
     native.with_index_column(builder._index_columns[0]).with_index_type(builder._index_type)
     native.with_options(options)
@@ -78,20 +56,9 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
         # another engine or restart a build that may already have side effects.
         plan = native.plan()
         messages = build_native_vector_index(table, plan, concurrency, ray_remote_args)
-        replacements = getattr(plan, 'replacement_messages', None)
-        if replacements is not None:
-            messages.extend(from_native_commit_messages(table, replacements()))
+        messages.extend(from_native_commit_messages(table, plan.replacement_messages()))
         return messages
     return from_native_commit_messages(table, native.build())
-
-
-def _build_options_to_native(options):
-    encoded = _options_to_native(options)
-    key = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key()
-    if isinstance(options.get(key), (bool, float)):
-        # Retain Python's typed integer conversion before the string-only ABI.
-        encoded[key] = str(int(Options(options).get(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM)))
-    return encoded
 
 
 def build_native_index_shard(table, shard):

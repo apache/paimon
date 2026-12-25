@@ -68,11 +68,17 @@ def test_native_schemas_preserve_index_configuration_verbatim(tmp_path, primary_
     table = _table(tmp_path, primary_key, values)
     original = dict(table.table_schema.options)
     read = json.loads(_resolved_schema_json(table))['options']
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
-    write = json.loads(module.Table.from_resolved_schema.call_args[0][1])['options']
+    from pypaimon.table.rust_table import RustTable
+    if isinstance(table, RustTable):
+        write = json.loads(create_native_write_table(table).schema_json())['options']
+    else:
+        assert create_native_write_table(table) is None
+        table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+        module = ModuleType('pypaimon_rust.datafusion')
+        module.Table = Mock()
+        with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
+            assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
+        write = json.loads(module.Table.from_resolved_schema.call_args[0][1])['options']
     for actual in (read, write):
         for key, value in values.items():
             assert actual[key] == value
@@ -119,10 +125,7 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
         else:
             assert native_plan(table, predicate=predicate) is convert.return_value
         bridge.assert_called_once_with(table)
-    if streaming:
-        bridge.return_value.new_read_builder.assert_called_once_with()
-    else:
-        bridge.return_value.new_read_builder.assert_called_once_with({'scalar-index.search-mode': 'full'})
+    bridge.return_value.new_read_builder.assert_called_once_with()
     options = json.loads(_resolved_schema_json(table))['options']
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']
@@ -141,9 +144,11 @@ def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, glob
 
 def test_native_options_only_encode_values_and_leave_input_untouched():
     original = {'boolean': True, 'number': 4, 'list': ['paimon', 'lake'],
+                'global-index.build.parallelism': 2.0, 'full-text.stop-words': ['paimon', 'lake'],
                 'object': {'value': False}, 'text': ' COSINE ', 'unset': None}
     actual = _options_to_native(original)
     assert actual == {'boolean': 'true', 'number': '4', 'list': '["paimon", "lake"]',
+                      'global-index.build.parallelism': '2', 'full-text.stop-words': 'paimon;lake',
                       'object': '{"value": false}', 'text': ' COSINE '}
     assert original['unset'] is None
     assert original['list'] == ['paimon', 'lake']

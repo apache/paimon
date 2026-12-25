@@ -358,10 +358,10 @@ class FileSystemBranchManager(BranchManager):
                 if not self.file_io.delete(path) and self.file_io.exists(path):
                     raise IOError(f"Failed to delete metadata file {path}")
 
-            # Branch hints do not describe the older history retained on main.
+            # Java's replaceFromBranch keeps older snapshots addressable but
+            # moves EARLIEST to the start of the replacement history.
             self.file_io.overwrite_file_utf8(
-                f"{self.snapshot_manager.snapshot_dir}/EARLIEST",
-                str(min(retained_snapshots.keys() | branch_snapshots.keys())))
+                f"{self.snapshot_manager.snapshot_dir}/EARLIEST", str(earliest_snapshot.id))
             self.file_io.overwrite_file_utf8(
                 self.snapshot_manager.latest_file, str(max(branch_snapshots)))
             

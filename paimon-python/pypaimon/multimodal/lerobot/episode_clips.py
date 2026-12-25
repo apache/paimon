@@ -20,7 +20,6 @@
 import numpy as np
 import pyarrow as pa
 
-from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
 from pypaimon.multimodal.video_clip import VideoClipDescriptor, VideoClipError
 from pypaimon.table.special_fields import SpecialFields
 
@@ -108,8 +107,12 @@ def read_episode_spans(table, splits, predicate, names):
     control = _control_columns(table)
     normal = table.new_read_builder().with_filter(predicate).with_projection(control + list(names)).new_read()
     indexed = None
+    video_indexes = None
+    if not table.options.native_read_enabled():
+        from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
+        video_indexes = DataEvolutionSplitRead.video_indexes
     for split in splits:
-        indexes = DataEvolutionSplitRead.video_indexes(table, split, names)
+        indexes = video_indexes(table, split, names) if video_indexes else None
         if indexes and indexed is None:
             indexed = table.new_read_builder().with_filter(predicate).with_projection(control + [_ROW_ID]).new_read()
         reader = indexed if indexes else normal

@@ -35,6 +35,7 @@ from pypaimon.execution.python.write.table_update_by_row_id import (
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
     DataEvolutionTestBase,
+    python_compaction_table,
     StreamModeMixin,
 )
 
@@ -294,6 +295,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
     def _compact_all_data_files(self, table):
         """Replace all current data files with one COMPACT output file."""
+        table = python_compaction_table(table)
         read_builder = table.new_read_builder().with_projection(
             list(table.field_names) + [SpecialFields.ROW_ID.name]
         )
@@ -721,7 +723,8 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                 self.assertTrue(all(os.path.exists(path) for path in staged_paths + prepared_paths))
 
     def test_commit_rewrite_uses_checked_base_entries(self):
-        table = self._create_table()
+        # Inject a second compaction while Python builds its RowIdFileIndex.
+        table = python_compaction_table(self._create_table())
         self._write_arrow(table, pa.Table.from_pydict({
             'id': [1, 2],
             'name': ['Alice', 'Bob'],
@@ -824,7 +827,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         self._compact_all_data_files(table)
 
         commit = wb.new_commit()
-        with self.assertRaises(RuntimeError) as ctx:
+        with self.assertRaises((RuntimeError, ValueError)) as ctx:
             self._apply_commit(commit, messages, commit_identifier)
         commit.close()
         self.assertIn('Row ID existence conflict', str(ctx.exception))

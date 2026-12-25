@@ -47,7 +47,7 @@ V2 = bytes.fromhex(
 
 @pytest.fixture
 def catalog(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri()})
+    catalog = CatalogFactory.create({'warehouse': (tmp_path / 'warehouse space').as_uri(), 'native.enabled': False})
     _create_table(catalog)
     return catalog
 
@@ -56,8 +56,7 @@ def _create_table(catalog):
     catalog.create_database('db', False)
     schema = Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('列🙂', pa.int32()), ('pt', pa.string())]),
-        partition_keys=['pt'], options={'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                                        'read.native.enabled': 'true'})
+        partition_keys=['pt'])
     catalog.create_table('db.t', schema, False)
 
 
@@ -79,8 +78,11 @@ def _commit_file(catalog, overwrite=False, pt='a/b'):
         commit.close()
 
 
-def _read(catalog, predicate=None):
-    builder = catalog.get_table('db.t$file_indexes').new_read_builder()
+def _read(catalog, predicate=None, snapshot_id=None):
+    table = catalog.get_table('db.t$file_indexes')
+    if snapshot_id is not None:
+        table = table.copy({'scan.snapshot-id': str(snapshot_id)})
+    builder = table.new_read_builder()
     if predicate is not None:
         builder.with_filter(predicate)
     return builder.new_read().to_arrow(builder.new_scan().plan().splits())
@@ -141,7 +143,7 @@ def test_literal_file_names_use_fuse_mount(tmp_path, separator, cached):
     logical = tmp_path / 'logical'
     mount = tmp_path / 'mount'
     warehouse = logical.as_uri().replace('file:///', 'file:/', 1)
-    catalog = CatalogFactory.create({'warehouse': warehouse})
+    catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': 'false'})
     file_io = FuseLocalFileIO(warehouse, str(mount))
     catalog.file_io = CachingFileIO(file_io, LocalMemoryCacheManager(1024 * 1024)) if cached else file_io
     _create_table(catalog)
@@ -234,13 +236,11 @@ def test_indexes_follow_the_selected_snapshot(catalog):
         file.extra_files = ['unrelated.bin']
     assert _read(catalog).equals(empty)
 
-    catalog.alter_table('db.t', [SchemaChange.set_option('scan.snapshot-id', '1')], False)
-    retained = _read(catalog)
+    retained = _read(catalog, snapshot_id=1)
     assert retained.num_rows == 4
     assert retained.schema == empty.schema
-    catalog.alter_table('db.t', [SchemaChange.set_option('scan.snapshot-id', '42')], False)
     with pytest.raises(ValueError, match='42'):
-        _read(catalog)
+        _read(catalog, snapshot_id=42)
 
 
 def test_index_alongside_external_data_file(catalog, tmp_path):

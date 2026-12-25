@@ -33,6 +33,9 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.write.commit_message import CommitMessage
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 class _StreamingOnlyBlob(Blob):
     def __init__(self, data: bytes):
         self.data = data
@@ -2845,6 +2848,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             )
 
     def test_blob_view_default_read_uses_upstream_file_io(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         from pypaimon import Schema
         from pypaimon.table.row.blob import BlobViewStruct
 
@@ -3147,7 +3151,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as overlap_context:
             self.catalog.create_table(
                 'test_db.blob_overlap_reject', overlap_schema, False)
-        self.assertIn("must not overlap", str(overlap_context.exception))
+        for term in ("picture", "blob-descriptor-field", "blob-view-field"):
+            self.assertIn(term, str(overlap_context.exception))
 
         unknown_options = dict(base_options)
         unknown_options.update({'blob-view-field': 'missing_picture'})
@@ -3155,7 +3160,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as unknown_context:
             self.catalog.create_table(
                 'test_db.blob_unknown_reject', unknown_schema, False)
-        self.assertIn("must be blob fields", str(unknown_context.exception))
+        self.assertIn("missing_picture", str(unknown_context.exception))
+        self.assertIn("blob-view-field", str(unknown_context.exception))
 
     def test_blob_view_prescan_with_limit(self):
         """Test that limit is correctly pushed down to prescan reader.
@@ -3313,7 +3319,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             return original_preload(lookup_self, view_structs)
 
         limit = 3
-        read_builder = target_table.new_read_builder()
+        # This test inspects the Python preloader's input, including its size.
+        read_builder = target_table.copy({'read.native.enabled': 'false'}).new_read_builder()
         read_builder.with_limit(limit)
         with mock.patch.object(BlobViewLookup, 'preload', autospec=True,
                                side_effect=capturing_preload):
@@ -5248,10 +5255,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 [SchemaChange.rename_column('blob_col', 'blob_col_renamed')],
                 False
             )
-        self.assertIn(
-            'Cannot rename BLOB, ARRAY<BLOB> or MAP<X, BLOB> column',
-            str(ctx.exception),
-        )
+        self.assertIn('Cannot rename BLOB', str(ctx.exception))
+        self.assertIn('blob_col', str(ctx.exception))
 
     def test_nested_field_named_blob_not_treated_as_blob(self):
         """Regression: a ROW field with a nested column whose name contains
@@ -5602,7 +5607,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             target_writer.prepare_commit())
         target_writer.close()
 
-        raw_table = target_table.copy({'data-evolution.enabled': 'false'})
+        # Exercise RawFileSplitRead and observe its Python split selection.
+        raw_table = target_table.copy({'data-evolution.enabled': 'false', 'read.native.enabled': 'false'})
         self.assertFalse(raw_table.options.data_evolution_enabled())
 
         read_builder = raw_table.new_read_builder()
@@ -5641,6 +5647,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 result.column('picture').to_pylist(), [b'raw-payload-9'])
 
     def test_blob_view_as_descriptor_get_blob_uses_upstream_file_io(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         """blob-as-descriptor=true still must read source .blob with source FileIO.
 
         Stage 1 retains each BlobViewStruct so get_blob().to_data() can select

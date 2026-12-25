@@ -199,6 +199,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/format_table_write.py",
             "pypaimon/execution/python/write/format_table_commit.py",
             "pypaimon/execution/python/write/bucket_metadata.py",
+            "pypaimon/execution/native/file_table.py",
             "pypaimon/execution/native/read/table_read.py",
             "pypaimon/execution/native/read/plan.py",
             "pypaimon/execution/native/read/system_table.py",
@@ -340,8 +341,10 @@ class PackagingTest(unittest.TestCase):
                 supported = Version(python_version) >= Version("3.10")
                 self.assertEqual(1 if supported else 0, len(active))
                 if supported:
-                    self.assertNotIn("0.4.0", active[0].specifier)
-                    self.assertIn("0.5.0", active[0].specifier)
+                    self.assertNotIn("0.5.0", active[0].specifier)
+                    self.assertNotIn("0.6.0rc1", active[0].specifier)
+                    self.assertIn("0.6.0rc2", active[0].specifier)
+                    self.assertIn("0.6.0", active[0].specifier)
 
     def test_dev_group_reuses_product_extras(self):
         resolve = runpy.run_path(str(self.source / "dev/install.py"))["resolve_group"]

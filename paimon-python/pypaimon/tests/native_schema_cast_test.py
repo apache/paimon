@@ -89,8 +89,6 @@ def test_rust_schema_cast_binding(source, target, values, expected, chunked):
 @pytest.mark.parametrize('source,target,values,expected', _CASES,
                          ids=lambda value: value if isinstance(value, str) else None)
 def test_existing_scalar_evolution_uses_native_rest_reader(rest_catalog, mode, source, target, values, expected):
-    if mode == 'pk' and source == 'TIMESTAMP(3)' and target == 'TIMESTAMP(1)':
-        pytest.skip('The existing Python PK writer cannot materialize the extreme timestamp input')
     catalog, _ = rest_catalog
     source_type, source_arrow = _type(source)
     _, target_arrow = _type(target)
@@ -154,12 +152,18 @@ _DECIMAL_CONTAINERS = [
 @pytest.mark.parametrize('kind,values,expected', _DECIMAL_CONTAINERS)
 @pytest.mark.parametrize('chunked', [False, True])
 def test_not_null_casts_can_return_java_runtime_nulls(kind, values, expected, chunked):
+    from pypaimon.schema.arrow_schema import runtime_read_type
+
     source, _ = _decimal_container(kind, '6,3')
     target, _ = _decimal_container(kind, '3,2')
     data = pa.array(values, type=PyarrowFieldParser.from_paimon_type(source))
     if chunked:
         data = pa.chunked_array([data.slice(0, 1), data.slice(1)])
-    result = _cast_in_rust(data, source, target)
+    if kind != 'leaf':
+        # The standalone cast follows its explicit target, just like a native read.
+        with pytest.raises(ValueError, match='[Nn]on-nullable'):
+            _cast_in_rust(data, source, target)
+    result = _cast_in_rust(data, source, runtime_read_type(target))
     assert result.to_pylist() == expected
     result.validate(full=True)
 

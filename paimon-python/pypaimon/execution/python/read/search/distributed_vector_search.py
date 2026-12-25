@@ -19,8 +19,10 @@
 
 import math
 from collections import Counter
+from dataclasses import replace
 from itertools import chain
 
+from pypaimon.common.like_optimization import string_match_fields
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
@@ -215,6 +217,16 @@ def _prepare_scalar_filter(context, split):
 def _index_tasks(operation, context, splits, predicate, scalar_operation=None):
     """Share identical scalar work while each shard verifies its own candidates."""
     scalar_operation = scalar_operation or _prepare_scalar_filter
+    if len(splits) > 1 and string_match_fields(predicate):
+        # Exactness can depend on which shards survive an AND. Evaluate a
+        # field with both lossy and exact readers once across the planned shards.
+        files = {file.file_name: file for split in splits for file in split.scalar_index_files}
+        bitmap = {f.global_index_meta.index_field_id for f in files.values() if f.index_type == 'bitmap'}
+        if any(f.index_type == 'btree' and f.global_index_meta.index_field_id in bitmap for f in files.values()):
+            merged = replace(splits[0], scalar_index_files=list(files.values()))
+            shared_filter = SearchTask(scalar_operation, context, merged)
+            return [SearchTask(operation, context, split, (shared_filter,) if split.scalar_index_files else ())
+                    for split in splits]
 
     def key(split):
         return tuple(sorted(file.file_name for file in split.scalar_index_files))

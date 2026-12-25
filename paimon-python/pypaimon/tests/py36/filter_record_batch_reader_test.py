@@ -361,6 +361,16 @@ def test_row_filter_timestamp_boundaries(unit, raw, literal):
     reader.close()
 
 
+def test_row_filter_with_decimal256_projection():
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep', 'skip']),
+        pa.array([Decimal('1e-38'), Decimal('2')], type=pa.decimal256(76, 38))
+    ], names=['name', 'amount'])
+    reader = FilterRecordBatchReader(_Batches([batch]), Predicate('like', 0, 'name', ['keep']))
+    assert reader.read_arrow_batch().column('amount').to_pylist() == [Decimal('1e-38')]
+    reader.close()
+
+
 @pytest.mark.parametrize('unit', ['s', 'ms', 'us', 'ns'])
 @pytest.mark.parametrize('tz', [None, 'UTC'])
 def test_row_filter_timestamp_units_and_timezones(unit, tz):

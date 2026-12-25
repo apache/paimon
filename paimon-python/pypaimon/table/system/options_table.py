@@ -40,11 +40,11 @@ class OptionsTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["key"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        schema = self.base_table.schema_manager.latest()
+        schema = self.base_table.metadata_reader().latest_schema()
         options = schema.options if schema is not None else {}
         keys: List[str] = []
         values: List[str] = []

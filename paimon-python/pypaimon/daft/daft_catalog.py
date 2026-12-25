@@ -189,8 +189,7 @@ class PaimonTable(Table):
 
     @property
     def name(self) -> str:
-        identifier = self._inner.identifier
-        return identifier.object
+        return self._inner.name()
 
     @property
     def primary_keys(self) -> list[str]:
@@ -206,11 +205,11 @@ class PaimonTable(Table):
 
     @property
     def bucket_count(self) -> int:
-        return self._inner.total_buckets
+        return self._inner.options.bucket()
 
     @property
     def table_options(self) -> dict[str, str]:
-        return dict(self._inner.options.options.to_map())
+        return dict(self._inner.options())
 
     def schema(self) -> Schema:
         return self.read().schema()

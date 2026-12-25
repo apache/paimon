@@ -45,9 +45,13 @@ rest_catalog = native_plan_rest_test.rest_catalog
 
 
 @pytest.fixture(params=['python', 'native'])
-def read_backend(request):
+def read_backend(request, monkeypatch):
+    from pypaimon.common.options.config import CatalogOptions
+    from pypaimon.common.options.config_options import ConfigOptions
     if request.param == 'native' and not native_runtime_available():
         pytest.skip('pypaimon-rust not installed')
+    enabled = ConfigOptions.key('native.enabled').boolean_type().default_value(request.param == 'native')
+    monkeypatch.setattr(CatalogOptions, 'NATIVE_ENABLED', enabled)
     return request.param
 
 
@@ -58,7 +62,7 @@ def _read_with_backend(table, backend):
             for method in ('_materialize', 'read_batches', 'read_rows'):
                 stack.enter_context(patch.object(
                     PythonTableRead, method, side_effect=AssertionError('Python reader fallback')))
-        yield table.copy({'read.native.enabled': str(backend == 'native').lower()})
+        yield table
 
 
 @pytest.fixture(params=['append', 'pk', 'row_tracking', 'data_evolution'])
@@ -96,7 +100,8 @@ def _create_projected_table(tmp_path, mode):
     table = catalog.get_table('db.t')
     rows = [{'id': 101 + i, 'v': 10 * i if i != 2 else None,
              'part': 'a' if i < 3 else 'b'} for i in range(6)]
-    writes = [rows]
+    # Keep row IDs deterministic across partition writers.
+    writes = [rows[:3], rows[3:]] if mode == 'data_evolution' else [rows]
     if mode == 'pk':
         writes.append([dict(rows[0], v=99)])
     for values in writes:
@@ -348,6 +353,8 @@ def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered
 ], indirect=['read_backend'])
 def test_named_columns_rest_filter_and_limit(rest_catalog, read_backend, mode, limit, plan_before_limit, user_filter):
     catalog, server = rest_catalog
+    if read_backend == 'python':
+        catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
     schema = pa.schema([('id', pa.int64()), ('v', pa.int64())])
     options = {
         'query-auth.enabled': 'true',

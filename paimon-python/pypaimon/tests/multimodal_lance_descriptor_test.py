@@ -115,6 +115,7 @@ def test_export_lance_unresolvable_legacy_descriptor_does_not_publish(conn, tmp_
 
 
 @pytest.mark.parametrize("mode", ["create", "overwrite"])
+@pytest.mark.python_write
 def test_export_lance_rejects_video_frame_in_ordinary_descriptor_field(conn, tmp_path, mode):
     video = tmp_path / "video.bin"
     video.write_bytes(b"encoded-video")

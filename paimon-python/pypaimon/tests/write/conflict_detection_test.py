@@ -408,15 +408,11 @@ class _FakeSnapshotManager:
 
 class _FakeCommitScanner:
 
-    def __init__(self, entries_by_snapshot_id, raw_entries_by_snapshot_id=None):
+    def __init__(self, entries_by_snapshot_id):
         self._by_id = entries_by_snapshot_id
-        self._raw_by_id = raw_entries_by_snapshot_id or {}
 
     def read_incremental_entries_from_changed_partitions(self, snapshot, _):
         return self._by_id.get(snapshot.id, [])
-
-    def read_incremental_raw_entries_from_changed_partitions(self, snapshot, _):
-        return self._raw_by_id.get(snapshot.id, self._by_id.get(snapshot.id, []))
 
 
 class _FakeTable:
@@ -427,13 +423,13 @@ class _FakeTable:
 
 class TestCheckRowIdFromSnapshot(unittest.TestCase):
 
-    def _make_detection(self, snapshots, raw_entries_by_snapshot_id):
+    def _make_detection(self, snapshots, entries_by_snapshot_id):
         detection = ConflictDetection(
             data_evolution_enabled=True,
             snapshot_manager=_FakeSnapshotManager(snapshots),
             manifest_list_manager=None,
             table=_FakeTable(_FakeSchemaManager([_DEFAULT_SCHEMA])),
-            commit_scanner=_FakeCommitScanner({}, raw_entries_by_snapshot_id),
+            commit_scanner=_FakeCommitScanner(entries_by_snapshot_id),
         )
         detection._row_id_check_from_snapshot = 1
         return detection
@@ -442,7 +438,7 @@ class TestCheckRowIdFromSnapshot(unittest.TestCase):
         return [_make_entry("d.blob", first_row_id=0, row_count=51,
                             write_cols=["col_a"])]
 
-    def test_compact_blob_delete_raises_at_first_match(self):
+    def test_compact_blob_replacement_is_not_a_logical_update(self):
         check_snap = _FakeSnapshot(1, "APPEND", next_row_id=200)
         compact1 = _FakeSnapshot(2, "COMPACT", next_row_id=200)
         compact2 = _FakeSnapshot(3, "COMPACT", next_row_id=200)
@@ -453,9 +449,15 @@ class TestCheckRowIdFromSnapshot(unittest.TestCase):
         detection = self._make_detection(
             [check_snap, compact1, compact2], entries)
         result = detection.check_row_id_from_snapshot(compact2, self._blob_delta())
-        self.assertIsNotNone(result)
-        self.assertIn("snapshot 2", str(result))
-        self.assertIn("COMPACT", str(result))
+        self.assertIsNone(result)
+
+    def test_logical_update_after_compaction_still_conflicts(self):
+        snapshots = [_FakeSnapshot(1, "APPEND", next_row_id=200),
+                     _FakeSnapshot(2, "COMPACT", next_row_id=200),
+                     _FakeSnapshot(3, "APPEND", next_row_id=200)]
+        detection = self._make_detection(snapshots, {3: self._blob_delta()})
+        result = detection.check_row_id_from_snapshot(snapshots[-1], self._blob_delta())
+        self.assertIn("multiple 'MERGE INTO'", str(result))
 
     def test_compact_other_file_type_does_not_raise(self):
         check_snap = _FakeSnapshot(1, "APPEND", next_row_id=200)
@@ -480,7 +482,6 @@ class TestCheckRowIdFromSnapshot(unittest.TestCase):
             detection.check_row_id_from_snapshot(
                 latest_snap,
                 self._blob_delta(),
-                check_compaction=False,
             )
 
     def test_compact_no_conflict_when_no_matching_delete(self):

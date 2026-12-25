@@ -18,7 +18,7 @@
 import os
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import numpy as np
 import pyarrow as pa
@@ -54,7 +54,7 @@ def ray_cluster():
 
 @pytest.fixture
 def table(tmp_path):
-    return pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    return pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "vectors", schema=SCHEMA,
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "deletion-vectors.enabled": "true",
@@ -153,7 +153,7 @@ def test_filters_deletions_and_column_updates(table, ray_cluster):
 
 
 def test_partition_filter(tmp_path, ray_cluster):
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "partitioned", schema=SCHEMA, partitioned=["category"],
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "vector-index.search-mode": "full"})
@@ -203,9 +203,9 @@ def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search([1., 1.]).select(["id"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_scan(search_scan):
+    def append_before_scan(search_scan, **kwargs):
         add_rows(table, [[1., 1.]])
-        return scan(search_scan)
+        return scan(search_scan, **kwargs)
 
     with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):
@@ -287,13 +287,21 @@ def test_failure_cancels_outstanding_tasks(ordered, ray_cluster):
     def fail(context, item):
         if item == 0:
             raise ValueError("injected search failure")
-        import time
-        time.sleep(30)
+        return item
 
-    with patch.object(ray, "cancel", wraps=ray.cancel) as cancel:
+    submitted = []
+
+    def first_failure(refs, **kwargs):
+        # ray.get still observes the real worker exception. Pick it first
+        # without sleeping in, or sending an interrupt to, a shared worker.
+        submitted.extend(refs)
+        return refs[:1], refs[1:]
+
+    with patch.object(ray, "wait", first_failure), patch.object(ray, "cancel") as cancel:
         with pytest.raises(ValueError, match="injected search failure"):
             list(execute_tasks(fail, None, [0, 1, 2], 2, {}, ordered=ordered))
-        assert cancel.call_count == 2
+        assert len(submitted) == 2
+        assert cancel.call_args_list == [call(ref) for ref in submitted]
 
 
 @pytest.mark.parametrize("ordered", [False, True])
@@ -303,16 +311,19 @@ def test_map_tasks_bounds_submissions_and_cancels_on_early_close(ordered, ray_cl
 
     wait = ray.wait
     counts = []
+    pending = []
 
     def record_wait(refs, **kwargs):
         counts.append(len(refs))
-        return wait(refs, **kwargs)
+        ready, remaining = wait(refs, **kwargs)
+        pending[:] = remaining
+        return ready, remaining
 
-    with patch.object(ray, "wait", record_wait), patch.object(ray, "cancel", wraps=ray.cancel) as cancel:
+    with patch.object(ray, "wait", record_wait), patch.object(ray, "cancel") as cancel:
         with closing(execute_tasks(echo, None, list(range(10)), 2, {}, ordered=ordered)) as tasks:
             next(tasks)
         assert counts == [2] or (ordered and counts == [2, 1])
-        assert cancel.call_count == 2 - len(counts)
+        assert cancel.call_args_list == [call(ref) for ref in pending]
 
 
 def test_refinement_uses_global_candidates(table):

@@ -586,6 +586,7 @@ def test_read_paimon_filter_pruning_matches_explain(catalog_options, monkeypatch
         pa_schema,
         options={
             "bucket": "1",
+            "bucket-key": "id",
             "file.format": "parquet",
             "metadata.stats-mode": "full",
         },

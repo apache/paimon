@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import sys
+
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options.config_options import ConfigOptions
 
@@ -100,6 +102,9 @@ class PVFSOptions:
 
 
 class CatalogOptions:
+    NATIVE_ENABLED = ConfigOptions.key("native.enabled").boolean_type().default_value(
+        sys.version_info >= (3, 10)).with_description(
+        "Use Rust for the catalog, table metadata, planning, reads, writes and commits. Unsupported operations fail.")
     CACHE_BLOB_INDEX_MAX_SIZE = (
         ConfigOptions.key("cache.blob-index.max-size")
         .memory_type()

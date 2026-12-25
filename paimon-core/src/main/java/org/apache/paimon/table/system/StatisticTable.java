@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -85,6 +86,11 @@ public class StatisticTable implements ReadonlyTable {
     @Override
     public String name() {
         return dataTable.name() + SYSTEM_TABLE_SPLITTER + STATISTICS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, STATISTICS);
     }
 
     @Override

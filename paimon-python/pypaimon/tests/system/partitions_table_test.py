@@ -136,6 +136,9 @@ class PartitionsTableTest(unittest.TestCase):
                 self.assertIsNone(value)
 
     def test_aggregates_deleted_record_count(self):
+        # The manifest entries below are supplied by a Python reader mock.
+        self.catalog = CatalogFactory.create({
+            "warehouse": os.path.join(self.tmp, "warehouse"), "native.enabled": False})
         self._create_partitioned_table()
         self._write_two_partitions()
 
@@ -179,7 +182,7 @@ class PartitionsTableTest(unittest.TestCase):
             "deletion_vectors_enabled",
             return_value=True,
         ), patch(
-            "pypaimon.table.system.partitions_table.IndexFileHandler.scan",
+            "pypaimon.manifest.reader.IndexManifestFileReader.read_snapshot",
             return_value=entries,
         ):
             arrow_table = _read(table)

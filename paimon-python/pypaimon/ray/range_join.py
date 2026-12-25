@@ -77,14 +77,9 @@ def _file_identity(file):
 
 def _manifest_stats_by_file(table, field_id, key_type, snapshot_id):
     """Read active-file stats for the pinned snapshot."""
-    from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
-
     try:
-        snapshot = table.snapshot_manager().get_snapshot_by_id(snapshot_id)
-        manifests = ManifestListManager(table).read_all(snapshot)
-        entries = ManifestFileManager(table).read_entries_parallel(
-            manifests, drop_stats=False)
+        snapshot = table.snapshot(snapshot_id)
+        entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
     except Exception as e:
         # Stats are optional.
         _LOG.warning(
@@ -194,17 +189,17 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
     from pypaimon.common.predicate_builder import PredicateBuilder
     from pypaimon.schema.data_types import PyarrowFieldParser
     table = get_table(table_id, catalog_options, None, "range_join")
-    schema_id = table.table_schema.id
+    schema_id = table.schema().id
     snapshot_id = pin_latest_snapshot(table)
     if snapshot_id is None:
         return [], schema_id
     file_io = table.file_io
     key_type = PyarrowFieldParser.from_paimon_schema(
-        table.table_schema.fields).field(range_col).type
+        table.fields).field(range_col).type
 
     # Range key's physical name in a file's schema, by field id (rename/swap safe).
     # Cached; current-schema files skip the schema load.
-    key_field_id = next(f.id for f in table.table_schema.fields if f.name == range_col)
+    key_field_id = next(f.id for f in table.fields if f.name == range_col)
     name_cache, cache_lock = {schema_id: range_col}, threading.Lock()
 
     def name_for_schema(sid):
@@ -212,7 +207,7 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
             if sid in name_cache:
                 return name_cache[sid]
         try:
-            fields = table.schema_manager.get_schema(sid).fields
+            fields = table.metadata_reader().schema(sid).fields
             name = next((f.name for f in fields if f.id == key_field_id), None)
         except Exception:
             name = None

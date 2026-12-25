@@ -50,6 +50,6 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
     manifests = ManifestListManager(table)
     detection = ConflictDetection(True, manager, manifests, table, CommitScanner(table, manifests))
     detection._row_id_check_from_snapshot = check_from_snapshot
-    conflict = detection.check_row_id_from_snapshot(latest, entries, check_compaction=False)
+    conflict = detection.check_row_id_from_snapshot(latest, entries)
     if conflict is not None:
         raise conflict

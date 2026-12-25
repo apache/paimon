@@ -29,7 +29,6 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute, HybridSearchRouteBuilder
@@ -154,8 +153,60 @@ def test_candidate_refinement_uses_java_semantics_in_both_routes(rest_catalog, i
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.contains('label', 'eep')
-    assert set(_compare(table, predicate=predicate)) == ({1, 5, 7, 9, 11} if refine else {9, 11})
+    scores = _compare(table, predicate=predicate)
+    assert set(scores) == ({1, 5, 7, 9, 11} if refine or index_type == 'bitmap' else {9, 11})
     assert indexes._ids(table) == list(range(12))
+
+
+def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
+    from pypaimon.tests.search_task_execution_test import MapExecutor
+
+    catalog, _ = rest_catalog
+    table = _table(catalog, {'global-index.filter.refine-from-data': 'false', 'scalar-index.search-mode': 'fast'})
+    pb = table.new_read_builder().new_predicate_builder()
+    for pt, kind in enumerate(['bitmap', 'btree']):
+        table.create_global_index('label', index_type=kind, partition_filter=pb.equal('pt', pt))
+    table.create_global_index('id', index_type='bitmap')
+
+    def run(task):
+        return task.execute(*(run(child) for child in task.dependencies))
+
+    executor = MapExecutor(lambda tasks, ordered: ((i, run(task)) for i, task in enumerate(tasks)))
+    contains = pb.contains('label', 'eep')
+
+    def by_id(row_id):
+        return pb.and_predicates([contains, pb.equal('id', row_id)])
+
+    with _core_only():
+        assert not _scores(_builder(table, predicate=contains).execute_local())
+
+    # Full-text refinement applies to the final hit set. Vector search can
+    # independently recover proven OR arms before ranking.
+    for predicate, vector, text in [
+        (by_id(1), {1}, {1}),
+        (by_id(5), set(), set()),
+        (contains, set(), set()),
+        (pb.or_predicates([by_id(99), pb.equal('id', 1)]), {1}, {1}),
+        (pb.or_predicates([by_id(1), pb.equal('id', 5)]), {1, 5}, set()),
+        (pb.or_predicates([contains, pb.equal('id', 1)]), {1}, set()),
+    ]:
+        for routes, expected in [('vector', vector), ('text', text), ('mixed', vector | text)]:
+            scores = _scores(_builder(table, predicate=predicate, routes=routes).execute_local())
+            assert set(scores) == expected
+            distributed = _builder(table, predicate=predicate, routes=routes).execute(executor)
+            assert _scores(distributed) == pytest.approx(scores)
+
+    table = table.copy({'deletion-vectors.enabled': 'true'})
+    indexes._commit(table, table.new_batch_write_builder().new_update().delete_by_row_id([5]))
+    for predicate, expected in [
+        (pb.and_predicates([contains, pb.is_in('id', [1, 5])]), {1}),
+        (pb.or_predicates([by_id(5), pb.equal('id', 7)]), {7}),
+    ]:
+        for routes in ['vector', 'text', 'mixed']:
+            scores = _scores(_builder(table, predicate=predicate, routes=routes).execute_local())
+            assert set(scores) == expected
+            distributed = _builder(table, predicate=predicate, routes=routes).execute(executor)
+            assert _scores(distributed) == pytest.approx(scores)
 
 
 def test_accumulated_data_and_partition_filters_precede_route_top_k(rest_catalog):
@@ -333,8 +384,9 @@ def test_manual_routes_pin_one_snapshot_and_keep_public_scan_read_api(rest_catal
                   side_effect=AssertionError('Python route capture')):
         routes = builder.route_builders()
     assert latest.call_count == 1
-    snapshots = [route.search_builder._table._read_snapshot for route in routes]
-    assert snapshots[0].id == snapshots[1].id
+    assert all(route.search_builder._table is table for route in routes)
+    snapshots = [route.search_builder._native_snapshot for route in routes]
+    assert snapshots[0].id() == snapshots[1].id()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved captured view')):
         vector = routes[0].search_builder
@@ -354,7 +406,8 @@ def test_manual_empty_routes_remain_empty_after_first_commit(rest_catalog):
     table = indexes._create(catalog, schema=SCHEMA, options={'read.native.enabled': 'true'})
     builder = _builder(table)
     routes = builder.route_builders()
-    assert all(route.search_builder._table._read_snapshot is None for route in routes)
+    assert all(route.search_builder._table is table and route.search_builder._native_snapshot is None
+               for route in routes)
     indexes._append(table, _rows(), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
         results = [builder.to_route_result(route, route.execute_local()) for route in routes]
@@ -443,7 +496,7 @@ def test_multimodal_empty_view_does_not_observe_later_commit(rest_catalog):
     catalog, server = rest_catalog
     table = _table(catalog)
     # Model a commit landing after _for_execution resolved an empty view.
-    with patch.object(TimeTravelUtil, 'resolve_snapshot', return_value=None), _core_only(), \
+    with patch.object(type(table), 'resolve_snapshot', return_value=None), _core_only(), \
             patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
         rows = _multimodal_query(table, catalog).to_arrow()
     assert rows.num_rows == 0
@@ -480,20 +533,21 @@ def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
     classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     expected = _scores(_builder(classic, predicate=predicate).execute_local())
     with patch.object(hybrid_search, 'route_builders', wraps=hybrid_search.route_builders) as fallback:
-        actual = _scores(_builder(table, predicate=predicate).execute_local())
-    fallback.assert_called_once()
-    assert set(actual) == {1}
-    assert actual == pytest.approx(expected, abs=1e-6)
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            _builder(table, predicate=predicate).execute_local()
+    fallback.assert_not_called()
+    assert set(expected) == {1}
     assert indexes._ids(table) == list(range(8))
 
 
 @pytest.mark.parametrize('native', [False, True])
-def test_query_auth_rejects_hybrid_before_native_table_access(rest_catalog, native):
+def test_query_auth_hybrid_uses_selected_backend(rest_catalog, native):
     catalog, _ = rest_catalog
     raw_table = _table(catalog)
     table = raw_table.copy({'query-auth.enabled': 'true', 'read.native.enabled': str(native).lower()})
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_table',
-               side_effect=AssertionError('Native table access before authorization')):
+               wraps=_native_table) as native_table:
         with pytest.raises(Exception, match='query-auth'):
             _builder(table).execute_local()
+        assert native_table.called is native
     assert indexes._ids(raw_table) == list(range(8))

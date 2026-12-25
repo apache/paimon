@@ -209,6 +209,7 @@ def test_projected_predicate_operand_stays_internal(tmp_path, mode):
 @pytest.mark.parametrize('merge_on_read', [False, True])
 def test_initial_deletion_vector_table_keeps_uncompacted_level_zero(tmp_path, merge_on_read):
     table = _table(tmp_path, extra={
+        'write-only': 'true',
         'deletion-vectors.enabled': 'true',
         'deletion-vectors.merge-on-read': str(merge_on_read).lower(),
     })
@@ -354,7 +355,7 @@ def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
 
 
 def test_large_gap_keeps_all_native_changelog_frames(tmp_path):
-    table = _table(tmp_path, producer='input')
+    table = _table(tmp_path, producer='input', extra={'write-only': 'true'})
     for value in range(12):
         _write(table, [{'id': 1, 'value': value}])
     builder = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})

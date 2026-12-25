@@ -129,7 +129,7 @@ def test_managed_blob_arrow_inputs_copy_referenced_payloads(tmp_path, mode):
             mapping=[('a', b'')], op='+I')]))
         writer.write_arrow(_input(table, [dict(id=2, payload=b'arrow', items=[], mapping=[], op='+I')]))
         messages = writer.prepare_commit()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         rows = []
         for message in messages:
             for file in message.new_files:

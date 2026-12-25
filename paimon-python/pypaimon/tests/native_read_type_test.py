@@ -30,13 +30,44 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 from pypaimon.read.read_type import output_schema
+from pypaimon.tests import native_plan_rest_test
 from pypaimon.schema.data_types import PyarrowFieldParser, RowType
 
 pytestmark = pytest.mark.native_plan
+rest_catalog = native_plan_rest_test.rest_catalog
 
 
-def _table(tmp_path, mode, shredded, variant_shredded=False):
+def test_selected_map_value_retains_required_child_on_native_read(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    value_type = pa.struct([pa.field('x', pa.int64(), nullable=False)])
+    schema = pa.schema([('metrics', pa.map_(pa.string(), value_type))])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'fields.metrics.map.storage-layout': 'shared-shredding',
+        'read.native.enabled': 'true',
+        'scan.native-plan.enabled': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.Table.from_pydict({'metrics': [[('a', {'x': 5})], []]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    reader = table.new_read_builder().with_projection(["metrics['a']"])
+    with patch('pypaimon.execution.python.read.table_read.PythonTableRead._materialize',
+               side_effect=AssertionError('Python fallback')):
+        result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert result.column(0).to_pylist() == [{'x': 5}, None]
+    assert result.column(0).type.field('x').nullable
+    assert not table.fields[0].type.value.fields[0].type.nullable
+
+
+def _table(tmp_path, mode, shredded, variant_shredded=False, catalog=None):
+    if catalog is None:
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     variant_type = GenericVariant.to_arrow_array([]).type
     schema = pa.schema([
@@ -376,6 +407,20 @@ def test_whole_map_and_selected_key_share_the_reader(tmp_path, native, mode):
     assert rows == [(1, 20), (2, None), (3, None)]
 
 
+def _masked_table(rest_catalog, native, mode, target):
+    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, server = rest_catalog
+    table, _ = _table(None, mode, True, catalog=catalog)
+    catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        column_masking={target: json.dumps({'name': 'NULL'})})
+    reader = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': native})
+    return reader.get_table('default.t')
+
+
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
 @pytest.mark.parametrize('parent, child, mask_target', [
@@ -384,47 +429,36 @@ def test_whole_map_and_selected_key_share_the_reader(tmp_path, native, mode):
     ('attrs', "attrs['overflow']", 'id'),
 ])
 def test_whole_parent_and_child_apply_authorization_before_extraction(
-        tmp_path, native, mode, parent, child, mask_target):
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-
-    table, _ = _table(tmp_path, mode, True)
-    table = table.copy({'read.native.enabled': str(native).lower(), 'query-auth.enabled': 'true'})
+        rest_catalog, native, mode, parent, child, mask_target):
+    table = _masked_table(rest_catalog, native, mode, mask_target)
     builder = table.new_read_builder().with_projection([parent, child, 'id'])
-    auth = TableQueryAuthResult(None, {mask_target: json.dumps({'name': 'NULL'})})
-    with patch.object(FileSystemCatalog, 'auth_table_query', return_value=auth):
-        splits = builder.new_scan().plan().splits()
-        read = builder.new_read()
-        for result in (read.to_arrow(splits), read.to_arrow_batch_reader(splits).read_all()):
-            assert result.num_rows == 3
-            if mask_target == parent:
-                assert result.column(0).to_pylist() == [None] * 3
-                assert result.column(1).to_pylist() == [None] * 3
-            else:
-                assert result.column('id').to_pylist() == [None] * 3
-                assert sorted(value for value in result.column(1).to_pylist() if value is not None) == [20]
-        rows = [tuple(row.get_field(i) for i in range(len(row))) for row in read.to_iterator(splits)]
-        assert len(rows) == 3
+    splits = builder.new_scan().plan().splits()
+    read = builder.new_read()
+    for result in (read.to_arrow(splits), read.to_arrow_batch_reader(splits).read_all()):
+        assert result.num_rows == 3
         if mask_target == parent:
-            assert all(row[0] is None and row[1] is None for row in rows)
+            assert result.column(0).to_pylist() == [None] * 3
+            assert result.column(1).to_pylist() == [None] * 3
         else:
-            assert all(row[2] is None for row in rows)
-            assert sorted(row[1] for row in rows if row[1] is not None) == [20]
+            assert result.column('id').to_pylist() == [None] * 3
+            assert sorted(value for value in result.column(1).to_pylist() if value is not None) == [20]
+    rows = [tuple(row.get_field(i) for i in range(len(row))) for row in read.to_iterator(splits)]
+    assert len(rows) == 3
+    if mask_target == parent:
+        assert all(row[0] is None and row[1] is None for row in rows)
+    else:
+        assert all(row[2] is None for row in rows)
+        assert sorted(row[1] for row in rows if row[1] is not None) == [20]
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('native', [False, True])
-def test_map_projection_preserves_masked_key_nullability(tmp_path, native):
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-
-    table, _ = _table(tmp_path, 'pk', True)
-    table = table.copy({'read.native.enabled': str(native).lower(), 'query-auth.enabled': 'true'})
+def test_map_projection_preserves_masked_key_nullability(rest_catalog, native):
+    table = _masked_table(rest_catalog, native, 'pk', 'id')
     builder = table.new_read_builder().with_projection(['attrs', "attrs['overflow']", 'id'])
-    auth = TableQueryAuthResult(None, {'id': json.dumps({'name': 'NULL'})})
     # A logical NOT NULL key becomes nullable after masking. Test the captured
     # batch schema independently of the core's conservative read nullability.
-    with patch.object(FileSystemCatalog, 'auth_table_query', return_value=auth), \
-            patch('pypaimon.read.table_read.read_arrow_schema', PyarrowFieldParser.from_paimon_schema), \
+    with patch('pypaimon.read.table_read.read_arrow_schema', PyarrowFieldParser.from_paimon_schema), \
             patch('pypaimon.read.read_support.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
         splits = builder.new_scan().plan().splits()
         result = builder.new_read().to_arrow_batch_reader(splits).read_all()

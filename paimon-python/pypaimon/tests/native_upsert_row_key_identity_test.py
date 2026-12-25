@@ -93,6 +93,12 @@ def test_lossy_row_key_encoding_cannot_update_an_existing_key(
     # still matches with the original key and constructs a distinct new row.
     with patch.object(PythonTableUpsert, '_upsert_row_partition', autospec=True, side_effect=original) as fallback:
         update = builder.new_update().with_update_type(['value'])
+        if native:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                update.upsert_by_key([row], ['key'], 17) if stream else update.upsert_by_key([row], ['key'])
+            fallback.assert_not_called()
+            assert _rows(latest) == before
+            return
         messages = update.upsert_by_key([row], ['key'], 17) if stream else update.upsert_by_key([row], ['key'])
         fallback.assert_called_once()
     assert messages
@@ -133,14 +139,19 @@ def test_exact_row_key_encodings_still_use_native_upsert(
 
 
 @pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_large_integer_row_keys_retain_the_existing_constructor_fallback(native_rest_catalog, native):
+def test_large_integer_row_keys_require_explicit_python(native_rest_catalog, native):
     key = 2 ** 53 + 2
     latest, target = _tables(native_rest_catalog, pa.float64(), float(key), native, False)
     fields = Schema.from_pyarrow_schema(pa.schema([('key', pa.int64()), ('value', pa.int32())])).fields
     original = PythonTableUpsert._upsert_row_partition
     with patch.object(PythonTableUpsert, '_upsert_row_partition', autospec=True, side_effect=original) as fallback:
-        messages = target.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
-            [GenericRow([key, 99], fields)], ['key'])
+        update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+        if native:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                update.upsert_by_key([GenericRow([key, 99], fields)], ['key'])
+            fallback.assert_not_called()
+            return
+        messages = update.upsert_by_key([GenericRow([key, 99], fields)], ['key'])
         # PyArrow's constructor rejects Python integers outside its consecutive
         # DOUBLE range, even for an exactly representable value. The existing
         # Python matcher can compare it without constructing a DOUBLE key.
@@ -177,15 +188,16 @@ def test_row_transport_qualifies_keys_before_constructing_a_core_updater(
     with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
         upsert = TableUpsertByKey(target, 'row-key-identity', BATCH_COMMIT_IDENTIFIER)
+        if not accepted:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                upsert._create_native_upsert(rows, ['key'], ['value'])
+            native_table.new_batch_write_builder.assert_not_called()
+            return
         writer = upsert._create_native_upsert(rows, ['key'], ['value'])
-    if accepted:
-        assert isinstance(writer, NativeTableUpsert)
-        native_table.new_batch_write_builder.assert_called_once()
-        encoded = [value for batch in writer.data for value in batch.column('key').to_pylist()]
-        assert encoded == keys
-    else:
-        assert writer is None
-        native_table.new_batch_write_builder.assert_not_called()
+    assert isinstance(writer, NativeTableUpsert)
+    native_table.new_batch_write_builder.assert_called_once()
+    encoded = [value for batch in writer.data for value in batch.column('key').to_pylist()]
+    assert encoded == keys
 
 
 @pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
@@ -199,8 +211,13 @@ def test_text_binary_row_key_constructors_cannot_change_match_identity(
     fields = Schema.from_pyarrow_schema(pa.schema([('key', source_type), ('value', pa.int32())])).fields
     original = PythonTableUpsert._upsert_row_partition
     with patch.object(PythonTableUpsert, '_upsert_row_partition', autospec=True, side_effect=original) as fallback:
-        messages = target.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
-            [GenericRow([key, 99], fields)], ['key'])
+        update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+        if native:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                update.upsert_by_key([GenericRow([key, 99], fields)], ['key'])
+            fallback.assert_not_called()
+            return
+        messages = update.upsert_by_key([GenericRow([key, 99], fields)], ['key'])
         fallback.assert_called_once()
     assert messages and all(message.check_from_snapshot is None for message in messages)
     latest.new_batch_write_builder().new_commit().commit(messages)

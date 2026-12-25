@@ -20,6 +20,7 @@ from pypaimon.table.object.object_split import ObjectSplit
 
 
 def plan(self) -> Plan:
+    self.table._validate_read_options()
     split = ObjectSplit(
         file_io=self.table.file_io,
         location=self.table.location(),

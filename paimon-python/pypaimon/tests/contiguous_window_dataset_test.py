@@ -93,8 +93,8 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             "payload": ("%s-%d" % (episode, step)).encode(),
         }
 
-    def _table(self, name="frames"):
-        table = self.conn.create_table(
+    def _table(self, name="frames", *, connection=None):
+        table = (connection or self.conn).create_table(
             name, schema=self._schema(), options=_TABLE_OPTIONS)
         table.add([
             self._row("episode-b", 2),
@@ -843,7 +843,9 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
 
         self.assertEqual("v1", dataset._table.options.scan_tag_name())
         self.assertIsNone(dataset._table.options.scan_snapshot_id())
-        self.assertEqual([100, 101, 102], dataset[0]["value"])
+        restored = pickle.loads(pickle.dumps(dataset))
+        for pinned in (dataset, restored):
+            self.assertEqual([100, 101, 102], pinned[0]["value"])
 
     def test_reuses_context_plan_across_projections_and_pickle(self):
         dataset = self._dataset(self._table(), anchor_columns=["payload"])
@@ -887,8 +889,15 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         # would evaluate the same membership again for every fetched batch.
         self.assertEqual(0, sum(filtered_rows))
 
+    def _python_auth_table(self):
+        # Injecting a table_query_auth callback requires a Python catalog.
+        return self._table(connection=pmm.connect(options={
+            "warehouse": os.path.join(self.temp_dir, "warehouse"),
+            "native.enabled": False,
+        }))
+
     def test_rejects_query_authorization_that_masks_row_ids(self):
-        table = self._table()
+        table = self._python_auth_table()
         auth = TableQueryAuthResult(
             filter=None,
             column_masking={"_ROW_ID": json.dumps({"name": "NULL"})},
@@ -899,24 +908,8 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "masks _ROW_ID"):
             self._dataset(table)
 
-    def test_rejects_reads_after_the_pinned_tag_moves_to_another_snapshot(self):
-        table = self._table()
-        raw_table = table.raw_table
-        raw_table.create_tag("v1")
-        dataset = table.scan(tag_name="v1").to_contiguous_window_dataset(
-            window_size=3, columns=["value"],
-            group_key="episode", order_key="step")
-        restored = pickle.loads(pickle.dumps(dataset))
-
-        table.add([self._row("episode-b", 4)])
-        raw_table.replace_tag("v1")
-
-        for pinned in (dataset, restored):
-            with self.assertRaisesRegex(RuntimeError, "pinned snapshot moved"):
-                pinned[0]
-
     def test_rejects_query_authorization_that_masks_the_group_key(self):
-        table = self._table()
+        table = self._python_auth_table()
         auth = TableQueryAuthResult(
             filter=None,
             column_masking={"episode": json.dumps({

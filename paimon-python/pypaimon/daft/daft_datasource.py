@@ -40,6 +40,7 @@ from pypaimon.daft.daft_explain import (
 )
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
 from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -56,11 +57,12 @@ from pypaimon.schema.data_types import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from pypaimon.common.identifier import Identifier
     from pypaimon.common.predicate import Predicate
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.read.explain import ExplainSplitInfo
     from pypaimon.read.split import Split
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
     from daft.daft import PyExpr, StorageConfig
     from daft.io.pushdowns import Pushdowns
@@ -71,7 +73,6 @@ PAIMON_FILE_FORMAT_PARQUET = "parquet"
 PAIMON_FILE_FORMAT_ORC = "orc"
 PAIMON_FILE_FORMAT_AVRO = "avro"
 
-_PaimonIdentifier = tuple[str, str, str | None]
 
 # Daft's Parquet reader applies casts independently of PyPaimon. Keep this
 # list limited to promotions whose results are covered by end-to-end parity
@@ -213,64 +214,64 @@ def _options_to_dict(options: Any) -> dict[str, Any]:
     return dict(options.to_map())
 
 
-def _extract_catalog_options(table: FileStoreTable) -> dict[str, Any]:
+def _extract_catalog_options(table: Table) -> dict[str, Any]:
     # Every FileIO exposes catalog properties via ``properties`` (CachingFileIO
     # delegates to its wrapped FileIO), so no per-implementation handling needed.
     return _options_to_dict(table.file_io.properties)
 
 
-def _extract_identifier(table: FileStoreTable) -> _PaimonIdentifier | None:
-    identifier = table.identifier
-    if identifier is None:
-        return None
-
-    database_name = identifier.get_database_name()
-    table_name = identifier.get_table_name()
-    if database_name is None or table_name is None:
-        return None
-    return database_name, table_name, identifier.get_branch_name()
+def _extract_table_options(table: Table) -> dict[str, Any]:
+    return dict(table.options())
 
 
-def _extract_table_options(table: FileStoreTable) -> dict[str, Any]:
-    return _options_to_dict(table.schema().options)
+def _option_changes(table: Table, expected: dict[str, Any]) -> dict[str, Any]:
+    current = table.options()
+    return {key: expected.get(key) for key in current.keys() | expected.keys()
+            if current.get(key) != expected.get(key)}
 
 
-def _to_paimon_identifier(identifier: _PaimonIdentifier) -> Any:
-    database_name, table_name, branch_name = identifier
-    if branch_name:
-        from pypaimon.common.identifier import Identifier
-
-        return Identifier(database_name, table_name, branch_name)
-    return f"{database_name}.{table_name}"
+def _pinned_view(table: Table):
+    # An empty pinned view has no snapshot id to encode in the scan options.
+    return table.metadata_reader().pinned_view() if table.is_snapshot_pinned() else None
 
 
 def _load_table(
     catalog_options: dict[str, Any],
-    table_identifier: _PaimonIdentifier | None,
+    table_identifier: Identifier | None,
     table_path: str | None,
     table_options: dict[str, Any],
-) -> FileStoreTable:
+    pinned_view=None,
+) -> Table:
     if catalog_options and table_identifier is not None:
         from pypaimon.catalog.catalog_factory import CatalogFactory
 
         catalog = CatalogFactory.create(catalog_options)
-        table = catalog.get_table(_to_paimon_identifier(table_identifier))
+        table = catalog.get_table(table_identifier)
     elif table_path:
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.table.table import Table
 
-        table = FileStoreTable.from_path(table_path)
+        table = Table.from_path(table_path)
     else:
         raise RuntimeError(
             "Unable to reconstruct Paimon table while deserializing PaimonDataSource."
         )
 
-    if table_options:
-        table = table.copy(table_options)
+    if pinned_view is not None:
+        return pinned_view.restore(table)
+    changes = _option_changes(table, table_options)
+    if changes:
+        table = table.copy(changes)
+        # Resolving a historical schema can change merge options that initially
+        # matched the catalog. Restore the driver's effective values, including
+        # explicit removals, without resolving the snapshot a second time.
+        overrides = _option_changes(table, table_options)
+        if overrides:
+            table = table.copy_without_time_travel(overrides)
     return table
 
 
 def _build_storage_config(
-    table: FileStoreTable,
+    table: Table,
     catalog_options: dict[str, Any],
     multithreaded_io: bool,
     explicit_io_config_bytes: bytes | None,
@@ -295,17 +296,12 @@ def _build_storage_config(
 
 
 class _PaimonPKSplitTask(DataSourceTask):
-    """DataSourceTask for PK-table splits that require LSM-tree merge.
-
-    Used when split.raw_convertible is False (overlapping levels exist) or
-    when the file format is not Parquet (ORC, Avro). Delegates to pypaimon's
-    native reader which handles LSM merging internally.
-    """
+    """Use the catalog table's own reader for splits that require PyPaimon."""
 
     def __init__(
         self,
         table_catalog_options: dict[str, Any],
-        table_identifier: _PaimonIdentifier | None,
+        table_identifier: Identifier | None,
         table_path: str | None,
         table_options: dict[str, Any],
         split: Split,
@@ -318,11 +314,15 @@ class _PaimonPKSplitTask(DataSourceTask):
         explicit_io_config_bytes: bytes | None = None,
         array_blob_column_names: set[str] | None = None,
         map_blob_column_names: set[str] | None = None,
+        pinned_view=None,
+        partition_filter=None,
     ) -> None:
         self._table_catalog_options = table_catalog_options
         self._table_identifier = table_identifier
         self._table_path = table_path
         self._table_options = table_options
+        self._pinned_view = pinned_view
+        self._partition_filter = partition_filter
         self._split = split
         self._schema = schema
         self._read_columns = read_columns
@@ -344,6 +344,7 @@ class _PaimonPKSplitTask(DataSourceTask):
             self._table_identifier,
             self._table_path,
             self._table_options,
+            self._pinned_view,
         )
         read_builder = table.new_read_builder()
         if self._read_columns is not None:
@@ -363,6 +364,10 @@ class _PaimonPKSplitTask(DataSourceTask):
         )
         reader = read_builder.new_read().to_arrow_batch_reader([self._split])
         for batch in iter(reader.read_next_batch, None):
+            batch = _promote_time32_batch_for_daft(batch)
+            if self._partition_filter is not None:
+                rb = RecordBatch.from_arrow_record_batches([batch], batch.schema)
+                batch = rb.filter(ExpressionsProjection([self._partition_filter])).to_arrow_record_batch()
             if self._output_columns is not None:
                 batch = batch.select(self._output_columns)
             if batch.num_columns == 0:
@@ -381,7 +386,6 @@ class _PaimonPKSplitTask(DataSourceTask):
                     self._array_blob_column_names,
                     self._map_blob_column_names,
                 )
-            batch = _promote_time32_batch_for_daft(batch)
             rb = RecordBatch.from_arrow_record_batches([batch], batch.schema)
             if has_blob_columns:
                 rb = _cast_blob_columns_to_file(
@@ -392,7 +396,7 @@ class _PaimonPKSplitTask(DataSourceTask):
                 )
             yield rb
 
-    def _blob_io_config_bytes(self, table: FileStoreTable) -> bytes | None:
+    def _blob_io_config_bytes(self, table: Table | None) -> bytes | None:
         """Serialized IOConfig embedded into blob File columns, in priority order: refreshed
         REST-DLF token / catalog creds (refreshed at read time, so long reads don't freeze a
         short STS token), then the explicit read_paimon io_config, then the OSS env alias."""
@@ -409,7 +413,7 @@ class _PaimonPKSplitTask(DataSourceTask):
             return serialize_io_config(io_config)
         if self._explicit_io_config_bytes is not None:
             # oss:// blobs need the s3 alias even from an explicit io_config (opendal File.open is broken).
-            if urlparse(str(getattr(table, "table_path", "") or "")).scheme == "oss":
+            if table is not None and urlparse(table.location()).scheme == "oss":
                 from daft.io import IOConfig
                 return serialize_io_config(_with_oss_alias(IOConfig._from_serialized(self._explicit_io_config_bytes)))
             return self._explicit_io_config_bytes
@@ -585,7 +589,7 @@ class PaimonDataSource(DataSource):
 
     def __init__(
         self,
-        table: FileStoreTable,
+        table: Table,
         storage_config: StorageConfig,
         catalog_options: dict[str, str],
         explicit_io_config_bytes: bytes | None = None,
@@ -597,9 +601,9 @@ class PaimonDataSource(DataSource):
             **_extract_catalog_options(table),
             **self._catalog_options,
         }
-        self._table_identifier = _extract_identifier(table)
-        table_path = getattr(table, "table_path", None)
-        self._table_path = str(table_path) if table_path is not None else None
+        # Keep the encoded branch and system-table suffixes when restoring on workers.
+        self._table_identifier = table.identifier
+        self._table_path = table.location()
         self._table_options = _extract_table_options(table)
         self._init_table(table)
 
@@ -612,6 +616,7 @@ class PaimonDataSource(DataSource):
             "_table_identifier": self._table_identifier,
             "_table_path": self._table_path,
             "_table_options": self._table_options,
+            "_pinned_view": _pinned_view(self._table),
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -627,6 +632,7 @@ class PaimonDataSource(DataSource):
             self._table_identifier,
             self._table_path,
             self._table_options,
+            state.get("_pinned_view"),
         )
         self._storage_config = _build_storage_config(
             table,
@@ -636,14 +642,10 @@ class PaimonDataSource(DataSource):
         )
         self._init_table(table)
 
-    def _init_table(self, table: FileStoreTable) -> None:
+    def _init_table(self, table: Table) -> None:
         self._table = table
 
-        from pypaimon.schema.data_types import PyarrowFieldParser
-
-        pa_schema = _promote_time32_schema_for_daft(
-            PyarrowFieldParser.from_paimon_schema(table.fields)
-        )
+        pa_schema = _promote_time32_schema_for_daft(table.new_read_builder().arrow_schema())
 
         self._scalar_blob_column_names = {
             field.name for field in table.fields if is_blob_type(field.type)
@@ -692,21 +694,13 @@ class PaimonDataSource(DataSource):
         self._file_format = table.options.file_format().lower()
         self._is_parquet = self._file_format == PAIMON_FILE_FORMAT_PARQUET
 
-        self._partition_field_arrow_types: dict[str, pa.DataType] = (
-            {
-                f.name: _promote_time32_type_for_daft(
-                    PyarrowFieldParser.from_paimon_type(f.type)
-                )
-                for f in table.partition_keys_fields
-            }
-            if table.partition_keys
-            else {}
-        )
+        self._partition_field_arrow_types = {
+            name: pa_schema.field(name).type for name in table.partition_keys
+        }
 
     @property
     def name(self) -> str:
-        table_path = getattr(self._table, "table_path", None)
-        return f"PaimonDataSource({table_path})"
+        return f"PaimonDataSource({self._table.location()})"
 
     @property
     def schema(self) -> Schema:
@@ -716,14 +710,14 @@ class PaimonDataSource(DataSource):
         partition_key_names = set(self._table.partition_keys)
         return [PartitionField.create(f) for f in self._schema if f.name in partition_key_names]
 
-    def _read_table_for_scan(self) -> FileStoreTable:
+    def _read_table_for_scan(self) -> Table:
         if self._has_blob_columns:
             return self._table.copy({"blob-as-descriptor": "true"})
         return self._table
 
     def _scan_read_builder(
         self,
-        table: FileStoreTable,
+        table: Table,
         read_pushdowns: _ReadPushdownState,
     ) -> Any:
         read_builder = table.new_read_builder()
@@ -765,35 +759,33 @@ class PaimonDataSource(DataSource):
             if self._partition_filter_skips_split(split, pushdowns, pv_cache):
                 continue
 
-            has_deletion_vectors = self._split_has_deletion_vectors(split)
-            has_auth = self._split_has_auth(split)
-            routing = self._reader_routing(
-                raw_convertible=split.raw_convertible,
-                has_deletion_vectors=has_deletion_vectors,
-                has_auth=has_auth,
-            )
-
-            native_files = (
-                split.files
-                if routing.use_native_reader
-                else self._blob_table_native_files(
-                    split.files, read_pushdowns.task_columns, has_deletion_vectors,
-                    has_auth,
-                )
-            )
-            if native_files is not None and self._has_incompatible_file_schema(
-                read_table,
-                [data_file.schema_id for data_file in native_files],
-                read_pushdowns.task_columns,
-                schema_incompatibility_cache,
-            ):
-                native_files = None
+            # Only DataSplit describes physical Paimon files. All other splits,
+            # including authorization wrappers, belong to the table's reader.
+            native_files = None
+            if isinstance(split, DataSplit):
+                has_deletion_vectors = self._split_has_deletion_vectors(split)
+                has_auth = self._split_has_auth(split)
                 routing = self._reader_routing(
                     raw_convertible=split.raw_convertible,
                     has_deletion_vectors=has_deletion_vectors,
                     has_auth=has_auth,
-                    has_incompatible_schema=True,
                 )
+
+                native_files = (
+                    split.files
+                    if routing.use_native_reader
+                    else self._blob_table_native_files(
+                        split.files, read_pushdowns.task_columns, has_deletion_vectors,
+                        has_auth,
+                    )
+                )
+                if native_files is not None and self._has_incompatible_file_schema(
+                    read_table,
+                    [data_file.schema_id for data_file in native_files],
+                    read_pushdowns.task_columns,
+                    schema_incompatibility_cache,
+                ):
+                    native_files = None
 
             if native_files is not None:
                 task_schema = (
@@ -817,26 +809,38 @@ class PaimonDataSource(DataSource):
                         storage_config=self._storage_config,
                     )
             else:
-                logger.debug(
-                    "Split with %d files using pypaimon fallback (%s).",
-                    len(split.files),
-                    routing.fallback_reason,
-                )
+                task_columns = read_pushdowns.task_columns
+                read_columns = read_pushdowns.read_columns
+                partition_filter = None
+                if not isinstance(split, DataSplit):
+                    # Daft binds residual expressions to positions in the source schema.
+                    if task_columns is not None:
+                        task_columns = [field.name for field in self._schema if field.name in task_columns]
+                    # Legacy format files may lack the partition directory. Evaluate
+                    # the partition predicate on their rows before projecting columns.
+                    if (read_table.partition_keys and pushdowns.partition_filters is not None
+                            and self._needs_row_partition_filter(split)):
+                        partition_filter = pushdowns.partition_filters
+                        if read_columns is not None:
+                            read_columns = self._append_existing_columns(
+                                read_table, list(read_columns), set(read_table.partition_keys))
                 yield _PaimonPKSplitTask(
                     self._table_catalog_options,
                     self._table_identifier,
                     self._table_path,
                     _extract_table_options(read_table),
                     split,
-                    self._project_schema(read_pushdowns.task_columns),
-                    read_pushdowns.read_columns,
+                    self._project_schema(task_columns),
+                    read_columns,
                     read_pushdowns.source_limit,
                     read_pushdowns.reader_predicate,
-                    read_pushdowns.task_columns,
+                    task_columns,
                     self._scalar_blob_column_names,
                     self._explicit_io_config_bytes,
                     self._array_blob_column_names,
                     self._map_blob_column_names,
+                    pinned_view=_pinned_view(read_table),
+                    partition_filter=partition_filter,
                 )
 
     def explain_scan(self, pushdowns: Pushdowns, verbose: bool = False) -> PaimonScanExplain:
@@ -1037,20 +1041,20 @@ class PaimonDataSource(DataSource):
             blob_column_names,
             self._table.partition_keys,
             lambda schema_id: (
-                self._table.table_schema
-                if schema_id == self._table.table_schema.id
-                else self._table.schema_manager.get_schema(schema_id)
+                self._table.schema()
+                if schema_id == self._table.schema().id
+                else self._table.metadata_reader().schema(schema_id)
             ),
         )
 
     @staticmethod
     def _has_incompatible_file_schema(
-        table: FileStoreTable,
+        table: Table,
         schema_ids: list[int],
         task_columns: list[str] | None,
         cache: dict[int, bool],
     ) -> bool:
-        current_schema = table.table_schema
+        current_schema = table.schema()
         if task_columns is None:
             current_fields = current_schema.fields
         else:
@@ -1065,7 +1069,7 @@ class PaimonDataSource(DataSource):
                 file_schema = (
                     current_schema
                     if schema_id == current_schema.id
-                    else table.schema_manager.get_schema(schema_id)
+                    else table.metadata_reader().schema(schema_id)
                 )
                 cache[schema_id] = not _native_read_fields_compatible(
                     file_schema.fields,
@@ -1155,14 +1159,38 @@ class PaimonDataSource(DataSource):
 
     def _build_partition_values(self, split: Split) -> daft.recordbatch.RecordBatch | None:
         """Build a single-row RecordBatch encoding the partition values for a split."""
-        return self._build_partition_values_from_dict(split.partition.to_dict())
+        return self._partition_values(split, {})
+
+    def _needs_row_partition_filter(self, split: Split) -> bool:
+        # Legacy format files may have no partition directory, or store the
+        # literal default partition name in a column. Check their actual rows.
+        partition = split.partition
+        if not isinstance(partition, dict):
+            return partition is None
+        types = self._partition_field_arrow_types
+        # A binary directory is a Python representation and TIME cannot be
+        # recovered from directory text at the original precision.
+        return (len(partition) < len(types) or None in partition.values()
+                or any(pa.types.is_binary(t) or pa.types.is_large_binary(t) or pa.types.is_time(t)
+                       for t in types.values()))
 
     def _partition_values(
         self,
         split: Split,
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None],
     ) -> RecordBatch | None:
-        return self._partition_values_from_dict(split.partition.to_dict(), pv_cache)
+        partition = split.partition
+        if self._needs_row_partition_filter(split):
+            return None
+        if isinstance(partition, dict):
+            # Format splits carry directory values as strings.
+            partition = {
+                name: pa.scalar(value).cast(self._partition_field_arrow_types[name]).as_py()
+                for name, value in partition.items()
+            }
+        else:
+            partition = partition.to_dict()
+        return self._partition_values_from_dict(partition, pv_cache)
 
     def _partition_values_from_dict(
         self,
@@ -1179,10 +1207,9 @@ class PaimonDataSource(DataSource):
             return None
 
         arrays: dict[str, daft.Series] = {}
-        for pfield in self._table.partition_keys_fields:
-            value = partition_dict.get(pfield.name)
-            arrow_type = self._partition_field_arrow_types[pfield.name]
-            arrays[pfield.name] = daft.Series.from_arrow(pa.array([value], type=arrow_type), name=pfield.name)
+        for name, arrow_type in self._partition_field_arrow_types.items():
+            value = partition_dict.get(name)
+            arrays[name] = daft.Series.from_arrow(pa.array([value], type=arrow_type), name=name)
 
         if not arrays:
             return None
@@ -1196,7 +1223,7 @@ class PaimonDataSource(DataSource):
 
     def _task_columns(
         self,
-        table: FileStoreTable,
+        table: Table,
         output_columns: list[str] | None,
         pushdowns: Pushdowns,
     ) -> list[str] | None:
@@ -1210,7 +1237,7 @@ class PaimonDataSource(DataSource):
 
     def _fallback_read_columns(
         self,
-        table: FileStoreTable,
+        table: Table,
         task_columns: list[str] | None,
         paimon_predicate: Predicate | None,
     ) -> list[str] | None:
@@ -1227,7 +1254,7 @@ class PaimonDataSource(DataSource):
 
     @staticmethod
     def _append_existing_columns(
-        table: FileStoreTable,
+        table: Table,
         columns: list[str],
         required_fields: set[str],
     ) -> list[str]:
@@ -1251,7 +1278,7 @@ class PaimonDataSource(DataSource):
 
     def _read_pushdown_state(
         self,
-        table: FileStoreTable,
+        table: Table,
         pushdowns: Pushdowns,
     ) -> _ReadPushdownState:
         reader_predicate, filters_consumed = self._pushdown_filter_state(pushdowns)

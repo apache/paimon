@@ -27,20 +27,20 @@ from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.execution.native.read.system_table import try_read_native_system_table
 
 
-def _table(name='files', enabled=True):
+def _table(name='files'):
     return SimpleNamespace(
-        base_table=SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: enabled)),
+        base_table=SimpleNamespace(),
         system_table_name=lambda: name,
         row_type=lambda: RowType(False, [DataField(0, 'id', AtomicType('INT', nullable=False))]))
 
 
-@pytest.mark.parametrize('reason', ['disabled', 'old-binding', 'custom-io', 'unknown-table'])
+@pytest.mark.parametrize('reason', ['python-table', 'missing-runtime', 'unknown-table'])
 def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
-    table = _table('unknown' if reason == 'unknown-table' else 'files', enabled=reason != 'disabled')
+    table = _table('unknown' if reason == 'unknown-table' else 'files')
     with patch('pypaimon.execution.native.read.system_table.native_runtime_available',
-               return_value=reason != 'old-binding'):
-        with patch('pypaimon.execution.native.read.system_table._rest_catalog_supported',
-                   return_value=reason != 'custom-io'):
+               return_value=reason != 'missing-runtime'):
+        with patch('pypaimon.execution.native.read.system_table.is_rust_table',
+                   return_value=reason != 'python-table'):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
                 assert try_read_native_system_table(table) is None
                 create.assert_not_called()
@@ -48,7 +48,7 @@ def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
 
 def _read_with_native_result(result=None, error=None):
     with patch('pypaimon.execution.native.read.system_table.native_runtime_available', return_value=True):
-        with patch('pypaimon.execution.native.read.system_table._rest_catalog_supported', return_value=True):
+        with patch('pypaimon.execution.native.read.system_table.is_rust_table', return_value=True):
             with patch('pypaimon.execution.native.read.system_table._native_table') as create:
                 read = create.return_value.new_system_read.return_value.read
                 read.return_value = result

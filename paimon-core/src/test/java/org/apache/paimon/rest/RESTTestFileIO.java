@@ -120,10 +120,9 @@ public class RESTTestFileIO extends LocalFileIO {
         String basePath = dataPath.replaceAll(RESTFileIOTestLoader.SCHEME + "://", "");
         String filePath = path.toString().split(":")[1].replaceAll(basePath, "");
         String[] paths = filePath.split("/");
-        String database = paths[0].replaceAll("\\.db", "");
+        String database = paths[0].replaceFirst("\\.db$", "");
         String table = paths[1];
         return DataTokenStore.getDataToken(
-                options.get(CatalogOptions.WAREHOUSE.key()),
-                Identifier.create(database, table).getFullName());
+                options.get(CatalogOptions.WAREHOUSE.key()), Identifier.create(database, table));
     }
 }

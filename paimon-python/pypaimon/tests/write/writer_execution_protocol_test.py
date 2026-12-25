@@ -82,7 +82,7 @@ def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(
         writer = NativeTableWrite(table, 'writer', None, stream, core)
         assert type(writer) is (NativeStreamTableWrite if stream else NativeBatchTableWrite)
         assert isinstance(writer, NativeTableWrite)
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         writer.close()
     core.close.assert_called_once_with()
 

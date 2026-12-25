@@ -41,7 +41,6 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
-import org.apache.paimon.table.source.TableRead;
 
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.Source;
@@ -128,7 +127,7 @@ public class IndexQuerySourceTest extends DataEvolutionTestBase {
     public void testReaderRestoresIndexQuerySplitAndPosition() throws Exception {
         FileStoreTable table = distributedTable(indexedTable());
         FileStoreSourceSplit split = plan(table, FlinkConnectorOptions.SplitAssignMode.FAIR).get(0);
-        List<Integer> complete = readSplit(readBuilder(table).newRead(), split);
+        List<Integer> complete = readSplit(readBuilder(table), split);
         // Flink checkpoints candidate rows before applying the residual filter downstream.
         assertThat(complete).hasSize(100).startsWith(0).endsWith(99);
         FileStoreSourceSplit checkpoint = split.updateWithRecordsToSkip(7);
@@ -137,7 +136,7 @@ public class IndexQuerySourceTest extends DataEvolutionTestBase {
                 serializer.deserialize(serializer.getVersion(), serializer.serialize(checkpoint));
         assertThat(restored).isEqualTo(checkpoint);
         assertThat(restored.split()).isInstanceOf(IndexQuerySplit.class);
-        assertThat(readSplit(readBuilder(table).newRead(), restored))
+        assertThat(readSplit(readBuilder(table), restored))
                 .containsExactlyElementsOf(complete.subList(7, complete.size()));
     }
 
@@ -234,15 +233,16 @@ public class IndexQuerySourceTest extends DataEvolutionTestBase {
         }
     }
 
-    private List<Integer> readSplit(TableRead read, FileStoreSourceSplit split) throws Exception {
+    private List<Integer> readSplit(ReadBuilder builder, FileStoreSourceSplit split)
+            throws Exception {
         List<Integer> result = new ArrayList<>();
         try (FileStoreSourceSplitReader reader =
                 new FileStoreSourceSplitReader(
-                        read,
+                        builder.newRead(),
                         null,
                         new FileStoreSourceReaderMetrics(
                                 new FileStoreSourceReaderTest.DummyMetricGroup()),
-                        null,
+                        builder.readType(),
                         false)) {
             reader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(split)));
             boolean finished = false;

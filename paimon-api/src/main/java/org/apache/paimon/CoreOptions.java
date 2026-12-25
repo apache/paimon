@@ -1373,14 +1373,44 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Optional tag name used in case of \"from-snapshot\" scan mode.");
 
-    @ExcludeFromDocumentation("Internal use only")
     public static final ConfigOption<String> SCAN_VERSION =
             key("scan.version")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Specify the time travel version string used in 'VERSION AS OF' syntax. "
-                                    + "We will use tag when both tag and snapshot of that version exist.");
+                            "Specify the version to read for time travel, as in 'VERSION AS OF'. "
+                                    + "Use a tag name, a snapshot ID, or a watermark such as 'watermark-123'. "
+                                    + "A matching tag takes precedence.");
+
+    /** Point-in-time selectors are supplied dynamically for each read. */
+    public static final List<ConfigOption<?>> TIME_TRAVEL_OPTIONS =
+            Collections.unmodifiableList(
+                    Arrays.asList(
+                            SCAN_SNAPSHOT_ID,
+                            SCAN_TAG_NAME,
+                            SCAN_WATERMARK,
+                            SCAN_TIMESTAMP,
+                            SCAN_TIMESTAMP_MILLIS,
+                            SCAN_VERSION));
+
+    /** Includes legacy spellings so that pinning a read clears every selector. */
+    public static final Set<String> TIME_TRAVEL_KEYS;
+
+    static {
+        Set<String> keys = new HashSet<>();
+        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+            keys.add(option.key());
+            option.fallbackKeys().forEach(alias -> keys.add(alias.getKey()));
+        }
+        TIME_TRAVEL_KEYS = Collections.unmodifiableSet(keys);
+    }
+
+    public static void validateSchemaOption(String key) {
+        checkArgument(
+                !TIME_TRAVEL_KEYS.contains(key),
+                "Option '%s' can only be used as a dynamic option and cannot be stored in the table schema.",
+                key);
+    }
 
     public static final ConfigOption<Long> SCAN_BOUNDED_WATERMARK =
             key("scan.bounded.watermark")
@@ -2873,13 +2903,22 @@ public class CoreOptions implements Serializable {
     public static final ConfigOption<Double> BLOB_COMPACTION_DELETE_RATIO_THRESHOLD =
             key("blob-compaction.delete-ratio-threshold")
                     .doubleType()
-                    .defaultValue(0.3d)
+                    .defaultValue(0.2d)
                     .withDescription(
-                            "Minimum fraction of deleted rows that triggers a single-file rewrite "
-                                    + "when blob-compaction.remove-deleted-payloads is enabled. "
-                                    + "The calculation excludes rows whose payloads were already "
-                                    + "removed. Multi-file merges remove deleted payloads even "
-                                    + "below this threshold. "
+                            "Minimum fraction of deleted rows that triggers blob deletion-vector "
+                                    + "reclamation when blob-compaction.remove-deleted-payloads is "
+                                    + "enabled. The calculation excludes rows whose payloads were "
+                                    + "already removed. When a blob column's files contiguously "
+                                    + "align with a normal data file's row-ID range and "
+                                    + "deletion-vector cardinality metadata is available, planning "
+                                    + "first screens the normal file as a whole against this "
+                                    + "threshold without reading physical deletion-vector bitmaps "
+                                    + "(so standalone reclamation starts once the aligned anchor "
+                                    + "group reaches the threshold), and the worker then "
+                                    + "re-evaluates each individual blob file against this "
+                                    + "threshold using its exact deletion count. Otherwise, "
+                                    + "planning evaluates each blob file directly. Multi-file "
+                                    + "merges remove deleted payloads even below this threshold. "
                                     + "Must be finite and in (0.0, 1.0].");
 
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =

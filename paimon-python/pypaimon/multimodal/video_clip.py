@@ -144,7 +144,7 @@ class VideoClip:
         if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
             raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
         _validate_extent(descriptor)
-        self.table_root = str(table.table_path)
+        self.table_root = str(table.location())
         self.file_io = table.file_io
         table_relative_path(self.table_root, descriptor.uri)
         self.first_frame = descriptor

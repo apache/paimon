@@ -33,6 +33,8 @@ import org.apache.paimon.management.RowFilter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.requests.CreateModelRequest;
 import org.apache.paimon.rest.responses.ErrorResponse;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.view.SemanticViewDefinition;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
@@ -320,6 +322,7 @@ class RESTApiCoverageTest {
         arguments.put(List.class, Collections.emptyList());
         arguments.put(Map.class, Collections.emptyMap());
         arguments.put(Identifier.class, Identifier.create("db", "t"));
+        arguments.put(Schema.class, Schema.newBuilder().column("id", DataTypes.INT()).build());
         arguments.put(
                 CreateModelRequest.class,
                 new CreateModelRequest(

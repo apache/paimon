@@ -43,7 +43,8 @@ class BinaryRowTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        # This fixture rewrites Python manifest entries in place after a scan.
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, 'native.enabled': False})
         cls.catalog.create_database('default', False)
         pa_schema = pa.schema([
             pa.field('f0', pa.int64(), nullable=False),

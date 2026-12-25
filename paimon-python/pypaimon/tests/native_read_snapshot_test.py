@@ -221,15 +221,45 @@ def test_missing_index_preserves_native_error_without_retry(rest_catalog, family
     assert hybrid.indexes._ids(table) == list(range(8))
 
 
-def test_snapshot_json_binding_requires_java_snapshot_metadata(rest_catalog):
-    from pypaimon.execution.native.table import (_native_table)
+def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
+    catalog, _ = rest_catalog
+    table = hybrid._table(catalog).copy({'scan.file-creation-time-millis': '4102444800000'})
+    snapshot = table.latest_snapshot()
+    window = table.copy_with_snapshot(snapshot)
+    _, full = table.metadata_reader().snapshot_view(snapshot.id)
+    restored = full.metadata_reader().pinned_view().restore(table)
+
+    assert window._native_table() is full._native_table() is table._native_table()
+    assert full.schema().options == table.schema().options
+    assert hybrid.indexes._ids(window) == []
+    assert hybrid.indexes._ids(full) == list(range(8))
+    assert hybrid.indexes._ids(restored) == list(range(8))
+    assert hybrid.indexes._ids(table) == []
+
+
+def test_snapshot_selection_is_local_to_each_read(rest_catalog):
+    from pypaimon.execution.native.read.builder import _native_read_builder
+
     catalog, _ = rest_catalog
     table = hybrid._table(catalog)
-    with pytest.raises(ValueError, match='Invalid snapshot JSON'):
-        _native_table(table).copy_with_pinned_snapshot('{}')
-    with pytest.raises(ValueError, match='Invalid snapshot JSON'):
-        _native_table(table).copy_with_pinned_snapshot('not json')
-    assert hybrid.indexes._ids(table) == list(range(8))
+    head = table.latest_snapshot()
+    fixed = table.copy_with_snapshot(head)
+    empty = table.copy_with_snapshot(None)
+    hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
+
+    native = table._native_table()
+    assert fixed._native_table() is native
+    assert empty._native_table() is native
+    assert _native_read_builder(fixed).new_scan().plan().snapshot_id() == head.id
+    assert _native_read_builder(empty).new_scan().plan().snapshot_id() is None
+    assert native.new_read_builder().new_scan().plan().snapshot_id() > head.id
+
+
+@pytest.mark.parametrize('value', ['{}', 'not json'])
+def test_snapshot_json_binding_requires_java_snapshot_metadata(value):
+    from pypaimon_rust.datafusion import Snapshot
+    with pytest.raises(ValueError, match='Invalid snapshot metadata'):
+        Snapshot._from_json(value)
 
 
 @pytest.mark.parametrize('view', ['empty', 'tag'])

@@ -57,9 +57,7 @@ def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_p
             factory = None if setter.endswith('none') else Factory()
             assert writer.with_blob_uri_reader_factory(factory) is writer
             core.with_blob_uri_reader_factory.assert_called_once_with(factory)
-        with pytest.raises(RuntimeError, match='Cannot switch'):
-            writer._switch_to_python()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     finally:
         writer.close()
 
@@ -80,7 +78,8 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
         getattr(writer, method)(previous)
         getattr(core, method).reset_mock()
         getattr(core, method).side_effect = error
-        with patch.object(writer, '_new_python_writer', side_effect=AssertionError('Python fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python fallback')):
             with pytest.raises(RuntimeError if state_error else ValueError, match=message) as raised:
                 getattr(writer, method)(replacement)
         if state_error:
@@ -88,7 +87,7 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
         else:
             assert raised.value is error
         getattr(core, method).assert_called_once()
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         attribute = '_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
         assert getattr(writer._execution, attribute) is previous
     finally:
@@ -158,8 +157,9 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
         writer.with_blob_uri_reader_factory(factory)
         with ExitStack() as guards:
             if native:
-                guards.enter_context(patch.object(writer, '_new_python_writer',
-                                                  side_effect=AssertionError('Python writer fallback')))
+                guards.enter_context(patch(
+                    'pypaimon.write.backend_dispatch.create_python_write',
+                    side_effect=AssertionError('Python writer fallback')))
             writer.write_arrow(pa.Table.from_pylist([
                 dict(id=2, op='+I', payload=BlobDescriptor('custom://source', 6, 7).serialize()),
             ], schema=schema))

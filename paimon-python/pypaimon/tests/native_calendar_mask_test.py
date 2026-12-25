@@ -98,7 +98,7 @@ def test_all_calendar_masks_read_hidden_operands_natively(calendar_table, field,
 
 
 @pytest.mark.parametrize('mode', ['wire', 'setup-failure', 'disable-native'])
-def test_calendar_fallback_keeps_hidden_dependency_and_captured_rule(calendar_table, mode):
+def test_calendar_read_keeps_hidden_dependency_and_captured_rule(calendar_table, mode):
     table, server = calendar_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR_OF_WEEK', 'd', 'DATE')})
@@ -112,16 +112,17 @@ def test_calendar_fallback_keeps_hidden_dependency_and_captured_rule(calendar_ta
         splits = scan.plan().splits()
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     if mode == 'wire':
-        splits = [deserialize_split_v1(serialize_split_v1(split), []) for split in splits]
+        splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
+                  for split in splits]
     if mode == 'disable-native':
         builder = (table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(['id'])
                    .with_filter(PredicateBuilder(table.fields).equal('n', 2025)).with_limit(1))
     if mode == 'setup-failure':
         with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
-            rows = builder.new_read().to_arrow(splits).to_pylist()
-    else:
-        rows = builder.new_read().to_arrow(splits).to_pylist()
-    assert rows == [{'id': 2}]
+            with pytest.raises(RuntimeError, match='setup failed'):
+                builder.new_read().to_arrow(splits)
+        return
+    assert builder.new_read().to_arrow(splits).to_pylist() == [{'id': 2}]
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -130,7 +131,7 @@ def test_calendar_mask_cannot_expose_another_masked_operand(calendar_table, nati
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR', 'd', 'DATE'), 'd': json.dumps({'name': 'NULL'})})
     table = table.copy({'scan.native-plan.enabled': str(native).lower()})
-    with pytest.raises(ValueError, match="masked too"):
+    with pytest.raises((ValueError, NotImplementedError), match="masked too"):
         table.new_read_builder().with_projection(['n']).new_scan().plan()
 
 
@@ -140,7 +141,7 @@ def test_stale_calendar_operand_fails_closed(calendar_table, native):
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR', 'missing', 'DATE')})
     table = table.copy({'scan.native-plan.enabled': str(native).lower()})
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises((ValueError, NotImplementedError), match="missing"):
         table.new_read_builder().with_projection(['n']).new_scan().plan()
 
 

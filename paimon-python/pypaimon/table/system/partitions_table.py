@@ -22,10 +22,7 @@ from typing import List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.files_table import _render_object, _render_value
 from pypaimon.table.system.system_table import (
@@ -68,7 +65,7 @@ class PartitionsTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["partition"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
@@ -76,11 +73,7 @@ class PartitionsTable(SystemTable):
         if snapshot is None:
             return self._empty_table()
 
-        manifest_list_manager = ManifestListManager(self.base_table)
-        manifest_files = manifest_list_manager.read_all(snapshot)
-        manifest_file_manager = ManifestFileManager(self.base_table)
-        entries = manifest_file_manager.read_entries_parallel(
-            manifest_files, drop_stats=True)
+        entries = self.base_table.manifest_file_reader().read_snapshot(snapshot, drop_stats=True)
         deleted_record_counts = self._deleted_record_counts(snapshot)
 
         partition_map: dict = {}
@@ -157,13 +150,11 @@ class PartitionsTable(SystemTable):
         if not self.base_table.options.deletion_vectors_enabled(False):
             return {}
 
-        entries = IndexFileHandler(self.base_table).scan(
-            snapshot,
-            lambda entry: entry.kind == 0 and entry.index_file.index_type
-            == IndexManifestFile.DELETION_VECTORS_INDEX,
-        )
+        entries = self.base_table.index_manifest_file_reader().read_snapshot(snapshot)
         result = {}
         for entry in entries:
+            if entry.kind != 0 or entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:
+                continue
             partition_key = bytes(GenericRowSerializer.to_bytes(entry.partition))
             if partition_key in result and result[partition_key] is None:
                 continue

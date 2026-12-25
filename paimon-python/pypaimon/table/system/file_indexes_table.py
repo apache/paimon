@@ -27,8 +27,6 @@ import pyarrow
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.index.file_index_format import read_file_index_metadata
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser, RowType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.system.files_table import _metadata_file_path, _render_partition
@@ -102,7 +100,7 @@ class FileIndexesTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["file_path", "column_name", "index_type"]
 
     def _with_scan_filter(self, predicate: Predicate) -> "FileIndexesTable":
@@ -118,8 +116,7 @@ class FileIndexesTable(SystemTable):
         columns = {name: [] for name in schema.names}
         snapshot = metadata_snapshot(self.base_table)
         if snapshot is not None:
-            manifests = ManifestListManager(self.base_table).read_all(snapshot)
-            entries = ManifestFileManager(self.base_table).read_entries_parallel(manifests)
+            entries = self.base_table.manifest_file_reader().read_snapshot(snapshot)
             for entry in entries:
                 for row in self._index_rows(entry):
                     for column, value in zip(columns.values(), row):

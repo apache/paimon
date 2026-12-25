@@ -77,30 +77,22 @@ def list_partitions_from_file_system(
     endpoint.
     """
     from pypaimon.api.api_response import PagedList, Partition
-    from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.table.row.generic_row import GenericRowSerializer
 
-    snapshot = table.snapshot_manager().get_latest_snapshot()
+    snapshot = table.latest_snapshot()
     if snapshot is None:
         return PagedList(elements=[])
 
-    # Read all manifest entries (ADD - DELETE merged) and group by partition.
-    manifest_list_manager = ManifestListManager(table)
-    manifest_file_manager = ManifestFileManager(table)
-    manifest_files = manifest_list_manager.read_all(snapshot)
-    entries = manifest_file_manager.read_entries_parallel(manifest_files, drop_stats=True)
+    entries = table.manifest_file_reader().read_snapshot(snapshot)
+    metadata = table.metadata_reader()
 
     partition_map = {}  # serialized partition row -> aggregated stats
-    path_factory = table.path_factory()
     for entry in entries:
         partition_key = GenericRowSerializer.to_bytes(entry.partition)
 
         if partition_key not in partition_map:
             partition_map[partition_key] = {
-                'spec': dict(zip(
-                    table.partition_keys,
-                    path_factory._canonical_partition(tuple(entry.partition.values)))),
+                'spec': metadata.partition_spec(entry.partition),
                 'record_count': 0,
                 'file_size_in_bytes': 0,
                 'file_count': 0,
@@ -132,6 +124,10 @@ def list_partitions_from_file_system(
         for _, stats in sorted_partitions
     ]
 
+    return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
+
+
+def _page_partitions(partitions, max_results, page_token, partition_name_pattern):
     # Apply pattern filter with proper regex escaping.
     if partition_name_pattern:
         # Escape special regex chars except '*', then replace '*' with '.*'.
@@ -160,4 +156,4 @@ def list_partitions_from_file_system(
     if max_results is not None and end_index < len(partitions):
         next_page_token = str(end_index)
 
-    return PagedList(elements=result_partitions, next_page_token=next_page_token)
+    return _responses.PagedList(elements=result_partitions, next_page_token=next_page_token)

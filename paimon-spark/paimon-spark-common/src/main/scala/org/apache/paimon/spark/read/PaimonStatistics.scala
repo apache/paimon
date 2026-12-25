@@ -26,7 +26,7 @@ import org.apache.paimon.stats
 import org.apache.paimon.stats.ColStats
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.Split
-import org.apache.paimon.types.{DataField, DataType, DataTypeFamily, RowType}
+import org.apache.paimon.types.{DataField, DataType, DataTypeChecks, DataTypeFamily, RowType}
 import org.apache.paimon.types.DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
 
 import org.apache.spark.sql.PaimonUtils
@@ -170,6 +170,10 @@ case class PaimonStatistics(
       dataType: DataType,
       paimonColStats: ColStats[_],
       tableRows: OptionalLong): Option[ColumnStat] = {
+    // Numeric bounds do not describe the string order Spark sees for wide decimals.
+    if (DataTypeChecks.isDecimal256(dataType)) {
+      return None
+    }
     val stringOrBinary =
       dataType.isAnyOf(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)
     if (!statsMatchSnapshot) {

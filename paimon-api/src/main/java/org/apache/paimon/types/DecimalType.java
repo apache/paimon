@@ -36,7 +36,9 @@ public class DecimalType extends DataType {
 
     public static final int MIN_PRECISION = 1;
 
-    public static final int MAX_PRECISION = 38;
+    public static final int MAX_DECIMAL128_PRECISION = 38;
+
+    public static final int MAX_PRECISION = 76;
 
     public static final int DEFAULT_PRECISION = 10;
 
@@ -90,7 +92,15 @@ public class DecimalType extends DataType {
 
     @Override
     public int defaultSize() {
-        return isCompact(precision) ? 8 : 16;
+        return storageSize(precision);
+    }
+
+    /** Bytes reserved for a decimal in a binary row or array, including space for updates. */
+    public static int storageSize(int precision) {
+        if (isCompact(precision)) {
+            return Long.BYTES;
+        }
+        return precision <= MAX_DECIMAL128_PRECISION ? 16 : 32;
     }
 
     @Override

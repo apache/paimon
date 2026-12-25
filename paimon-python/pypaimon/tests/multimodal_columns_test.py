@@ -960,8 +960,8 @@ def test_row_id_updates_reject_stale_schema_before_staging(frames, row_count, me
     assert current.raw_table.snapshot_manager().get_latest_snapshot().schema_id == raw.table_schema.id
     data = pa.table({"_ROW_ID": pa.array([0][:row_count], type=pa.int64()),
                      "label": pa.array(["new"][:row_count], type=pa.string())})
-    with patch("pypaimon.table.file_store_table.FileStoreTable.new_batch_write_builder",
-               side_effect=AssertionError("must not stage files")):
+    with patch.object(type(frames.raw_table), "new_batch_write_builder",
+                      side_effect=AssertionError("must not stage files")):
         with pytest.raises(ValueError, match="schema has changed.*Reopen"):
             if method == "batch":
                 table.update_columns_by_row_id(data, columns=["label"])
@@ -987,8 +987,8 @@ def test_row_id_updates_reject_stale_schema_before_staging(frames, row_count, me
 def test_row_id_updates_do_not_write_if_schema_lookup_fails(frames, method):
     snapshot, files = _snapshot(frames), set(_files(frames))
     with patch.object(frames.catalog, "get_table", side_effect=OSError("schema lookup failed")):
-        with patch("pypaimon.table.file_store_table.FileStoreTable.new_batch_write_builder",
-                   side_effect=AssertionError("must not stage files")):
+        with patch.object(type(frames.raw_table), "new_batch_write_builder",
+                          side_effect=AssertionError("must not stage files")):
             with pytest.raises(OSError, match="schema lookup failed"):
                 if method == "batch":
                     frames.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["new"]}), columns=["label"])
@@ -1006,14 +1006,14 @@ def test_update_columns_by_row_id_checks_current_branch_schema_and_keeps_dynamic
     frames.catalog.create_tag(frames.identifier, "base", _snapshot(frames))
     frames.catalog.create_branch(frames.identifier, "dev", tag_name="base")
     frames.catalog.alter_table(frames.identifier, [SchemaChange.add_column("score", AtomicType("INT"))])
-    table = connection.get_table(frames.identifier + "$branch_dev").copy({"write.native.enabled": "false"})
+    table = connection.get_table(frames.identifier + "$branch_dev").copy({"read.batch-size": "12"})
     raw = table.raw_table
     assert raw.table_schema.id != connection.get_table(frames.identifier).raw_table.table_schema.id
     result = table.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["branch"]}), columns=["label"])
     assert result.updated_rows == 1
     assert result.schema_id == raw.table_schema.id
     assert table.raw_table is raw
-    assert not raw.options.native_write_enabled()
+    assert raw.options.read_batch_size() == 12
     assert _rows(connection.get_table(table.identifier), ["id", "label"]) == [
         {"id": i, "label": "branch" if i == 0 else "old"} for i in range(5)]
     assert connection.get_table(frames.identifier).scan().select(["label"]).to_list() == [{"label": "old"}] * 5
@@ -1042,8 +1042,8 @@ def test_row_id_updates_reject_recreated_branch_with_same_schema_id_and_differen
     assert [field.type for field in stale.raw_table.fields] == [field.type for field in current.raw_table.fields]
     assert stale.raw_table.field_dict["label"].id != current.raw_table.field_dict["label"].id
     snapshot, files = _snapshot(current), set(_files(current))
-    with patch("pypaimon.table.file_store_table.FileStoreTable.new_batch_write_builder",
-               side_effect=AssertionError("must not stage files")):
+    with patch.object(type(frames.raw_table), "new_batch_write_builder",
+                      side_effect=AssertionError("must not stage files")):
         with pytest.raises(ValueError, match="schema has changed.*Reopen"):
             if method == "batch":
                 stale.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["new"]}), columns=["label"])

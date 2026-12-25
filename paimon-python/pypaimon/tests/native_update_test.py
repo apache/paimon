@@ -492,15 +492,17 @@ def test_native_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot.commit_identifier == 77
 
-    # If the core operation is unavailable, fall back for the whole upsert.
-    # No private matcher can leave Python coordinating native result indices.
+    # An unsupported native upsert must leave the snapshot unchanged.
     builder = table.new_batch_write_builder()
-    fallback_updates = pa.Table.from_pydict({
+    more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
     with patch('pypaimon.execution.native.write.native_update.create_native_upsert', return_value=None), \
             patch('pypaimon.execution.native.write.native_update.create_native_update', return_value=None):
-        messages = builder.new_update().upsert_by_arrow_with_key(fallback_updates, ['id'])
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+    assert table.snapshot_manager().get_latest_snapshot().id == snapshot.id
+    messages = builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
     builder.new_commit().commit(messages)
     read_builder = table.new_read_builder()
     actual = read_builder.new_read().to_arrow(
@@ -520,7 +522,7 @@ def test_native_upsert_matches_duplicate_source_and_target_keys(tmp_path):
             patch.object(PythonTableUpsert, '_upsert_row_partition',
                          side_effect=AssertionError('retried as Python row upsert')):
         with pytest.raises(RuntimeError, match='core upsert failed'):
-            builder.new_update().upsert_by_arrow_with_key(fallback_updates, ['id'])
+            builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
         with pytest.raises(RuntimeError, match='core upsert failed'):
             builder.new_update().upsert_by_key([GenericRow([2, 27], table.fields)], ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot_id

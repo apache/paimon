@@ -92,7 +92,7 @@ def test_collection_blob_write_cross_reads_and_rolls(tmp_path, native_write, ext
                 for reader in (False, True):
                     assert _read(table, planner, reader) == expected
             if native_write:
-                assert writer._python_writer is None
+                assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()

@@ -27,7 +27,6 @@ import pytest
 
 from pypaimon.execution.native.read.native_search_plan import NativeSearchRead
 from pypaimon.execution.native.read.search_execution import native_task_executor
-from pypaimon.table.source.search_dispatch import _BatchSearchRead, _SplitSearchRead
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 
@@ -86,9 +85,7 @@ def test_native_search_schedules_opaque_tasks_without_constructing_python_reader
         return [result, result] if family == 'batch' else result
 
     core_read = SimpleNamespace(_read_plan_with_executor=read, _read_batch_plan_with_executor=read)
-    native = NativeSearchRead(table, core_read, False, full_text=family == 'full-text', batch=family == 'batch')
-    python_factory = Mock(side_effect=AssertionError('Python executor was constructed'))
-    reader = (_BatchSearchRead if family == 'batch' else _SplitSearchRead)(native, python_factory)
+    reader = NativeSearchRead(table, core_read, False, full_text=family == 'full-text', batch=family == 'batch')
 
     def execute_task(payload, shared):
         assert shared == b'shared-context'
@@ -104,7 +101,6 @@ def test_native_search_schedules_opaque_tasks_without_constructing_python_reader
     assert all(task.context is executor.tasks[0].context for task in executor.tasks)
     assert executor.tasks[0].context == (table, b'shared-context')
     assert executor.closed == 1
-    python_factory.assert_not_called()
 
 
 @pytest.mark.parametrize('values', [[], [(1, b'wrong-order')], [(0, b'ok'), (0, b'duplicate')]])
@@ -135,13 +131,13 @@ def test_scheduler_cancellation_is_not_replaced_by_cleanup_failure_or_python_rep
 
 def test_distributed_native_failure_does_not_start_python_search():
     failure = CancelledError('remote task failed')
-    native = SimpleNamespace(read_plan=Mock(side_effect=failure))
-    fallback = Mock(side_effect=AssertionError('Python search replayed'))
-    reader = _SplitSearchRead(native, fallback)
+    table = SimpleNamespace(options=SimpleNamespace(data_evolution_enabled=lambda: True))
+    native = SimpleNamespace(_read_plan_with_executor=Mock(side_effect=failure))
+    reader = NativeSearchRead(table, native, False)
     with pytest.raises(CancelledError) as caught:
         reader.read_plan(object(), executor=InlineExecutor())
     assert caught.value is failure
-    fallback.assert_not_called()
+    native._read_plan_with_executor.assert_called_once()
 
 
 def test_core_failure_prevents_additional_work_from_its_scheduler_callback():

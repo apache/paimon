@@ -172,19 +172,9 @@ object OptionUtils extends SQLConfHelper with Logging {
       extraOptions.containsKey(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
     ) {
       // VERSION AS OF and TIMESTAMP AS OF replace the session's time travel selection.
-      Seq(
-        CoreOptions.SCAN_MODE,
-        CoreOptions.SCAN_VERSION,
-        CoreOptions.SCAN_SNAPSHOT_ID,
-        CoreOptions.SCAN_TAG_NAME,
-        CoreOptions.SCAN_WATERMARK,
-        CoreOptions.SCAN_TIMESTAMP,
-        CoreOptions.SCAN_TIMESTAMP_MILLIS
-      ).foreach {
-        option =>
-          mergedOptions.remove(option.key())
-          option.fallbackKeys().asScala.foreach(key => mergedOptions.remove(key.getKey))
-      }
+      CoreOptions.TIME_TRAVEL_KEYS.asScala.foreach(mergedOptions.remove)
+      mergedOptions.remove(CoreOptions.SCAN_MODE.key())
+      CoreOptions.SCAN_MODE.fallbackKeys().asScala.foreach(key => mergedOptions.remove(key.getKey))
     }
     mergedOptions.putAll(extraOptions)
     mergedOptions

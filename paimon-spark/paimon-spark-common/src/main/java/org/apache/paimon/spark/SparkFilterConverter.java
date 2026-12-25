@@ -21,6 +21,7 @@ package org.apache.paimon.spark;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.RowType;
 
 import org.apache.spark.sql.sources.AlwaysFalse;
@@ -204,6 +205,10 @@ public class SparkFilterConverter {
     }
 
     public String convertString(String field, Object value) {
+        // Partition specs are strings. The table converts them to the stored partition type.
+        if (value == null || value instanceof String) {
+            return (String) value;
+        }
         Object literal = convertLiteral(field, value);
         return literal == null ? null : literal.toString();
     }
@@ -214,6 +219,9 @@ public class SparkFilterConverter {
         if (index == -1) {
             throw new UnsupportedOperationException(
                     String.format("Nested field '%s' is unsupported.", field));
+        }
+        if (DataTypeChecks.containsDecimal256(rowType.getTypeAt(index))) {
+            throw new UnsupportedOperationException("Decimal field is read as STRING: " + field);
         }
         return index;
     }

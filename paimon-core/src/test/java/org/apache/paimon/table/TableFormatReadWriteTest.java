@@ -26,7 +26,10 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -69,6 +72,28 @@ public class TableFormatReadWriteTest extends TableTestBase {
         testReadWrite("orc");
         testReadWrite("parquet");
         testReadWrite("avro");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "avro", "row"})
+    public void testDecimal256(String format) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("amount", DataTypes.DECIMAL(76, 38))
+                        .option("file.format", format)
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        Table table = catalog.getTable(identifier());
+        BigDecimal unit = BigDecimal.ONE.scaleByPowerOfTen(-38);
+        BigDecimal max = BigDecimal.TEN.pow(38).subtract(unit);
+        InternalRow[] rows = {
+            GenericRow.of(Decimal.fromBigDecimal(max, 76, 38)),
+            GenericRow.of(Decimal.fromBigDecimal(max.negate(), 76, 38)),
+            GenericRow.of(Decimal.fromBigDecimal(unit, 76, 38)),
+            GenericRow.of((Object) null)
+        };
+        write(table, rows);
+        assertThat(read(table)).containsExactlyInAnyOrder(rows);
     }
 
     private void testReadWrite(String format) throws Exception {
