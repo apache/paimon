@@ -304,7 +304,7 @@ class ScanQuery:
         if self._result_factory is not None:
             raise TypeError("to_ray is only supported on scan(), not search queries.")
 
-        read_builder, file_io, visible_columns = self._blob_descriptor_query_read_builder()
+        read_builder, read_table, visible_columns = self._blob_descriptor_query_read_builder()
         plan = read_builder.new_scan().plan()
         ds = read_builder.new_read().to_ray(
             plan.splits(),
@@ -317,7 +317,7 @@ class ScanQuery:
                 _select_arrow_columns,
                 fn_kwargs={"columns": visible_columns},
                 batch_format="pyarrow")
-        setattr(ds, "_paimon_blob_file_io", file_io)
+        setattr(ds, "_paimon_blob_table", read_table)
         setattr(ds, "_paimon_blob_columns", self._readable_blob_columns())
         map_blob_cols, array_blob_cols = self._nested_blob_columns()
         setattr(ds, "_paimon_map_blob_columns", map_blob_cols)
@@ -350,7 +350,7 @@ class ScanQuery:
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        read_builder, materialize = self._prepare_blob_read(columns, parallelism)
+        read_builder, materialize = self._prepare_blob_read(columns, parallelism, stream=True)
         return self._iter_blobs(read_builder, materialize)
 
     @staticmethod
@@ -378,19 +378,19 @@ class ScanQuery:
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
         if projection is None:
-            return read_builder, read_table.file_io, None
+            return read_builder, read_table, None
         internal_column_names = [field.name for field in read_builder._output_fields()]
         visible_columns = self._projected_output_columns(read_table, projection)
         if visible_columns == internal_column_names:
             visible_columns = None
-        return read_builder, read_table.file_io, visible_columns
+        return read_builder, read_table, visible_columns
 
     @staticmethod
     def _projected_output_columns(table, projection):
         builder = table.new_read_builder().with_projection(projection)
         return [field.name for field in builder._output_fields()]
 
-    def _prepare_blob_read(self, columns, parallelism):
+    def _prepare_blob_read(self, columns, parallelism, *, stream=False):
         """Plan the descriptor scan and bind its output positions once for all batches."""
         from pypaimon.common.options.core_options import CoreOptions
         blob_cols = self._resolve_blob_columns(columns)
@@ -409,24 +409,11 @@ class ScanQuery:
 
         def materialize(batch):
             data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
-            bodies = self._fetch_bodies(
-                read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
+            bodies = fetch_blob_bodies(
+                read_table, data, blob_cols, parallelism, map_blob_cols, array_blob_cols, stream=stream)
             return _select_arrow_columns(batch, scalar_indices), bodies
 
         return read_builder, materialize
-
-    @staticmethod
-    def _fetch_bodies(
-            file_io, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=()):
-        # Decode each descriptor to a (uri, offset, length) range and read them all in
-        # one coalesced pass on ``file_io`` -- the read table's FileIO, which already
-        # carries the merged DLF/OSS token. Going through Blob.from_bytes here would
-        # build a BlobRef whose uri_reader re-resolves the URI via
-        # ``FileIO.get(uri, catalog_options)`` off the raw options (no merged token),
-        # failing with "endpoint should be non-empty" / "Init credential failed" unless
-        # the caller also passes fs.oss.* -- which users should not have to.
-        return fetch_blob_bodies(
-            file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
 
     def _nested_blob_columns(self):
         return (

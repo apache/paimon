@@ -30,7 +30,7 @@ from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_blob_uri_reader_test import Factory
 from pypaimon.tests.native_write_routing_test import _table
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeTableWrite
 
 
 pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
@@ -43,7 +43,7 @@ _ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mar
 def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_path, setter):
     table = _table(tmp_path).copy({'rowkind.field': 'value', 'ignore-delete': 'true'})
     core = Mock()
-    writer = NativeTableWrite(table, 'job', None, False, core)
+    writer = NativeBatchTableWrite(table, 'job', None, core)
     try:
         writer.write_arrow(pa.table({'id': pa.array([1], pa.int64()), 'pt': ['a'], 'value': ['-D']}))
         if setter == 'type':
@@ -67,7 +67,7 @@ def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_p
 @pytest.mark.parametrize('state_error', [False, True])
 def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, setter, clear, state_error):
     core = Mock()
-    writer = NativeTableWrite(_table(tmp_path), 'job', None, False, core)
+    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
     previous = (lambda name, value: True) if setter == 'consumer' else Factory()
     replacement = None if clear else ((lambda name, value: False) if setter == 'consumer' else Factory())
     method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
@@ -78,7 +78,7 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
         getattr(writer, method)(previous)
         getattr(core, method).reset_mock()
         getattr(core, method).side_effect = error
-        with patch('pypaimon.write.backend_dispatch.create_python_write',
+        with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python fallback')):
             with pytest.raises(RuntimeError if state_error else ValueError, match=message) as raised:
                 getattr(writer, method)(replacement)
@@ -88,8 +88,6 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
             assert raised.value is error
         getattr(core, method).assert_called_once()
         assert writer._native_writer is not None
-        attribute = '_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
-        assert getattr(writer._execution, attribute) is previous
     finally:
         writer.close()
 
@@ -111,7 +109,7 @@ def test_core_rejection_does_not_change_live_blob_configuration(rest_catalog, se
     catalog, _ = rest_catalog
     table = _blob_table(catalog, False)
     core = Mock()
-    writer = NativeTableWrite(table, 'job', None, False, core)
+    writer = NativeBatchTableWrite(table, 'job', None, core)
     previous = (lambda name, value: True) if setter == 'consumer' else Factory()
     method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
     try:
@@ -122,11 +120,10 @@ def test_core_rejection_does_not_change_live_blob_configuration(rest_catalog, se
             getattr(writer, method)(None)
         getattr(core, method).assert_called_once()
         if setter == 'factory':
-            getattr(core, method).assert_called_once_with(writer._execution._blob_rows)
-            assert writer._execution._blob_rows.fallback is previous
-            assert writer._execution._blob_uri_reader_factory is previous
+            getattr(core, method).assert_called_once_with(writer._blob_rows)
+            assert writer._blob_rows.fallback is previous
         else:
-            assert writer._execution._blob_consumer is previous
+            core.with_blob_consumer.assert_called_once_with(None)
     finally:
         writer.close()
 
@@ -158,7 +155,7 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
         with ExitStack() as guards:
             if native:
                 guards.enter_context(patch(
-                    'pypaimon.write.backend_dispatch.create_python_write',
+                    'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('Python writer fallback')))
             writer.write_arrow(pa.Table.from_pylist([
                 dict(id=2, op='+I', payload=BlobDescriptor('custom://source', 6, 7).serialize()),
@@ -171,7 +168,7 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
             with pytest.raises(RuntimeError, match='before.*writ'):
                 writer.with_blob_uri_reader_factory(None)
             if native:
-                assert writer._execution._blob_rows.fallback is factory
+                assert writer._blob_rows.fallback is factory
             messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
             commit.commit(messages, 7) if stream else commit.commit(messages)
         assert len(received) == 1

@@ -30,7 +30,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
@@ -146,7 +147,7 @@ def test_native_variant_partial_updates(tmp_path, stream, key, enabled, operatio
                         else update.update_by_arrow_with_row_id(data))
         elif operation == 'incremental':
             updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
-            assert not isinstance(updater._execution, PythonTableUpdateByRowId)
+            assert isinstance(updater, NativeTableUpdateByRowId)
             updater.update_columns(data.slice(0, 1), ['payload'])
             updater.update_columns(data.slice(1), ['payload'])
             messages = updater.commit_messages

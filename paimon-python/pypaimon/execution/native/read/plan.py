@@ -17,11 +17,9 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from typing import List, Optional, Tuple
-
 from pypaimon.common.identifier import UNKNOWN_DATABASE
+from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
@@ -36,52 +34,27 @@ def _with_partition_filter(builder, selection):
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
 
 
-def native_plan(
-        table,
-        predicate: Optional[Predicate] = None,
-        limit: Optional[int] = None,
-        projection: Optional[List[str]] = None,
-        row_ranges: Optional[List[Tuple[int, int]]] = None,
-        incremental_range: Optional[Tuple[int, int]] = None,
-        incremental_mode: str = 'delta',
-        row_position_slice: Optional[Tuple[int, int]] = None,
-        row_position_shard: Optional[Tuple[int, int]] = None,
-        chunk_shuffle: Optional[Tuple[int, int]] = None,
-        shard: Optional[Tuple[int, int]] = None,
-        partition_predicate: Optional[Predicate] = None,
-        global_index_result=None,
-        file_filters: Optional[Tuple[bool, bool]] = None,
-        all_files: bool = False) -> Plan:
-    """Plan with pypaimon_rust, preserving snapshot metadata."""
-    if all_files and incremental_range is not None:
-        raise ValueError('planning all files does not accept incremental ranges')
-    if incremental_range is None and incremental_mode != 'delta':
-        raise ValueError('incremental_mode requires incremental_range')
-    if not runtime.native_runtime_available():
-        raise RuntimeError(
-            "native.enabled needs the pypaimon-rust extension")
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False) -> Plan:
+    """Apply the captured request directly to the Rust builder and scan."""
+    projection = None
+    if request.read_type is not None and request.chunk_shuffle is None:
+        projection = [field.name for field in request.read_type]
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), predicate, limit, projection)
-    if partition_predicate is not None:
-        builder = _with_partition_filter(builder, partition_predicate)
-    if row_ranges is not None:
-        builder = builder.with_row_ranges(row_ranges)
-    from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-    supplied_pk_splits = (isinstance(global_index_result, GlobalIndexSplitResult)
-                          and not table.options.query_auth_enabled)
-    if supplied_pk_splits or incremental_range is None:
-        scan = builder.new_scan()
-    elif incremental_mode == 'delta':
-        scan = builder.new_incremental_scan(*incremental_range)
-    else:
-        scan = builder.new_incremental_scan(*incremental_range, incremental_mode)
-    if file_filters is not None:
-        scan = scan.with_file_filters(*file_filters)
+        native_builder._native_read_builder(table), request.read_predicate, request.read_limit, projection)
+    if request.partition_filter is not None:
+        builder = _with_partition_filter(builder, request.partition_key_predicate)
+    if request.row_ranges is not None:
+        builder = builder.with_row_ranges(request.row_ranges)
+    scan = builder.new_scan()
+    if request.file_filters is not None:
+        scan = scan.with_file_filters(*request.file_filters)
+    global_index_result = request.global_index_result
     if global_index_result is not None and not table.options.query_auth_enabled:
         # A PK result already selected a snapshot and physical files. Java's
         # PrimaryKeyBatchScan returns those selections before ordinary planning.
         from pypaimon_rust.datafusion import GlobalIndexResult, Split as NativeSplit
         from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
+        from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
         from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
         if isinstance(global_index_result, GlobalIndexSplitResult):
             # Searches and scans share the same core GlobalIndexResult.
@@ -106,15 +79,17 @@ def native_plan(
             result = GlobalIndexResult.from_row_ranges([
                 (range_.from_, range_.to) for range_ in global_index_result.results().to_range_list()])
         scan = scan.with_global_index_result(result)
-    if row_position_slice is not None:
-        scan = scan.with_row_position_slice(*row_position_slice)
-    if row_position_shard is not None:
-        scan = scan.with_row_position_shard(*row_position_shard)
-    if chunk_shuffle is not None:
-        seed, chunk_size = chunk_shuffle
+    if request.chunk_shuffle is not None:
+        seed, chunk_size = request.chunk_shuffle
         scan = scan.with_chunk_shuffle(str(seed), chunk_size)
-    if shard is not None:
-        scan = scan.with_shard(*shard)
+    if request.idx_of_this_subtask is not None:
+        shard = (request.idx_of_this_subtask, request.number_of_para_subtasks)
+        if request.is_primary_key_table or request.chunk_shuffle is not None:
+            scan = scan.with_shard(*shard)
+        else:
+            scan = scan.with_row_position_shard(*shard)
+    elif request.start_pos_of_this_subtask is not None:
+        scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
     rust_plan = scan.plan_all() if all_files else scan.plan()
     return _from_native_plan(table, rust_plan)
 
@@ -168,19 +143,17 @@ class NativeTableScan:
     def __init__(self, scan):
         self._scan = scan
 
-    def plan(self, auth_result=None):
+    def plan(self, *, base=False):
         # Core requests and captures query authorization with its own plan.
-        return self._plan()
+        return require_native(self._plan(), 'scan planning')
 
     def plan_all(self):
-        return self._plan(all_files=True)
+        return require_native(self._plan(all_files=True), 'whole-table planning')
 
     def plan_files(self, skip_level0, only_read_real_buckets):
         """Plan complete file metadata before query result transformations."""
         # plan_files() skips the query-result transformations, but it must
         # still honor scan selectors that change which files are visible.
-        if not self._native_plan_supported():
-            return None
         try:
             request = self._scan._scan_request()
             builder = native_builder._configure_native_read_builder(
@@ -196,41 +169,50 @@ class NativeTableScan:
             runtime._raise_if_native_fork_safety_error(error)
             raise
 
-    def scan_with_stats(self, auth_result=None):
+    def scan_files(self, scanner, *, base=False):
+        entries, snapshot_id = require_native(
+            self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
+        scanner._scanned_snapshot = None
+        scanner._scanned_snapshot_id = snapshot_id
+        return entries
+
+    def scan_with_stats(self, *, base=False):
         # Core records counters in the same planning pass.
         plan = self.plan()
-        return None if plan is None else (plan, plan.stats())
+        return plan, plan.stats()
 
     def _native_plan_supported(self) -> bool:
         """Check whether Rust can represent this scan and its authorization context."""
-        scan = self._scan
+        table = self._scan.table
         if not runtime.native_runtime_available():
             return False
-        request = scan._scan_request()
-        if not self._native_global_index_result_supported(request):
-            return False
-        if request.chunk_shuffle is not None:
-            request.validate_chunk_shuffle_compat()
-        loader = scan.table.catalog_environment.catalog_loader
+        loader = table.catalog_environment.catalog_loader
         if loader is None:
-            if native_table._resolved_schema_file_io_options(scan.table) is None:
+            if native_table._resolved_schema_file_io_options(table) is None:
                 return False
         else:
             metastore = native_table._catalog_metastore(loader)
             if metastore is None or loader.context().options is None:
                 return False
-            if metastore == 'rest' and scan.table.identifier.get_database_name() in ('', None, UNKNOWN_DATABASE):
+            if metastore == 'rest' and table.identifier.get_database_name() in ('', None, UNKNOWN_DATABASE):
                 return False
         # Rust rejects schemas whose primary keys are all partition keys.
-        if getattr(scan.table, 'is_primary_key_table', False) \
-                and not scan.table.trimmed_primary_keys:
+        if getattr(table, 'is_primary_key_table', False) \
+                and not table.trimmed_primary_keys:
             return False
-        options = scan.table.options.options
+        options = table.options.options
         return not options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG)
 
-    def _native_global_index_result_supported(self, request: Optional[ScanRequest] = None) -> bool:
-        scan = self._scan
-        request = scan._scan_request() if request is None else request
+    def _request(self) -> ScanRequest:
+        request = self._scan._scan_request()
+        if request.chunk_shuffle is not None:
+            request.validate_chunk_shuffle_compat()
+        if not self._native_global_index_result_supported(request):
+            unsupported_native('this scan configuration')
+        return request
+
+    @staticmethod
+    def _native_global_index_result_supported(request: ScanRequest) -> bool:
         result = request.global_index_result
         if result is None:
             return True
@@ -242,54 +224,9 @@ class NativeTableScan:
         from pypaimon.globalindex.global_index_result import GlobalIndexResult
         return isinstance(result, GlobalIndexResult)
 
-    def _plan(self, all_files=False) -> Optional[Plan]:
-        """Let Rust plan and prune the built-in scanner's partitions."""
-
-        scan = self._scan
+    def _plan(self, all_files=False) -> Plan:
         try:
-            request = scan._scan_request()
-            has_distribution = (request.idx_of_this_subtask is not None
-                                or request.start_pos_of_this_subtask is not None)
-            extra_options = {}
-            # Core resolves timestamp options after authorization, including
-            # empty windows. Never preselect snapshots with Python here.
-            chunk_shuffle = request.chunk_shuffle
-            if chunk_shuffle is not None:
-                extra_options['chunk_shuffle'] = chunk_shuffle
-            if (request.idx_of_this_subtask is not None
-                    and (chunk_shuffle is not None or request.is_primary_key_table)):
-                extra_options['shard'] = (
-                    request.idx_of_this_subtask, request.number_of_para_subtasks)
-            if (has_distribution and not request.is_primary_key_table
-                    and chunk_shuffle is None):
-                if request.idx_of_this_subtask is not None:
-                    extra_options['row_position_shard'] = (
-                        request.idx_of_this_subtask, request.number_of_para_subtasks)
-                else:
-                    extra_options['row_position_slice'] = (
-                        request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
-            row_ranges = list(request.row_ranges) if request.row_ranges is not None else None
-            if request.global_index_result is not None:
-                extra_options['global_index_result'] = request.global_index_result
-            if request.file_filters is not None:
-                extra_options['file_filters'] = request.file_filters
-            if request.partition_filter is not None:
-                # Explicit partition selectors are scan-only. Keep the ordinary
-                # row predicate separate so core can apply Java's override and
-                # masked-partition validation semantics.
-                extra_options['partition_predicate'] = request.partition_key_predicate
-            if all_files:
-                extra_options['all_files'] = True
-            return native_plan(
-                scan.table,
-                predicate=request.read_predicate,
-                limit=request.read_limit,
-                projection=(
-                    [field.name for field in request.read_type]
-                    if request.read_type is not None and chunk_shuffle is None else None),
-                row_ranges=row_ranges,
-                **extra_options,
-            )
+            return native_plan(self._scan.table, self._request(), all_files=all_files)
         except ValueError as error:
             # Keep the public validation message without the Rust DataInvalid wrapper.
             message = str(error)

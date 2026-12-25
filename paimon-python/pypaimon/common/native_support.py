@@ -28,3 +28,31 @@ def require_native(result, operation):
     if result is None:
         unsupported_native(operation)
     return result
+
+
+def propagate_fork_safety_error(error):
+    """Recognize an already-loaded SDK error without loading another backend."""
+    import sys
+    runtime = sys.modules.get('pypaimon_rust')
+    error_type = getattr(runtime, 'ForkSafetyError', None)
+    if error_type is None:
+        return
+    current, seen = error, set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, error_type):
+            raise current
+        current = current.__cause__ or current.__context__
+
+
+def try_prepare_native(factory, *args, **kwargs):
+    """Factories may decline an unsupported operation. Never retry an error in Python."""
+    try:
+        return factory(*args, **kwargs)
+    except Exception as error:
+        propagate_fork_safety_error(error)
+        raise
+
+
+def prepare_native(operation, factory, *args, **kwargs):
+    return require_native(try_prepare_native(factory, *args, **kwargs), operation)

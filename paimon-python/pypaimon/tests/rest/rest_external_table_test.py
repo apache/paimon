@@ -38,7 +38,7 @@ from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
 from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _BACKENDS = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(

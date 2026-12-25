@@ -26,18 +26,19 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.write import backend_dispatch as dispatch
+from pypaimon.common import native_support
+from pypaimon.write import table_write
 
 
 @pytest.mark.parametrize('result', [None, [], False, 0])
 def test_preparation_preserves_empty_results(result):
-    assert dispatch.try_prepare_native(lambda: result) is result
+    assert native_support.try_prepare_native(lambda: result) is result
 
 
 def test_preparation_failure_propagates():
     factory = Mock(side_effect=ImportError('optional runtime unavailable'))
     with pytest.raises(ImportError, match='optional runtime unavailable'):
-        dispatch.try_prepare_native(factory)
+        native_support.try_prepare_native(factory)
     factory.assert_called_once_with()
 
 
@@ -53,7 +54,7 @@ def test_fork_error_is_never_retried_by_python():
     with patch.dict(sys.modules, {'pypaimon_rust': runtime}), \
             patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True):
         with pytest.raises(ForkSafetyError) as caught:
-            dispatch.try_prepare_native(Mock(side_effect=wrapped))
+            native_support.try_prepare_native(Mock(side_effect=wrapped))
     assert caught.value is failure
 
 
@@ -64,12 +65,13 @@ def test_native_write_error_cannot_trigger_python_replay():
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
     with patch('pypaimon.read.merge_engine_support.check_sequence_field_supported'), \
             patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
-            patch.object(dispatch, 'create_python_write') as python_write:
-        writer = dispatch.create_write(table, 'writer')
+            patch.object(table_write, 'create_python_write') as python_write:
+        writer = table_write.new_native_write(table, 'writer')
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')
         assert caught.value is failure
-        native.write_arrow_batch.assert_called_once_with('batch', None)
+        assert writer is native
+        native.write_arrow_batch.assert_called_once_with('batch')
         python_write.assert_not_called()
 
 
@@ -81,8 +83,10 @@ def test_native_row_id_updater_keeps_the_public_return_type():
     with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                return_value=native):
         table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
-        result = dispatch.prepare_native_write_operation('update_by_row_id', table, 'writer', 1)
+        from pypaimon.write.table_update import StreamTableUpdate
+        result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
     assert result is native
+    assert not hasattr(result, '_execution')
     assert isinstance(result, TableUpdateByRowId)
     assert issubclass(NativeTableUpdateByRowId, TableUpdateByRowId)
 
@@ -104,9 +108,9 @@ def test_merge_failure_never_replays_python(phase):
 
 
 def test_native_writer_has_no_backend_switch():
-    from pypaimon.write.write_dispatch import NativeTableWrite
+    from pypaimon.execution.native.write.native_write import NativeTableWrite
     assert not hasattr(NativeTableWrite, '_switch_to_python')
-    assert not hasattr(dispatch, 'switch_writer_to_python')
+    assert not hasattr(table_write, 'switch_writer_to_python')
 
 
 @pytest.mark.parametrize(('backend', 'forbidden'), [('python', 'native'), ('native', 'python')])

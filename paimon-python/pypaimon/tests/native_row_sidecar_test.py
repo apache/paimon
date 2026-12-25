@@ -27,7 +27,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.write.native_write import native_runtime_available
 
 pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
@@ -205,7 +205,7 @@ def test_sidecars_keep_updates_native_and_apply_deletion_vectors(tmp_path, strea
     data = pa.table({'_ROW_ID': [5, 7], 'value': ['changed-5', 'changed-7']})
     if incremental:
         updater = update.new_update_by_row_id(1) if stream else update.new_update_by_row_id()
-        assert isinstance(updater._execution, NativeTableUpdateByRowId)
+        assert isinstance(updater, NativeTableUpdateByRowId)
         messages = updater.update_columns(data, ['value'])
     else:
         with patch.object(TableUpdateByRowId, 'update_columns',

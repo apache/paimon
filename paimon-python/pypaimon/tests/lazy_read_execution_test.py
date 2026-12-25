@@ -68,8 +68,9 @@ def test_native_scan_does_not_construct_python_executors(table, method, unrestri
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
     assert plan.snapshot_id == 7
-    assert native.call_args.kwargs['row_ranges'] == [(1, 8)]
-    assert native.call_args.kwargs['row_position_shard'] == (1, 3)
+    assert native.call_args[0][1].row_ranges == ((1, 8),)
+    request = native.call_args[0][1]
+    assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
 
 def test_native_preparation_failure_does_not_construct_python_scanner(table):
@@ -116,8 +117,9 @@ def test_explicit_scanner_access_and_mutation_remain_visible_to_native(table):
     scanner.with_slice(2, 9).with_row_ranges([Range(20, 30)])
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         NativeTableScan(scan).plan()
-    assert native.call_args.kwargs['row_position_slice'] == (2, 9)
-    assert native.call_args.kwargs['row_ranges'] == [(20, 30)]
+    request = native.call_args[0][1]
+    assert (request.start_pos_of_this_subtask, request.end_pos_of_this_subtask) == (2, 9)
+    assert native.call_args[0][1].row_ranges == ((20, 30),)
 
 
 @pytest.mark.parametrize('end', ['close', 'error'])

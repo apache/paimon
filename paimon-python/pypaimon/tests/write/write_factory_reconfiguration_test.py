@@ -245,13 +245,13 @@ def test_requested_write_columns_are_distinct_from_optimized_physical_metadata(t
 @pytest.mark.parametrize('backend', ['python', 'native-mock'])
 @pytest.mark.parametrize('blob_input', ['none', 'omitted', 'selected'])
 def test_first_row_encoding_failure_does_not_fix_write_type(tmp_path, backend, blob_input):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
+    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
     from pypaimon.table.row.blob import Blob
 
     table = _table(tmp_path, False, blob=blob_input != 'none')
     builder = table.new_batch_write_builder()
     core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
-    writer = builder.new_write() if backend == 'python' else NativeWrite(table, 'job', None, False, core)
+    writer = builder.new_write() if backend == 'python' else NativeBatchTableWrite(table, 'job', None, core)
     payload = Mock(spec=Blob)
     payload.new_input_stream.side_effect = AssertionError('unused Blob was opened')
     payload.to_descriptor.side_effect = AssertionError('unused Blob was encoded')
@@ -269,7 +269,6 @@ def test_first_row_encoding_failure_does_not_fix_write_type(tmp_path, backend, b
             assert not writer._execution.file_store_write._ever_written
         else:
             core.write_arrow.assert_not_called()
-            assert not writer._written
         assert writer.with_write_type(['value', 'pt']) is writer
         values['id'] = 1
         values['value'] = 20
@@ -352,13 +351,13 @@ def test_failure_after_row_encoding_keeps_the_created_write_type_fixed(tmp_path)
 @pytest.mark.parametrize('backend', ['python', 'native-mock'])
 @pytest.mark.parametrize('inline', ['descriptor', 'view'])
 def test_inline_blob_conversion_failure_does_not_fix_write_type(tmp_path, backend, inline):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
+    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
     from pypaimon.table.row.blob import Blob, BlobView
 
     table = _table(tmp_path, False, blob=True).copy({'blob-%s-field' % inline: 'payload'})
     builder = table.new_batch_write_builder()
     core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
-    writer = builder.new_write() if backend == 'python' else NativeWrite(table, 'job', None, False, core)
+    writer = builder.new_write() if backend == 'python' else NativeBatchTableWrite(table, 'job', None, core)
     value = Blob.from_data(b'not a descriptor')
     if inline == 'view':
         value = Mock(spec=BlobView)
@@ -374,7 +373,6 @@ def test_inline_blob_conversion_failure_does_not_fix_write_type(tmp_path, backen
             assert not writer._execution.file_store_write._ever_written
         else:
             core.write_arrow.assert_not_called()
-            assert not writer._written
         assert writer.with_write_type(['value', 'pt']) is writer
         writer.write_row(GenericRow([20, 'old'], [table.field_dict[name] for name in ['value', 'pt']]))
         if backend == 'python':

@@ -73,7 +73,7 @@ def _execute(scan, scanner, method, entry):
         return scan.plan()
     if method == 'scan_with_stats':
         return scan.scan_with_stats()
-    from pypaimon.read.read_dispatch import plan_files
+    from pypaimon.read.file_scanner import plan_files
     return plan_files(scanner)
 
 

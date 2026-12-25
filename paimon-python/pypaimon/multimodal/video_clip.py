@@ -144,6 +144,8 @@ class VideoClip:
         if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
             raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
         _validate_extent(descriptor)
+        from pypaimon.table.rust_table import RustTable
+        self._table = table if isinstance(table, RustTable) else None
         self.table_root = str(table.location())
         self.file_io = table.file_io
         table_relative_path(self.table_root, descriptor.uri)
@@ -182,6 +184,10 @@ class VideoClip:
         if self._closed:
             raise ValueError("VideoClip is closed.")
         d = self.first_frame
+        if self._table is not None:
+            with self._table._open_blob(d) as view:
+                view.video_moov_range = (d.moov_offset, d.moov_length)
+                return build_plan(view, d, self.frame_count, width, height)
         with self.file_io.new_input_stream(d.uri) as source:
             view = OffsetInputStream(source, d.offset, d.length)
             view.video_moov_range = (d.moov_offset, d.moov_length)

@@ -17,6 +17,7 @@
 
 """Builder to build batch vector search over multiple query vectors."""
 
+from pypaimon.common.native_support import require_native
 from abc import ABC, abstractmethod
 from copy import copy
 
@@ -110,8 +111,11 @@ class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
         return self
 
     def execute_batch_local(self):
-        from pypaimon.table.source.search_dispatch import execute_vector_search
-        return execute_vector_search(self, self._query_vectors, batch=True)
+        if self._table.options.native_read_enabled():
+            from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
+            return require_native(try_native_vector_search(self, self._query_vectors, batch=True), 'this vector search')
+        reader = self.new_batch_vector_search_read()
+        return reader.read_batch_plan(self.new_vector_search_scan().scan())
 
     def new_batch_vector_search_read(self):
         # type: () -> BatchVectorSearchRead
@@ -123,8 +127,11 @@ class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
         if not self._query_vectors:
             raise ValueError(
                 "Query vectors must be set via with_query_vectors()")
-        from pypaimon.table.source.search_dispatch import create_vector_read
         execution = copy(self)
         execution._options = dict(self._options)
         execution._query_vectors = [copy(vector) for vector in self._query_vectors]
-        return create_vector_read(execution, batch=True)
+        if self._table.options.native_read_enabled():
+            from pypaimon.execution.native.read.native_search_plan import native_vector_read
+            return require_native(native_vector_read(execution, batch=True), 'this vector search read')
+        from pypaimon.execution.python.read.search.factories import new_batch_vector_read
+        return new_batch_vector_read(execution)

@@ -31,7 +31,7 @@ from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_authorized_update_test import (
     _ROWS, _SCHEMA, _expected, _files, _native_only, _operate, _restricted, _rows, _table,
 )
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
@@ -57,8 +57,8 @@ def _commit(table, messages, native):
                      if native else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages)
-        assert (commit._native_commit is not None) == native
-        assert (commit._python_commit is None) == native
+        from pypaimon.execution.native.write.commit import NativeTableCommit
+        assert isinstance(commit._execution, NativeTableCommit) == native
     finally:
         commit.close()
 

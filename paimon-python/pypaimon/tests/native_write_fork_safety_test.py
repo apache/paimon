@@ -52,7 +52,7 @@ def _operation(tmp_path, operation):
         if operation.endswith('write'):
             streaming = operation == 'stream-write'
             builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
-            context.enter_context(patch('pypaimon.write.backend_dispatch.create_python_write', pure))
+            context.enter_context(patch('pypaimon.write.table_write.create_python_write', pure))
             factory = 'create_native_write'
             module = 'pypaimon.execution.native.write.native_write.'
             invoke = builder.new_write
@@ -70,40 +70,41 @@ def _operation(tmp_path, operation):
             module = 'pypaimon.execution.native.write.native_update.'
             if operation == 'upsert':
                 upsert = TableUpsertByKey(table, 'test', 7)
-                context.enter_context(patch('pypaimon.write.update_dispatch.create_python_upsert_operation', pure))
+                context.enter_context(patch(
+                    'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert', pure))
                 factory = 'create_native_upsert'
                 invoke = lambda: upsert.upsert(data, ['id'])
             elif operation in ('row-id-updater', 'direct-row-id-updater'):
                 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
-                context.enter_context(patch('pypaimon.write.backend_dispatch.create_python_row_id_update', pure))
+                context.enter_context(patch('pypaimon.write.table_update_by_row_id.create_python_row_id_update', pure))
                 factory = 'create_native_update_by_row_id'
                 invoke = (updater.new_update_by_row_id if operation == 'row-id-updater' else
                           lambda: TableUpdateByRowId(table, 'test', 7))
             elif operation == 'direct-row-id-delete':
                 from pypaimon.write.table_delete import TableDeleteByRowId
 
-                context.enter_context(patch('pypaimon.write.backend_dispatch.create_python_row_id_delete', pure))
+                context.enter_context(patch('pypaimon.write.table_delete.create_python_row_id_delete', pure))
                 factory = 'create_native_row_id_delete'
                 invoke = lambda: TableDeleteByRowId(table)
             elif operation in ('update', 'batch-update'):
                 data = data.append_column('_ROW_ID', pa.array([0], pa.int64()))
-                context.enter_context(patch('pypaimon.write.update_dispatch.create_python_update_operation', pure))
+                context.enter_context(patch('pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
                 if operation == 'update':
                     invoke = lambda: updater.update_by_arrow_with_row_id(data)
                 else:
                     invoke = lambda: updater.update_by_arrow_batches_with_row_id([data])
                 factory = 'create_native_update'
             elif operation == 'predicate-update':
-                context.enter_context(patch('pypaimon.write.update_dispatch.create_python_update_operation', pure))
+                context.enter_context(patch('pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
                 factory = 'create_native_predicate_update'
                 invoke = lambda: updater.update_by_predicate(None, {'value': 'new'})
             elif operation == 'delete':
-                context.enter_context(patch('pypaimon.write.update_dispatch.create_python_update_operation', pure))
+                context.enter_context(patch('pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
                 factory = 'create_native_delete'
                 invoke = lambda: updater.delete_by_row_id([0])
             elif operation == 'predicate-delete':
-                context.enter_context(patch('pypaimon.write.update_dispatch.create_python_update_operation', pure))
+                context.enter_context(patch('pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
                 factory = 'create_native_predicate_delete'
                 invoke = lambda: updater.delete_by_predicate(None)
         yield invoke, module + factory, pure
@@ -134,7 +135,7 @@ def test_native_preparation_propagates_fork_errors_without_python_mutations(tmp_
 def test_permission_wrapper_preserves_fork_error_priority(chain):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     from pypaimon.common.identifier import Identifier
-    from pypaimon.write.backend_dispatch import try_prepare_native
+    from pypaimon.common.native_support import try_prepare_native
 
     module = ModuleType('pypaimon_rust')
     module.ForkSafetyError = _ForkSafetyError
@@ -176,7 +177,7 @@ def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
     native.prepare_commit.side_effect = failure
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into',
                side_effect=failure if phase == 'prepare' else None, return_value=native), patch(
-            'pypaimon.write.update_dispatch.create_python_merge_into_operation',
+            'pypaimon.execution.python.write.merge_into.PythonTableMergeInto',
             side_effect=_PythonFallbackEntered) as pure:
         with pytest.raises(_ForkSafetyError) as raised:
             merge_into(table, pa.table({'id': [1]}), on='id', commit_user='job')

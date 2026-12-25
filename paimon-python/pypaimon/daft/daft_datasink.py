@@ -415,7 +415,7 @@ def make_fixed_bucket_udf(table: Table):
     from daft import DataType, Series
 
     from pypaimon.schema.data_types import PyarrowFieldParser
-    from pypaimon.write.backend_dispatch import create_input_router
+    from pypaimon.write.input_adapter import create_input_router
 
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     router = create_input_router(table)
@@ -441,7 +441,7 @@ def make_dynamic_routing_udf(
     from daft import DataType, Series
 
     from pypaimon.schema.data_types import PyarrowFieldParser
-    from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner_router
+    from pypaimon.write.input_adapter import create_dynamic_bucket_assigner_router
 
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     router = create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
@@ -490,7 +490,7 @@ def make_dynamic_bucket_assignment_udf(
     from daft import DataType, Series
 
     from pypaimon.schema.data_types import PyarrowFieldParser
-    from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner
+    from pypaimon.write.input_adapter import create_dynamic_bucket_assigner
 
     catalog_options = _extract_catalog_options(table)
     table_identifier = _extract_identifier(table)

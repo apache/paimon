@@ -31,7 +31,9 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_commit import create_native_write_table
-from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite, NativeTableWrite
+from pypaimon.execution.native.write.native_write import (
+    NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
+)
 from pypaimon.write.postpone_bucket import PostponeBucketPlan
 
 rest_catalog = native_plan_rest_test.rest_catalog
@@ -61,7 +63,7 @@ def _table(tmp_path, mode='append', catalog=None, use_native=False, guarded=Fals
 
 
 def _writer(table, native_writer, partition=None):
-    return NativeTableWrite(table, 'job', partition, False, native_writer)
+    return NativeBatchTableWrite(table, 'job', partition, native_writer)
 
 
 @pytest.mark.parametrize('impl', [None, 'jindo', 'cpp', 'legacy'])
@@ -176,7 +178,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     module.write_paimon_dataset = Mock()
     dataset = object()
     with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}), \
-            patch('pypaimon.write.backend_dispatch.create_python_write', side_effect=AssertionError('Python writer')):
+            patch('pypaimon.write.table_write.create_python_write', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
                                 static_partition=partition) is None

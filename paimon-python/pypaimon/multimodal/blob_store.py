@@ -17,7 +17,7 @@
 
 import io
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import BinaryIO, Dict, Iterable, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
@@ -60,6 +60,7 @@ class BlobObject:
     file_io: object
     range_header: Optional[str] = None
     table_root: Optional[str] = None
+    _table: object = field(default=None, repr=False, compare=False)
 
     @property
     def size(self) -> int:
@@ -74,7 +75,11 @@ class BlobObject:
         return _descriptor_for_range(self.descriptor, self.range_header)
 
     def open(self) -> BinaryIO:
-        return _resolve_blob_ref(self.file_io, self.table_root, self.to_descriptor()).new_input_stream()
+        from pypaimon.table.rust_table import RustTable
+        descriptor = self.to_descriptor()
+        if isinstance(self._table, RustTable):
+            return self._table._open_blob(descriptor)
+        return _resolve_blob_ref(self.file_io, self.table_root, descriptor).new_input_stream()
 
     def read(self) -> bytes:
         with self.open() as stream:
@@ -201,6 +206,7 @@ class BlobStore:
             descriptor=info.descriptor,
             columns=info.columns,
             file_io=self._raw_table.file_io,
+            _table=self._raw_table,
             range_header=range,
             table_root=self._raw_table.location(),
         )

@@ -27,7 +27,7 @@ from pypaimon import Schema
 from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssigner, NativeDynamicBucketAssignerRouter
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
-from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
+from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter
 
 pytestmark = pytest.mark.native_plan
@@ -139,7 +139,7 @@ def test_native_daft_fixed_and_dynamic_grouped_writes_skip_python_input_executio
     with _forbid_python_input_execution(), \
             patch.object(RESTCatalogServer, '_table_query_auth_handle',
                          side_effect=AssertionError('Distributed writes must not request SELECT')) as query, \
-            patch('pypaimon.write.backend_dispatch.create_python_write', side_effect=AssertionError('Writer replay')):
+            patch('pypaimon.write.table_write.create_python_write', side_effect=AssertionError('Writer replay')):
         for rows, mode in [(first, 'append'), (second, 'append'), (overwritten, 'overwrite')]:
             assert _write_table(daft.from_pydict(rows), table, mode).to_pydict()['rows']
         query.assert_not_called()

@@ -486,7 +486,6 @@ class TorchDataset(Dataset):
 
     def _read_selected_rows(self, splits, row_ids):
         if isinstance(self._row_ids, _RowIdRangeIndex):
-            from pypaimon.read.read_dispatch import try_read_torch_blob_batch
             rows = try_read_torch_blob_batch(self, splits, row_ids)
             if rows is not None:
                 return rows
@@ -1210,3 +1209,18 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
                 yield row
         finally:
             close_read_source(rows, sys.exc_info()[1])
+
+
+def try_read_torch_blob_batch(dataset, splits, row_ids):
+    """Use aligned Python BLOB reads only for unprotected scans with automatic split concurrency."""
+    read = dataset.table_read
+    options = read.table.options
+    if (options.native_read_enabled() or options.query_auth_enabled
+            or options.read_parallelism() is not None):
+        return None
+    from pypaimon.read.reader.field_indices import blob_field_indices
+    blobs = blob_field_indices(read.read_type)
+    if len(blobs) != 1 or len(read.read_type) < 2:
+        return None
+    from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
+    return try_read_blob_batch(dataset, splits, row_ids, read.read_type[blobs.pop()].name)

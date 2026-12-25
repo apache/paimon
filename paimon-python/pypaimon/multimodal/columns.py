@@ -36,7 +36,7 @@ from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 from pypaimon.write.row_input import normalize_row_ids
-from pypaimon.write.backend_dispatch import check_update_access
+from pypaimon.write.update_validation import check_update_access
 
 
 @dataclass(frozen=True)

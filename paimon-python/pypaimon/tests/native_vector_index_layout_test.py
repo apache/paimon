@@ -454,8 +454,9 @@ def test_python_commit_reads_a_historical_centroid_source_once(filesystem_catalo
         seen.append(snapshot_id)
         return get_snapshot(manager, snapshot_id)
 
+    python_table = indexes._python_table(table)
     with patch.object(SnapshotManager, 'get_snapshot_by_id', track):
-        indexes._commit(table, staged)
+        indexes._commit(python_table, staged)
     assert seen.count(source_id) == 1
     assert len(indexes._files(table)) == 4
 

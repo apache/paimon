@@ -232,7 +232,7 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
     hook = Mock(return_value=hook_value)
     setattr(scanner, hook_name, hook)
     if native:
-        from pypaimon.read.read_dispatch import plan_files
+        from pypaimon.read.file_scanner import plan_files
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             plan_files(scanner) if method == 'plan_files' else getattr(scan, method)()
         hook.assert_not_called()
@@ -240,7 +240,7 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
     with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
                side_effect=AssertionError('Native bypassed a scanner hook')):
         if method == 'plan_files':
-            from pypaimon.read.read_dispatch import plan_files
+            from pypaimon.read.file_scanner import plan_files
             actual = plan_files(scanner)
         else:
             actual = getattr(scan, method)()
@@ -267,7 +267,7 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):
-    from pypaimon.write.backend_dispatch import validate_row_id_update_rows, native_row_id_update_selected
+    from pypaimon.write.row_id_plan import validate_row_id_update_rows, native_row_id_update_selected
     from pypaimon.write.row_id_plan import capture_row_id_plan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -287,7 +287,7 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'plan_files'])
 def test_subclass_scanner_hook_keeps_original_owner(search_table, method):
     from pypaimon.read.file_scanner import FileScanner
-    from pypaimon.read.read_dispatch import plan_files
+    from pypaimon.read.file_scanner import plan_files
 
     scan = search_table.new_read_builder().new_scan()
     expected = Plan([], 123)
@@ -312,7 +312,7 @@ def test_subclass_scanner_hook_keeps_original_owner(search_table, method):
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'plan_files'])
 def test_scanner_hook_never_bypasses_authorization(search_table, method):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
-    from pypaimon.read.read_dispatch import plan_files
+    from pypaimon.read.file_scanner import plan_files
 
     scan = search_table.new_read_builder().new_scan()
     scan._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))

@@ -47,12 +47,12 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectExecution())
 modules = [
-    'pypaimon.read.read_dispatch', 'pypaimon.read.read_support',
-    'pypaimon.read.read_explain', 'pypaimon.table.source.search_dispatch',
-    'pypaimon.write.backend_dispatch', 'pypaimon.write.write_dispatch',
-    'pypaimon.write.update_dispatch', 'pypaimon.write.input_adapter',
+    'pypaimon.read.table_read', 'pypaimon.read.read_support',
+    'pypaimon.read.read_explain', 'pypaimon.table.source.vector_search_builder',
+    'pypaimon.write.write_builder',
+    'pypaimon.write.table_update', 'pypaimon.write.input_adapter',
     'pypaimon.write.merge_condition', 'pypaimon.write.merge_transform',
-    'pypaimon.globalindex.index_dispatch', 'pypaimon.globalindex.vindex_input',
+    'pypaimon.globalindex.vindex_reader', 'pypaimon.globalindex.vindex_input',
     'pypaimon.table.system.system_table_read',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',

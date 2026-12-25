@@ -39,9 +39,9 @@ class ShardUpdateValidationTest(unittest.TestCase):
                         field_names=['value'],
                         options=SimpleNamespace(native_write_enabled=lambda: native))
                     update = update_type(table, 'writer').with_update_type([])
-                    with patch('pypaimon.write.update_dispatch.prepare_native_write_operation',
+                    with patch('pypaimon.write.table_update.prepare_native',
                                side_effect=AssertionError('Prepared a backend for invalid columns')) as prepare, \
-                            patch('pypaimon.write.backend_dispatch.create_python_shard_updator',
+                            patch('pypaimon.write.table_update.create_python_shard_updator',
                                   side_effect=AssertionError('Created a Python shard updater')) as python:
                         with self.assertRaisesRegex(ValueError, 'Shard update columns must not be empty'):
                             update.new_shard_updator(0, 1)

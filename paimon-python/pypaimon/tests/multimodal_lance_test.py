@@ -512,8 +512,7 @@ def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
 
     write = failed_write if failure == "write" else lance.write_dataset
     expected_error = {"read": "source read failed", "write": "destination write failed", "blob": "payload fetch failed"}
-    with patch("pypaimon.read.read_dispatch._native_read_execution", return_value=None), \
-            patch.object(PythonTableRead, "_arrow_batch_generator", tracked_read), \
+    with patch.object(PythonTableRead, "_arrow_batch_generator", tracked_read), \
             patch.object(lance_export, "fetch_blob_bodies", side_effect=fetch), \
             patch.object(lance, "write_dataset", write):
         try:

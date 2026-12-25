@@ -15,6 +15,7 @@
 #  See the License for the specific language governing permissions and
 # limitations under the License.
 ################################################################################
+import io
 import os
 import shutil
 import tempfile
@@ -82,7 +83,8 @@ class DaftReadBlobTest(unittest.TestCase):
             col("id"), col("content")).to_pylist()
         for r in rows:
             with open_blob(r["content"], self.catalog_options, self.table) as f:
-                self.assertEqual(f.read(), self.payloads[r["id"]])
+                with io.BufferedReader(f) as buffered:
+                    self.assertEqual(buffered.read(), self.payloads[r["id"]])
 
     def test_open_blob_partial_read(self):
         rows = read_paimon(self.table, self.catalog_options).select(

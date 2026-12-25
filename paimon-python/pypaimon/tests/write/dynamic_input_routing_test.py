@@ -33,7 +33,7 @@ from pypaimon.execution.native.write.input_routing import (
 from pypaimon.execution.python.write.input_routing import (
     PythonDynamicBucketAssigner, PythonDynamicBucketAssignerRouter,
 )
-from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
+from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 
 
 pytestmark = pytest.mark.mixed_execution

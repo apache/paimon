@@ -134,9 +134,9 @@ def test_invalid_index_partition_filter_is_rejected_before_selecting_execution(t
     files = {entry.index_file.file_name for entry in IndexFileHandler(table).scan(None)}
     for request in (GlobalIndexBuilder(table, 'id', partition_filter=selection),
                     GlobalIndexDropper(table, 'id', partition_filter=selection)):
-        with patch('pypaimon.globalindex.index_dispatch.build_global_index',
+        with patch('pypaimon.globalindex.create_global_index.build_global_index',
                    side_effect=AssertionError('Invalid selection reached index build')) as build, \
-                patch('pypaimon.globalindex.index_dispatch.build_global_index_drop',
+                patch('pypaimon.globalindex.drop_global_index.build_global_index_drop',
                       side_effect=AssertionError('Invalid selection reached index drop')) as drop:
             with pytest.raises(ValueError, match=error):
                 request.build()

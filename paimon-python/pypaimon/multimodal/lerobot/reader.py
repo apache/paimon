@@ -41,8 +41,8 @@ class _PaimonTableFrameReader:
         self._table = self._table.copy_with_snapshot(snapshot)
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
-        self._locator = _FrameLocator(
-            self._table, snapshot, splits, projection=columns)
+        self._locator = (None if self._table.options.native_plan_enabled()
+                         else _FrameLocator(self._table, snapshot, splits))
 
     def read_indices(self, indices, columns):
         return self._read_predicate(
@@ -71,18 +71,14 @@ class _PaimonTableFrameReader:
 
     def _read_predicate(self, predicate, columns, indices=None):
         builder = self._table.new_read_builder().with_projection(columns)
-        from pypaimon.read.read_dispatch import plan_indexed_read
-        builder.with_filter(predicate)
-        plan = plan_indexed_read(builder.new_scan())
-        if plan is not None and self._require_index:
-            from pypaimon.globalindex.indexed_split import IndexedSplit
-            if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
-                   for split in plan.splits()):
-                raise RuntimeError(_MISSING_FRAME_INDEX)
-        if plan is not None:
-            splits = plan.splits()
+        if self._locator is None:
+            splits = builder.with_filter(predicate).new_scan().plan().splits()
+            if self._require_index:
+                from pypaimon.globalindex.indexed_split import IndexedSplit
+                if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
+                       for split in splits):
+                    raise RuntimeError(_MISSING_FRAME_INDEX)
         else:
-            builder = self._table.new_read_builder().with_projection(columns)
             splits, needs_filter = (
                 self._locator.locate(indices) if indices is not None
                 else self._locator.locate_predicate(predicate))
@@ -93,17 +89,17 @@ class _PaimonTableFrameReader:
         return read.to_arrow(splits)
 
     def close(self):
-        self._locator.close()
+        if self._locator is not None:
+            self._locator.close()
         self._row_group_cache = None
 
 
 class _FrameLocator:
     """Locate LeRobot frame rows in one fixed Paimon snapshot."""
 
-    def __init__(self, table, snapshot, splits, *, projection):
+    def __init__(self, table, snapshot, splits):
         self._table = table
         self._snapshot = snapshot
-        self._projection = list(projection)
         self._scanner = None
         self._scanner_initialized = False
         self._process_id = os.getpid()
@@ -170,17 +166,15 @@ class _FrameLocator:
             return
         self._scanner = None
         self._scanner_initialized = False
-        splits = self._splits
-        if splits is None:
-            splits = self._table.new_read_builder().with_projection(
-                self._projection).new_scan().plan().splits()
-        self._set_splits(splits)
+        self._set_splits(self._splits)
         self._process_id = process_id
 
     def _index_scanner(self, predicate):
         if not self._scanner_initialized:
-            from pypaimon.globalindex.index_dispatch import create_python_scalar_index_scanner
-            self._scanner = create_python_scalar_index_scanner(
+            from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
+                DataEvolutionGlobalIndexScanner,
+            )
+            self._scanner = DataEvolutionGlobalIndexScanner.create(
                 self._table,
                 predicate=predicate,
                 snapshot=self._snapshot,
@@ -202,9 +196,6 @@ class _FrameLocator:
         state["_process_id"] = None
         state["_split_ranges"] = None
         state["_split_range_index"] = None
-        if self._table.options.native_read_enabled():
-            # Native reads do not need fallback splits in the worker payload.
-            state["_splits"] = None
         return state
 
     def __del__(self):
