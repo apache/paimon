@@ -24,6 +24,7 @@ import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.errors.ErrorMessages;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
@@ -732,7 +733,6 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             }
         }
         Map<Long, List<IndexManifestEntry>> byBaseline = new HashMap<>();
-        long firstBaseline = latestSnapshot.id();
         for (IndexManifestEntry index : indexEntries) {
             IndexFileMeta file = index.indexFile();
             if (index.kind() == FileKind.ADD && CentroidIndexMeta.isRoutingModel(file)) {
@@ -747,15 +747,54 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                                 ? rowIdCheckFromSnapshot
                                 : DataEvolutionIndexSourceMeta.fromIndexFile(file).scanSnapshotId();
                 byBaseline.computeIfAbsent(baseline, ignored -> new ArrayList<>()).add(index);
-                firstBaseline = Math.min(firstBaseline, baseline);
             }
+        }
+        return checkIndexSourceChanges(latestSnapshot.id(), byBaseline, false);
+    }
+
+    public static boolean isBTreeBuild(IndexManifestEntry entry) {
+        IndexFileMeta file = entry.indexFile();
+        GlobalIndexMeta meta = file.globalIndexMeta();
+        return entry.kind() == FileKind.ADD
+                && BTreeGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())
+                && meta != null
+                && DataEvolutionIndexSourceMeta.isDataEvolutionMeta(meta.sourceMeta());
+    }
+
+    void checkBTreeSourceChanges(
+            long latestSnapshotId, List<IndexManifestEntry> indexEntries, long checkedSnapshot) {
+        Map<Long, List<IndexManifestEntry>> byBaseline = new HashMap<>();
+        for (IndexManifestEntry index : indexEntries) {
+            if (isBTreeBuild(index)) {
+                long source =
+                        DataEvolutionIndexSourceMeta.fromIndexFile(index.indexFile())
+                                .scanSnapshotId();
+                long baseline = Math.max(source, checkedSnapshot);
+                if (baseline < latestSnapshotId) {
+                    byBaseline.computeIfAbsent(baseline, ignored -> new ArrayList<>()).add(index);
+                }
+            }
+        }
+        checkIndexSourceChanges(latestSnapshotId, byBaseline, true)
+                .ifPresent(
+                        conflict -> {
+                            throw conflict;
+                        });
+    }
+
+    private Optional<RuntimeException> checkIndexSourceChanges(
+            long latestSnapshotId, Map<Long, List<IndexManifestEntry>> byBaseline, boolean btree) {
+        if (byBaseline.isEmpty()) {
+            return Optional.empty();
         }
 
         Map<BinaryRow, Map<Integer, RowRangeIndex>> active = new HashMap<>();
         Map<Long, TableSchema> schemas = new HashMap<>();
         Map<Pair<Long, List<String>>, Set<Integer>> fileFieldIds = new HashMap<>();
         Snapshot previousSnapshot = null;
-        for (long baseline = firstBaseline; baseline < latestSnapshot.id(); baseline++) {
+        for (long baseline = Collections.min(byBaseline.keySet());
+                baseline < latestSnapshotId;
+                baseline++) {
             List<IndexManifestEntry> starting = byBaseline.get(baseline);
             if (starting != null) {
                 Map<Pair<BinaryRow, Integer>, List<Range>> additions = new HashMap<>();
@@ -796,7 +835,15 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (rowPreservingCompact) {
                 continue;
             }
+            // A logical overwrite can expose older values by removing a column file.
+            boolean skipDeletes =
+                    btree
+                            && (snapshot.commitKind() != CommitKind.OVERWRITE
+                                    || SerializationAssignment.planFile(snapshot) != null);
             for (ManifestEntry change : changes) {
+                if (skipDeletes && change.kind() == FileKind.DELETE) {
+                    continue;
+                }
                 DataFileMeta file = change.file();
                 Map<Integer, RowRangeIndex> fields = active.get(change.partition());
                 if (fields == null || file.firstRowId() == null) {
@@ -810,15 +857,28 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                     Set<Integer> written =
                             fileFieldIds.computeIfAbsent(
                                     Pair.of(file.schemaId(), file.writeCols()),
-                                    key ->
-                                            fileFieldIds(
-                                                    schemas.computeIfAbsent(
-                                                            key.getLeft(), commitScanner()::schema),
-                                                    file));
+                                    key -> {
+                                        TableSchema schema =
+                                                schemas.computeIfAbsent(
+                                                        key.getLeft(), commitScanner()::schema);
+                                        Set<Integer> ids = fileFieldIds(schema, file);
+                                        if (btree && !schema.partitionKeys().isEmpty()) {
+                                            // Partition values come from the split's partition
+                                            // metadata.
+                                            schema.logicalPartitionType()
+                                                    .getFields()
+                                                    .forEach(
+                                                            partitionField ->
+                                                                    ids.remove(
+                                                                            partitionField.id()));
+                                        }
+                                        return ids;
+                                    });
                     if (written.contains(field.getKey())) {
                         return Optional.of(
                                 new RuntimeException(
-                                        "Centroid index source rows changed in snapshot "
+                                        (btree ? "BTree" : "Centroid")
+                                                + " index source rows changed in snapshot "
                                                 + snapshot.id()
                                                 + "; rebuild the index against the latest snapshot."));
                     }
