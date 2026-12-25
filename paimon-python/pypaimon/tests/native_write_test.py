@@ -33,7 +33,7 @@ requires_native = pytest.mark.native_plan
 
 
 def _table(tmp_path, primary_key=False, commit_native=True, table_options=None, id_type=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     options = {'file.format': 'parquet', 'write.native.enabled': 'true',
                'commit.native.enabled': str(commit_native).lower()}

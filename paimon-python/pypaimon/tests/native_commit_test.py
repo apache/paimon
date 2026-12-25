@@ -33,7 +33,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.write.native_commit import (
     create_native_commit,
     native_runtime_available,
-    native_messages_supported,
+    validate_file_store_messages,
 )
 from pypaimon.write.table_write import StreamTableWrite
 
@@ -356,7 +356,7 @@ def test_python_written_escaped_partition_supports_native_abort(
     if serialized:
         messages = [deserialize_commit_message(serialize_commit_message(message, table.partition_keys_fields),
                                                table.partition_keys_fields) for message in messages]
-    assert native_messages_supported(table, messages)
+    validate_file_store_messages(table, messages)
 
     commit = builder.new_commit()
     try:
@@ -611,16 +611,17 @@ def test_missing_runtime_declines_commit_without_reconstructing_table(
 def test_preassigned_row_id_messages_use_native_publication(
         tmp_path, native_rest_catalog, write_cols):
     table = _table(tmp_path, 'de', catalog=native_rest_catalog)
-    assert native_messages_supported(table, [CommitMessage((), 0, [])])
-    assert native_messages_supported(table, [CommitMessage((), 0, [], check_from_snapshot=7)])
+    validate_file_store_messages(table, [CommitMessage((), 0, [])])
+    validate_file_store_messages(table, [CommitMessage((), 0, [], check_from_snapshot=7)])
     messages = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
     messages[0].new_files[0].first_row_id = 1
     messages[0].new_files[0].write_cols = write_cols
     messages[0].check_from_snapshot = 7
-    assert native_messages_supported(table, messages)
+    validate_file_store_messages(table, messages)
     messages[0].check_from_snapshot = None
-    assert native_messages_supported(table, messages)
-    assert not native_messages_supported(table, [CommitMessage((), 0, [], compact_after=[Mock()])])
+    validate_file_store_messages(table, messages)
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        validate_file_store_messages(table, [CommitMessage((), 0, [], compact_after=[Mock()])])
 
 
 @requires_native

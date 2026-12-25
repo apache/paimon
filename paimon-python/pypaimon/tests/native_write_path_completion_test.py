@@ -98,7 +98,6 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
                 'pypaimon.execution.native.write.native_commit.create_native_commit',
                 return_value=batch) as create, \
                 patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages', return_value=[]), \
-                patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=True), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.commit') as fallback:
             commit.abort([])
@@ -472,6 +471,7 @@ def test_native_truncate_partition_specs_use_java_typed_strings(tmp_path, native
 @pytest.mark.python_read
 @pytest.mark.parametrize('fail', [False, True])
 def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
+    from pypaimon_rust import TableType
     from types import SimpleNamespace
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.common.options.options import Options
@@ -485,7 +485,8 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'pt', AtomicType('STRING')),
               DataField(2, 'payload', AtomicType('BLOB'))]
     table = SimpleNamespace(
-        is_format_table=False, table_schema=SimpleNamespace(fields=fields), fields=fields, primary_keys=['id', 'pt'],
+        table_type=TableType.TABLE, table_schema=SimpleNamespace(fields=fields), fields=fields,
+        primary_keys=['id', 'pt'],
         field_dict={field.name: field for field in fields}, partition_keys=['pt'],
         is_primary_key_table=True, cross_partition_update=False,
         options=CoreOptions(Options({'bucket': '-2', 'postpone.target-row-num-per-bucket': '1'})))

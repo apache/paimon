@@ -17,9 +17,7 @@
 
 """An inherited native SDK must not silently select another mutation path."""
 
-import sys
 from contextlib import ExitStack, contextmanager
-from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -60,8 +58,6 @@ def _operation(tmp_path, operation):
             committer = table.new_batch_write_builder().new_commit()
             context.callback(committer.close)
             context.enter_context(patch('pypaimon.execution.python.write.table_commit.create_python_commit', pure))
-            context.enter_context(patch(
-                'pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=True))
             message = Mock()
             message.is_empty.return_value = False
             factory, module = 'create_native_commit', 'pypaimon.execution.native.write.native_commit.'
@@ -113,15 +109,13 @@ def _operation(tmp_path, operation):
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('chain', ['direct', 'cause', 'context'])
 def test_native_preparation_propagates_fork_errors_without_python_mutations(tmp_path, operation, chain):
-    module = ModuleType('pypaimon_rust')
-    module.ForkSafetyError = _ForkSafetyError
     fork = _ForkSafetyError('OSS C++ SDK cannot be used after fork; use spawn workers')
     error = fork
     if chain != 'direct':
         error = RuntimeError('native preparation failed')
         setattr(error, '__cause__' if chain == 'cause' else '__context__', fork)
-    with _operation(tmp_path, operation) as (invoke, factory, pure), patch.dict(
-            sys.modules, {'pypaimon_rust': module}), patch(
+    with _operation(tmp_path, operation) as (invoke, factory, pure), patch(
+            'pypaimon_rust.ForkSafetyError', _ForkSafetyError), patch(
             'pypaimon.execution.native.runtime.native_runtime_available', return_value=True), patch(
             factory, side_effect=error) as prepare:
         with pytest.raises(_ForkSafetyError) as raised:
@@ -137,13 +131,11 @@ def test_permission_wrapper_preserves_fork_error_priority(chain):
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.native_support import try_prepare_native
 
-    module = ModuleType('pypaimon_rust')
-    module.ForkSafetyError = _ForkSafetyError
     fork = _ForkSafetyError('The inherited SDK cannot be used after fork')
     permission = TableNoPermissionException(Identifier('default', 't'))
     setattr(permission, '__cause__' if chain == 'cause' else '__context__', fork)
     prepare = Mock(side_effect=permission)
-    with patch.dict(sys.modules, {'pypaimon_rust': module}):
+    with patch('pypaimon_rust.ForkSafetyError', _ForkSafetyError):
         with pytest.raises(_ForkSafetyError) as raised:
             try_prepare_native(prepare)
     assert raised.value is fork
@@ -154,10 +146,8 @@ def test_permission_wrapper_preserves_fork_error_priority(chain):
 @pytest.mark.parametrize('missing_runtime', [False, True], ids=['ordinary-error', 'missing-runtime'])
 def test_native_preparation_failures_never_retry_in_python(tmp_path, operation, missing_runtime):
     error = ImportError('pypaimon-rust not installed') if missing_runtime else RuntimeError('native unavailable')
-    module = ModuleType('pypaimon_rust')
-    module.ForkSafetyError = _ForkSafetyError
-    with _operation(tmp_path, operation) as (invoke, factory, pure), patch.dict(
-            sys.modules, {'pypaimon_rust': module}), patch(
+    with _operation(tmp_path, operation) as (invoke, factory, pure), patch(
+            'pypaimon_rust.ForkSafetyError', _ForkSafetyError), patch(
             'pypaimon.execution.native.runtime.native_runtime_available', return_value=not missing_runtime), patch(
             factory, side_effect=error) as prepare:
         with pytest.raises(type(error)) as raised:

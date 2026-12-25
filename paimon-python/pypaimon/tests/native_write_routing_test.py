@@ -43,7 +43,7 @@ SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('value', pa.string
 
 
 def _table(tmp_path, mode='append', catalog=None, use_native=False, guarded=False):
-    catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': use_native})
     catalog.create_database('default', True)
     options = {
         'write.native.enabled': str(use_native).lower(), 'commit.native.enabled': str(use_native).lower(),
@@ -168,7 +168,7 @@ def test_native_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
 @pytest.mark.parametrize('staged', [False, True])
 @pytest.mark.parametrize('partition', [None, {'pt': 'a'}, {}])
 def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, mode, staged, partition):
-    table = _table(tmp_path, mode)
+    table = _table(tmp_path, mode, use_native=True)
     underlying = Mock()
     writer = _writer(table, underlying, {'pt': 'builder'})
     if staged:
@@ -192,7 +192,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
 @pytest.mark.parametrize('plan', [None, PostponeBucketPlan({('a',): 4})])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_native_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
-    table = _table(tmp_path, 'postpone')
+    table = _table(tmp_path, 'postpone', use_native=True)
     writer = NativePostponeFixedBucketTableWrite(table, 'job', {} if overwrite else None, plan, Mock())
     module = ModuleType('pypaimon.write.ray_datasink')
     module.write_paimon_dataset = Mock()
@@ -210,14 +210,16 @@ def test_native_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, over
 @pytest.mark.parametrize('explicit_plan', [False, True])
 def test_ray_postpone_plans_use_effective_overwrite(tmp_path, native_writer, mode, explicit_plan):
     from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner as PostponeBucketPlanner
+    from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
+    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
-    table = _table(tmp_path, 'postpone')
+    planner = NativePostponeBucketPlanner if native_writer else PythonPostponeBucketPlanner
+    table = _table(tmp_path, 'postpone', use_native=native_writer)
     plan = PostponeBucketPlan({('a',): 8}) if explicit_plan else None
     partition = {} if mode == 'builder-overwrite' else None
     module = ModuleType('pypaimon.write.ray_datasink')
     module.write_paimon_dataset = Mock()
-    with patch.object(PostponeBucketPlanner, '_load_bucket_metadata', return_value={('a',): 4}), \
+    with patch.object(planner, '_load_bucket_metadata', return_value={('a',): 4}), \
             patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}):
         writer = (NativePostponeFixedBucketTableWrite(table, 'job', partition, plan, Mock()) if native_writer
                   else PostponeFixedBucketBatchTableWrite(table, 'job', partition, plan))
@@ -233,7 +235,7 @@ def test_ray_postpone_plans_use_effective_overwrite(tmp_path, native_writer, mod
 @pytest.mark.parametrize('mode', ['append', 'fixed', 'data-evolution'])
 def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
     underlying = Mock()
-    writer = _writer(_table(tmp_path, mode), underlying)
+    writer = _writer(_table(tmp_path, mode, use_native=True), underlying)
     for staged in (False, True):
         if staged:
             writer.write_arrow_batch(pa.RecordBatch.from_pylist(
@@ -250,7 +252,7 @@ def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
 @pytest.mark.parametrize('names', [SCHEMA.names, list(reversed(SCHEMA.names))])
 def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, names):
     underlying = Mock()
-    writer = _writer(_table(tmp_path, 'fixed'), underlying)
+    writer = _writer(_table(tmp_path, 'fixed', use_native=True), underlying)
     assert writer.with_write_type(iter(names)) is writer
     writer.write_arrow_batch(pa.RecordBatch.from_pylist(
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
@@ -262,7 +264,7 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
 @pytest.mark.parametrize('full_input', [False, True])
 def test_append_write_type_preserves_input_routing_columns_for_core(tmp_path, full_input):
     underlying = Mock()
-    writer = _writer(_table(tmp_path), underlying).with_write_type(['value'])
+    writer = _writer(_table(tmp_path, use_native=True), underlying).with_write_type(['value'])
     data = pa.Table.from_pylist([{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA)
     if not full_input:
         data = data.select(['value'])

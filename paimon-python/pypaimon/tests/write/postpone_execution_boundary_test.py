@@ -96,7 +96,9 @@ def _table(tmp_path, partition_name='p'):
             'postpone.target-row-num-per-bucket': '2',
             'postpone.batch-write-fixed-bucket.max-parallelism': '8',
         }), False)
-    return catalog.get_table('default.t')
+    from pypaimon.table.rust_table import RustTable
+    table = catalog.get_table('default.t')
+    return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
 
 
 def _native_table(table):

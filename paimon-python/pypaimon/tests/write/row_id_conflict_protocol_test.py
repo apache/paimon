@@ -279,7 +279,9 @@ class NativeMessage:
     def deserialize(payload, version):
         assert isinstance(payload, bytes) and payload and version == 14
         return NativeMessage()
+from pypaimon_rust import TableType
 runtime = ModuleType('pypaimon_rust')
+runtime.TableType = TableType
 runtime.datafusion = ModuleType('pypaimon_rust.datafusion')
 runtime.datafusion.CommitMessage = NativeMessage
 sys.modules['pypaimon_rust'] = runtime

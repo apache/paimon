@@ -81,7 +81,13 @@ def export_to_lerobot(connection, table_name, *, output_table,
     if not isinstance(output_table, str) or not output_table:
         raise ValueError("output_table must name an Object Table.")
     table = connection.catalog.get_table(connection._identifier(output_table))
-    if not table.is_object_table:
+    from pypaimon.table.object.object_table import ObjectTable
+    from pypaimon.table.table_factory import is_rust_table
+    if is_rust_table(table):
+        from pypaimon_rust import TableType
+        if table.table_type is not TableType.OBJECT_TABLE:
+            raise ValueError("output_table must name an Object Table.")
+    elif not isinstance(table, ObjectTable):
         raise ValueError("output_table must name an Object Table.")
     object_location = table.location()
     parsed = urlparse(object_location)

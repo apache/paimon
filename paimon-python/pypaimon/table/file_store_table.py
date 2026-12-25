@@ -32,7 +32,8 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class FileStoreTable(Table):
-    is_file_store_table = True
+    def _require_file_store(self, operation):
+        """File-store operations are available on this table."""
 
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):

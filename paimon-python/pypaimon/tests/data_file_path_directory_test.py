@@ -146,9 +146,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         sentinel = mock.Mock()
         try:
             with mock.patch(
-                "pypaimon.execution.native.write.native_commit.native_messages_supported", return_value=True), \
-                    mock.patch(
-                        "pypaimon.execution.native.write.native_commit.create_native_commit", return_value=sentinel), \
+                    "pypaimon.execution.native.write.native_commit.create_native_commit", return_value=sentinel), \
                     mock.patch(
                         "pypaimon.execution.native.write.native_commit.to_native_commit_messages", return_value=[]):
                 prepared, messages = commit._prepare_native_commit([])

@@ -41,7 +41,7 @@ _ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mar
 
 @pytest.mark.parametrize('setter', ['type', 'consumer', 'consumer-none', 'factory', 'factory-none'])
 def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_path, setter):
-    table = _table(tmp_path).copy({'rowkind.field': 'value', 'ignore-delete': 'true'})
+    table = _table(tmp_path, use_native=True).copy({'rowkind.field': 'value', 'ignore-delete': 'true'})
     core = Mock()
     writer = NativeBatchTableWrite(table, 'job', None, core)
     try:
@@ -67,7 +67,7 @@ def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_p
 @pytest.mark.parametrize('state_error', [False, True])
 def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, setter, clear, state_error):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
+    writer = NativeBatchTableWrite(_table(tmp_path, use_native=True), 'job', None, core)
     previous = (lambda name, value: True) if setter == 'consumer' else Factory()
     replacement = None if clear else ((lambda name, value: False) if setter == 'consumer' else Factory())
     method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')

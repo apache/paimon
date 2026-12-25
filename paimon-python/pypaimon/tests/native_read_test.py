@@ -727,13 +727,14 @@ def test_native_reader_setup_failure_propagates_before_batches(ordered):
     native.assert_called_once()
 
 
-def test_native_reader_qualifies_all_splits_before_starting_core():
+def test_native_reader_rejects_unplanned_directory_splits_before_starting_core():
+    from pypaimon.table.format.format_data_split import FormatDataSplit
+
     read = _table_read()
-    splits = [_Split(), _Split('data.unsupported')]
-    for split in splits:
-        split._native_split = object()
+    splits = [_Split(), FormatDataSplit('data.parquet', 1)]
+    splits[0]._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        with pytest.raises(ValueError, match='planned by the native table'):
             NativeTableRead(read).read_batches(
                 splits, pa.schema([('id', pa.int32())]), parallelism=2)
     native.assert_not_called()
@@ -781,20 +782,6 @@ def test_native_read_failure_propagates():
             NativeTableRead(read).read_batches([split], schema)
 
 
-def test_native_read_rejects_unsupported_file_format():
-    read = _table_read()
-    read.table.options.file_format.return_value = 'unsupported'
-    schema = pa.schema([('id', pa.int32())])
-    split = _Split()
-    split._native_split = object()
-
-    with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            NativeTableRead(read).read_batches([split], schema)
-
-    native.assert_not_called()
-
-
 @pytest.mark.parametrize('file_format', ['avro', 'vortex', 'Parquet'])
 def test_native_format_read_uses_native_path(file_format):
     read = _table_read()
@@ -825,19 +812,16 @@ def test_native_vortex_read_respects_batch_size(tmp_path):
         assert [batch.column(0).to_pylist() for batch in batches] == [[1, 2], [3]]
 
 
-@pytest.mark.parametrize('file_name', [
-    'camera.unsupported', 'data.vector.unsupported'])
-def test_native_read_rejects_unsupported_dedicated_file(file_name):
+def test_native_read_uses_planned_split_without_rechecking_file_names():
     read = _table_read()
-    schema = pa.schema([('id', pa.int32())])
-    split = _Split(file_name)
+    read.table.options.file_format.side_effect = AssertionError("Rust selects the file reader")
+    split = _Split("data.new-format")
     split._native_split = object()
-
-    with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            NativeTableRead(read).read_batches([split], schema)
-
-    native.assert_not_called()
+    with patch('pypaimon.execution.native.read.table_read.native_read',
+               side_effect=ValueError("unsupported file format")) as native:
+        with pytest.raises(ValueError, match='unsupported file format'):
+            NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
+    assert native.call_args[0][1] == [split._native_split]
 
 
 @pytest.mark.parametrize('file_name', ['picture.blob', 'camera.video', 'data.vector.parquet', 'data.vector.vortex'])
@@ -992,14 +976,14 @@ def test_native_read_blob_view_rejects_filesystem(limit):
 
 def test_native_blob_view_support_keeps_catalogless_tables_native():
     from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.execution.native.table import _native_blob_view_supported
+    from pypaimon.execution.native.table import validate_native_blob_view
     options = Mock()
     options.blob_view_fields.return_value = {'payload'}
     options.blob_view_resolve_enabled.return_value = True
     table = Mock(
         options=options,
         catalog_environment=CatalogEnvironment.empty())
-    assert _native_blob_view_supported(table, ['payload'])
+    validate_native_blob_view(table, ['payload'])
 
 
 def test_native_read_blob_view_rejects_missing_rest_loader():

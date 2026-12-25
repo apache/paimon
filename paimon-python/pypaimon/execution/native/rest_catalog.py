@@ -368,7 +368,8 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
         table = self.get_table(identifier)
-        if (table.is_format_table
+        from pypaimon_rust import TableType
+        if (table.table_type is TableType.FORMAT_TABLE
                 and table.options().get('metastore.partitioned-table', '').lower() == 'true'):
             try:
                 return self.rest_api.drop_partitions(identifier, partitions)
@@ -378,7 +379,7 @@ class RustRESTCatalog(RustCatalog, RESTCatalog):
                 raise TableNoPermissionException(identifier) from e
             except BadRequestException as e:
                 raise IllegalArgumentError(str(e)) from e
-        if not table.is_file_store_table:
+        if table.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             name = table.table_type.name.title().replace('_', '')
             raise ValueError(f"drop_partitions is not supported for table type '{name}'.")
         commit = table.new_batch_write_builder().new_commit()

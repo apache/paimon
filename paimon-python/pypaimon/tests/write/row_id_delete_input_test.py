@@ -37,8 +37,7 @@ _ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
 
 
 @pytest.fixture
-def table(tmp_path, request):
-    native = request.node.callspec.params.get('native', False) if hasattr(request.node, 'callspec') else False
+def table(tmp_path, native):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(_SCHEMA, options={
@@ -151,7 +150,8 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids, native):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
 
 
-def test_native_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
+@pytest.mark.parametrize('native', [_ENGINES[1]])
+def test_native_adapter_preserves_arrow_chunks_and_buffer_ownership(table, native):
     original = pa.chunked_array([pa.array([99, 1, 3], type=pa.int64()).slice(1),
                                  pa.array([0], type=pa.int64())])
     visited = []

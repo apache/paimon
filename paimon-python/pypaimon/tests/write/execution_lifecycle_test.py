@@ -32,8 +32,7 @@ def _table():
     options = Mock()
     options.native_commit_enabled.return_value = True
     options.snapshot_ignore_empty_commit.return_value = False
-    return SimpleNamespace(options=options, identifier='test', is_file_store_table=True,
-                           is_format_table=False, new_snapshot_commit=Mock())
+    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock())
 
 
 def _message():
@@ -44,7 +43,6 @@ def _message():
 def native_bridge():
     native = Mock()
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=native), \
-            patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=True), \
             patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
                   return_value=['wire-message']):
         yield native
@@ -90,7 +88,8 @@ def test_unsupported_messages_do_not_switch_committers(native_bridge):
         table.new_snapshot_commit.assert_not_called()
         commit.commit([_message()], 1)
         create.assert_not_called()
-        with patch('pypaimon.execution.native.write.native_commit.native_messages_supported', return_value=False):
+        with patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
+                   side_effect=NotImplementedError('native.enabled=false')):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 commit.commit([_message()], 2)
         commit.commit([_message()], 3)
@@ -183,16 +182,15 @@ def test_callback_closure_is_owned_once_even_if_native_close_fails(native_bridge
     table.new_snapshot_commit.assert_not_called()
 
 
-def _data_evolution_table(tmp_path):
+def _data_evolution_table(tmp_path, native=True):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.int64())]), options={
             'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-            'write.native.enabled': 'true', 'commit.native.enabled': 'true',
         }), False)
     return catalog.get_table('default.t')
 
@@ -212,8 +210,7 @@ def _core_builder():
 ])
 def test_invalid_commit_configuration_fails_before_allocating_either_backend(
         tmp_path, native, option):
-    table = _data_evolution_table(tmp_path).copy({
-        option: 'typo', 'commit.native.enabled': str(native).lower()})
+    table = _data_evolution_table(tmp_path, native=native).copy({option: 'typo'})
     with patch.object(table, 'new_snapshot_commit',
                       side_effect=AssertionError('Python snapshot committer was constructed')) as snapshot, \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit',

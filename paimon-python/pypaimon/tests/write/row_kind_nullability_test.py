@@ -155,7 +155,7 @@ def test_native_filtered_events_keep_required_null_checks(tmp_path, input_, stre
 def test_native_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     import pandas as pd
 
-    table, schema = _table(tmp_path)
+    table, schema = _table(tmp_path, native=True)
     native = Mock()
     writer = NativeBatchTableWrite(table, 'user', None, native)
     rows = [dict(id=1, op='-D', seq=1, value=None), dict(id=2, op='+I', seq=2, value=42)]
@@ -182,7 +182,8 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
     table = catalog.get_table('default.t')
     data = pd.DataFrame([dict(id=1, value=None)])
     writer = table.new_batch_write_builder().new_write()
-    facade = NativeBatchTableWrite(table, 'native-user', None, Mock())
+    native = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    facade = NativeBatchTableWrite(native.get_table('default.t'), 'native-user', None, Mock())
     try:
         with pytest.raises(ValueError, match='non-null column|non-nullable'):
             writer.write_pandas(data)
@@ -231,12 +232,13 @@ def test_internal_row_kinds_check_required_nulls_before_filtering(tmp_path, kind
 
 def test_native_bridge_leaves_nested_value_validation_to_core():
     from pypaimon.common.options.core_options import CoreOptions
+    from pypaimon_rust import TableType
 
     transport = pa.schema([('items', pa.list_(pa.int32()))])
     declared = pa.schema([('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])
     data = pa.RecordBatch.from_arrays([pa.array([[None]], type=transport.field(0).type)], schema=transport)
     table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
-                            is_format_table=False, options=CoreOptions.from_dict({}))
+                            table_type=TableType.TABLE, options=CoreOptions.from_dict({}))
     writer = NativeBatchTableWrite(table, "user", None, Mock())
     with patch('pypaimon.execution.native.write.native_write.normalize_arrow_write_nullability',
                side_effect=AssertionError('bridge inspected values before core filtering'), create=True), \

@@ -123,9 +123,9 @@ def test_streaming_variant_strict_cast_errors(variant_builder, row_options):
 def test_streaming_variant_requires_native(variant_builder, row_options, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
-    with native_variant_iterator_test.variant_read_failure(builder, splits, failure):
+    with native_variant_iterator_test.variant_read_failure(failure):
         dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
-        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+        message = 'Native setup failed' if failure == 'setup' else 'Unsupported native split'
         with pytest.raises(RuntimeError, match=message):
             list(dataset)
 
@@ -313,8 +313,8 @@ def test_map_variant_strict_cast_errors(variant_builder):
 def test_map_variant_requires_native(variant_builder, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
-    with native_variant_iterator_test.variant_read_failure(builder, splits, failure):
-        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+    with native_variant_iterator_test.variant_read_failure(failure):
+        message = 'Native setup failed' if failure == 'setup' else 'Unsupported native split'
         with pytest.raises(RuntimeError, match=message):
             builder.new_read().to_torch(splits, streaming=False, batch_format='row')
 

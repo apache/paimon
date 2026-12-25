@@ -140,12 +140,13 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
         _rows(read.to_iterator(splits))
 
 
-def variant_read_failure(builder, splits, failure):
+def variant_read_failure(failure):
     if failure == 'setup':
-        return patch('pypaimon.execution.native.read.table_read.native_read',
+        return patch('pypaimon.execution.native.read.builder._native_read_builder',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
-        return patch.object(splits[0].files[0], 'file_name', 'part.unsupported')
+        return patch('pypaimon.execution.native.read.table_read.native_read',
+                     side_effect=RuntimeError('Unsupported native split'))
     raise ValueError(failure)
 
 
@@ -153,8 +154,8 @@ def variant_read_failure(builder, splits, failure):
 def test_variant_iterator_never_falls_back_to_python(variant_builder, failure):
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
-    with variant_read_failure(builder, splits, failure):
-        message = 'Native setup failed' if failure == 'setup' else 'native.enabled=false'
+    with variant_read_failure(failure):
+        message = 'Native setup failed' if failure == 'setup' else 'Unsupported native split'
         with pytest.raises(RuntimeError, match=message):
             _rows(builder.new_read().to_iterator(splits))
 

@@ -61,8 +61,8 @@ def test_public_writer_prepare_signatures_match(python, native):
         BatchTableWrite.prepare_commit)
 
 
-def _table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, native=False):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.writer', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={
@@ -74,7 +74,7 @@ def _table(tmp_path):
 
 @pytest.mark.parametrize('stream', [False, True])
 def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
-    table = _table(tmp_path)
+    table = _table(tmp_path, native=True)
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
@@ -99,7 +99,7 @@ def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(
 ])
 def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
         tmp_path, native, args, kwargs):
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     core = Mock()
     writer = (NativeBatchTableWrite(table, 'writer', None, core) if native else
               table.new_batch_write_builder().new_write())
@@ -121,7 +121,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('args', [(), (None,), ('1',), (1.5,), (1 << 63,), (1, 2)])
 def test_stream_prepare_requires_one_signed_identifier_before_io(tmp_path, native, args):
-    table = _table(tmp_path)
+    table = _table(tmp_path, native)
     core = Mock()
     writer = (NativeStreamTableWrite(table, 'writer', None, core) if native else
               table.new_stream_write_builder().new_write())
@@ -178,7 +178,7 @@ def test_internal_prepare_validates_the_identifier_before_file_preparation(nativ
 def row_table(tmp_path):
     schema = pa.schema([('pt', pa.int32()), ('id', pa.int32()),
                         pa.field('value', pa.int32(), nullable=False), ('unused', pa.large_binary())])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.rows', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -297,7 +297,7 @@ def test_native_ignored_row_does_not_encode_or_stage_payloads(row_table):
 
 
 def test_native_unpartitioned_rows_only_call_the_write_interface(tmp_path):
-    table = _table(tmp_path)
+    table = _table(tmp_path, True)
     core = Mock(spec_set=['with_write_type', 'write_arrow', 'close'])
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:

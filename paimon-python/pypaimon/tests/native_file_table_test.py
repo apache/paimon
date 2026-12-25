@@ -115,6 +115,8 @@ def test_native_table_types_share_builders(tmp_path):
     assert RustTable.__bases__ == (Table,)
     for name, kind, schema in [
             ('plain', TableType.TABLE, Schema.from_pyarrow_schema(fields)),
+            ('materialized', TableType.MATERIALIZED_TABLE, Schema.from_pyarrow_schema(
+                fields, options={'type': 'materialized-table'})),
             ('fmt', TableType.FORMAT_TABLE, Schema.from_pyarrow_schema(
                 fields, options={'type': 'format-table', 'file.format': 'parquet'})),
             ('obj', TableType.OBJECT_TABLE, Schema(options={'type': 'object-table'}))]:
@@ -129,13 +131,24 @@ def test_native_table_types_share_builders(tmp_path):
         with pytest.raises(ValueError, match="table type"):
             table.copy_without_time_travel({'type': 'iceberg-table'})
         assert type(table.new_read_builder()) is ReadBuilder
-        if name != 'plain':
+        if kind in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
+            assert view.latest_snapshot() is None
+            assert view.list_tags() == []
+        else:
             assert table.uuid() == table.copy({}).uuid() == identifier
+            with pytest.raises(NotImplementedError, match='snapshots'):
+                view.latest_snapshot()
+            with pytest.raises(NotImplementedError, match='tags'):
+                view.list_tags()
+            with pytest.raises(NotImplementedError, match='branches'):
+                view.copy({'branch': 'other'})
+            with pytest.raises(NotImplementedError, match='stream write'):
+                view.new_stream_write_builder()
             with pytest.raises(NotImplementedError):
                 table.create_tag('unsupported')
             with pytest.raises(NotImplementedError):
                 table.copy({'scan.snapshot-id': '1'})
-        if name == 'obj':
+        if kind is TableType.OBJECT_TABLE:
             with pytest.raises(NotImplementedError):
                 table.new_batch_write_builder()
         else:
@@ -293,7 +306,8 @@ def test_format_copy_keeps_directory_format_and_message_type(tmp_path):
     root = tmp_path / 'external'
     root.mkdir()
     table = _format_table(tmp_path / 'warehouse', data.schema, type='FORMAT-TABLE', path=str(root))
-    assert not table.is_file_store_table
+    from pypaimon_rust import TableType
+    assert table.table_type is TableType.FORMAT_TABLE
     copy = table.copy({'path': str(tmp_path / 'other'), 'file.format': 'orc'})
     assert copy.location() == table.location() == str(root)
     assert copy.format() == table.format()

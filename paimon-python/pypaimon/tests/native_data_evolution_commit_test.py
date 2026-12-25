@@ -29,7 +29,7 @@ from pypaimon.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.manifest_sidecar import read_sidecar, SUFFIX
 from pypaimon.utils.range import Range
-from pypaimon.execution.native.write.native_commit import native_messages_supported
+from pypaimon.execution.native.write.native_commit import validate_file_store_messages
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.native_plan
@@ -107,7 +107,7 @@ def test_append_groups_partitions_assigns_versions_and_publishes_sidecars(
     builder = table.new_batch_write_builder()
     messages = (_prepare(builder, [10, 11], 'a') + _prepare(builder, [20], 'b')
                 + _prepare(builder, [12], 'a'))
-    assert native_messages_supported(table, messages)
+    validate_file_store_messages(table, messages)
     _commit(builder, messages)
     snapshot, metas, entries = _delta(table)
     assert snapshot.next_row_id == 4
@@ -213,7 +213,7 @@ def test_preassigned_row_id_updates_use_native_commit(native_rest_catalog, rewri
     builder = table.new_batch_write_builder()
     messages = builder.new_update().new_update_by_row_id().update_columns(
         pa.table({'_ROW_ID': [0], 'v': [99]}), ['v'])
-    assert native_messages_supported(table, messages)
+    validate_file_store_messages(table, messages)
     _commit(builder, messages)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot.id == 2
@@ -347,7 +347,7 @@ def test_native_blob_update_rejects_stale_range_before_publication(native_rest_c
     assert blob.row_count == 10
     blob = replace(blob, first_row_id=0, min_sequence_number=0, max_sequence_number=0)
     stale = [CommitMessage(source.partition, source.bucket, [blob], check_from_snapshot=1)]
-    assert native_messages_supported(table, stale)
+    validate_file_store_messages(table, stale)
     before = table.snapshot_manager().get_latest_snapshot()
     with pytest.raises(Exception, match=(
             'Row ID existence conflict|not covered by one data file range|spans multiple data file ranges')):

@@ -274,13 +274,13 @@ def test_iterator_setup_failure_propagates_before_native_rows(tmp_path):
             _rows(read, splits)
 
 
-def test_iterator_qualifies_every_split_before_starting_native(tmp_path):
-    read, splits = _planned_read(tmp_path)
-    with patch.object(splits[1].files[0], 'file_name', 'part.unsupported'), \
-            patch('pypaimon.execution.native.read.table_read.native_read') as prepare:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            _rows(read, splits)
-    prepare.assert_not_called()
+def test_iterator_uses_native_splits_without_checking_python_file_names(tmp_path):
+    table, _ = _table(tmp_path)
+    builder = table.new_read_builder().with_projection(['id'])
+    splits = builder.new_scan().plan().splits()
+    with patch.object(splits[1].files[0], 'file_name', 'part.unsupported'):
+        rows = _rows(builder.new_read(), splits)
+    assert sorted(row[0] for row, _ in rows) == [1, 2, 3]
 
 
 @pytest.mark.parametrize('limit', [0, 1, None])
