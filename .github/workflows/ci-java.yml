@@ -52,12 +52,12 @@ jobs:
         with:
           java-version: ${{ matrix.java }}
           distribution: temurin
-      - name: Retry JDK setup once
+      - name: Set up Zulu JDK if Temurin is unavailable
         if: ${{ steps.setup_java.outcome == 'failure' }}
         uses: actions/setup-java@v5
         with:
           java-version: ${{ matrix.java }}
-          distribution: temurin
+          distribution: zulu
       - name: Cache Maven dependencies
         uses: actions/cache/restore@v5
         with:
