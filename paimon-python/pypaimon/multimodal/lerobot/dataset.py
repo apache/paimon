@@ -336,7 +336,8 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
-        video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        video_source = (self._read_table if self._read_table is not None
+                        else SimpleNamespace(file_io=self._file_io, options=table_options))
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(

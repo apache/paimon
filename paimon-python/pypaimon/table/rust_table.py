@@ -169,6 +169,15 @@ class RustTable(Table):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self)
 
+    def _open_blob(self, descriptor):
+        return self._native_table().open_blob(descriptor.serialize())
+
+    def _read_blob_ranges(self, ranges, parallelism):
+        from pypaimon.execution.native.read.blob_batch import read_descriptors
+        from pypaimon.table.row.blob import BlobDescriptor
+        descriptors = [None if r is None or None in r else BlobDescriptor(*r).serialize() for r in ranges]
+        return read_descriptors(self, descriptors, parallelism)
+
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()
 

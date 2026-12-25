@@ -19,18 +19,14 @@
 
 from contextlib import closing
 
-from pypaimon.table.row.blob import VideoFrameDescriptor
-
 
 def read_descriptors(table, descriptors, parallelism, stream=False):
-    """Rust only accepts physical descriptors. Restore nulls and input order here."""
-    positions, inputs = [], []
-    for position, raw in enumerate(descriptors):
-        if raw is not None:
-            if VideoFrameDescriptor.is_video_frame_descriptor(raw):
-                raw = VideoFrameDescriptor.deserialize(raw).payload_descriptor.serialize()
-            positions.append(position)
-            inputs.append(raw)
+    """Restore nulls and input order after Rust resolves the payloads."""
+    if not stream and descriptors and None not in descriptors:
+        return table._native_table().read_blobs(descriptors, parallelism=parallelism)
+
+    positions = [i for i, raw in enumerate(descriptors) if raw is not None]
+    inputs = [descriptors[i] for i in positions]
 
     result = [None] * len(descriptors)
     if not inputs:
@@ -42,9 +38,6 @@ def read_descriptors(table, descriptors, parallelism, stream=False):
                 for index, value in zip(indices, values):
                     result[positions[index]] = value
     else:
-        values = native.read_blobs(inputs, parallelism=parallelism)
-        if len(inputs) == len(descriptors):
-            return values
-        for position, value in zip(positions, values):
+        for position, value in zip(positions, native.read_blobs(inputs, parallelism=parallelism)):
             result[position] = value
     return result

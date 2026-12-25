@@ -17,6 +17,8 @@
 
 """Table-bound descriptor I/O must stay in Rust across batch and streaming reads."""
 
+import io
+import wave
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -25,7 +27,7 @@ import pytest
 import pypaimon.multimodal as pm
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
-from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde
+from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde, VideoFrameDescriptor
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -99,3 +101,47 @@ def test_blob_object_range_uses_table_stream(images):
             assert stream.seek(0) == 0
             assert stream.read() == b"irs"
     assert stream.closed
+
+
+def test_native_video_stream_and_indexed_ranges(images, tmp_path):
+    from pypaimon.multimodal.video import VideoFrameCollator
+
+    path = tmp_path / "frames.video"
+    path.write_bytes(b"_payload_")
+    frame = VideoFrameDescriptor(path.as_uri(), 1, 7, 3, 2, 3)
+
+    def decode(stream, index, row):
+        assert index == 3
+        assert stream.video_moov_range == (2, 3)
+        assert stream.read(None) == b"payload"
+        return stream.video_read_ranges([(3, 2), (0, 1), (3, 2)])
+
+    collator = VideoFrameCollator(images, video_column="video", decoder_factory=lambda s: s, decode_fn=decode)
+    try:
+        with patch.object(images.raw_table.file_io, "new_input_stream", side_effect=AssertionError), \
+                patch.object(images.raw_table.file_io, "read_ranges_coalesced", side_effect=AssertionError):
+            assert collator({"video": frame.serialize()})["frame"] == [b"lo", b"p", b"lo"]
+    finally:
+        collator.close()
+
+
+def test_native_audio_headers_and_windows_use_table_ranges(images, tmp_path):
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", ""))
+        wav.writeframes(bytes([0, 0, 0, 32, 0, 64, 0, 96]))
+    path = tmp_path / "audio.bin"
+    path.write_bytes(b"prefix" + data.getvalue() + b"suffix")
+    descriptor = BlobDescriptor(path.as_uri(), 6, len(data.getvalue()))
+    table = images.raw_table
+    reader = pm.AudioBlobReader(table, range_parallelism=2)
+    with pytest.raises(NotImplementedError, match="native.enabled=false"):
+        reader.info(pm.Blob.from_file(Mock(), descriptor.uri, descriptor.offset, descriptor.length))
+    with patch.object(table.file_io, "new_input_stream", side_effect=AssertionError), \
+            patch.object(table.file_io, "read_ranges_coalesced", side_effect=AssertionError), \
+            patch.object(table, "_read_blob_ranges", wraps=table._read_blob_ranges) as ranges:
+        assert reader.info(descriptor).frame_count == 4
+        assert reader.read(descriptor, start_frame=2, frame_count=1)[0].item() == 0.5
+        rows = reader.read_batch([descriptor, descriptor.serialize()], start_frame=[3, 1], frame_count=1)
+        assert [samples.item() for samples, rate in rows] == [0.75, 0.25]
+        ranges.assert_called_once_with([(descriptor.uri, 52, 2), (descriptor.uri, 56, 2)], 2)

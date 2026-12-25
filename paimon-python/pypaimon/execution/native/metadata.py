@@ -18,13 +18,14 @@
 
 """Expose the metadata managers of the current native table and branch."""
 
+from pypaimon.catalog.rust_catalog import validate_tag_retention
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
-from pypaimon.table.rust_table import _snapshot
+from pypaimon.table.rust_table import _snapshot, _table_call
 from pypaimon.tag.tag_manager import TagManager
 
 
@@ -76,6 +77,11 @@ class RustSnapshotManager(SnapshotManager):
         return [s for s in self.get_snapshots_batch(ids).values() if s is not None]
 
 
+def _native_snapshot(snapshot):
+    from pypaimon_rust.datafusion import Snapshot
+    return Snapshot._from_json(JSON.to_json(snapshot))
+
+
 class RustTagManager(TagManager):
     def __init__(self, table):
         super().__init__(table.file_io, table.table_path, table.current_branch())
@@ -91,10 +97,14 @@ class RustTagManager(TagManager):
         return self._table.list_tags()
 
     def create_tag(self, snapshot, tag_name, ignore_if_exists=False, time_retained=None):
-        return self._table.create_tag(tag_name, snapshot.id, ignore_if_exists, time_retained)
+        validate_tag_retention(time_retained)
+        return _table_call(self._table._native_table().create_tag, tag_name, snapshot=_native_snapshot(snapshot),
+                           ignore_if_exists=ignore_if_exists, time_retained=time_retained)
 
     def replace_tag(self, snapshot, tag_name, time_retained=None):
-        return self._table.replace_tag(tag_name, snapshot.id, time_retained)
+        validate_tag_retention(time_retained)
+        return _table_call(self._table._native_table().replace_tag, tag_name, snapshot=_native_snapshot(snapshot),
+                           time_retained=time_retained)
 
     def rename_tag(self, old_name, new_name):
         return self._table.rename_tag(old_name, new_name)
@@ -172,8 +182,7 @@ class RustChangelogManager(ChangelogManager):
     long_lived_changelog = changelog
 
     def commit_changelog(self, changelog, changelog_id):
-        from pypaimon_rust.datafusion import Snapshot
-        self._manager().commit(changelog_id, Snapshot._from_json(JSON.to_json(changelog)))
+        self._manager().commit(changelog_id, _native_snapshot(changelog))
 
     def list_changelog_ids(self):
         return self._manager().list_ids()

@@ -64,7 +64,7 @@ def open_blob(file, catalog_options: Dict[str, str], table: str) -> BinaryIO:
     path, offset, length = _resolve_file_range(file)
     source = _get_table(_cache_key(catalog_options), table)
     if isinstance(source, RustTable):
-        return source._native_table().open_blob(BlobDescriptor(path, offset, length).serialize())
+        return source._open_blob(BlobDescriptor(path, offset, length))
     stream = source.file_io.new_input_stream(path)
     try:
         return OffsetInputStream(stream, offset, length)
@@ -100,13 +100,7 @@ def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concur
         from pypaimon.table.rust_table import RustTable
         source = _get_table(_cache_key(catalog_options), table)
         if isinstance(source, RustTable):
-            from pypaimon.execution.native.read.blob_batch import read_descriptors
-            from pypaimon.table.row.blob import BlobDescriptor
-            descriptors = [
-                None if item is None or None in item else BlobDescriptor(*item).serialize()
-                for item in ranges
-            ]
-            values = read_descriptors(source, descriptors, max_concurrency)
+            values = source._read_blob_ranges(ranges, max_concurrency)
         else:
             values = source.file_io.read_ranges_coalesced_views(ranges, max_concurrency)
         return pa.array(values, type=pa.binary())

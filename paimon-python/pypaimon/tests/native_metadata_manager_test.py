@@ -88,3 +88,37 @@ def test_overlapping_selectors_resolve_in_core(table):
     with patch.object(type(table), "tag_manager", side_effect=AssertionError("Re-resolved tag in Python")):
         view = table.copy({"scan.tag-name": "one", "scan.version": "one"})
         assert view.new_read_builder().new_scan().plan().splits()
+
+
+def test_explicit_empty_consumer_pattern_does_not_clear_progress(table):
+    manager = table.consumer_manager()
+    manager.reset_consumer("job", Consumer(2))
+    manager.reset_consumer("job-backup", Consumer(3))
+    for pattern in ("", "  "):
+        manager.clear_consumers(pattern)
+    with pytest.raises(TypeError):
+        manager.clear_consumers(None)
+    assert manager.consumers() == {"job": 2, "job-backup": 3}
+    manager.clear_consumers(".*", "job")
+    assert manager.consumers() == {"job": 2}
+
+
+def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
+    from pypaimon.tests.native_stream_consumer_branch_test import _append, _tables
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.create_database("default", True)
+    main, dev, _ = _tables(catalog, True, 1)
+    _append(dev, 12)
+    source = dev.latest_snapshot()
+    current = main.latest_snapshot()
+    assert source.id == current.id
+    assert source.delta_manifest_list != current.delta_manifest_list
+    source.operation = "INSERT"
+    source.refresh_state = {"sourceSnapshots": {"db.source": 42}}
+    source.log_offsets = {"1": 123}
+    tags = main.tag_manager()
+    tags.create_tag(source, "selected")
+    assert tags.get("selected").trim_to_snapshot() == source
+    tags.create_tag(current, "replaced")
+    tags.replace_tag(source, "replaced", time_retained="1d")
+    assert tags.get("replaced").trim_to_snapshot() == source

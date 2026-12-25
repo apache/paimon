@@ -18,6 +18,16 @@
 """Shared helpers for materialising multimodal BLOB descriptor columns."""
 
 
+def open_blob(table, descriptor):
+    """Open a bounded stream using the storage of the selected table."""
+    from pypaimon.table.rust_table import RustTable
+    if isinstance(table, RustTable):
+        return table._open_blob(descriptor)
+    from pypaimon.table.row.blob import Blob
+    reader = table.file_io.uri_reader_factory.create(descriptor.uri)
+    return Blob.from_descriptor(reader, descriptor).new_input_stream()
+
+
 def fetch_blob_bodies(
         source, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=(), *, stream=False):
     """Fetch scalar, MAP and ARRAY BLOB payload bytes.

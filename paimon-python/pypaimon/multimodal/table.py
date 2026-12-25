@@ -149,7 +149,8 @@ class MultimodalTable:
             from contextlib import ExitStack
             from urllib.parse import urlparse
 
-            from pypaimon.table.row.blob import Blob, BlobDescriptor
+            from pypaimon.multimodal.blob_read import open_blob
+            from pypaimon.table.row.blob import BlobDescriptor
             from pypaimon.common.file_io import _is_local_path
             from pypaimon.filesystem.local_file_io import LocalFileIO
             from pypaimon.multimodal.video import (
@@ -202,8 +203,7 @@ class MultimodalTable:
                 timestamps = None
                 original = source_state()
                 # Reuse the writer's source credentials.
-                reader = self.raw_table.file_io.uri_reader_factory.create(video.uri)
-                with Blob.from_descriptor(reader, video).new_input_stream() as stream:
+                with open_blob(self.raw_table, video) as stream:
                     if time_base is not None:
                         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
                         path = os.path.join(directory, "video.mp4")

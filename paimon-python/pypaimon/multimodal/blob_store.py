@@ -78,7 +78,7 @@ class BlobObject:
         from pypaimon.table.rust_table import RustTable
         descriptor = self.to_descriptor()
         if isinstance(self._table, RustTable):
-            return self._table._native_table().open_blob(descriptor.serialize())
+            return self._table._open_blob(descriptor)
         return _resolve_blob_ref(self.file_io, self.table_root, descriptor).new_input_stream()
 
     def read(self) -> bytes:

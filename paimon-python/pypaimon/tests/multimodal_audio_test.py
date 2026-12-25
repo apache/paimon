@@ -70,8 +70,11 @@ def _counting_reader(counter, root, **kwargs):
     return pmm.AudioBlobReader(table, **kwargs)
 
 
-def _table(path, field_option="blob-field"):
-    conn = pmm.connect(options={"warehouse": str(path)})
+def _table(path, field_option="blob-field", *, native=None):
+    options = {"warehouse": str(path)}
+    if native is not None:
+        options["native.enabled"] = native
+    conn = pmm.connect(options=options)
     return conn.create_table(
         "recordings", schema=pa.schema([("id", pa.int64()), ("audio", pa.large_binary())]),
         options={field_option: "audio", "blob-as-descriptor": "true", "bucket": "-1",
@@ -160,7 +163,10 @@ def test_audio_blob_table(tmp_path):
         batch_reader.read_batch(blobs, start_frame=1, frame_count=2)
         with patch.object(file_io, "read_ranges_coalesced", wraps=file_io.read_ranges_coalesced) as read_ranges:
             results = batch_reader.read_batch(blobs, start_frame=1, frame_count=2)
-            read_ranges.assert_called_once()
+            if table.raw_table.options.native_read_enabled():
+                read_ranges.assert_not_called()
+            else:
+                read_ranges.assert_called_once()
         for (data, _), sign in zip(results, (1, -1)):
             np.testing.assert_array_equal(data[:, 0], sign * samples[1:3] / 32768)
     counter = _CountingIO(table.raw_table.file_io)
@@ -305,7 +311,7 @@ def test_audio_storage_identity(tmp_path, cache_size):
     desc = pmm.BlobDescriptor("same.wav", 0, -1)
     a = pmm.Blob.from_descriptor(Reader(100, 16000), desc)
     b = pmm.Blob.from_descriptor(Reader(200, 8000), desc)
-    reader = pmm.AudioBlobReader(_table(tmp_path), header_cache_size=cache_size)
+    reader = pmm.AudioBlobReader(_table(tmp_path, native=False), header_cache_size=cache_size)
     reader.read(a)
     results = reader.read_batch([a, b])
     for (samples, rate), expected, hz in zip(results, [100, 200], [16000, 8000]):
@@ -329,27 +335,34 @@ def test_audio_hdfs():
     np.testing.assert_array_equal(samples[:, 0], np.array([2, 3]) / 32768)
 
 
-def test_audio_http_descriptor(tmp_path, monkeypatch):
-    import requests
+def test_audio_http_descriptor(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
 
     wav = _wav(np.arange(4))
-    desc = pmm.BlobDescriptor("https://example.org/clip.wav", 0, len(wav))
 
-    def get(uri):
-        assert uri == desc.uri
-        response = requests.Response()
-        response.status_code = 200
-        response._content = wav
-        return response
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"prefix" + wav)
 
-    monkeypatch.setattr(requests, "get", get)
-    table = _table(tmp_path, "blob-descriptor-field")
-    table.add([{"id": 1, "audio": desc.serialize()}])
-    reader = pmm.AudioBlobReader(table)
-    for blob in (desc, table.scan().to_list()[0]["audio"]):
-        samples, rate = reader.read(blob)
-        assert rate == 16000
-        np.testing.assert_array_equal(samples[:, 0], np.arange(4) / 32768)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            uri = f"http://127.0.0.1:{server.server_port}/clip.wav"
+            desc = pmm.BlobDescriptor(uri, 6, len(wav))
+            table = _table(tmp_path, "blob-descriptor-field")
+            table.add([{"id": 1, "audio": desc.serialize()}])
+            reader = table.audio_reader()
+            for blob in (desc, table.scan().to_list()[0]["audio"]):
+                samples, rate = reader.read(blob)
+                assert rate == 16000
+                np.testing.assert_array_equal(samples[:, 0], np.arange(4) / 32768)
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def test_audio_external_s3_descriptor(tmp_path):
@@ -357,7 +370,7 @@ def test_audio_external_s3_descriptor(tmp_path):
 
     wav = _wav(np.arange(8))
     desc = pmm.BlobDescriptor("s3://recordings/clip.wav", 0, len(wav))
-    table = _table(tmp_path, "blob-descriptor-field")
+    table = _table(tmp_path, "blob-descriptor-field", native=False)
     table.add([{"id": 1, "audio": desc.serialize()}])
     serialized = table.scan().to_list()[0]["audio"]
 
