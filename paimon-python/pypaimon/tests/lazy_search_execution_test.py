@@ -592,16 +592,7 @@ def _typed_native_sdk():
         def _serialize(self):
             return self.value
 
-    class NativeSplit:
-        @classmethod
-        def deserialize(cls, value):
-            assert isinstance(value, bytes)
-            result = cls()
-            result.value = value
-            return result
-
-        def serialize(self):
-            return self.value
+    from pypaimon_rust.datafusion import Split as NativeSplit
 
     class IndexSplit:
         def __init__(self, start, end, files, scalar=()):
