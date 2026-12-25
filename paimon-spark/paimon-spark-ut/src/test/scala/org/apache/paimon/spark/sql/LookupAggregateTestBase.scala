@@ -22,13 +22,39 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.plans.logical.Join
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan}
+import org.apache.spark.sql.types.LongType
 
 abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
+  private val enabled = "spark.paimon.aggregate.before-lookup.enabled"
+
   override protected def sparkConf: SparkConf =
     super.sparkConf
       .set("spark.sql.ansi.enabled", "false")
-      .set("spark.paimon.aggregate.before-lookup.enabled", "true")
+      .set(enabled, "true")
+
+  private def check(query: String, rewrite: Boolean): Unit = {
+    def aggregates(plan: LogicalPlan) = plan.collect { case a: Aggregate => a }
+    def sums(nodes: Seq[Aggregate]) =
+      nodes.flatMap(_.aggregateExpressions).flatMap(_.collect { case s: Sum => s.dataType })
+
+    val df = spark.sql(query)
+    val plan = df.queryExecution.optimizedPlan
+    val actual = aggregates(plan)
+    assert(actual.size == (if (rewrite) 2 else 1), plan)
+    val rows = df.collect().toSeq
+    withSparkSQLConf(enabled -> "false") {
+      val ref = spark.sql(query)
+      val original = aggregates(ref.queryExecution.optimizedPlan)
+      assert(original.size == 1)
+      if (rewrite && sums(original) == Seq(LongType)) {
+        assert(sums(actual) == Seq(LongType, LongType), plan)
+      }
+      assert(ref.schema == df.schema)
+      checkAnswer(ref, rows)
+    }
+  }
 
   test("handle missing keys, duplicate dimension keys and nullable facts") {
     withTable("fact", "dim", "dates") {
@@ -45,21 +71,10 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
           |WHERE dt=d AND k=id AND year IN (1998, 1999)
           |GROUP BY substr(name,1,1), id, year HAVING COUNT(*)>1""".stripMargin
       val sum = "SELECT id, SUM(qty*amount) AS n FROM fact, dim WHERE k=id GROUP BY id"
-      def check(query: String, changed: Boolean): Unit = {
-        withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
-          val ref = spark.sql(query)
-          val rows = ref.collect().map(_.toString).sorted.toList
-          withSparkSQLConf("spark.sql.ansi.enabled" -> "false") {
-            val df = spark.sql(query)
-            val plan = df.queryExecution.optimizedPlan.treeString
-            assert(plan.contains("_paimon_partial") == changed, plan)
-            assert(ref.schema == df.schema)
-            assert(df.collect().map(_.toString).sorted.toList == rows)
-          }
-        }
-      }
       withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
         check(sum, true)
+        check(sum.replace("qty*amount", "amount"), true)
+        check(sum.replace("qty*amount", "CAST(amount AS DECIMAL(18,2))"), true)
         check(sum.replace("k=id", "k=id AND name='A'"), false)
         val nonNull = sum.replace("k=id", "k=id AND name IS NOT NULL")
         check(nonNull, false)
@@ -117,20 +132,7 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
         """SELECT name AS customer, city, yr, SUM(v) AS total
           |FROM labels JOIN sales ON id=fk JOIN days ON dt=d
           |WHERE yr BETWEEN 2001 AND 2002 GROUP BY name, city, yr""".stripMargin
-      val enabled = "spark.paimon.aggregate.before-lookup.enabled"
       val small = base.replace("SUM(v)", "SUM(w+w)")
-      def check(query: String, rewrite: Boolean): Unit = {
-        val df = spark.sql(query)
-        val plan = df.queryExecution.optimizedPlan.treeString
-        assert(plan.contains("_paimon_partial") == rewrite, plan)
-        val rows = df.collect().map(_.toString).sorted.toList
-        withSparkSQLConf(enabled -> "false") {
-          val ref = spark.sql(query)
-          assert(!ref.queryExecution.optimizedPlan.treeString.contains("_paimon_partial"))
-          assert(ref.schema == df.schema)
-          assert(ref.collect().map(_.toString).sorted.toList == rows)
-        }
-      }
       withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
         check(base, true)
         check(base.replace("labels JOIN sales", "sales JOIN labels"), true)
@@ -157,8 +159,7 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
         check(base.replace("SUM(v)", "SUM(v), MAX(w)"), false)
         withSparkSQLConf(
           "spark.sql.optimizer.excludedRules" -> "org.apache.spark.sql.catalyst.optimizer.DecimalAggregates") {
-          val plan = spark.sql(small).queryExecution.optimizedPlan.treeString
-          assert(!plan.contains("_paimon_partial"), plan)
+          check(small, false)
         }
       }
     }

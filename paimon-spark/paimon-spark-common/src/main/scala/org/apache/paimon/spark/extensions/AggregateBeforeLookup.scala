@@ -25,6 +25,7 @@ import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
+import org.apache.spark.sql.catalyst.optimizer.DecimalAggregates
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -104,32 +105,33 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
     ) return None
 
     val subtotal = agg.aggregateFunction match {
-      // Preserve non-default evaluation modes such as try_sum.
-      case s: Sum if s != new Sum(s.child) => return None
-      case Count(Seq(Literal(1, IntegerType))) if byLastKey && star(fact) =>
-        agg.copy(resultId = NamedExpression.newExprId)
-      case s: Sum
-          if byLastKey && keys.size == 1 && compact(s.child) &&
-            (ordinaryAppend(fact) || star(fact)) =>
-        agg.copy(resultId = NamedExpression.newExprId)
-      case s: Sum if !byLastKey && s.references.nonEmpty && compact(s.child, wide = true) =>
-        // Different fact keys may contribute opposite signs to the same group.
-        // Keep the subtotal in Spark's accumulator type until the final range check.
-        val d = agg.dataType.asInstanceOf[DecimalType]
-        if (d.precision <= 18) {
-          // Match Spark DecimalAggregates, which sums unscaled longs.
-          if (conf.optimizerExcludedRules.exists(_.contains("DecimalAggregates"))) return None
-          new Sum(UnscaledValue(s.child)).toAggregateExpression()
-        } else {
-          // A decimal SUM adds ten digits of precision. Use all 38 digits for
-          // intermediate groups before restoring the original result precision.
-          new Sum(new Cast(s.child, DecimalType(28, d.scale), None)).toAggregateExpression()
+      case count @ Count(Seq(Literal(1, IntegerType))) if byLastKey && star(fact) => count
+      case s: Sum if s == new Sum(s.child) && compact(s.child, wide = !byLastKey) =>
+        if (byLastKey) {
+          if (keys.size != 1 || !(ordinaryAppend(fact) || star(fact))) return None
+        } else if (s.references.isEmpty) return None
+
+        // Restore precision only after the join. Spark 4.3 also uses unscaled longs
+        // for some widening casts, so the result precision alone is insufficient.
+        val unscaled = DecimalAggregates(a).expressions.collectFirst {
+          case Alias(MakeDecimal(sum: AggregateExpression, _, _, _), _) => sum.aggregateFunction
+        }
+        unscaled match {
+          case Some(sum) =>
+            if (conf.optimizerExcludedRules.exists(_.contains(DecimalAggregates.ruleName)))
+              return None
+            sum
+          case None if byLastKey => s
+          case None =>
+            // Use all 38 digits until opposite signs from different fact keys can cancel.
+            val d = agg.dataType.asInstanceOf[DecimalType]
+            new Sum(new Cast(s.child, DecimalType(28, d.scale), None))
         }
       case _ => return None
     }
     if (filtered(lookup, join.references) || (!byLastKey && !filtered(root.right, root.references)))
       return None
-    val partial = Alias(subtotal, "_paimon_partial")()
+    val partial = Alias(subtotal.toAggregateExpression(), "_paimon_partial")()
     val total = new Sum(partial.toAttribute).toAggregateExpression()
     val result = agg.dataType match {
       case LongType => Coalesce(Seq(total, Literal(0L)))
@@ -196,7 +198,7 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
       (child ne other) && simple(child, wide)
   }
 
-  private def compact(e: Expression, wide: Boolean = false): Boolean = e.dataType match {
+  private def compact(e: Expression, wide: Boolean): Boolean = e.dataType match {
     case d: DecimalType if d.precision <= 18 && d.scale >= 0 =>
       simple(e, wide)
     case _ => false
