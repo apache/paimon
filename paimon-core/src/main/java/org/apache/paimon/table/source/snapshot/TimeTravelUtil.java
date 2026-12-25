@@ -162,8 +162,8 @@ public class TimeTravelUtil {
         if (tagManager.tagExists(version)) {
             options.set(SCAN_TAG_NAME, version);
         } else if (version.startsWith(WATERMARK_PREFIX)) {
-            long watermark = Long.parseLong(version.substring(WATERMARK_PREFIX.length()));
-            options.set(SCAN_WATERMARK, watermark);
+            // Keep the raw watermark so a failed schema lookup cannot drop the selector.
+            options.set(SCAN_WATERMARK.key(), version.substring(WATERMARK_PREFIX.length()));
         } else if (version.chars().allMatch(Character::isDigit)) {
             options.set(SCAN_SNAPSHOT_ID.key(), version);
         } else {
