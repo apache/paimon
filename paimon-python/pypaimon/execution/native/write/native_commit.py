@@ -137,8 +137,7 @@ def to_native_commit_messages(table, messages):
 
     def convert(message):
         if isinstance(message, _PreparedMessage) and message._native is not None:
-            # PyPaimon allows an independent committer, just like a transported Java body.
-            return message._native.detached()
+            return message._native
         validate_file_store_messages(table, [message])
         payload = serialize_commit_message(message, table.partition_keys_fields)
         return NativeCommitMessage.deserialize(payload, version=14)
@@ -186,7 +185,7 @@ class _PreparedMessage(CommitMessage):
         if self._native is None:
             return super().written_files()
         from pypaimon.table.sink import WrittenFile
-        return [WrittenFile(*file) for file in self._native.written_files()]
+        return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self._native.new_files()]
 
 
 def from_native_commit_messages(table, messages):

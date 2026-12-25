@@ -105,6 +105,12 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
                 patch.object(native_commit, 'deserialize_commit_message', side_effect=AssertionError('decoded')):
             assert not messages[0].is_empty()
             assert messages[0].written_files()
+            other = _table(tmp_path / 'other').new_batch_write_builder().new_commit()
+            try:
+                with pytest.raises(ValueError, match='different table'):
+                    other.commit(messages)
+            finally:
+                other.close()
             commit.commit(messages)
     finally:
         commit.close()

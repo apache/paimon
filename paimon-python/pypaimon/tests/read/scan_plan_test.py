@@ -1205,7 +1205,7 @@ class PlanTest(unittest.TestCase):
         table.current_branch.return_value = 'main'
         split = Mock()
         split.partition_bytes.return_value = b''
-        split.deletion_files.return_value = split.row_ranges.return_value = split.authorization.return_value = None
+        split.deletion_files.return_value = split.row_ranges.return_value = split.auth_result.return_value = None
         split.data_files.return_value = [object()]
         builder = Mock()
         builder.with_row_ranges.return_value = builder

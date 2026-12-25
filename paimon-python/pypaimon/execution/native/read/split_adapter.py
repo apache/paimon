@@ -86,7 +86,7 @@ def from_native_split(table, native):
     ranges = native.row_ranges()
     if ranges is not None:
         split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
-    auth = native.authorization()
+    auth = native.auth_result()
     if auth is not None:
         split = QueryAuthSplit(split, TableQueryAuthResult(*auth))
     split._native_split = native
