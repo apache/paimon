@@ -42,6 +42,7 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.GenericVariantBuilder;
 import org.apache.paimon.data.variant.GenericVariantUtil.Type;
+import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
@@ -53,6 +54,7 @@ import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.index.HashBucketAssigner;
+import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -123,17 +125,20 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.BUCKET;
 import static org.apache.paimon.CoreOptions.DATA_EVOLUTION_ENABLED;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
+import static org.apache.paimon.CoreOptions.DELETION_VECTOR_BITMAP64;
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_ENABLED;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.ROW_TRACKING_ENABLED;
 import static org.apache.paimon.CoreOptions.TARGET_FILE_SIZE;
 import static org.apache.paimon.data.DataFormatTestUtil.internalRowToString;
+import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions.BITMAP_INDEX_COMPRESSION;
 import static org.apache.paimon.globalindex.btree.BTreeIndexOptions.BTREE_INDEX_COMPRESSION;
 import static org.apache.paimon.table.BucketMode.UNAWARE_BUCKET;
@@ -2416,7 +2421,55 @@ public class JavaPyE2ETest {
     @Test
     @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
     public void testDataEvolutionDeletionVectorWrite() throws Exception {
-        Identifier identifier = identifier("data_evolution_dv_test");
+        FileStoreTable table = writeDataEvolutionDvTable("data_evolution_dv_test", false);
+        commitDeletionVectors(
+                table,
+                Arrays.asList(
+                        new E2eDvSpec(new Range(0, 4), 1, 4),
+                        new E2eDvSpec(new Range(5, 9), 5, 6, 7, 8, 9),
+                        new E2eDvSpec(new Range(10, 14), 10, 12)));
+
+        LOG.info("data_evolution_dv_test: written 15 rows with deletion vectors");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testDataEvolutionBitmap64DeletionVectorWrite() throws Exception {
+        FileStoreTable table = writeDataEvolutionDvTable("data_evolution_dv64_test", true);
+        // Existing 32-bit deletion vectors are kept as they are, for example after
+        // 'deletion-vectors.bitmap64' is enabled, so one index file can hold both formats.
+        commitDeletionVectors(
+                table,
+                Collections.singletonList(new E2eDvSpec(new Range(0, 4), 1, 4)),
+                BitmapDeletionVector::new);
+        commitDeletionVectors(
+                table,
+                Arrays.asList(
+                        new E2eDvSpec(new Range(5, 9), 5, 6, 7, 8, 9),
+                        new E2eDvSpec(new Range(10, 14), 10, 12)),
+                Bitmap64DeletionVector::new);
+
+        IndexFileHandler indexFileHandler = table.store().newIndexFileHandler();
+        Map<String, DeletionVector> deletionVectors =
+                indexFileHandler.readAllDeletionVectors(
+                        BinaryRow.EMPTY_ROW,
+                        UNAWARE_BUCKET,
+                        indexFileHandler.scan(
+                                table.latestSnapshot().get(),
+                                DELETION_VECTORS_INDEX,
+                                BinaryRow.EMPTY_ROW,
+                                UNAWARE_BUCKET));
+        assertThat(deletionVectors.values())
+                .extracting(dv -> dv.getClass().getSimpleName())
+                .containsExactlyInAnyOrder(
+                        "BitmapDeletionVector", "Bitmap64DeletionVector", "Bitmap64DeletionVector");
+        LOG.info(
+                "data_evolution_dv64_test: written 15 rows with 32-bit and 64-bit deletion vectors");
+    }
+
+    private FileStoreTable writeDataEvolutionDvTable(String name, boolean bitmap64)
+            throws Exception {
+        Identifier identifier = identifier(name);
         catalog.dropTable(identifier, true);
         Schema schema =
                 Schema.newBuilder()
@@ -2430,6 +2483,7 @@ public class JavaPyE2ETest {
                         .option(ROW_TRACKING_ENABLED.key(), "true")
                         .option(DATA_EVOLUTION_ENABLED.key(), "true")
                         .option(DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(DELETION_VECTOR_BITMAP64.key(), String.valueOf(bitmap64))
                         .build();
         catalog.createTable(identifier, schema, false);
 
@@ -2449,15 +2503,7 @@ public class JavaPyE2ETest {
                 commit.commit(write.prepareCommit());
             }
         }
-
-        commitDeletionVectors(
-                table,
-                Arrays.asList(
-                        new E2eDvSpec(new Range(0, 4), 1, 4),
-                        new E2eDvSpec(new Range(5, 9), 5, 6, 7, 8, 9),
-                        new E2eDvSpec(new Range(10, 14), 10, 12)));
-
-        LOG.info("data_evolution_dv_test: written 15 rows with deletion vectors");
+        return table;
     }
 
     /** Read data evolution tables written by Python. */
@@ -2482,6 +2528,14 @@ public class JavaPyE2ETest {
 
     private void commitDeletionVectors(FileStoreTable table, List<E2eDvSpec> deletionVectorSpecs)
             throws Exception {
+        commitDeletionVectors(table, deletionVectorSpecs, BitmapDeletionVector::new);
+    }
+
+    private void commitDeletionVectors(
+            FileStoreTable table,
+            List<E2eDvSpec> deletionVectorSpecs,
+            Supplier<DeletionVector> newDeletionVector)
+            throws Exception {
         BaseAppendDeleteFileMaintainer maintainer =
                 BaseAppendDeleteFileMaintainer.forUnawareAppend(
                         table.store().newIndexFileHandler(),
@@ -2490,7 +2544,7 @@ public class JavaPyE2ETest {
         Map<Range, String> anchorFiles = anchorFilesByRange(table);
 
         for (E2eDvSpec spec : deletionVectorSpecs) {
-            DeletionVector deletionVector = new BitmapDeletionVector();
+            DeletionVector deletionVector = newDeletionVector.get();
             for (long rowId : spec.deletedRowIds) {
                 deletionVector.delete(rowId - spec.range.from);
             }
