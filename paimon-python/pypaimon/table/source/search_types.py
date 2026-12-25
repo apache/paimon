@@ -36,6 +36,9 @@ class VectorSearchScanPlan:
 
     def splits(self):
         # type: () -> list
+        if callable(self._splits):
+            self._splits = self._splits()
+            del self._native_plan
         return self._splits
 
     def snapshot(self):
@@ -104,6 +107,9 @@ class FullTextScanPlan:
         return self._snapshot
 
     def splits(self) -> List[FullTextSearchSplit]:
+        if callable(self._splits):
+            self._splits = self._splits()
+            del self._native_plan
         return self._splits
 
 

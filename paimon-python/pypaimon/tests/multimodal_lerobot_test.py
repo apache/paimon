@@ -4880,7 +4880,7 @@ class LeRobotImportTest(unittest.TestCase):
             last, first = dataset.__getitems__([4, 0])
         # Rust plans one filtered lookup for the whole batch. The Python
         # reader reuses the file index captured when the dataset was opened.
-        if table.raw_table.options.native_plan_enabled():
+        if table.raw_table.options.native_enabled():
             self.assertEqual(1, len(scan_calls))
             self.assertIsNotNone(scan_calls[0].predicate)
             self.assertIsNone(dataset.reader._frame_locator)

@@ -34,7 +34,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
 
     def test_cross_schema_check_preserves_table_backend(self):
         table = Mock()
-        table.options.native_commit_enabled.return_value = True
+        table.options.native_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=1)
         messages = [self._message(1, 'staged')]
@@ -44,7 +44,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
 
     def test_same_schema_native_check_failure_is_not_replayed(self):
         table = Mock()
-        table.options.native_commit_enabled.return_value = True
+        table.options.native_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=0)
         failure = PermissionError('native authorization failed')

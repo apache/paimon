@@ -1418,7 +1418,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.read.split import DataSplit
 
-        native = table.options.native_read_enabled() and native_runtime_available()
+        native = table.options.native_enabled() and native_runtime_available()
 
         def read_splits(reader, splits):
             if not native:

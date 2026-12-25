@@ -145,7 +145,7 @@ class TestTableCommit(unittest.TestCase):
         commit = cls.__new__(cls)
         commit.table = Mock()
         commit.table.identifier = 'default.test_table'
-        commit.table.options.native_commit_enabled.return_value = False
+        commit.table.options.native_enabled.return_value = False
         commit.commit_user = 'test_user'
         commit.overwrite_partition = overwrite_partition
         commit._execution = PythonTableCommit(Mock(), overwrite_partition)

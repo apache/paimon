@@ -71,13 +71,11 @@ class SystemTableScan(TableScan):
         self.system_table = system_table
 
     def plan(self) -> Plan:
-        from pypaimon.common.native_support import require_native
         table = self.system_table
         options = getattr(getattr(table, 'base_table', None), 'options', None)
-        if options is not None and options.native_read_enabled():
-            from pypaimon.execution.native.read.system_table import try_read_native_system_table
-            arrow_table = require_native(try_read_native_system_table(table),
-                                         'system table $' + table.system_table_name())
+        if options is not None and options.native_enabled():
+            from pypaimon.execution.native.read.system_table import capture
+            arrow_table = capture(table)
         else:
             arrow_table = table._build_arrow_table()
         return Plan(_splits=[SystemSplit(arrow_table)])

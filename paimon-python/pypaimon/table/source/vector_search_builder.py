@@ -232,7 +232,7 @@ class AbstractVectorSearchBuilderImpl:
         self._validate_query_matrix_column()
         execution = copy(self)
         execution._options = dict(self._options)
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_search_plan import native_vector_scan
             return require_native(native_vector_scan(self, self._native_batch_search), 'this vector search scan')
         from pypaimon.execution.python.read.search.factories import new_vector_scan
@@ -281,7 +281,7 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
         if self._multi_vector is not None:
             reject_search_under_query_auth(self._table)
             self._validate_query_matrix_column()
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
             return require_native(try_native_vector_search(self, self._query_vector), 'this vector search')
         reader = self.new_vector_search_read()
@@ -300,7 +300,7 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
         execution = copy(self)
         execution._options = dict(self._options)
         execution._query_vector = copy(self._query_vector)
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_search_plan import native_vector_read
             return require_native(native_vector_read(execution), 'this vector search read')
         from pypaimon.execution.python.read.search.factories import new_vector_read

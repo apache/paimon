@@ -282,7 +282,7 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
         if constant is True:
             partition_filter = None
 
-    if request._table.options.native_write_enabled():
+    if request._table.options.native_enabled():
         from pypaimon.execution.native.write.native_index_build import build_native_global_index
         from pypaimon.execution.native.write.native_index_build import native_index_messages
         return native_index_messages(

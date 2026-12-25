@@ -32,7 +32,7 @@ pytest.importorskip("torch")
 
 def _read_in_worker(reader, output):
     try:
-        assert reader._table.options.native_read_enabled()
+        assert reader._table.options.native_enabled()
         assert reader._locator is None
         output.put(reader.read_indices([10, 40], ["index"])["index"].to_pylist())
     finally:
@@ -65,7 +65,7 @@ def test_frame_lookup_keeps_residual_and_snapshot(frames):
     # The index covers the original rows, not this append.
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
     current = reader(frames)
-    assert current._table.options.native_read_enabled()
+    assert current._table.options.native_enabled()
     frames.add(pa.table({"index": [60], "value": [6]}))
     native_plans = []
 
@@ -168,7 +168,7 @@ def test_explicit_python_lookup_is_preserved(frames, options, scalar_options, ex
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
     current = reader(frames, **options, **scalar_options)
     try:
-        assert not current._table.options.native_read_enabled()
+        assert not current._table.options.native_enabled()
         with patch.object(current._locator, "locate", wraps=current._locator.locate) as locate:
             assert sorted(current.read_indices([20, 40], ["value"])["value"].to_pylist()) == expected
             locate.assert_called_once_with([20, 40])
@@ -183,7 +183,7 @@ def test_indexed_reader_preserves_python_default_and_table_options(frames, avail
     with patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=available):
         current = reader(frames)
     try:
-        assert not current._table.options.native_read_enabled()
+        assert not current._table.options.native_enabled()
         assert frames.raw_table.options.options.to_map() == original
         with patch.object(current._locator, "locate", wraps=current._locator.locate) as locate:
             assert current.read_indices([30], ["value"])["value"].to_pylist() == [3]
@@ -200,7 +200,7 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
     frames.add(pa.table({"index": [40], "value": [4]}))
     current = reader(frames)
     try:
-        assert current._table.options.native_read_enabled()
+        assert current._table.options.native_enabled()
         with patch("pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported",
                    return_value=False), \
                 patch("pypaimon.execution.native.read.plan.native_plan",

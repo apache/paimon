@@ -74,8 +74,7 @@ def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_pat
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-                patch('pypaimon.execution.native.write.native_write.create_native_write_table') as load:
+        with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as load:
             handle = load.return_value
             builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
             builder.return_value.with_commit_user.return_value.new_write.return_value = core
@@ -192,14 +191,24 @@ def _named_row(table, values, kind=None):
 
 
 def _selected_writer(table, columns=None):
-    core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
+    native = table._native_table().new_stream_write_builder().new_write()
+    core = Mock(wraps=native)
     writer = NativeStreamTableWrite(table, 'rows', None, core)
+    batches = Mock()
+    encode = writer._encode_row
+
+    def record(values):
+        batch = encode(values)
+        batches(batch)
+        return batch
+
+    writer._encode_row = record
     columns = columns if columns is not None else ['id']
     writer.with_write_type(columns)
     values = {'id': 111, 'pt': 1, 'value': 222}
     writer.write_row(_named_row(table, {name: values[name] for name in dict.fromkeys(columns + ['pt'])}))
-    core.write_arrow.reset_mock()
-    return writer, core
+    batches.reset_mock()
+    return writer, batches
 
 
 def test_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouched(row_table):
@@ -207,11 +216,11 @@ def test_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouche
     blob = Mock(spec=Blob)
     blob.new_input_stream.side_effect = AssertionError('unwritten Blob was opened')
     blob.to_descriptor.side_effect = AssertionError('unwritten Blob was encoded')
-    writer, core = _selected_writer(row_table)
+    writer, batches = _selected_writer(row_table)
     try:
         writer.write_row(_named_row(row_table, {'unused': blob, 'value': 333, 'pt': 1, 'id': 222}))
-        core.write_arrow.assert_called_once()
-        payload = core.write_arrow.call_args[0][0]
+        batches.assert_called_once()
+        payload = batches.call_args[0][0]
         assert payload.schema.names == ['id', 'pt']
         assert payload.to_pydict() == {'id': [222], 'pt': [1]}
         blob.new_input_stream.assert_not_called()
@@ -222,10 +231,10 @@ def test_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouche
 
 
 def test_partial_named_row_omits_unselected_non_null_payload(row_table):
-    writer, core = _selected_writer(row_table)
+    writer, batches = _selected_writer(row_table)
     try:
         writer.write_row(_named_row(row_table, {'id': 222, 'pt': 1}))
-        payload = core.write_arrow.call_args[0][0]
+        payload = batches.call_args[0][0]
         assert payload.schema.names == ['id', 'pt']
         assert payload.to_pydict() == {'id': [222], 'pt': [1]}
     finally:
@@ -233,26 +242,26 @@ def test_partial_named_row_omits_unselected_non_null_payload(row_table):
 
 
 def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table):
-    writer, core = _selected_writer(row_table)
+    writer, batches = _selected_writer(row_table)
     try:
         failure = ValueError('with_write_type must be called before any write operation')
-        core.with_write_type.side_effect = failure
+        writer._native_writer.with_write_type.side_effect = failure
         with pytest.raises(RuntimeError, match='before any write') as caught:
             writer.with_write_type(['value'])
         assert caught.value.__cause__ is failure
         assert writer._schema.names == writer._write_cols == ['id']
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
-        assert core.write_arrow.call_args[0][0].to_pydict() == {'id': [222], 'pt': [1]}
+        assert batches.call_args[0][0].to_pydict() == {'id': [222], 'pt': [1]}
     finally:
         writer.close()
 
 
 @pytest.mark.parametrize('columns', [['id', 'pt'], ['pt', 'id']])
 def test_named_row_preserves_selected_column_order(row_table, columns):
-    writer, core = _selected_writer(row_table, columns)
+    writer, batches = _selected_writer(row_table, columns)
     try:
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
-        payload = core.write_arrow.call_args[0][0]
+        payload = batches.call_args[0][0]
         assert payload.schema.names == columns
         assert payload.to_pydict() == {'id': [222], 'pt': [1]}
     finally:
@@ -260,48 +269,50 @@ def test_named_row_preserves_selected_column_order(row_table, columns):
 
 
 def test_selected_not_null_validation_precedes_encoding(row_table):
-    writer, core = _selected_writer(row_table, ['value'])
+    writer, batches = _selected_writer(row_table, ['value'])
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
             with pytest.raises(ValueError, match='value'):
                 writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'value': None, 'unused': None}))
-        core.write_arrow.assert_not_called()
+        batches.assert_not_called()
     finally:
         writer.close()
 
 
 def test_row_missing_selected_value_fails_before_encoding_or_staging(row_table):
-    writer, core = _selected_writer(row_table)
+    writer, batches = _selected_writer(row_table)
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
             with pytest.raises(ValueError, match='id'):
                 writer.write_row(_named_row(row_table, {'pt': 1, 'value': 333}))
-        core.write_arrow.assert_not_called()
+        batches.assert_not_called()
     finally:
         writer.close()
 
 
 def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
     from pypaimon.table.row.row_kind import RowKind
-    writer, core = _selected_writer(row_table)
+    writer, batches = _selected_writer(row_table)
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('ignored payload was encoded')):
             writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'value': 333}, RowKind.UPDATE_BEFORE))
-        core.write_arrow.assert_not_called()
+        batches.assert_not_called()
     finally:
         writer.close()
 
 
 def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path, True)
-    core = Mock(spec_set=['with_write_type', 'write_arrow', 'close'])
+    core = Mock(spec_set=['with_write_type', 'write_row', 'close'])
+    batches = []
+    core.write_row.side_effect = lambda values, kind, encode, columns: batches.append(encode())
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(table, {'id': 1}))
         writer.write_row(_named_row(table, {'id': 2}))
-        assert core.write_arrow.call_count == 2
-        assert core.write_arrow.call_args[0][0].to_pydict() == {'id': [2]}
+        assert core.write_row.call_count == 2
+        assert batches[-1].to_pydict() == {'id': [2]}
     finally:
         writer.close()
 

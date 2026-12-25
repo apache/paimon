@@ -1215,7 +1215,7 @@ def try_read_torch_blob_batch(dataset, splits, row_ids):
     """Use aligned Python BLOB reads only for unprotected scans with automatic split concurrency."""
     read = dataset.table_read
     options = read.table.options
-    if (options.native_read_enabled() or options.query_auth_enabled
+    if (options.native_enabled() or options.query_auth_enabled
             or options.read_parallelism() is not None):
         return None
     from pypaimon.read.reader.field_indices import blob_field_indices

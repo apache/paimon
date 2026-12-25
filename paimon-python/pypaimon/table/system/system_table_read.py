@@ -118,6 +118,13 @@ class SystemTableRead(TableRead):
         if not splits:
             return self._empty_table()
 
+        options = getattr(getattr(self.system_table, 'base_table', None), 'options', None)
+        if options is not None and options.native_enabled():
+            from pypaimon.execution.native.read.system_table import read_captured
+            if not all(isinstance(split, SystemSplit) for split in splits):
+                raise TypeError("SystemTableRead expects SystemSplit")
+            return read_captured(self, splits)
+
         row_predicate = None
         if requires_row_filter:
             predicate_fields = predicate_field_names(predicate)

@@ -189,7 +189,7 @@ def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True,
     """Prepare one executor before any frame or checkpoint is consumed."""
     from pypaimon.common.native_support import propagate_fork_safety_error
 
-    if scan.table.options.native_plan_enabled():
+    if scan.table.options.native_enabled():
         try:
             from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
             return StreamTableScan(

@@ -156,7 +156,7 @@ def test_planned_native_authorization_error_is_not_replayed(table):
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
-    with patch.object(table.options, 'native_write_enabled', return_value=True), \
+    with patch.object(table.options, 'native_enabled', return_value=True), \
             patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                   side_effect=failure), \
             patch('pypaimon.write.table_update_by_row_id.create_python_row_id_update',

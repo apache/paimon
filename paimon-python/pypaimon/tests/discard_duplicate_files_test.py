@@ -116,7 +116,7 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     try:
         commit.commit(messages)
         from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == table.options.native_commit_enabled()
+        assert isinstance(commit._execution, NativeTableCommit) == table.options.native_enabled()
     finally:
         commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1

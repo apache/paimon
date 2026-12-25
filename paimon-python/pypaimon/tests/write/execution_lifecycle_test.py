@@ -30,7 +30,7 @@ from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 
 def _table():
     options = Mock()
-    options.native_commit_enabled.return_value = True
+    options.native_enabled.return_value = True
     options.snapshot_ignore_empty_commit.return_value = False
     return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock())
 
@@ -233,9 +233,8 @@ def test_writer_does_not_construct_python_writer_or_file_index(
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
     expected = [_message()]
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  return_value=native_table), \
+    with patch('pypaimon.execution.native.write.native_write.create_native_write_table',
+               return_value=native_table), \
             patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=expected), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python data writer was constructed')), \
@@ -300,7 +299,7 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
 
 def test_failed_python_construction_closes_snapshot_and_preserves_original_error():
     table = _table()
-    table.options.native_commit_enabled.return_value = False
+    table.options.native_enabled.return_value = False
     snapshot = table.new_snapshot_commit.return_value
     snapshot.close.side_effect = OSError('cleanup failed')
     callback = Mock()
@@ -321,7 +320,7 @@ def test_failed_python_construction_closes_snapshot_and_preserves_original_error
 
 def test_python_close_failure_still_closes_callbacks_once():
     table = _table()
-    table.options.native_commit_enabled.return_value = False
+    table.options.native_enabled.return_value = False
     pure = Mock()
     pure.close.side_effect = OSError('Python close failed')
     callback = Mock()

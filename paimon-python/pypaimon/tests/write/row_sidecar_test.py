@@ -29,7 +29,7 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.execution.native.write.native_write import NativeTableWrite
-from pypaimon.execution.native.write.native_write import native_runtime_available
+from pypaimon.execution.native.runtime import native_runtime_available
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
@@ -250,7 +250,7 @@ def test_sidecars_store_logical_nested_map_and_variant_values(tmp_path, layout):
     data = pa.table(values, schema=schema)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert table.options.native_write_enabled()
+    assert table.options.native_enabled()
     assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(data)

@@ -75,10 +75,8 @@ def _rust_plan_table():
 def _scan(native_enabled, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
-    scan._planner_type = NativeTableScan if native_enabled else None
     scan.table = Mock()
-    scan.table.options.native_plan_enabled.return_value = native_enabled
-    scan.table.options.native_read_enabled.return_value = False
+    scan.table.options.native_enabled.return_value = native_enabled
     scan.table.options.options.contains_key.return_value = False   # no time-travel
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
@@ -277,6 +275,7 @@ class PlanTest(unittest.TestCase):
         fake_mod = ModuleType('pypaimon_rust')
         from pypaimon_rust import TableType
         fake_mod.TableType = TableType
+        fake_mod.GlobalIndexResult = type("GlobalIndexResult", (), {})
         fake_mod.datafusion = fake_df
         fake_mod.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})
         patcher = patch.dict(
@@ -353,12 +352,11 @@ class PlanTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):
         defaults = CoreOptions(Options({}))
-        self.assertEqual(defaults.native_plan_enabled(), sys.version_info >= (3, 10))
-        self.assertEqual(defaults.native_read_enabled(), sys.version_info >= (3, 10))
+        self.assertEqual(defaults.native_enabled(), sys.version_info >= (3, 10))
         self.assertFalse(
-            CoreOptions(Options({"native.enabled": "false"})).native_plan_enabled())
+            CoreOptions(Options({"native.enabled": "false"})).native_enabled())
         self.assertFalse(
-            CoreOptions(Options({"native.enabled": "false"})).native_read_enabled())
+            CoreOptions(Options({"native.enabled": "false"})).native_enabled())
 
     def test_catalogless_standard_file_io_options_are_preserved(self):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
@@ -556,18 +554,6 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(result.splits(), [])
                 self.assertEqual(result.snapshot_id, snapshot_id)
                 fs.scan.assert_not_called()
-
-    def test_plan_rejects_when_rust_unavailable(self):
-
-        fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
-        with patch('pypaimon.execution.native.runtime.native_runtime_available',
-                   return_value=False), \
-                patch('pypaimon.execution.native.read.plan.native_plan') as np:
-            with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
-                scan.plan()
-        np.assert_not_called()
-        fs.scan.assert_not_called()
 
     def test_family_search_modes_use_native_plan(self):
         fs = Mock(partition_key_predicate=None)
@@ -1213,31 +1199,31 @@ class PlanTest(unittest.TestCase):
             cache.get('response', 'db', 't', catalog)
         self.assertIs(cache.get('response', 'db', 't', catalog), native_table)
 
-    def test_plan_threads_trimmed_keys_to_deserializer(self):
-        # PK tables route through: the trimmed primary keys must reach the
-        # deserializer so per-file min/max keys are decoded for merge-on-read.
-        kfields = [object()]
-        table = Mock(trimmed_primary_keys_fields=kfields)
+    def test_plan_keeps_split_and_delays_file_conversion(self):
+        keys = [object()]
+        table = Mock(trimmed_primary_keys_fields=keys, partition_keys_fields=[])
         table.current_branch.return_value = 'main'
-        table.partition_keys_fields = []
         split = Mock()
-        split.serialize.return_value = b'bytes'
+        split.partition_bytes.return_value = b''
+        split.deletion_files.return_value = split.row_ranges.return_value = split.authorization.return_value = None
+        split.data_files.return_value = [object()]
         builder = Mock()
         builder.with_row_ranges.return_value = builder
         builder.new_scan.return_value.plan.return_value.splits.return_value = [split]
         builder.new_scan.return_value.plan.return_value.snapshot_id.return_value = 3
 
-        with patch('pypaimon.execution.native.read.builder._native_read_builder', return_value=builder), \
-                patch('pypaimon.read.split_serializer.deserialize_split_v1') as des:
-            decoded = Mock()
-            des.return_value = decoded
+        with patch('pypaimon.execution.native.read.builder._native_read_builder', return_value=builder):
             result = native_plan(table, ScanRequest(row_ranges=((1, 2),)))
 
-        self.assertEqual(result.splits(), [decoded])
+        decoded, = result.splits()
         self.assertIs(decoded._native_split, split)
         self.assertEqual(result.snapshot_id, 3)
         builder.with_row_ranges.assert_called_once_with(((1, 2),))
-        des.assert_called_once_with(b'bytes', [], kfields)
+        split.serialize.assert_not_called()
+        split.data_files.assert_not_called()
+        with patch('pypaimon.execution.native.read.split_adapter.data_file') as convert:
+            self.assertEqual(decoded.files, [convert.return_value])
+            convert.assert_called_once_with(split.data_files.return_value[0], keys, split.bucket_path())
 
     def test_plan_empty_snapshot_reports_snapshot_id(self):
         for snapshot_id in (None, 7):

@@ -75,7 +75,7 @@ def _invoke(update, method, identifier):
 @pytest.mark.parametrize('identifier, error', _INVALID_IDENTIFIERS)
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
 def test_stream_update_rejects_invalid_identifiers_before_delegation(native, identifier, error, method, hook, position):
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: native))
+    table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: native))
     update = StreamTableUpdate(table, 'writer')
     with patch.object(update, hook, side_effect=AssertionError('An invalid update reached execution')) as execute:
         with pytest.raises(error):
@@ -86,7 +86,7 @@ def test_stream_update_rejects_invalid_identifiers_before_delegation(native, ide
 @pytest.mark.parametrize('identifier', [-(1 << 63), (1 << 63) - 1, _IndexValue(37)])
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
 def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identifier, method, hook, position):
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: False))
+    table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: False))
     update = StreamTableUpdate(table, 'writer')
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
     with patch.object(update, hook, return_value=['prepared']) as execute:

@@ -196,6 +196,17 @@ class CliTableTest(unittest.TestCase):
             manager.write(name, files)
         return identifier, table, entry
 
+    @staticmethod
+    def _replace_manifest(table, name, entries):
+        manager = ManifestFileManager(table)
+        manager.write(name, entries)
+        size = os.path.getsize(os.path.join(manager.manifest_path, name))
+        lists = ManifestListManager(table)
+        for manifest_list in (('base-1', 'base-2') if name == 'manifest-base' else ('delta-2',)):
+            metas = lists.read(manifest_list)
+            lists.write(manifest_list, [replace(meta, file_size=size) if meta.file_name == name else meta
+                                        for meta in metas])
+
     def _use_python_metadata(self):
         # Fault injection into Python storage managers needs a Python catalog.
         self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
@@ -1196,7 +1207,7 @@ class CliTableTest(unittest.TestCase):
         added = replace(entry, file=replace(entry.file, file_name='data-added.parquet',
                                             delete_row_count=0, first_row_id=9007199254740993))
         bucket = replace(added, bucket=1, file=replace(added.file, file_name='data-bucket.parquet', first_row_id=None))
-        ManifestFileManager(table).write('manifest-delta', [replace(entry, kind=1), added, bucket])
+        self._replace_manifest(table, 'manifest-delta', [replace(entry, kind=1), added, bucket])
         latest = table.snapshot_manager().get_latest_snapshot()
         with patch.object(SnapshotManager, 'get_latest_snapshot',
                           side_effect=[latest, AssertionError('resolved twice')]):
@@ -1369,9 +1380,8 @@ class CliTableTest(unittest.TestCase):
         embedded = replace(entry, file=replace(entry.file, embedded_index=V1))
         external = replace(entry, file=replace(entry.file, file_name='data-new.parquet',
                                                extra_files=['data-new.index']))
-        manifests = ManifestFileManager(table)
-        manifests.write('manifest-base', [embedded])
-        manifests.write('manifest-delta', [replace(embedded, kind=1), external])
+        self._replace_manifest(table, 'manifest-base', [embedded])
+        self._replace_manifest(table, 'manifest-delta', [replace(embedded, kind=1), external])
         bucket = Path(table.table_path) / 'bucket-0'
         bucket.mkdir()
         (bucket / 'data-new.index').write_bytes(V2)
@@ -1416,7 +1426,7 @@ class CliTableTest(unittest.TestCase):
 
         indexed = replace(entry, file=replace(entry.file, file_name='data-new.parquet',
                                               extra_files=['data-new.index']))
-        ManifestFileManager(table).write('manifest-delta', [indexed])
+        self._replace_manifest(table, 'manifest-delta', [indexed])
         index = Path(table.table_path) / 'bucket-0' / 'data-new.index'
         index.parent.mkdir()
         for content in (None, b'broken'):
@@ -1433,7 +1443,7 @@ class CliTableTest(unittest.TestCase):
         identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
         replacement = replace(entry, file=replace(entry.file, file_name='data-new.parquet'))
         additional = replace(entry, file=replace(entry.file, file_name='data-other.parquet'))
-        ManifestFileManager(table).write('manifest-delta', [replace(entry, kind=1), replacement, additional])
+        self._replace_manifest(table, 'manifest-delta', [replace(entry, kind=1), replacement, additional])
         snapshot = table.snapshot_manager().get_latest_snapshot()
         with patch.object(SnapshotManager, 'get_latest_snapshot',
                           side_effect=[snapshot, AssertionError('resolved twice')]):
@@ -1457,7 +1467,7 @@ class CliTableTest(unittest.TestCase):
         identifier, table, entry = self._create_manifest_table(options={'row-tracking.enabled': 'true'}, suffix='rows')
         start = 9007199254740993
         tracked = replace(entry, file=replace(entry.file, first_row_id=start))
-        ManifestFileManager(table).write('manifest-base', [tracked])
+        self._replace_manifest(table, 'manifest-base', [tracked])
         result = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, '--snapshot-id', '1',
                                                             '-f', 'json'))
         row, = result['file_key_ranges']

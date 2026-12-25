@@ -15,54 +15,35 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""End-to-end tests for the ``$files`` system table."""
-
-from types import SimpleNamespace
-from unittest.mock import patch
+"""System-table reads retain a single snapshot across multiple requests."""
 
 import pyarrow as pa
-import pytest
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
-from pypaimon.execution.native.read.system_table import try_read_native_system_table
+from pypaimon import CatalogFactory, Schema
 
 
-def _table(name='files'):
-    return SimpleNamespace(
-        base_table=SimpleNamespace(),
-        system_table_name=lambda: name,
-        row_type=lambda: RowType(False, [DataField(0, 'id', AtomicType('INT', nullable=False))]))
-
-
-@pytest.mark.parametrize('reason', ['python-table', 'missing-runtime', 'unknown-table'])
-def test_unsupported_metadata_reads_do_not_create_native_tables(reason):
-    table = _table('unknown' if reason == 'unknown-table' else 'files')
-    with patch('pypaimon.execution.native.read.system_table.native_runtime_available',
-               return_value=reason != 'missing-runtime'):
-        with patch('pypaimon.execution.native.read.system_table.is_rust_table',
-                   return_value=reason != 'python-table'):
-            with patch('pypaimon.execution.native.read.system_table._native_table') as create:
-                assert try_read_native_system_table(table) is None
-                create.assert_not_called()
-
-
-def _read_with_native_result(result=None, error=None):
-    with patch('pypaimon.execution.native.read.system_table.native_runtime_available', return_value=True):
-        with patch('pypaimon.execution.native.read.system_table.is_rust_table', return_value=True):
-            with patch('pypaimon.execution.native.read.system_table._native_table') as create:
-                read = create.return_value.new_system_read.return_value.read
-                read.return_value = result
-                read.side_effect = error
-                return try_read_native_system_table(_table())
-
-
-def test_read_failure_is_propagated():
-    with pytest.raises(RuntimeError, match='metadata read failed'):
-        _read_with_native_result(error=RuntimeError('metadata read failed'))
-
-
-def test_empty_result_uses_declared_schema():
-    batch = pa.record_batch([pa.array([], type=pa.int32())], names=['id'])
-    result = _read_with_native_result(batch)
-    assert result.num_rows == 0
-    assert result.schema == pa.schema([pa.field('id', pa.int32(), nullable=False)])
+def test_read_same_metadata_with_different_filters(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int64())])
+    catalog.create_table('default.events', Schema.from_pyarrow_schema(schema), False)
+    table = catalog.get_table('default.events')
+    builder = catalog.get_table('default.events$snapshots').new_read_builder()
+    pb = builder.new_predicate_builder()
+    for i in range(3):
+        write = table.new_batch_write_builder()
+        writer, committer = write.new_write(), write.new_commit()
+        try:
+            writer.write_arrow(pa.table({'id': [i]}))
+            committer.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            committer.close()
+        if i == 1:
+            splits = builder.new_scan().plan().splits()
+    builder.with_projection(['snapshot_id']).with_limit(1)
+    for version in range(1, 4):
+        builder.with_filter(pb.and_predicates([pb.contains('commit_kind', 'APP'),
+                                               pb.equal('snapshot_id', version)]))
+        assert builder.new_read().to_arrow(splits).to_pydict() == {
+            'snapshot_id': [version] if version < 3 else []}

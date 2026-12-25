@@ -33,7 +33,7 @@ _INDEX_CACHE_BYTES = 32 * 1024 * 1024
 
 
 def _prepare_lookup(table, key):
-    if table.options.native_read_enabled():
+    if table.options.native_enabled():
         from pypaimon.execution.native.read.builder import _native_read_builder
         from pypaimon.table.rust_table import _snapshot
         lookup = _native_read_builder(table).new_indexed_lookup(key)
@@ -178,7 +178,7 @@ class _LookupBatch:
         self.output_batch_size = output_batch_size
         self.output_schema = _output_schema(source_schema, table, source_on, lookup_on, projection)
         self.predicates = table.new_read_builder().new_predicate_builder()
-        index = _NativeLookupIndex if table.options.native_read_enabled() else _LookupIndex
+        index = _NativeLookupIndex if table.options.native_enabled() else _LookupIndex
         self.scanner = index(table, lookup_on)
 
     def __call__(self, batch):

@@ -32,8 +32,6 @@ from pypaimon.read.split import Split
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
     """Apply the public read configuration once and stream from Rust."""
-    if not runtime.native_runtime_available():
-        raise RuntimeError("native.enabled needs the pypaimon-rust extension")
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
         read_type=read.read_type, include_row_kind=read.include_row_kind)

@@ -22,22 +22,71 @@ import pyarrow
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.table_factory import is_rust_table
 
-_NATIVE_TABLES = frozenset((
-    'snapshots', 'schemas', 'options', 'manifests', 'files', 'buckets',
-    'tags', 'branches', 'file_key_ranges', 'file_indexes', 'table_indexes', 'consumers', 'partitions',
-))
+from pypaimon.common.predicate import _unwrap_encoded_scalar
+from pypaimon.execution.native.read.builder import _predicate_to_native
 
 
-def try_read_native_system_table(system_table):
-    base = system_table.base_table
-    name = system_table.system_table_name()
-    if name not in _NATIVE_TABLES or not is_rust_table(base) or not native_runtime_available():
-        return None
-    # Capture the result in the in-memory SystemSplit without transporting FileIO.
-    batch = _with_snapshot(base, _native_table(base).new_system_read(name)).read()
-    table = pyarrow.Table.from_batches([batch])
-    schema = PyarrowFieldParser.from_paimon_schema(system_table.row_type().fields)
-    return table.cast(schema)
+def _reader(table):
+    base = table.base_table
+    return _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
+
+
+def capture(table):
+    # A split can be read multiple times with different projections or filters.
+    return pyarrow.Table.from_batches([_reader(table).read()])
+
+
+def _predicate(predicate, schema):
+    """Normalize Arrow scalar literals and flatten associative predicates before binding."""
+    method = predicate.method
+    if method in ('and', 'or'):
+        children, pending = [], [predicate]
+        while pending:
+            child = pending.pop()
+            if child.method == method:
+                pending.extend(reversed(child.literals))
+            else:
+                children.append(_predicate(child, schema))
+        return {'method': method, 'children': children}
+    result = _predicate_to_native(predicate)
+    if not result.get('literals'):
+        return result
+    if method == 'notIn' and None in result['literals']:
+        return {'method': 'alwaysFalse'}
+    field = schema.field(predicate.field)
+    literals = []
+    for item in result['literals']:
+        item = _unwrap_encoded_scalar(item)
+        value = item.as_py() if isinstance(item, pyarrow.Scalar) else item
+        if value is None and method == 'notIn':
+            return {'method': 'alwaysFalse'}
+        if pyarrow.types.is_timestamp(field.type):
+            if isinstance(value, str):
+                value = pyarrow.scalar(value).cast(field.type).as_py()
+            if getattr(value, 'tzinfo', None) is not None and field.type.tz is None:
+                if method in ('in', 'notIn'):
+                    continue
+                return {'method': 'alwaysFalse'}
+        literals.append(value)
+    result['literals'] = literals
+    return result
+
+
+def read_captured(read, splits):
+    schema = PyarrowFieldParser.from_paimon_schema(read.read_type)
+    batches = [batch for split in splits for batch in split.arrow_table().to_batches()]
+    if not batches:
+        return read._empty_table()
+    from pypaimon_rust import SystemRead
+    predicate = None if read.predicate is None else _predicate(read.predicate, batches[0].schema)
+    output = []
+    remaining = read.limit
+    for batch in batches:
+        result = SystemRead.read_batch(batch, schema.names, predicate, remaining)
+        output.append(result)
+        if remaining is not None:
+            remaining -= result.num_rows
+            if remaining == 0:
+                break
+    return pyarrow.Table.from_batches(output).cast(schema)

@@ -323,7 +323,7 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
 
 
 @pytest.mark.parametrize('query_auth', ['true', 'on'])
-@pytest.mark.parametrize('invalid', [None, 'fresh-uuid', 'captured-uuid', 'captured-path', 'captured-branch'])
+@pytest.mark.parametrize('invalid', [None, 'captured-uuid', 'captured-path', 'captured-branch'])
 @pytest.mark.execution_defaults
 def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth, invalid):
     from pypaimon.schema.data_types import AtomicType
@@ -333,32 +333,19 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     table = _table(catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
-    native_catalog = Mock()
-    resolved = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    native_catalog.get_table.return_value = resolved
-    resolved.location.return_value = table.table_path
-    resolved.uuid.return_value = (
-        'replacement-uuid' if invalid == 'fresh-uuid' else table.catalog_environment.uuid)
-    resolved.branch.return_value = 'main'
-    resolved.copy_with_resolved_schema.return_value = resolved
     captured = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
     captured.location.return_value = '/different' if invalid == 'captured-path' else table.table_path
     captured.uuid.return_value = (
         'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
     captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
     captured.copy_with_resolved_schema.return_value = captured
-    with patch('pypaimon.execution.native.table._table_catalog', return_value=native_catalog), \
+    with patch('pypaimon.execution.native.table._table_catalog', side_effect=AssertionError('reopen')), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
         result = create_native_write_table(table)
-    native_catalog.get_table.assert_called_once_with(('default', 't'))
-    resolved.copy_with_resolved_schema.assert_not_called()
     if invalid is not None:
         assert result is None
         captured.copy_with_resolved_schema.assert_not_called()
-        if invalid == 'fresh-uuid':
-            restore.assert_not_called()
-        else:
-            restore.assert_called_once_with(table, for_write=True)
+        restore.assert_called_once_with(table, for_write=True)
         return
     assert result is captured
     restore.assert_called_once_with(table, for_write=True)
@@ -373,8 +360,7 @@ def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_ca
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
         assert _native_row_id_table(table) is create.return_value
     create.assert_called_once_with(table)
 

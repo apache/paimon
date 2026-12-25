@@ -24,7 +24,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.execution.native.read.builder import _with_snapshot
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
 from pypaimon.common.options.core_options import ChangelogProducer
@@ -41,8 +40,7 @@ from pypaimon.write.row_utils import _contains_blob_value, value_for_arrow
 def _native_update_table(table, *, allow_changelog=False):
     """Resolve common native update prerequisites before preparing changes."""
     if (not is_rust_table(table)
-            or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)
-            or not native_runtime_available()):
+            or (not allow_changelog and table.options.changelog_producer() != ChangelogProducer.NONE)):
         return None
     return create_native_write_table(table)
 

@@ -44,7 +44,7 @@ class TableUpdate:
     def __init__(self, table: Table, commit_user):
         self.table = table
         self.commit_user = commit_user
-        self._native = table.options.native_write_enabled()
+        self._native = table.options.native_enabled()
         self.update_cols = None
         self.projection = None
 
@@ -410,7 +410,7 @@ class ShardTableUpdator:
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
     """Select the direct shard constructor's backend before capturing files."""
-    if table.options.native_write_enabled():
+    if table.options.native_enabled():
         from pypaimon.execution.native.write.native_update import create_native_shard_updator
         return prepare_native('shard_update', create_native_shard_updator, table, commit_user,
                               projection, columns, shard, shard_count, plan=plan)

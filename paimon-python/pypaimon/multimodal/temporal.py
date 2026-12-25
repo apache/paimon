@@ -183,7 +183,7 @@ class TemporalAlignment:
         return self._append(source)
 
     def _append(self, source):
-        if source.query._table.options.native_read_enabled() != self._anchor._table.options.native_read_enabled():
+        if source.query._table.options.native_enabled() != self._anchor._table.options.native_enabled():
             raise ValueError("Temporal alignment requires the same backend for all inputs")
         result = object.__new__(TemporalAlignment)
         result._anchor = self._anchor
@@ -320,7 +320,7 @@ class TemporalAlignment:
         native_keys = None
         if isinstance(anchor_rows, pa.Table):
             time_type = self._anchor_table_schema.field(self._on).type
-            if self._anchor._table.options.native_read_enabled():
+            if self._anchor._table.options.native_enabled():
                 from pypaimon.common.native_support import require_native
                 native_keys = require_native(
                     _native_anchor_keys(anchor_rows, self._on, self._by, time_type), 'temporal alignment keys')

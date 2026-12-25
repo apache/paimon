@@ -117,8 +117,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             base = catalog.get_table('default.lazy')
             table = RustTable(base.file_io, base.identifier, base.table_path, base.table_schema)
             builder = table.new_read_builder()
-            with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True), \
-                    patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
+            with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
                 assert builder.new_scan().plan().snapshot_id == 7
                 assert builder.new_scan().plan_all().snapshot_id == 7
                 assert builder.new_scan().scan_with_stats()[0].snapshot_id == 7
@@ -182,7 +181,7 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
             closed.append(True)
 
     read = TableRead.__new__(TableRead)
-    read.table = SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: True))
+    read.table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
     read._read_parallelism = 1
     read.limit = None
     read.include_row_kind = False
@@ -344,7 +343,7 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
     primary = ValueError('invalid native row batch')
     source = Mock(close=Mock(side_effect=OSError('secondary close failure')))
     read = TableRead.__new__(TableRead)
-    read.table = SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: True))
+    read.table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
     read.read_type = [DataField(0, 'id', AtomicType('INT'))]
     read.output_projection = None
     read._output_arrow_schema = lambda splits: pa.schema([('id', pa.int32())])

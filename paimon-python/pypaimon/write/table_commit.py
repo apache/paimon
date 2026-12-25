@@ -47,7 +47,7 @@ class TableCommit:
 
         self._commit_callbacks: List[CommitCallback] = []
         self._execution = None
-        self._native = table.options.native_commit_enabled()
+        self._native = table.options.native_enabled()
         self._closed = False
 
     def add_commit_callback(self, callback: CommitCallback) -> None:

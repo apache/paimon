@@ -82,7 +82,7 @@ def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(value, error):
     table = Mock()
-    table.options.native_commit_enabled.return_value = isinstance(table, RustTable)
+    table.options.native_enabled.return_value = isinstance(table, RustTable)
     table.options.snapshot_ignore_empty_commit.return_value = False
     commit = StreamTableCommit(table, 'user')
     commit._prepare_native_commit = Mock(side_effect=AssertionError('Native preparation started'))

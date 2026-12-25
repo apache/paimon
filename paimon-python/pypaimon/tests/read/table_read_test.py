@@ -43,7 +43,7 @@ def _table_read(limit=None):
     read._reader_type = NativeTableRead
     read.table = Mock()
     read.table.is_primary_key_table = False
-    read.table.options.native_read_enabled.return_value = True
+    read.table.options.native_enabled.return_value = True
     read.table.catalog_environment.table_query_auth.return_value = None
     read.table.options.read_batch_size.return_value = 1024
     read.table.options.sequence_field.return_value = []
@@ -189,7 +189,7 @@ def test_variant_fields_never_silently_falls_back_to_python():
     read.output_projection = OutputProjection([('ratio', ['payload', '0'])], True)
     from pypaimon.execution.python.read.table_read import PythonTableRead
     read._reader_type = PythonTableRead
-    read.table.options.native_read_enabled.return_value = False
+    read.table.options.native_enabled.return_value = False
 
     with pytest.raises(RuntimeError, match='native.enabled is false'):
         read.to_arrow([_Split()])
@@ -450,8 +450,7 @@ def test_read_bridge_transports_current_ordered_api(ordered):
     builder.with_read_type.return_value = builder
     builder.with_limit.return_value = builder
     kwargs = {} if ordered is None else {'ordered': ordered}
-    with patch.object(native.runtime, 'native_runtime_available', return_value=True), \
-            patch.object(native.native_builder, '_native_read_builder', return_value=builder):
+    with patch.object(native.native_builder, '_native_read_builder', return_value=builder):
         result = native.native_read(read, splits, parallelism=2, **kwargs)
     assert result is reader.read_arrow.return_value
     builder.with_limit.assert_called_once_with(2)
@@ -592,8 +591,7 @@ def test_blob_parallelism_only_overrides_explicit_values(requested):
     read = _table_read()
     builder = Mock()
     builder.with_blob_parallelism.return_value = builder
-    with patch.object(native.runtime, 'native_runtime_available', return_value=True), \
-            patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
+    with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
             patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder):
         native.native_read(read, [], blob_parallelism=requested)
     if requested is None:
@@ -658,7 +656,7 @@ def test_default_blob_parallelism_stays_serial_on_python(method_name, parallelis
     read._read_parallelism = None
     from pypaimon.execution.python.read.table_read import PythonTableRead
     read._reader_type = PythonTableRead
-    read.table.options.native_read_enabled.return_value = False
+    read.table.options.native_enabled.return_value = False
     split = _Split()
     split._native_split = object()
     schema = pa.schema([('id', pa.int32())])
@@ -703,7 +701,7 @@ def test_python_batch_reader_preserves_blob_worker_cap():
     read = _table_read()
     from pypaimon.execution.python.read.table_read import PythonTableRead
     read._reader_type = PythonTableRead
-    read.table.options.native_read_enabled.return_value = False
+    read.table.options.native_enabled.return_value = False
     splits = [_Split() for _ in range(16)]
     schema = pa.schema([('id', pa.int32())])
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator',

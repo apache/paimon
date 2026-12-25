@@ -41,7 +41,7 @@ class _PaimonTableFrameReader:
         self._table = self._table.copy_with_snapshot(snapshot)
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
-        self._locator = (None if self._table.options.native_plan_enabled()
+        self._locator = (None if self._table.options.native_enabled()
                          else _FrameLocator(self._table, snapshot, splits))
 
     def read_indices(self, indices, columns):

@@ -68,7 +68,7 @@ def _write(table, schema, rows, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        if table.options.native_write_enabled():
+        if table.options.native_enabled():
             assert isinstance(writer, NativeTableWrite)
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         messages = writer.prepare_commit(71) if stream else writer.prepare_commit()
@@ -261,7 +261,6 @@ def test_commit_binary_partition_capability_precedes_execution(tmp_path, legacy)
     table, _ = _table(tmp_path, pa.binary(), native=False,
                       extra_options={'partition.legacy-name': str(legacy).lower()})
     with patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
-            patch('pypaimon.execution.native.write.native_commit.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.native_commit.create_native_write_table') as native:
         committer = create_native_commit(table, 'user')
         assert committer is not None

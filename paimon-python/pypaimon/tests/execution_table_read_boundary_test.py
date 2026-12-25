@@ -61,9 +61,9 @@ def test_system_scan_never_materializes_the_python_provider():
     provider = SimpleNamespace(
         system_table_name=lambda: 'snapshots',
         _build_arrow_table=Mock(side_effect=AssertionError('Python provider')),
-        base_table=SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: True)),
+        base_table=SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True)),
     )
-    with patch('pypaimon.execution.native.read.system_table.try_read_native_system_table', return_value=rows):
+    with patch('pypaimon.execution.native.read.system_table.capture', return_value=rows):
         plan = SystemTableScan(provider).plan()
     provider._build_arrow_table.assert_not_called()
     split, = plan.splits()
@@ -76,7 +76,7 @@ def test_python_system_scan_materializes_once_and_keeps_the_public_split():
 
     rows = pa.table({'id': [3]})
     provider = SimpleNamespace(_build_arrow_table=Mock(return_value=rows))
-    with patch('pypaimon.execution.native.read.system_table.try_read_native_system_table', return_value=None):
+    with patch('pypaimon.execution.native.read.system_table.capture', return_value=None):
         plan = SystemTableScan(provider).plan()
     provider._build_arrow_table.assert_called_once_with()
     split, = plan.splits()

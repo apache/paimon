@@ -401,7 +401,18 @@ def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
     assert cat.rest_api._lock_api is None
     with patch.object(server, '_table_handle', wraps=server._table_handle) as calls:
         table = cat.get_table('default.t')
-        assert _native_table(table).uuid() == table.catalog_environment.uuid
+        from pypaimon.execution.native.write.native_commit import create_native_write_table
+        import pickle
+
+        handle = _native_table(table)
+        assert handle.uuid() == table.catalog_environment.uuid
+        with patch('pypaimon.execution.native.table._resolved_schema', side_effect=AssertionError('rebuilt schema')):
+            assert create_native_write_table(table) is handle
+            assert _native_table(table) is handle
+        worker = pickle.loads(pickle.dumps(table))
+        restored = create_native_write_table(worker)
+        assert restored is not handle and restored.uuid() == handle.uuid()
+        assert create_native_write_table(worker) is _native_table(worker) is restored
         assert _native_table(table.copy({'read.batch-size': '2'})).location() == table.table_path
         assert calls.call_count == 1
         assert cat.rest_api._lock_api is None

@@ -58,10 +58,9 @@ def test_only_partition_delete_qualifies_a_native_changelog_table(rest_client):
     table = _table(rest_client)
     predicates = table.new_read_builder().new_predicate_builder()
     native_table = MagicMock()
-    with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch(
-                'pypaimon.execution.native.write.native_update.create_native_write_table',
-                return_value=native_table) as create:
+    with patch(
+            'pypaimon.execution.native.write.native_update.create_native_write_table',
+            return_value=native_table) as create:
         assert create_native_predicate_delete(table, 'partition', predicates.equal('pt', 'a')) is not None
         create.assert_called_once()
         create.reset_mock()

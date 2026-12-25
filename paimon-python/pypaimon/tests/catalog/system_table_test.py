@@ -30,8 +30,7 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.execution.native.read.system_table import _NATIVE_TABLES
-from pypaimon.table.system.system_table_loader import load
+from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 pytestmark = [pytest.mark.execution_defaults,
               pytest.mark.skipif(not native_runtime_available(), reason='Native system-table reader required')]
@@ -95,7 +94,7 @@ def _canonical(table, name):
     return sorted(json.dumps(row, sort_keys=True, default=str) for row in rows)
 
 
-@pytest.mark.parametrize('name', sorted(_NATIVE_TABLES))
+@pytest.mark.parametrize('name', sorted(SYSTEM_TABLES))
 @pytest.mark.parametrize('empty', [True, False])
 def test_system_table_parity_and_no_python_materialization(source, name, empty):
     catalog, table, _ = source

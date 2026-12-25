@@ -173,7 +173,7 @@ def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert table.options.native_write_enabled()
+        assert table.options.native_enabled()
         assert isinstance(writer, NativeTableWrite)
         with patch('pypaimon.write.table_write.create_python_write',
                    side_effect=AssertionError('Python fallback')):

@@ -106,7 +106,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
-        table.options.native_plan_enabled.return_value = False
+        table.options.native_enabled.return_value = False
         table.options.row_tracking_enabled.return_value = False
         expressions = {
             'identifier': 'id',

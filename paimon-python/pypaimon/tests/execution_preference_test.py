@@ -51,10 +51,7 @@ def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     for table in tables:
         assert isinstance(table, RustTable) == enabled
         assert "native.enabled" not in table.options()
-        assert table.options.native_plan_enabled() == enabled
-        assert table.options.native_read_enabled() == enabled
-        assert table.options.native_write_enabled() == enabled
-        assert table.options.native_commit_enabled() == enabled
+        assert table.options.native_enabled() == enabled
         if not enabled:
             from pypaimon.execution.native.table import _native_table
             from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -68,8 +65,7 @@ def test_python_write_preference_keeps_row_id_routing_in_python():
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
     table = SimpleNamespace(options=CoreOptions(Options({'native.enabled': 'false'})))
-    assert not table.options.native_read_enabled()
-    assert not table.options.native_plan_enabled()
+    assert not table.options.native_enabled()
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
                side_effect=AssertionError('Python write preference selected Native row-ID routing')):
         execution = create_row_id_plan_execution(table, Plan([], 7))

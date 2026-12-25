@@ -76,7 +76,7 @@ def test_btree_string_filters_follow_java_exactness_before_top_k(table, caplog, 
     candidate_only = pattern == "%zeta%"
     expected = [{"id": 1}] if refine or not candidate_only else []
     assert result == ([expected, expected] if batch else expected)
-    if not table.raw_table.options.native_read_enabled():
+    if not table.raw_table.options.native_enabled():
         assert ("global-index.filter.refine-from-data=true" in caplog.text) == (candidate_only and not refine)
 
 
@@ -127,7 +127,7 @@ def test_mixed_btree_and_bitmap_obey_search_refinement(table, batch, mode, refin
     with patch.object(AbstractVectorSearchReadImpl, "_matching_candidate_rows",
                       autospec=True, side_effect=verify) as read:
         result = query(table, "name LIKE '%zeta%'", batch).to_list()
-        assert read.call_count == int(refine and not table.raw_table.options.native_read_enabled())
+        assert read.call_count == int(refine and not table.raw_table.options.native_enabled())
     expected = [{"id": 1}] if refine else []
     assert result == ([expected, expected] if batch else expected)
 

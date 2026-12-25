@@ -111,7 +111,7 @@ class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
         return self
 
     def execute_batch_local(self):
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
             return require_native(try_native_vector_search(self, self._query_vectors, batch=True), 'this vector search')
         reader = self.new_batch_vector_search_read()
@@ -130,7 +130,7 @@ class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
         execution = copy(self)
         execution._options = dict(self._options)
         execution._query_vectors = [copy(vector) for vector in self._query_vectors]
-        if self._table.options.native_read_enabled():
+        if self._table.options.native_enabled():
             from pypaimon.execution.native.read.native_search_plan import native_vector_read
             return require_native(native_vector_read(execution, batch=True), 'this vector search read')
         from pypaimon.execution.python.read.search.factories import new_batch_vector_read

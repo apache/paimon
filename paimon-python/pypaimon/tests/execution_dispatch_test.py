@@ -60,7 +60,7 @@ def test_fork_error_is_never_retried_by_python():
 
 def test_write_error_cannot_trigger_python_replay():
     failure = OSError('write may already have created a file')
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
+    table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
     with patch('pypaimon.read.merge_engine_support.check_sequence_field_supported'), \
@@ -82,7 +82,7 @@ def test_row_id_updater_keeps_the_public_return_type():
     native = object.__new__(NativeTableUpdateByRowId)
     with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                return_value=native):
-        table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
+        table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
         from pypaimon.write.table_update import StreamTableUpdate
         result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
     assert result is native
@@ -96,7 +96,7 @@ def test_merge_failure_never_replays_python(phase):
     from pypaimon.table.data_evolution_merge_into import merge_into
 
     failure = RuntimeError('source input may already have been consumed')
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
+    table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
     native = SimpleNamespace(prepare_commit=Mock(side_effect=failure))
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into',
                side_effect=failure if phase == 'prepare' else None, return_value=native), \

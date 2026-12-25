@@ -177,6 +177,21 @@ class RustTable(Table):
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()
 
+    def manifest_list_reader(self):
+        from pypaimon.execution.native.manifest import ManifestLists
+        self._require_file_store("manifest list reads")
+        return ManifestLists(self)
+
+    def manifest_file_reader(self):
+        from pypaimon.execution.native.manifest import Manifests
+        self._require_file_store("manifest file reads")
+        return Manifests(self)
+
+    def index_manifest_file_reader(self):
+        from pypaimon.execution.native.manifest import IndexManifests
+        self._require_file_store("index manifest reads")
+        return IndexManifests(self)
+
     def metadata_reader(self):
         self._require_file_store("physical metadata inspection")
         return _RustMetadataReader(self)

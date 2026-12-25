@@ -23,7 +23,6 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.table.bucket_mode import BucketMode
@@ -39,8 +38,6 @@ from pypaimon.write.row_utils import (
 def create_native_write(table, commit_user, static_partition=None, stream=False,
                         *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
     """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
-    if not native_runtime_available():
-        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
@@ -201,13 +198,20 @@ class NativeTableWrite:
 
     def write_row(self, row):
         values = row_to_named_values(row, self.table.table_schema.fields)
-        names = self._schema.names
-        full_row = set(values) == set(self._table_schema.names)
         require_columns(values, self.table.partition_keys, 'write_row')
-        from pypaimon.write.row_kind import skip_write_row, with_row_kind
-        logical_columns = self._write_cols if full_row else list(values)
-        if skip_write_row(self.table, values, row.get_row_kind(), logical_columns):
-            return
+        columns = self._write_cols if set(values) == set(self._table_schema.names) else list(values)
+        try:
+            self._native_writer.write_row(values, row.get_row_kind().value, lambda: self._encode_row(values), columns)
+        finally:
+            # Core externalizes Blob values during write, before buffering PK
+            # records. Their live Python objects need not survive the call.
+            if self._blob_rows is not None:
+                self._blob_rows.release_consumed()
+                if not self._defer_blob_input:
+                    self._blob_rows.clear()
+
+    def _encode_row(self, values):
+        names = self._schema.names
         require_columns(values, names, 'write_row')
         if self._write_cols is not None:
             routing = list(self.table.partition_keys)
@@ -223,19 +227,10 @@ class NativeTableWrite:
             # outside this transport remain untouched, including live Blobs.
             names = list(names) + [name for name in self._table_schema.names
                                    if name in routing and name not in names]
-        try:
-            data = (self._blob_rows.to_batch(self.table, [values], names)
-                    if self._blob_rows is not None else
-                    self._prepare_native_arrow_data(row_values_to_arrow_table(
-                        values, self.table.table_schema.fields, names).to_batches()[0]))
-            self._native_writer.write_arrow(with_row_kind(self.table, data, row), None)
-        finally:
-            # Core externalizes Blob values during write, before buffering PK
-            # records. Their live Python objects need not survive the call.
-            if self._blob_rows is not None:
-                self._blob_rows.release_consumed()
-                if not self._defer_blob_input:
-                    self._blob_rows.clear()
+        if self._blob_rows is not None:
+            return self._blob_rows.to_batch(self.table, [values], names)
+        data = row_values_to_arrow_table(values, self.table.table_schema.fields, names)
+        return self._prepare_native_arrow_data(data.to_batches()[0])
 
     def close(self):
         if self._native_writer is not None:

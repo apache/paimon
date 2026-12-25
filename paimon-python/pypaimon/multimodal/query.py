@@ -554,10 +554,16 @@ class _PreFilterQuery(ScanQuery):
         projection = self._effective_projection()
         added_row_id = projection is None or row_id_name not in projection
         if metadata_only:
-            row_ids = pa.array(list(result.results()), type=pa.int64())
+            native = getattr(result, '_native_result', None)
+            if native is None:
+                row_ids = pa.array(list(result.results()), type=pa.int64())
+            else:
+                row_ids, scores = native.scored_rows(sort_by_score=self._sort_by_score)
             fields = [read_arrow_schema([SpecialFields.ROW_ID]).field(row_id_name)] * (len(projection) or 1)
             table = pa.Table.from_arrays(
                 [row_ids] * len(fields), schema=pa.schema(fields))
+            if native is not None:
+                return self._with_scores(table, scores, added_row_id)
         else:
             lookup = copy(self)
             lookup._projection = (list(projection) if projection is not None
@@ -579,8 +585,25 @@ class _PreFilterQuery(ScanQuery):
         table = ScanQuery._read_global_index_result(lookup, result)
         return table.select([table.column_names.index(field.name) for field in fields])
 
+    def _with_scores(self, table, scores, added_row_id):
+        if self._score_column:
+            if self._score_column in table.column_names:
+                raise ValueError("Score column name conflicts with a projected column: %s" % self._score_column)
+            table = table.append_column(self._score_column, scores)
+        if added_row_id:
+            table = table.select([i for i, name in enumerate(table.column_names) if name != SpecialFields.ROW_ID.name])
+        return table
+
     def _finish_search_result(self, table, result, added_row_id):
         if self._score_column or self._sort_by_score:
+            native = getattr(result, '_native_result', None)
+            if native is not None and not self._table.is_primary_key_table:
+                from pypaimon_rust import GlobalIndexResult
+                ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name)).combine_chunks()
+                (indices, scores), = GlobalIndexResult.select_rows([native], ids, sort_by_score=self._sort_by_score)
+                if len(indices) != len(ids):
+                    raise ValueError("Missing score for a selected search row.")
+                return self._with_scores(table.take(indices) if self._sort_by_score else table, scores, added_row_id)
             row_ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name)).to_pylist()
             scores = []
             if row_ids:
@@ -992,7 +1015,7 @@ class BatchVectorQuery(_PreFilterQuery):
         from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
         projection = self._effective_projection()
-        if len(results) > 1 and self._table.is_primary_key_table and not self._table.options.native_read_enabled():
+        if len(results) > 1 and self._table.is_primary_key_table and not self._table.options.native_enabled():
             from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
             shared = read_primary_key_batch(self, results)
             if shared is not None:
@@ -1002,9 +1025,16 @@ class BatchVectorQuery(_PreFilterQuery):
                 or (projection and not self._configured_read_builder()._output_fields())):
             return [self._read_global_index_result(result) for result in results]
 
-        row_ids = RoaringBitmap64()
-        for result in results:
-            row_ids = RoaringBitmap64.or_(row_ids, result.results())
+        native = [getattr(result, '_native_result', None) for result in results]
+        if all(value is not None for value in native):
+            from pypaimon_rust import GlobalIndexResult as RustResult
+            selection = RustResult.union_row_ids(native)
+        else:
+            native = None
+            row_ids = RoaringBitmap64()
+            for result in results:
+                row_ids = RoaringBitmap64.or_(row_ids, result.results())
+            selection = GlobalIndexResult.create(row_ids)
 
         lookup = copy(self)
         # Each result is already top-k. A shared read must not apply that limit
@@ -1017,7 +1047,11 @@ class BatchVectorQuery(_PreFilterQuery):
             lookup._projection.append(SpecialFields.ROW_ID.name)
         fields = lookup._configured_read_builder()._output_fields()
         row_id_column = next(i for i, field in enumerate(fields) if field.id == SpecialFields.ROW_ID.id)
-        table = lookup._read_search_rows(GlobalIndexResult.create(row_ids))
+        table = lookup._read_search_rows(selection)
+        if native is not None:
+            matches = RustResult.select_rows(native, table.column(row_id_column).combine_chunks(),
+                                             limit=self._limit, sort_by_score=self._sort_by_score)
+            return [self._with_scores(table.take(indices), scores, added_row_id) for indices, scores in matches]
         positions = {row_id: i for i, row_id in enumerate(table.column(row_id_column).to_pylist())}
         output = []
         for result in results:

@@ -69,6 +69,10 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
                     global_index_result.snapshot_id,
                     [NativeSplit.deserialize(split_serializer.serialize_split_v1(split))
                      for split in global_index_result.splits])
+        elif isinstance(global_index_result, GlobalIndexResult):
+            result = global_index_result
+        elif getattr(global_index_result, '_native_result', None) is not None:
+            result = global_index_result._native_result
         elif isinstance(global_index_result, ScoredGlobalIndexResult):
             score = global_index_result.score_getter()
             scores = {row_id: score(row_id) for row_id in global_index_result.results()}
@@ -126,12 +130,8 @@ def _from_native_plan(table, rust_plan) -> Plan:
         from pypaimon.table.object.object_split import ObjectSplit
         return Plan([ObjectSplit(table.file_io, table.location(), split) for split in rust_splits],
                     _native_stats=rust_plan.stats())
-    splits = []
-    for native_split in rust_splits:
-        split = split_serializer.deserialize_split_v1(
-            native_split.serialize(), table.partition_keys_fields, table.trimmed_primary_keys_fields)
-        split._native_split = native_split
-        splits.append(split)
+    from pypaimon.execution.native.read.split_adapter import from_native_split
+    splits = [from_native_split(table, split) for split in rust_splits]
     snapshot_id = rust_plan.snapshot_id()
     return Plan(splits, snapshot_id=snapshot_id, _native_stats=rust_plan.stats())
 
@@ -185,8 +185,6 @@ class NativeTableScan:
     def _native_plan_supported(self) -> bool:
         """Check whether Rust can represent this scan and its authorization context."""
         table = self._scan.table
-        if not runtime.native_runtime_available():
-            return False
         loader = table.catalog_environment.catalog_loader
         if loader is None:
             if native_table._resolved_schema_file_io_options(table) is None:
@@ -223,7 +221,8 @@ class NativeTableScan:
         if not request.data_evolution:
             return False
         from pypaimon.globalindex.global_index_result import GlobalIndexResult
-        return isinstance(result, GlobalIndexResult)
+        from pypaimon_rust import GlobalIndexResult as RustResult
+        return isinstance(result, (GlobalIndexResult, RustResult))
 
     def _plan(self, all_files=False) -> Plan:
         try:

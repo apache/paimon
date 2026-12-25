@@ -113,7 +113,7 @@ def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_availabl
 def test_logical_check_never_constructs_python_commit_or_replays(refuse):
     message = CommitMessage((), 0, [_make_entry('staged.parquet', first_row_id=0).file], check_from_snapshot=1)
     table = Mock()
-    table.options.native_commit_enabled.return_value = True
+    table.options.native_enabled.return_value = True
     core = Mock()
     failure = RuntimeError('logical overlap')
     if refuse:
@@ -142,7 +142,7 @@ def test_logical_check_never_constructs_python_commit_or_replays(refuse):
 @pytest.mark.parametrize('failure', [PermissionError('grant refused'), ValueError('unknown transport failure')])
 def test_check_preparation_errors_are_never_replayed(failure):
     table = Mock()
-    table.options.native_commit_enabled.return_value = True
+    table.options.native_enabled.return_value = True
     message = CommitMessage((), 0, [], check_from_snapshot=1)
     with patch('pypaimon.write.update_validation._authorize_update'), patch(
             'pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',

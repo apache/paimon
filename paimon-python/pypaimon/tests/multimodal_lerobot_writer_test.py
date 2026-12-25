@@ -108,7 +108,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         def record_commit(owner, messages, *args, **kwargs):
             name = owner.table.identifier.get_object_name()
             if name.endswith(("_episodes", "_datasets")) and any(not m.is_empty() for m in messages):
-                self.assertFalse(owner.table.options.native_commit_enabled())
+                self.assertFalse(owner.table.options.native_enabled())
                 companion_commits.append(name)
             return commit(owner, messages, *args, **kwargs)
 

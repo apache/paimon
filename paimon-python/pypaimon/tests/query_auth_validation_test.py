@@ -89,6 +89,9 @@ class _FakeMetadataReader:
 
 
 class _FakeOptions:
+    def native_enabled(self):
+        return False
+
     def blob_descriptor_fields(self):
         return set()
 
@@ -115,7 +118,6 @@ class _FakeTable:
 
 def _make_scan(auth_result, read_type, table):
     scan = TableScan.__new__(TableScan)
-    scan._planner_type = None
     scan._execution = None
     scan.predicate = None
     scan.partition_predicate = None

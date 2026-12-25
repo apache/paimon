@@ -40,14 +40,13 @@ native_drop = pytest.mark.skipif(
 def test_preparation_failure_does_not_retry_python_planning():
     table = SimpleNamespace(
         field_dict={'id': None}, identifier='default.indexes',
-        options=SimpleNamespace(native_write_enabled=lambda: True, query_auth_enabled=False))
+        options=SimpleNamespace(native_enabled=lambda: True, query_auth_enabled=False))
     native = Mock()
     native.with_index_columns.return_value = native
     native.with_index_type.return_value = native
     native.build.side_effect = OSError('metadata read failed')
     factory = SimpleNamespace(supports_index_type=lambda kind: True)
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
+    with patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
             patch('pypaimon.execution.native.table._native_table') as native_table, \
             patch('pypaimon_rust.datafusion.GlobalIndexDropBuilder', factory, create=True), \
             patch.object(IndexFileHandler, 'scan', side_effect=AssertionError('Python fallback')):

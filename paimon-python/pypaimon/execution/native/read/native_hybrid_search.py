@@ -17,10 +17,9 @@
 
 """Transport hybrid queries, captured routes and weighted results to Rust Core."""
 
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.table_factory import is_rust_table
 
 
@@ -31,8 +30,7 @@ def _native_builder(builder, executor=None):
         return None
     if (not table.options.row_tracking_enabled()
             or table.is_primary_key_table
-            or table.options.file_format() != 'parquet'
-            or not native_runtime_available()):
+            or table.options.file_format() != 'parquet'):
         return None
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
@@ -73,7 +71,7 @@ def try_native_hybrid_search(builder, executor=None):
         finally:
             callback.cancel()
             callback.raise_if_failed()
-    return DictBasedScoredIndexResult(result.row_ids())
+    return NativeScoredResult(result)
 
 
 def try_native_hybrid_routes(builder):
@@ -112,6 +110,9 @@ def rank_hybrid_results(builder, route_results):
     weighted = []
     for route_result in route_results:
         result = route_result.result
+        if getattr(result, '_native_result', None) is not None:
+            weighted.append(HybridSearchWeightedResult(result._native_result, route_result.route.weight))
+            continue
         rows = result.results()
         if rows.is_empty():
             scores = {}
@@ -120,4 +121,4 @@ def rank_hybrid_results(builder, route_results):
             scores = {row_id: score(row_id) or 0.0 for row_id in rows}
         weighted.append(HybridSearchWeightedResult(
             GlobalIndexResult.from_scored_row_ids(scores), route_result.route.weight))
-    return DictBasedScoredIndexResult(ranker.rank(weighted, builder._limit).row_ids())
+    return NativeScoredResult(ranker.rank(weighted, builder._limit))
