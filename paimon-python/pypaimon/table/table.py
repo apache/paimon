@@ -203,17 +203,17 @@ class Table(ABC):
 
     def manifest_list_reader(self) -> "ManifestListReader":
         self._require_file_store("manifest list reads")
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
         return ManifestListManager(self)
 
     def manifest_file_reader(self) -> "ManifestFileReader":
         self._require_file_store("manifest file reads")
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         return ManifestFileManager(self)
 
     def index_manifest_file_reader(self) -> "IndexManifestFileReader":
         self._require_file_store("index manifest reads")
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         return IndexManifestFile(self)
 
     def rollback_to(self, target: Union[int, str]) -> None:

@@ -865,7 +865,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertGreater(len(rows_new), 0,
                            "after DROP_PARTITION_INDEX, new value should read")
 
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         snap = table_after.snapshot_manager().get_latest_snapshot()
         entries = (IndexManifestFile(table_after).read(snap.index_manifest)
                    if snap.index_manifest else [])

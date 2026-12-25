@@ -31,7 +31,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests.catalog.system_table_test import _canonical, _read, _system
 

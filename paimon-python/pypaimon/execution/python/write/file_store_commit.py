@@ -25,8 +25,8 @@ from typing import Dict, List, Optional
 from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -669,7 +669,7 @@ class FileStoreCommit:
             total_record_count += delta_record_count
             index_manifest = latest_snapshot.index_manifest if latest_snapshot else None
             if index_deletes or index_adds:
-                from pypaimon.manifest.index_manifest_file import IndexManifestFile
+                from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
                 previous_index_manifest = index_manifest
                 index_manifest = IndexManifestFile(self.table).combine_changes(
                     previous_index_manifest, index_adds or [], index_deletes or [])

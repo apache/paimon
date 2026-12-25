@@ -679,7 +679,7 @@ def test_preassigned_row_id_messages_use_native_publication(
 @requires_native
 @pytest.mark.parametrize('mode', ['append', 'de'])
 def test_custom_manifest_target_uses_native_commit(tmp_path, rest_client, mode):
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 
     table = _table(tmp_path, mode, catalog=rest_client).copy({
         'manifest.target-file-size': '1 B'})

@@ -852,7 +852,7 @@ class AoReaderTest(unittest.TestCase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_is_in_with_partitions(self):
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         from io import BytesIO
         import fastavro
 

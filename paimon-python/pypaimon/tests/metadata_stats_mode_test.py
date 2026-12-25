@@ -25,8 +25,8 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_update_by_row_id import _RowIdUpdateFileWriter
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 

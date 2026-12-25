@@ -180,8 +180,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         write_builder.new_commit().commit(commit_messages)
         writer.close()
 
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
         snapshot = table.snapshot_manager().get_latest_snapshot()
         manifests = ManifestListManager(table).read_all(snapshot)
         committed_files = ManifestFileManager(table).read_entries_parallel(

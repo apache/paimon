@@ -19,7 +19,7 @@ from typing import Callable, Dict, List, Optional
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.simple_stats_evolution import SimpleStatsEvolution
+from pypaimon.execution.python.manifest.simple_stats_evolution import SimpleStatsEvolution
 from pypaimon.schema.data_types import AtomicType, DataField
 
 

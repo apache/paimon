@@ -26,8 +26,8 @@ import pytest
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.manifest import manifest_sidecar
-from pypaimon.manifest.manifest_sidecar import Builder, Settings, select
+from pypaimon.execution.python.manifest import manifest_sidecar
+from pypaimon.execution.python.manifest.manifest_sidecar import Builder, Settings, select
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.tests.manifest.manifest_sidecar_test import avro_header, golden, golden_meta, make_sidecar
@@ -248,7 +248,7 @@ def test_partition_miss_skips_bucket_matching(row_ranges):
 
 def test_absent_partition_filter_keeps_row_and_bucket_matching():
     data = replace_payload(fixture('indexWithBuckets'), 0, 1, b'\2' + vint(999) + b'\1')
-    with patch('pypaimon.manifest.manifest_sidecar.GenericRowDeserializer.from_bytes') as decode:
+    with patch('pypaimon.execution.python.manifest.manifest_sidecar.GenericRowDeserializer.from_bytes') as decode:
         selected = select(data, golden_meta(), [Range(0, 0)], None, FIELDS, lambda b, t: b == 1)
     assert [b.first_record for b in selected.blocks] == [0]
     decode.assert_not_called()

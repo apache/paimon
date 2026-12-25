@@ -32,7 +32,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
-from pypaimon.table.system.files_table import FilesTable, _metadata_file_path, _render_partition, _row_values
+from pypaimon.table.system.files_table import FilesTable, _metadata_file_path
+from pypaimon.execution.python.read.system.files import _render_partition, _row_values
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 
 

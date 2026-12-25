@@ -169,8 +169,8 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     def _reassign_partition_row_ids(self, table, partition_value):
         """Commit the metadata-only OVERWRITE produced by row-id reassignment."""
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
         from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         latest = table.snapshot_manager().get_latest_snapshot()
