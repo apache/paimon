@@ -47,7 +47,7 @@ class FileStoreWrite:
     """Base class for file store write operations."""
 
     def __init__(self, table, commit_user):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         from pypaimon.common.options.core_options import MergeEngine
         from pypaimon.read.merge_engine_support import check_sequence_field_supported
 

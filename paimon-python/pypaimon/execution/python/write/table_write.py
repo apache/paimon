@@ -44,7 +44,7 @@ class PythonTableWrite:
 
     def initialize(self, table, commit_user, static_partition: Optional[dict] = None,
                    *, restore_snapshot_id=None):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.table_pyarrow_schema = PyarrowFieldParser.from_paimon_schema(self.table.table_schema.fields)

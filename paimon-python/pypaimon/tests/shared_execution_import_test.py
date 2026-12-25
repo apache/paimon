@@ -40,13 +40,13 @@ sys.meta_path.insert(0, RejectPythonWriters())
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.table import _resolved_schema_file_io_options
 
 file_io = LocalFileIO()
 table = SimpleNamespace(file_io=file_io, catalog_environment=CatalogEnvironment.empty())
 assert _resolved_schema_file_io_options(table) == {}
-assert FileStoreTable.__module__ == 'pypaimon.table.file_store_table'
+assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)

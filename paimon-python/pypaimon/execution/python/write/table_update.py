@@ -536,7 +536,7 @@ class ShardTableUpdator:
             *,
             splits: Optional[List[DataSplit]] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         snapshot = TimeTravelUtil.resolve_snapshot(table)
         self.table: FileStoreTable = table.copy_without_time_travel({
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): GlobalIndexSearchMode.FULL.value,

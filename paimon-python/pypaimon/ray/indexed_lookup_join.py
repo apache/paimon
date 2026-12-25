@@ -35,7 +35,7 @@ _INDEX_CACHE_BYTES = 32 * 1024 * 1024
 def _prepare_lookup(table, key):
     if table.options.native_enabled():
         from pypaimon.execution.native.read.builder import _native_read_builder
-        from pypaimon.table.rust_table import _snapshot
+        from pypaimon.execution.native.metadata import _snapshot
         lookup = _native_read_builder(table).new_indexed_lookup(key)
         return table.copy_with_snapshot(_snapshot(lookup.snapshot()))
 

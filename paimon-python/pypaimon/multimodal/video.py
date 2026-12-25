@@ -756,9 +756,9 @@ class VideoFrameCollator:
         if metadata_cache is not None and not isinstance(metadata_cache, VideoMetadataCache):
             raise TypeError("metadata_cache must be a VideoMetadataCache.")
 
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.table.table_factory import as_rust_table
         raw_table = getattr(table, "raw_table", table)
-        self._table = raw_table if isinstance(raw_table, RustTable) else None
+        self._table = as_rust_table(raw_table)
         file_io = getattr(raw_table, "file_io", None)
         if file_io is None:
             raise ValueError("table must provide raw_table.file_io or file_io.")

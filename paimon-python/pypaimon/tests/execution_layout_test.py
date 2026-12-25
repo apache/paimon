@@ -76,6 +76,9 @@ modules.extend('pypaimon.table.system.' + name + '_table' for name in SYSTEM_TAB
 for name in modules:
     importlib.import_module(name)
 
+from pypaimon.table.table_factory import as_rust_table, is_rust_table
+assert not is_rust_table(object())
+assert as_rust_table(object()) is None
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 factory = FileStorePathFactory(
     '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',

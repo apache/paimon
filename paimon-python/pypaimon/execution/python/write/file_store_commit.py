@@ -143,7 +143,7 @@ class FileStoreCommit:
     def __init__(self, snapshot_commit: SnapshotCommit, table, commit_user: str,
                  commit_callbacks: Optional[List[CommitCallback]] = None,
                  close_commit_callbacks: bool = True):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.snapshot_commit = snapshot_commit
         self.table: FileStoreTable = table

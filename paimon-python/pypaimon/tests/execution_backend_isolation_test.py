@@ -99,7 +99,8 @@ class BlockOtherBackend(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockOtherBackend())
 import pickle
 import pypaimon.multimodal as pm
-from pypaimon import CatalogFactory, Schema
+from pypaimon import CatalogFactory, Schema, Table
+from pypaimon.table.table_factory import as_rust_table, is_rust_table
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
@@ -109,6 +110,27 @@ docs = db.create_table('docs', schema=schema, partitioned=['pt'], options={
 docs.add(pa.table({'id': [0, 1], 'pt': ['a', 'b'], 'embedding': [[0., 1.], [1., 0.]]}, schema=schema))
 table = docs.raw_table
 assert table.options.native_enabled() == native
+if native:
+    from pypaimon.table.rust_table import RustTable as expected
+    assert expected.__module__ == 'pypaimon.execution.native.rust_table'
+else:
+    from pypaimon.table.file_store_table import FileStoreTable as expected
+    assert expected.__module__ == 'pypaimon.execution.python.file_store_table'
+for view in (table, Table.from_path(table.location(), {'native.enabled': sys.argv[2]}),
+             table.copy({}), pickle.loads(pickle.dumps(table))):
+    assert type(view) is expected
+    assert is_rust_table(view) == native
+    metadata = view.metadata_reader()
+    assert metadata.latest_schema().id == table.schema().id
+    assert metadata.snapshot(1).id == 1
+    assert metadata.path_factory().manifest_path() == table.path_factory().manifest_path()
+
+class CustomTable(expected):
+    pass
+
+custom = CustomTable(table.file_io, table.identifier, table.location(), table.schema())
+assert not is_rust_table(custom)
+assert as_rust_table(custom) is (custom if native else None)
 assert len(db.catalog.list_partitions_paged('default.docs').elements) == 2
 assert table.manifest_file_reader().read_snapshot(table.latest_snapshot())
 for name in SYSTEM_TABLES:
@@ -123,6 +145,7 @@ rest = CatalogFactory.create({
 rest.create_table('default.registered', Schema(options={'path': table.location()}), False)
 rest = pickle.loads(pickle.dumps(rest.catalog_loader())).load()
 registered = rest.get_table('default.registered')
+assert type(registered) is expected
 assert registered.options.native_enabled() == native
 assert registered.field_names == table.field_names
 assert not any(name.startswith(blocked) for name in sys.modules)

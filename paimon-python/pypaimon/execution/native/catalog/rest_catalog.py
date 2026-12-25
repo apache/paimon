@@ -302,7 +302,7 @@ class RustRESTCatalog(RustCatalog, AbstractRESTCatalog):
 
     @staticmethod
     def create(file_io, table_path, table_schema, catalog_environment, *, table_type=None):
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.execution.native.rust_table import RustTable
         return RustTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment,
                          table_type=table_type)
 

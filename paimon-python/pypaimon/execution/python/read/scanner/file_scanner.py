@@ -233,7 +233,7 @@ class FileScanner:
         is_streaming: bool = False,
         file_creation_time_millis: Optional[int] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.manifest_scanner = manifest_scanner

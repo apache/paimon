@@ -24,9 +24,68 @@ from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
+from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
-from pypaimon.table.rust_table import _snapshot, _table_call
+from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag_manager import TagManager
+
+
+def _snapshot(value):
+    return None if value is None else JSON.from_json(value._to_json(), Snapshot)
+
+
+def _schema(value):
+    return None if value is None else TableSchema.from_json(value.to_json())
+
+
+class RustTableMetadata(TableMetadataReader):
+    def snapshot_manager(self):
+        return RustSnapshotManager(self._table)
+
+    def tag_manager(self):
+        return RustTagManager(self._table)
+
+    def consumer_manager(self):
+        return RustConsumerManager(self._table)
+
+    def changelog_manager(self):
+        return RustChangelogManager(self._table)
+
+    def schema(self, schema_id):
+        return _schema(self._table._native_table().get_schema(schema_id))
+
+    def latest_schema(self):
+        return _schema(self._table._native_table().latest_schema())
+
+    def list_schemas(self, limit=None):
+        table = self._table._native_table()
+        if limit is None:
+            return [_schema(schema) for schema in table.list_schemas()]
+        schemas = (table.get_schema(i) for i in table.list_schema_ids()[:max(0, limit)])
+        return [_schema(s) for s in schemas if s is not None]
+
+
+def _table_call(method, *args, **kwargs):
+    from pypaimon_rust.datafusion import CatalogError
+    try:
+        return method(*args, **kwargs)
+    except CatalogError as err:
+        if err.resource_type == 'TAG':
+            if err.code == 404 and method.__name__ == 'rollback_to':
+                raise ValueError(f"Rollback tag '{err.resource_name}' doesn't exist.") from err
+            reason = "doesn't exist" if err.code == 404 else "already exists"
+            raise ValueError(f"Tag '{err.resource_name}' {reason}.") from err
+        if err.resource_type == 'BRANCH' and err.code in (404, 409):
+            reason = "doesn't exist" if err.code == 404 else "already exists"
+            raise ValueError(f"Branch name '{err.resource_name}' {reason}.") from err
+        if err.resource_type == 'SNAPSHOT':
+            if method.__name__ == 'rollback_to':
+                raise ValueError(f"Rollback snapshot '{err.resource_name}' doesn't exist.") from err
+            raise ValueError(f"Snapshot id '{err.resource_name}' doesn't exist.") from err
+        if err.code == 400:
+            raise ValueError(err.message) from err
+        raise
 
 
 class RustSnapshotManager(SnapshotManager):

@@ -36,7 +36,7 @@ class IncrementalDiffScanner:
     """
 
     def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.manifest_list_manager = ManifestListManager(table)

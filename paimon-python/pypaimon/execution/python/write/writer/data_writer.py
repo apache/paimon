@@ -51,7 +51,7 @@ class DataWriter(ABC):
     def __init__(self, table, partition: Tuple, bucket: int, max_seq_number: int, options: CoreOptions = None,
                  write_cols: Optional[List[str]] = None,
                  changelog_producer: ChangelogProducer = ChangelogProducer.NONE):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.partition = partition

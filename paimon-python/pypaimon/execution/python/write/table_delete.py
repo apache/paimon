@@ -65,7 +65,7 @@ class PythonTableDeleteByRowId:
             table,
             _precomputed_anchor_ranges: Optional[_AnchorRangesInfo] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.file_io = table.file_io

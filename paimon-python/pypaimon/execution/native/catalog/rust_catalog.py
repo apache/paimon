@@ -175,7 +175,7 @@ class RustFileSystemCatalog(RustCatalog, AbstractFileSystemCatalog):
     def _load_data_table(self, identifier: Identifier):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.table import retain_storage_table
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.execution.native.rust_table import RustTable
 
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")

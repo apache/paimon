@@ -34,6 +34,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.utils.range import Range
 
 try:
@@ -4615,8 +4616,8 @@ class MultimodalTableTest(unittest.TestCase):
 
             def execute_batch_local(self):
                 return [
-                    GlobalIndexResult.from_range(Range(0, 0)),
-                    GlobalIndexResult.from_range(Range(2, 2)),
+                    DictBasedScoredIndexResult({0: 1.0}),
+                    DictBasedScoredIndexResult({2: 1.0}),
                 ]
 
         patcher = patch.object(type(docs.raw_table), "new_batch_vector_search_builder",
