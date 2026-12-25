@@ -252,6 +252,17 @@ class CatalogQualifiedCreateTableLikeTest extends PaimonSparkTestBase {
     Assertions.assertEquals("array", arrayCommand.targetIdent.name())
     Assertions.assertEquals(Seq("test"), arrayCommand.targetIdent.namespace().toSeq)
 
+    val commentCommand =
+      parseCreateTableLikeCommand("CREATE TABLE paimon.test.comment LIKE paimon.test.source_tbl")
+    Assertions.assertEquals("comment", commentCommand.targetIdent.name())
+    Assertions.assertEquals(Seq("test"), commentCommand.targetIdent.namespace().toSeq)
+
+    val tblpropertiesCommand =
+      parseCreateTableLikeCommand(
+        "CREATE TABLE paimon.test.tblproperties LIKE paimon.test.source_tbl")
+    Assertions.assertEquals("tblproperties", tblpropertiesCommand.targetIdent.name())
+    Assertions.assertEquals(Seq("test"), tblpropertiesCommand.targetIdent.namespace().toSeq)
+
     val nestedIdentifierCommand =
       parseCreateTableLikeCommand(
         "CREATE TABLE paimon.test.extra.target_tbl LIKE paimon.test.extra.source_tbl")

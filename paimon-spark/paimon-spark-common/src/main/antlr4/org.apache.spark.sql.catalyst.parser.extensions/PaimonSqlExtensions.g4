@@ -87,7 +87,9 @@ statement
     | CREATE TABLE (IF NOT EXISTS)? target=multipartIdentifier
         LIKE source=multipartIdentifier ( . )*?                                             #createTableLike
     | CREATE MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
-      (PARTITIONED BY '(' partitionColumns+=identifier (',' partitionColumns+=identifier)* ')')?
+      (PARTITIONED BY '(' partitionColumns+=columnList ')'
+       | COMMENT comments+=STRING
+       | TBLPROPERTIES tableProps+=propertyList)*
       AS query=materializedViewQuery                                                        #createMaterializedView
     | REFRESH MATERIALIZED VIEW multipartIdentifier                                         #refreshMaterializedView
     | COPY INTO targetPath=STRING
@@ -173,6 +175,26 @@ overwriteClause
   : OVERWRITE '=' booleanValue
   ;
 
+propertyList
+    : '(' property (',' property)* ')'
+    ;
+
+property
+    : propertyKey '='? propertyValue
+    ;
+
+propertyKey
+    : STRING
+    | multipartIdentifier
+    ;
+
+propertyValue
+    : INTEGER_VALUE
+    | DECIMAL_VALUE
+    | booleanValue
+    | STRING
+    ;
+
 expression
     : constant
     | stringMap
@@ -227,7 +249,7 @@ quotedIdentifier
 nonReserved
     : ALTER | AS | CALL | CREATE | DAYS | DELETE | EXISTS | HOURS | IF | LIKE
     | NOT | OF | OR | TABLE | REPLACE | RETAIN | VERSION | TAG
-    | MATERIALIZED | REFRESH | VIEW | PARTITIONED | BY
+    | MATERIALIZED | REFRESH | VIEW | PARTITIONED | BY | COMMENT | TBLPROPERTIES
     | TRUE | FALSE
     | ARRAY | MAP
     | COPY | INTO | FROM | FILE_FORMAT | PATTERN | FORCE | ON_ERROR | ABORT_STATEMENT | CONTINUE | SKIP_FILE | OVERWRITE
@@ -240,6 +262,7 @@ ALTER: 'ALTER';
 AS: 'AS';
 BY: 'BY';
 CALL: 'CALL';
+COMMENT: 'COMMENT';
 CREATE: 'CREATE';
 DAYS: 'DAYS';
 DELETE: 'DELETE';
@@ -261,6 +284,7 @@ SHOW: 'SHOW';
 TABLE: 'TABLE';
 TAG: 'TAG';
 TAGS: 'TAGS';
+TBLPROPERTIES: 'TBLPROPERTIES';
 TO: 'TO';
 VERSION: 'VERSION';
 VIEW: 'VIEW';

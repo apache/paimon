@@ -29,6 +29,7 @@ import org.apache.paimon.io.{BundleRecords, DataFileMeta}
 import org.apache.paimon.reader.RecordReaderIterator
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkGenericCatalog}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
+import org.apache.paimon.spark.commands.CreatePaimonMaterializedViewCommand
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
 import org.apache.paimon.table.sink.CommitMessage
@@ -38,6 +39,7 @@ import org.apache.paimon.utils.DataEvolutionUtils
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.parser.extensions.PaimonParseException
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
@@ -951,6 +953,70 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       checkAnswer(sql("SELECT picture_hex FROM pose_mv WHERE id = 3"), Row("CAFE"))
       checkAnswer(sql("SELECT embedding FROM pose_mv WHERE id = 5"), Row(Seq(501.0f, 502.0f)))
       checkAnswer(sql("SELECT id FROM pose_mv WHERE id = 7"), Seq.empty[Row])
+    }
+  }
+
+  test("parse materialized view clauses and reject duplicates") {
+    val select = "SELECT k, v /* keep this text */ FROM paimon.test.ddl_source"
+    val partition = "PARTITIONED BY (v, k)"
+    val comment = """COMMENT 'daily\tmetrics'"""
+    val properties =
+      """TBLPROPERTIES (a.b 12.00, `x-y`=TrUe, 'escaped\tkey'='it\'s ready',
+        |'K'=FALSE, 'k'='-1')""".stripMargin
+    val expectedProperties = Map(
+      "a.b" -> "12.00",
+      "x-y" -> "true",
+      "escaped\tkey" -> "it's ready",
+      "K" -> "false",
+      "k" -> "-1")
+
+    val parser = spark.sessionState.sqlParser
+    def mv(clauses: String): CreatePaimonMaterializedViewCommand =
+      parser
+        .parsePlan(s"CREATE MATERIALIZED VIEW paimon.test.parsed_mv $clauses AS $select")
+        .asInstanceOf[CreatePaimonMaterializedViewCommand]
+
+    assert(
+      mv("") == CreatePaimonMaterializedViewCommand(
+        Seq("paimon", "test", "parsed_mv"),
+        select,
+        Nil,
+        false,
+        None,
+        Map.empty))
+    assert(mv(partition).partitionColumns == Seq("v", "k"))
+    assert(mv(comment).comment.contains("daily\tmetrics"))
+    assert(mv(properties).properties == expectedProperties)
+    Seq(s"$partition $comment $properties", s"$properties $comment $partition").foreach {
+      clauses =>
+        val parsed = mv(clauses)
+        assert(parsed.definition == select)
+        assert(parsed.partitionColumns == Seq("v", "k"))
+        assert(parsed.comment.contains("daily\tmetrics"))
+        assert(parsed.properties == expectedProperties)
+    }
+
+    Seq(partition, comment, properties).foreach {
+      clause => intercept[PaimonParseException](mv(s"$clause $clause"))
+    }
+    Seq(("'a.b'", "a.b", "a.b"), ("`a`.`b`", "`a.b`", "a.b"), ("'k'", "'k'", "k")).foreach {
+      case (first, second, key) =>
+        assert(mv(s"TBLPROPERTIES ($first='1')").properties == Map(key -> "1"))
+        assert(mv(s"TBLPROPERTIES ($second='2')").properties == Map(key -> "2"))
+        val error = intercept[PaimonParseException](mv(s"TBLPROPERTIES ($first='1', $second='2')"))
+        assert(error.getMessage.contains(s"Duplicate property key: $key"))
+    }
+    intercept[PaimonParseException](mv("TBLPROPERTIES ('k'=-1)"))
+    val literal = "${mv_test_number}"
+    withSparkSQLConf("mv_test_number" -> "7") {
+      val definition = s"$select WHERE k = $literal"
+      val unresolved = parser
+        .parsePlan(
+          s"CREATE MATERIALIZED VIEW parsed_mv COMMENT '$literal' TBLPROPERTIES ('biz.input'='$literal') AS $definition")
+        .asInstanceOf[CreatePaimonMaterializedViewCommand]
+      assert(unresolved.definition == definition)
+      assert(unresolved.comment.contains(literal))
+      assert(unresolved.properties == Map("biz.input" -> literal))
     }
   }
 

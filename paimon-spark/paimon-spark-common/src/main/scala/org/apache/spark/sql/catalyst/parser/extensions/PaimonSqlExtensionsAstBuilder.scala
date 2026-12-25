@@ -28,7 +28,7 @@ import org.antlr.v4.runtime.misc.Interval
 import org.antlr.v4.runtime.tree.{ParseTree, TerminalNode}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.parser.ParserInterface
+import org.apache.spark.sql.catalyst.parser.{ParserInterface, ParserUtils}
 import org.apache.spark.sql.catalyst.parser.extensions.PaimonParserUtils.withOrigin
 import org.apache.spark.sql.catalyst.parser.extensions.PaimonSqlExtensionsParser._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -115,6 +115,16 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface, delegateParse: St
 
   override def visitCreateMaterializedView(ctx: CreateMaterializedViewContext): LogicalPlan =
     withOrigin(ctx) {
+      if (ctx.partitionColumns.size() > 1) {
+        parseError(ctx.PARTITIONED(1).getSymbol, "Duplicate PARTITIONED BY clause")
+      }
+      if (ctx.comments.size() > 1) {
+        parseError(ctx.COMMENT(1).getSymbol, "Duplicate COMMENT clause")
+      }
+      if (ctx.tableProps.size() > 1) {
+        parseError(ctx.TBLPROPERTIES(1).getSymbol, "Duplicate TBLPROPERTIES clause")
+      }
+
       val query = ctx.query
       val definition =
         query.start.getInputStream.getText(
@@ -122,8 +132,13 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface, delegateParse: St
       CreatePaimonMaterializedViewCommand(
         typedVisit[Seq[String]](ctx.multipartIdentifier),
         definition,
-        ctx.partitionColumns.asScala.map(_.getText).toSeq,
-        ctx.EXISTS() != null)
+        ctx.partitionColumns.asScala.headOption
+          .map(_.identifier().asScala.map(_.getText).toSeq)
+          .getOrElse(Seq.empty),
+        ctx.EXISTS() != null,
+        ctx.comments.asScala.headOption.map(token => ParserUtils.string(token)),
+        ctx.tableProps.asScala.headOption.map(visitPropertyList).getOrElse(Map.empty)
+      )
     }
 
   override def visitRefreshMaterializedView(ctx: RefreshMaterializedViewContext): LogicalPlan =
@@ -232,6 +247,44 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface, delegateParse: St
       logical.CopyIntoLocationSource.Query(query),
       fileFormat,
       overwrite)
+  }
+
+  /** Converts a property list into a key-value map and rejects duplicate keys. */
+  override def visitPropertyList(ctx: PropertyListContext): Map[String, String] =
+    withOrigin(ctx) {
+      val seen = mutable.Set.empty[String]
+      ctx
+        .property()
+        .asScala
+        .map {
+          property =>
+            val name = visitPropertyKey(property.propertyKey())
+            if (!seen.add(name)) {
+              parseError(property.getStart, s"Duplicate property key: $name")
+            }
+            name -> visitPropertyValue(property.propertyValue())
+        }
+        .toMap
+    }
+
+  /** Extracts a property key as a String. */
+  override def visitPropertyKey(ctx: PropertyKeyContext): String = withOrigin(ctx) {
+    if (ctx.STRING() != null) {
+      ParserUtils.string(ctx.STRING())
+    } else {
+      visitMultipartIdentifier(ctx.multipartIdentifier()).mkString(".")
+    }
+  }
+
+  /** Extracts a property value as a normalized String. */
+  override def visitPropertyValue(ctx: PropertyValueContext): String = withOrigin(ctx) {
+    if (ctx.STRING() != null) {
+      ParserUtils.string(ctx.STRING())
+    } else if (ctx.booleanValue() != null) {
+      if (ctx.booleanValue().TRUE() != null) "true" else "false"
+    } else {
+      ctx.getText
+    }
   }
 
   /**
@@ -369,6 +422,11 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface, delegateParse: St
         case t: TerminalNode => t.getText
       }
       .mkString(" ")
+  }
+
+  private def parseError(token: Token, message: String): Nothing = {
+    val position = PaimonParserUtils.position(token)
+    throw new PaimonParseException(None, message, position, position)
   }
 
   private def typedVisit[T](ctx: ParseTree): T =
