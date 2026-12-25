@@ -158,12 +158,12 @@ class FileStoreWrite:
             else:
                 data = row_values_to_arrow_table(
                     values_by_name, self.table.table_schema.fields, column_names)
-                from pypaimon.write.row_kind import with_row_kind
+                from pypaimon.execution.python.write.row_kind import with_row_kind
                 data = with_row_kind(self.table, data, row)
         elif writer is None or not hasattr(writer, 'write_row'):
             data = row_values_to_arrow_table(
                 values_by_name, self.table.table_schema.fields, column_names)
-            from pypaimon.write.row_kind import with_row_kind
+            from pypaimon.execution.python.write.row_kind import with_row_kind
             data = with_row_kind(self.table, data, row)
 
         self._check_runtime_bucket(partition, bucket, total_buckets)

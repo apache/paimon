@@ -20,11 +20,22 @@ import pyarrow as pa
 from pypaimon.common.native_support import prepare_native, require_native
 
 
+def write_value_schema(table, schema):
+    """Java's KV value type can persist DELETEs with only keys and sequence."""
+    from pypaimon.common.options.core_options import MergeEngine
+
+    if (not table.is_primary_key_table or table.cross_partition_update
+            or table.options.merge_engine() != MergeEngine.DEDUPLICATE):
+        return schema
+    required = set(table.primary_keys + table.options.sequence_field())
+    return pa.schema([field if field.name in required else field.with_nullable(True)
+                      for field in schema], metadata=schema.metadata)
+
+
 def _pandas_write_schema(table, schema):
     """Keep ignored events available for the normal row-kind NULL checks."""
     if table is None or not table.is_primary_key_table:
         return schema
-    from pypaimon.write.row_kind import write_value_schema
     schema = write_value_schema(table, schema)
     options = table.options
     raw = options.options.to_map()

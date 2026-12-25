@@ -141,15 +141,5 @@ def _not_null_fields(table, write_cols=None):
             and (write_cols is None or field.name in write_cols)]
 
 
-def write_value_schema(table, schema):
-    """Java's KV value type can persist DELETEs with only keys and sequence."""
-    if (not table.is_primary_key_table or table.cross_partition_update
-            or table.options.merge_engine() != MergeEngine.DEDUPLICATE):
-        return schema
-    required = set(table.primary_keys + table.options.sequence_field())
-    return pa.schema([field if field.name in required else field.with_nullable(True)
-                      for field in schema], metadata=schema.metadata)
-
-
 def _is_filtered(kind, ignore_delete, ignore_before):
     return (ignore_delete and kind in (1, 3)) or (ignore_before and kind == 1)
