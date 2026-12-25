@@ -30,6 +30,8 @@ import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal import temporal
+from pypaimon.execution.native.read import temporal as native_temporal
+from pypaimon.execution.python.read import temporal as python_temporal
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
 from pypaimon.read.table_scan import TableScan
@@ -106,7 +108,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
     def test_python_alignment_does_not_invoke_native_kernel(self):
         self._use_python()
-        with mock.patch.object(temporal, "_temporal_match_kernel", side_effect=AssertionError("native kernel")):
+        with mock.patch.object(native_temporal, "_temporal_match_kernel", side_effect=AssertionError("native kernel")):
             self.assertEqual(len(self._parallel_alignment().to_list()), 3)
 
     def test_parallel_sources_preserve_results_and_bound_reads(self):
@@ -344,27 +346,27 @@ class MultimodalTemporalTest(unittest.TestCase):
         times = pa.array([1, 2, 3], type=pa.timestamp("ns"))
         metadata = pa.table({"episode_id": [1, 1, 2], "event_time": times,
                              temporal._ROW_ID: [8, 9, 10]})
-        with mock.patch.object(temporal, "_temporal_match_kernel", return_value=object()):
-            targets, keys, codes = temporal._native_anchor_keys(
+        with mock.patch.object(native_temporal, "_temporal_match_kernel", return_value=object()):
+            targets, keys, codes = native_temporal.anchor_keys(
                 metadata, "event_time", ("episode_id",), times.type)
         self.assertEqual([1, 2, 3], targets.tolist())
         self.assertEqual([(1,), (2,)], keys)
         self.assertEqual([0, 0, 1], codes.tolist())
 
     def test_temporal_kernel_without_rust_extension(self):
-        temporal._temporal_match_kernel.cache_clear()
-        self.addCleanup(temporal._temporal_match_kernel.cache_clear)
+        native_temporal._temporal_match_kernel.cache_clear()
+        self.addCleanup(native_temporal._temporal_match_kernel.cache_clear)
         with mock.patch.dict(sys.modules, {"pypaimon_rust": None}):
-            self.assertIsNone(temporal._temporal_match_kernel())
+            self.assertIsNone(native_temporal._temporal_match_kernel())
 
     def test_ci_rejects_missing_temporal_kernel(self):
         with mock.patch.dict(os.environ, {"PYPAIMON_TEST_EXECUTION": "native"}), \
-                mock.patch.object(temporal, "_temporal_match_kernel", return_value=None):
+                mock.patch.object(native_temporal, "_temporal_match_kernel", return_value=None):
             with self.assertRaisesRegex(AssertionError, "Native CI requires temporal_match"):
                 self.test_temporal_matching_matches_reference()
 
     def test_temporal_matching_matches_reference(self):
-        kernel = temporal._temporal_match_kernel()
+        kernel = native_temporal._temporal_match_kernel()
         if os.environ.get("PYPAIMON_TEST_EXECUTION") == "native":
             self.assertIsNotNone(kernel, "Native CI requires temporal_match")
         if kernel is None:
@@ -383,11 +385,11 @@ class MultimodalTemporalTest(unittest.TestCase):
                     source._tolerance_key = tolerance
                     metadata = pa.table({"episode_id": [1] * 50 + [2],
                                          "event_time": rng.integers(-30, 30, size=51)})
-                    native_keys = temporal._native_anchor_keys(
+                    native_keys = native_temporal.anchor_keys(
                         metadata, "event_time", ("episode_id",), pa.int64())
-                    first, _ = temporal._native_matches(source, native_keys, direction)
-                    expected = [source.match(row) for row in
-                                temporal._metadata_rows(metadata, "event_time", pa.int64())]
+                    first, _ = native_temporal.native_matches(source, native_keys, direction)
+                    expected = [python_temporal.match_asof(source, row) for row in
+                                python_temporal.metadata_rows(metadata, "event_time", pa.int64())]
                     self.assertEqual(expected, [None if value < 0 else int(value) for value in first])
 
     def test_alignment_requires_an_explicit_group_boundary(self):
@@ -808,7 +810,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             "label": pa.array(["a", None, "c", None], type=pa.string()),
         })
         anchors = [
-            {"group": group, temporal._TIME_KEY: time}
+            {"group": group, python_temporal._TIME_KEY: time}
             for group, time in [(1, 10), (1, 15), (2, 10), (3, 10)]
         ]
         expected = {
@@ -889,7 +891,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         values = pa.table({"value": pa.array(range(size), type=pa.int64())})
         fetcher = mock.Mock(schema=values.schema)
         fetcher.fetch.return_value = values
-        anchors = [{"group": 1, temporal._TIME_KEY: size - 1}] * 256
+        anchors = [{"group": 1, python_temporal._TIME_KEY: size - 1}] * 256
 
         tracemalloc.start()
         try:
