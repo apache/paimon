@@ -1044,13 +1044,12 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table = self.catalog.get_table(
             f'default.mixed_test_append_tablej_{file_format}_gz')
         read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan()
-        table_read = read_builder.new_read()
-        splits = table_scan.plan().splits()
-        with self.assertRaises(NotImplementedError) as ctx:
-            table_read.to_arrow(splits)
-        self.assertIn(file_format, str(ctx.exception))
-        self.assertIn("not yet supported", str(ctx.exception))
+        result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
+        self.assertEqual(table_sort_by(result, 'id').to_pydict(), {
+            'id': [1, 2, 3],
+            'name': ['Apple', 'Banana', 'Carrot'],
+            'value': [1.5, 0.8, 0.6],
+        })
 
     def test_read_vector_append_table(self):
         table = self.catalog.get_table('default.mixed_test_vector_append_tablej_avro')

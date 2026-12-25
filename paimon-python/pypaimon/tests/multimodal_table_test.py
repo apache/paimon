@@ -472,6 +472,7 @@ class MultimodalTableTest(unittest.TestCase):
             table.add_video(descriptor, source_fps=24)
         self.assertEqual(24, len(table.scan().to_list()))
 
+    @pytest.mark.python_write
     def test_auto_video_raw_hevc_remote_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -489,6 +490,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertTrue(stream.closed)
         self.assertEqual(24, len(table.scan().to_list()))
 
+    @pytest.mark.python_write
     def test_auto_video_raw_hevc_forward_only(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -641,6 +643,7 @@ class MultimodalTableTest(unittest.TestCase):
                 stat.assert_not_called()
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
+    @pytest.mark.python_write
     def test_auto_video_local_uri_changes_use_fileio_path(self):
         from pathlib import PurePosixPath, PureWindowsPath
         from types import SimpleNamespace
