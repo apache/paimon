@@ -24,11 +24,13 @@ import org.apache.paimon.flink.action.cdc.format.debezium.DebeziumJsonRecordPars
 import org.apache.paimon.flink.action.cdc.format.json.JsonRecordParser;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import org.apache.flink.api.common.functions.util.ListCollector;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -81,6 +83,61 @@ class KafkaComputedColumnOnSourceFieldTest {
                 .hasMessageContaining("Computed column 'dt'")
                 .hasMessageContaining("create_time")
                 .hasMessageContaining("id");
+    }
+
+    @Test
+    void testComputedColumnKeepsTypeOfReplacedSourceField() {
+        AbstractRecordParser parser =
+                createParser(
+                        "canal-json", Collections.singletonList("dt=date_format(a1,yyyyMMdd)"));
+
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"table\":\"orders\",\"mysqlType\":"
+                                + "{\"id\":\"int\",\"a1\":\"varchar(255)\",\"dt\":\"bigint\"},"
+                                + "\"data\":[{\"id\":1,\"a1\":\"2024-12-30 10:00:00.000\","
+                                + "\"dt\":9999999999}]}"),
+                new ListCollector<>(records));
+
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).cdcSchema().fields())
+                .extracting(DataField::name)
+                .containsExactly("id", "a1", "dt");
+        // The computed value replaces the source field, its type stays BIGINT.
+        assertThat(records.get(0).cdcSchema().fields().get(2).type()).isEqualTo(DataTypes.BIGINT());
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("dt", "20241230");
+    }
+
+    @Test
+    void testComputedValueNotConvertibleToReplacedSourceFieldType() {
+        AbstractRecordParser parser =
+                createParser(
+                        "canal-json", Collections.singletonList("dt=date_format(a1,yyyy-MM-dd)"));
+
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        assertThatThrownBy(
+                        () ->
+                                parser.flatMap(
+                                        recordFromJson(
+                                                "{\"type\":\"INSERT\",\"table\":\"orders\","
+                                                        + "\"mysqlType\":{\"id\":\"int\","
+                                                        + "\"a1\":\"varchar(255)\","
+                                                        + "\"dt\":\"bigint\"},"
+                                                        + "\"data\":[{\"id\":1,"
+                                                        + "\"a1\":\"2024-12-30 10:00:00.000\","
+                                                        + "\"dt\":9999999999}]}"),
+                                        new ListCollector<>(records)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("2024-12-30")
+                .hasMessageContaining("BIGINT");
+    }
+
+    private static CdcSourceRecord recordFromJson(String value) {
+        JsonNode json = JsonSerdeUtil.fromJson(value, JsonNode.class);
+        return new CdcSourceRecord("test-topic", null, json);
     }
 
     private static AbstractRecordParser createParser(

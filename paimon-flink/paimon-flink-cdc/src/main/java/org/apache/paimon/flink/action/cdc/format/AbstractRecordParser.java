@@ -27,7 +27,9 @@ import org.apache.paimon.flink.sink.cdc.CdcRecord;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.TypeUtils;
 
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.util.Collector;
@@ -166,8 +168,41 @@ public abstract class AbstractRecordParser
 
                     rowData.put(computedColumn.columnName(), result);
                     base64EncodedFields.remove(computedColumn.columnName());
+
+                    if (computedColumnResolver != null) {
+                        // A computed column may recompute a field of the synchronized table, for
+                        // example deriving a BIGINT date from a STRING timestamp. Keep the type of
+                        // that field, so the table schema doesn't change, and make sure the
+                        // computed value can be converted to it.
+                        DataType sourceFieldType =
+                                schemaBuilder.getFieldType(computedColumn.columnName());
+                        if (sourceFieldType != null) {
+                            checkConvertibleToSourceFieldType(
+                                    sourceFieldType, computedColumn, result);
+                            return;
+                        }
+                    }
+
                     schemaBuilder.column(computedColumn.columnName(), computedColumn.columnType());
                 });
+    }
+
+    private void checkConvertibleToSourceFieldType(
+            DataType sourceFieldType, ComputedColumn computedColumn, @Nullable String value) {
+        if (value == null) {
+            return;
+        }
+        try {
+            TypeUtils.castFromCdcValueString(value, sourceFieldType);
+        } catch (Exception e) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Computed column '%s' evaluates to '%s' for table '%s', which cannot be "
+                                    + "converted to %s, the type of the source field with the same "
+                                    + "name.",
+                            computedColumn.columnName(), value, getTableName(), sourceFieldType),
+                    e);
+        }
     }
 
     /** Append metadata outputs for parsers using the original helper API. */

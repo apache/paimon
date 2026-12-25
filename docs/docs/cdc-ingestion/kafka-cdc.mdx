@@ -288,6 +288,15 @@ have the field.
 If such a column is also a partition key, a row which omits the referenced field gets a null
 partition value.
 
+A computed column may also have the name of a source field. In that case the field keeps its type,
+the computed value replaces the source value and must be convertible to that type; a value which
+cannot be converted fails the job. So a `BIGINT` partition column can be recomputed from a
+`STRING` timestamp without changing the table schema:
+
+```bash
+--computed_column 'dt=date_format(create_time,yyyyMMdd)'
+```
+
 Referencing a source field is allowed for tables with primary keys. Referencing a metadata column
 is not, because a metadata value can differ between the insert and the delete of the same row.
 
