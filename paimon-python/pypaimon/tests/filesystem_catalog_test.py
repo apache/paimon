@@ -732,9 +732,6 @@ class FileSystemCatalogTest(unittest.TestCase):
                     self.assertEqual(
                         {p.spec['dt']: p.record_count for p in partitions},
                         {null_name: 1, text: 1})
-                    filtered = catalog.list_partitions_paged(
-                        identifier, partition_name_pattern='dt=' + null_name)
-                    self.assertEqual([p.spec for p in filtered.elements], [{'dt': null_name}])
                     catalog.drop_table(identifier)
 
     def test_list_and_drop_nanosecond_partitions(self):
@@ -816,29 +813,8 @@ class FileSystemCatalogTest(unittest.TestCase):
                     self.assertEqual(sorted(p.record_count for p in partitions), [2, 4, 6])
                     self.assertTrue(all(p.spec == {'dt': default_name} for p in partitions))
                     self.assertTrue(all(p.file_count == 2 for p in partitions))
-                    from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-                    from pypaimon.manifest.manifest_list_manager import ManifestListManager
 
-                    manifests = ManifestListManager(table).read_all(
-                        table.snapshot_manager().get_latest_snapshot())
-                    entries = ManifestFileManager(table).read_entries_parallel(manifests, drop_stats=True)
-                    reordered = list(reversed(entries))
-                    counts = []
-                    token = None
-                    with patch.object(ManifestFileManager, 'read_entries_parallel',
-                                      side_effect=[entries, reordered, reordered]):
-                        while True:
-                            page = reader.list_partitions_paged(
-                                identifier, max_results=1, page_token=token,
-                                partition_name_pattern='dt=' + default_name)
-                            counts.extend(p.record_count for p in page.elements)
-                            token = page.next_page_token
-                            if token is None:
-                                break
-                    self.assertEqual(counts, [p.record_count for p in partitions])
-
-    def test_list_partitions_paged_pagination(self):
-        """Test list_partitions_paged pagination with max_results and page_token."""
+    def test_list_partitions_returns_one_page(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("test_db", False)
 
@@ -849,59 +825,19 @@ class FileSystemCatalogTest(unittest.TestCase):
             {'dt': '2024-01-03', 'rows': 1},
         ])
 
-        # First page: max_results=2
-        page1 = catalog.list_partitions_paged(identifier, max_results=2)
-        self.assertEqual(len(page1.elements), 2)
-        self.assertIsNotNone(page1.next_page_token)
+        for token in (None, '1', 'ignored'):
+            with self.subTest(token=token):
+                result = catalog.list_partitions_paged(identifier, max_results=1, page_token=token)
+                self.assertEqual(sorted(p.spec['dt'] for p in result.elements),
+                                 ['2024-01-01', '2024-01-02', '2024-01-03'])
+                self.assertIsNone(result.next_page_token)
 
-        # Second page: use next_page_token
-        page2 = catalog.list_partitions_paged(
-            identifier, max_results=2, page_token=page1.next_page_token
-        )
-        self.assertEqual(len(page2.elements), 1)
-        self.assertIsNone(page2.next_page_token)
-
-        # All specs across pages should cover all 3 partitions
-        all_specs = [p.spec['dt'] for p in page1.elements + page2.elements]
-        self.assertEqual(sorted(all_specs), ['2024-01-01', '2024-01-02', '2024-01-03'])
-
-        # max_results larger than total returns all
-        result = catalog.list_partitions_paged(identifier, max_results=100)
-        self.assertEqual(len(result.elements), 3)
-        self.assertIsNone(result.next_page_token)
-
-    def test_list_partitions_paged_pattern(self):
-        """Test list_partitions_paged with partition_name_pattern filter."""
+    def test_list_partitions_rejects_pattern_before_table_lookup(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
-        catalog.create_database("test_db", False)
-
-        identifier = "test_db.pattern_tbl"
-        self._create_partitioned_table_with_data(catalog, identifier, [
-            {'dt': '2024-01-01', 'rows': 1},
-            {'dt': '2024-02-01', 'rows': 1},
-            {'dt': '2024-02-15', 'rows': 1},
-        ])
-
-        # Exact match
-        result = catalog.list_partitions_paged(
-            identifier, partition_name_pattern='dt=2024-01-01'
-        )
-        self.assertEqual(len(result.elements), 1)
-        self.assertEqual(result.elements[0].spec['dt'], '2024-01-01')
-
-        # Wildcard match
-        result = catalog.list_partitions_paged(
-            identifier, partition_name_pattern='dt=2024-02*'
-        )
-        self.assertEqual(len(result.elements), 2)
-        specs = sorted(p.spec['dt'] for p in result.elements)
-        self.assertEqual(specs, ['2024-02-01', '2024-02-15'])
-
-        # No match
-        result = catalog.list_partitions_paged(
-            identifier, partition_name_pattern='dt=2025*'
-        )
-        self.assertEqual(len(result.elements), 0)
+        for pattern in ('', 'dt=2024-01-01', 'dt=2024*'):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(NotImplementedError, 'partition name patterns'):
+                    catalog.list_partitions_paged('test_db.missing', partition_name_pattern=pattern)
 
     def test_drop_partitions(self):
         """Test drop_partitions removes specified partitions from a table."""

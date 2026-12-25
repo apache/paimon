@@ -239,25 +239,15 @@ class _FileSystem(RustCatalog, FileSystemCatalog):
         check_not_system_table(identifier, "drop_table")
         return filesystem_call(self._native.drop_table, ignore_if_not_exists, identifier=identifier)
 
-    def list_partitions_paged(
-            self,
-            identifier: Union[str, Identifier],
-            max_results: Optional[int] = None,
-            page_token: Optional[str] = None,
-            partition_name_pattern: Optional[str] = None,
-    ) -> '_responses.PagedList[_responses.Partition]':
-        from pypaimon.api.api_response import PagedList
-
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-        rows, token, keys = filesystem_call(
-            self._native.filesystem_partition_page, max_results, page_token, partition_name_pattern,
-            identifier=identifier)
+    def _list_partitions(self, identifier: Identifier) -> '_responses.PagedList[_responses.Partition]':
+        rows, token = filesystem_call(self._native.list_partitions_paged, identifier=identifier)
         partitions = partition_rows(rows)
-        if len(keys) > 1:
+        if partitions and len(partitions[0].spec) > 1:
+            # The Rust binding serializes specs as maps. Keep the declared key order.
+            keys = self.get_table_schema(identifier).partition_keys
             for part in partitions:
                 part.spec = {key: part.spec[key] for key in keys}
-        return PagedList(elements=partitions, next_page_token=token)
+        return _responses.PagedList(elements=partitions, next_page_token=token)
 
     def create_tag(
             self,

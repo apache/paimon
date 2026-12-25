@@ -104,7 +104,6 @@ jobs:
             d10c0a5356d5109bde2b20c38c7f47870023b64b  # paimon-rust #1857
             64992b7d4bb30acfb6d96d81907eee534e334657  # paimon-rust #1858
             176ef761b77c633749c5912122efcf37739ed31d  # paimon-rust #1859
-            cda1bf8d71e8143ac2f85633271ffa66b87cf0af  # paimon-rust #1860
           )
           # The container runs as a different user from the checkout owner.
           git config --global --add safe.directory "$PWD"

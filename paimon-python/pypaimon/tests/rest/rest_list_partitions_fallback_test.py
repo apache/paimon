@@ -115,24 +115,7 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         identifier = self._create_partitioned_table('default.parts_fallback_paged')
         self._make_endpoint_not_implemented()
 
-        from pypaimon.catalog.rust_catalog import RustCatalog
-        if isinstance(self.rest_catalog, RustCatalog):
-            # Java's REST fallback returns the full filesystem listing in one page.
-            result = self.rest_catalog.list_partitions_paged(
-                identifier, max_results=1, partition_name_pattern="dt=p1")
-            self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
-            self.assertIsNone(result.next_page_token)
-            return
-
-        only_p1 = self.rest_catalog.list_partitions_paged(
-            identifier, partition_name_pattern="dt=p1")
-        self.assertEqual([p.spec for p in only_p1.elements], [{"dt": "p1"}])
-
-        first = self.rest_catalog.list_partitions_paged(identifier, max_results=1)
-        self.assertEqual(len(first.elements), 1)
-        self.assertIsNotNone(first.next_page_token)
-        second = self.rest_catalog.list_partitions_paged(
-            identifier, max_results=1, page_token=first.next_page_token)
-        self.assertEqual(len(second.elements), 1)
-        self.assertIsNone(second.next_page_token)
-        self.assertNotEqual(first.elements[0].spec, second.elements[0].spec)
+        result = self.rest_catalog.list_partitions_paged(
+            identifier, max_results=1, page_token="1", partition_name_pattern="dt=p1")
+        self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
+        self.assertIsNone(result.next_page_token)

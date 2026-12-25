@@ -443,8 +443,7 @@ class RESTCatalog(Catalog):
                 table.metadata_reader()
             except NotImplementedError:
                 raise unsupported from None
-            return list_partitions_from_file_system(
-                table, max_results, page_token, partition_name_pattern)
+            return list_partitions_from_file_system(table)
 
     def alter_table(
         self,

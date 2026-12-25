@@ -2839,23 +2839,15 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('dt=2024-01-01,region=us', output)
                 self.assertIn('dt=2024-01-02,region=eu', output)
 
-    def test_cli_table_list_partitions_with_pattern(self):
-        """Test list-partitions command with --pattern filter."""
-        self._create_partitioned_table()
-
-        with patch('sys.argv',
-                   ['paimon', '-c', self.config_file,
-                    'table', 'list-partitions', 'test_db.partitioned',
-                    '--pattern', 'dt=2024-01-01*']):
-            with patch('sys.stdout', new_callable=StringIO) as mock_stdout:
-                try:
+    def test_cli_filesystem_list_partitions_rejects_pattern(self):
+        with patch('sys.argv', ['paimon', '-c', self.config_file,
+                                'table', 'list-partitions', 'test_db.partitioned',
+                                '--pattern', 'dt=2024-01-01*']):
+            with patch('sys.stderr', new_callable=StringIO) as stderr:
+                with self.assertRaises(SystemExit) as error:
                     main()
-                except SystemExit:
-                    pass
-
-                output = mock_stdout.getvalue()
-                self.assertIn('dt=2024-01-01,region=us', output)
-                self.assertNotIn('dt=2024-01-02', output)
+                self.assertEqual(error.exception.code, 1)
+                self.assertIn('does not support partition name patterns', stderr.getvalue())
 
     def test_cli_table_read_format_json(self):
         """Test table read with --format json output."""

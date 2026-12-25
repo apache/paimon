@@ -1792,7 +1792,7 @@ def add_table_subcommands(table_parser):
         '--pattern', '-p',
         type=str,
         default=None,
-        help='Partition name pattern to filter partitions (e.g., "dt=2024*")'
+        help='Partition name pattern for REST catalogs (e.g., "dt=2024*")'
     )
     list_partitions_parser.add_argument(
         '--format', '-f',

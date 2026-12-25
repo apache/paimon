@@ -324,14 +324,17 @@ class FileSystemCatalog(Catalog):
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
     ) -> '_responses.PagedList[_responses.Partition]':
-        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
+        """Return all filesystem partitions in one page, as in Java AbstractCatalog."""
+        if partition_name_pattern is not None:
+            raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        return self._list_partitions(identifier)
 
-        table = self.get_table(identifier)
-        return list_partitions_from_file_system(
-            table, max_results, page_token, partition_name_pattern)
+    def _list_partitions(self, identifier: Identifier) -> '_responses.PagedList[_responses.Partition]':
+        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+
+        return list_partitions_from_file_system(self.get_table(identifier))
 
     def drop_partitions(
             self,
