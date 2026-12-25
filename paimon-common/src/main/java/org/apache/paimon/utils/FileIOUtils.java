@@ -18,6 +18,9 @@
 
 package org.apache.paimon.utils;
 
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+
 import org.apache.commons.io.IOUtils;
 
 import java.io.File;
@@ -86,6 +89,24 @@ public class FileIOUtils {
 
     public static void writeFileUtf8(File file, String contents) throws IOException {
         writeFile(file, contents, "UTF-8");
+    }
+
+    /** Publish a temporary file only if the last check before rename succeeds. */
+    public static boolean tryToWriteAtomicByRename(
+            FileIO fileIO, Path path, String content, Runnable beforeRename) throws IOException {
+        Path tmp = path.createTempPath();
+        boolean success = false;
+        try {
+            fileIO.writeFile(tmp, content, false);
+            beforeRename.run();
+            success = fileIO.rename(tmp, path);
+        } finally {
+            if (!success) {
+                fileIO.deleteQuietly(tmp);
+            }
+        }
+
+        return success;
     }
 
     /** Writes UTF-8 content and closes the stream, preserving the original write failure. */

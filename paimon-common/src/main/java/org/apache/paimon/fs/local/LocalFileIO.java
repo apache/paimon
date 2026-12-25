@@ -25,6 +25,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.VectoredReadable;
+import org.apache.paimon.utils.FileIOUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -206,6 +207,12 @@ public class LocalFileIO implements FileIO {
             return (parent == null || mkdirsInternal(parent))
                     && (file.mkdir() || file.isDirectory());
         }
+    }
+
+    @Override
+    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        return FileIOUtils.tryToWriteAtomicByRename(this, path, content, beforePublish);
     }
 
     @Override

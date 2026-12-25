@@ -139,6 +139,12 @@ public class ResolvingFileIO implements FileIO {
     }
 
     @Override
+    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        return wrap(() -> fileIO(path).tryToWriteAtomic(path, content, beforePublish));
+    }
+
+    @Override
     public TwoPhaseOutputStream newTwoPhaseOutputStream(Path path, boolean overwrite)
             throws IOException {
         // Forward to the resolved FileIO so implementations with native multipart

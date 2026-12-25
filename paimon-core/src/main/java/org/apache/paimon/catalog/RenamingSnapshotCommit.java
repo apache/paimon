@@ -29,7 +29,6 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.concurrent.Callable;
 
 /**
  * A {@link SnapshotCommit} using file renaming to commit.
@@ -55,50 +54,57 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
             String branch,
             List<PartitionStatistics> statistics)
             throws Exception {
-        Path newSnapshotPath =
+        SnapshotManager target =
                 snapshotManager.branch().equals(branch)
-                        ? snapshotManager.snapshotPath(snapshot.id())
-                        : snapshotManager.copyWithBranch(branch).snapshotPath(snapshot.id());
-
-        Callable<Boolean> callable =
-                () -> {
-                    boolean committed;
-                    try {
-                        committed = fileIO.tryToWriteAtomic(newSnapshotPath, snapshot.toJson());
-                    } catch (IOException e) {
-                        // the rename may have succeeded even if the file system reports an
-                        // error, check the snapshot file below
-                        if (!fileIO.exists(newSnapshotPath)) {
-                            throw e;
-                        }
-                        committed = false;
-                    }
-                    if (!committed) {
-                        if (!fileIO.exists(newSnapshotPath)) {
-                            throw new IOException(
-                                    "Commit snapshot "
-                                            + snapshot.id()
-                                            + " failed and "
-                                            + newSnapshotPath
-                                            + " not found");
-                        }
-                        committed =
-                                snapshot.equals(
-                                        Snapshot.fromJson(fileIO.readFileUtf8(newSnapshotPath)));
-                    }
-
-                    if (committed) {
-                        snapshotManager.commitLatestHint(snapshot.id());
-                    }
-                    return committed;
-                };
-        // fs.rename may not return false if the target file already exists, or even be atomic.
-        // The bound lock lets us check existence before publishing.
+                        ? snapshotManager
+                        : snapshotManager.copyWithBranch(branch);
+        Path newSnapshotPath = target.snapshotPath(snapshot.id());
+        // Some file systems may overwrite an existing target on rename.
         if (fileIO.exists(newSnapshotPath)) {
             return false;
         }
-        // Checking existence may outlast the lease, so check it again before writing.
         ensureValid();
-        return callable.call();
+        boolean committed;
+        try {
+            committed =
+                    fileIO.tryToWriteAtomic(
+                            newSnapshotPath,
+                            snapshot.toJson(),
+                            () -> {
+                                // Another writer may have published and expired this id while we
+                                // prepared the snapshot. The target would then be absent again.
+                                Long latest = target.latestSnapshotIdFromFileSystem();
+                                if (latest != null && latest >= snapshot.id()) {
+                                    throw new StaleSnapshotException();
+                                }
+                                ensureValid();
+                            });
+        } catch (StaleSnapshotException e) {
+            return false;
+        } catch (IOException e) {
+            // Rename may have succeeded even if the file system reported an error.
+            if (!fileIO.exists(newSnapshotPath)) {
+                throw e;
+            }
+            committed = false;
+        }
+        if (!committed) {
+            if (!fileIO.exists(newSnapshotPath)) {
+                throw new IOException(
+                        "Commit snapshot "
+                                + snapshot.id()
+                                + " failed and "
+                                + newSnapshotPath
+                                + " not found");
+            }
+            committed = snapshot.equals(Snapshot.fromJson(fileIO.readFileUtf8(newSnapshotPath)));
+        }
+        if (committed) {
+            target.commitLatestHint(snapshot.id());
+        }
+        return committed;
     }
+
+    /** A definite rejection before publication, not a failed rename with an unknown outcome. */
+    private static class StaleSnapshotException extends RuntimeException {}
 }

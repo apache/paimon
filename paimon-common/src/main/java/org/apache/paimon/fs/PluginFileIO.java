@@ -120,6 +120,12 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
     }
 
     @Override
+    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        return wrap(() -> fileIO(path).tryToWriteAtomic(path, content, beforePublish));
+    }
+
+    @Override
     public RemoteIterator<FileStatus> listFilesIterative(Path path, boolean recursive)
             throws IOException {
         // the interface default would hide the plugin FileIO's iterative listing override and
