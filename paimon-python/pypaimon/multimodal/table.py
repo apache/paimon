@@ -132,7 +132,8 @@ class MultimodalTable:
             video_column=None,
             first_frame=0,
             metadata=None,
-            source_fps=None):
+            source_fps=None,
+            validate_frames=None):
         """Append frame rows sharing one encoded video.
 
         ``frames`` supplies non-video columns; descriptor ordinals start at
@@ -140,8 +141,15 @@ class MultimodalTable:
         ``timestamp`` (float64 seconds relative to the first frame).
         ``metadata`` supplies constant fields. Auto import requires PyAV
         and one video stream. For raw HEVC, ``source_fps`` sets fixed-rate
-        timing and remuxes to MP4 without re-encoding.
+        timing and remuxes to MP4 without re-encoding. Packet checks can
+        miss corruption. Only automatic raw HEVC import accepts
+        ``validate_frames=True`` to decode and check every frame.
         """
+        if validate_frames is not None:
+            if source_fps is None or frames is not None:
+                raise ValueError("validate_frames requires raw HEVC with source_fps and no frames.")
+            if not isinstance(validate_frames, bool):
+                raise ValueError("validate_frames must be a boolean.")
         if frames is None:
             import os
             import stat
@@ -203,13 +211,14 @@ class MultimodalTable:
                 original = source_state()
                 # Reuse the writer's source credentials.
                 reader = self.raw_table.file_io.uri_reader_factory.create(video.uri)
-                with Blob.from_descriptor(reader, video).new_input_stream() as stream:
-                    if time_base is not None:
-                        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
-                        path = os.path.join(directory, "video.mp4")
-                        count = _remux_raw_hevc(stream, path, time_base)
-                        video = BlobDescriptor(path, 0, os.path.getsize(path))
-                    else:
+                source = Blob.from_descriptor(reader, video)
+                if time_base is not None:
+                    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
+                    path = os.path.join(directory, "video.mp4")
+                    count = _remux_raw_hevc(source, path, time_base, bool(validate_frames))
+                    video = BlobDescriptor(path, 0, os.path.getsize(path))
+                else:
+                    with source.new_input_stream() as stream:
                         timestamps = _inspect_video_frames(stream)
                         count = len(timestamps)
 
