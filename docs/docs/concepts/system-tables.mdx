@@ -549,6 +549,7 @@ Additional metadata depends on the index type:
 | `dv_ranges` | Per-data-file deletion-vector metadata. |
 | `row_range_start`, `row_range_end` | Row range covered by a global index. |
 | `index_field_id`, `index_field_name` | Indexed field for a global index. |
+| `scan_snapshot_id` | Snapshot ID scanned to build a global index. |
 
 Fields that do not apply to an index can be `NULL`. See [Table Index](./spec/tableindex) for the
 index-file layout and deletion-vector encoding.

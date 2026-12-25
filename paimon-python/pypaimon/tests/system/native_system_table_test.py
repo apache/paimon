@@ -66,3 +66,13 @@ def test_native_empty_result_uses_declared_schema():
     result = _read_with_native_result(batch)
     assert result.num_rows == 0
     assert result.schema == pa.schema([pa.field('id', pa.int32(), nullable=False)])
+
+
+def test_native_extra_columns_are_projected_to_declared_schema():
+    batch = pa.record_batch(
+        [pa.array([1], type=pa.int32()), pa.array([7], type=pa.int64())],
+        names=['id', 'scan_snapshot_id'],
+    )
+    result = _read_with_native_result(batch)
+    assert result.schema == pa.schema([pa.field('id', pa.int32(), nullable=False)])
+    assert result.to_pydict() == {'id': [1]}
