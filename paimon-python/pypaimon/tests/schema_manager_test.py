@@ -40,6 +40,7 @@ from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.tests.catalog_errors import raises_catalog_error
 
 
 class TestSchemaManagerBranch(unittest.TestCase):
@@ -1046,7 +1047,7 @@ class TestColumnAndKeyValidation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.catalog.create_table("default.t", self._schema(**kwargs), False)
                 # Nothing is persisted, so the name can be used again.
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(self.catalog, TableNotExistException, 404):
                     self.catalog.get_table("default.t")
 
     def test_alter_table_rejects_rename_that_drops_a_primary_key(self):
