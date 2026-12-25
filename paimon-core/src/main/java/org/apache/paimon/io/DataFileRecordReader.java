@@ -33,6 +33,7 @@ import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CompactedChangelogPathResolver;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FileUtils;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.RoaringBitmap32;
@@ -284,13 +285,18 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
     }
 
     /**
-     * {@link InternalError} (such as {@link java.util.zip.ZipError}) is only caught so that it can
-     * be ignored as a corrupt file. Without {@code scan.ignore-corrupt-files} it propagates as
-     * before.
+     * Propagate interruptions, cancellations, timeouts and read buffer failures regardless of
+     * {@code scan.ignore-corrupt-files} so transient or cancelled reads are never silently treated
+     * as corrupt files. {@link InternalError} (such as {@link java.util.zip.ZipError}) is only
+     * caught so that it can be ignored as a corrupt file when enabled.
      */
-    private static void rethrowIfNotIgnorable(Throwable e, boolean ignoreCorruptFiles) {
+    public static void rethrowIfNotIgnorable(Throwable e, boolean ignoreCorruptFiles)
+            throws IOException {
         if (e instanceof InternalError && !ignoreCorruptFiles) {
             throw (InternalError) e;
+        }
+        if (ExceptionUtils.isInterruptionOrTimeout(e) || ExceptionUtils.isReadBufferException(e)) {
+            ExceptionUtils.rethrowIOException(e);
         }
     }
 
@@ -336,6 +342,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
         }
 
         private <T> T handleCorruptException(Throwable e, T endOfFile) throws IOException {
+            rethrowIfNotIgnorable(e, ignoreCorruptFiles);
             if (ignoreCorruptException(e, ignoreCorruptFiles)) {
                 LOG.warn(
                         "Failed to read records from file: {}, ignore the rest of the file",

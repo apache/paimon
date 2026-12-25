@@ -23,6 +23,7 @@ import org.apache.paimon.CoreOptions.SortEngine;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.disk.BufferFileReader;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.options.MemorySize;
@@ -45,19 +46,33 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.Nullable;
 
-import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Test for {@link MergeSorter}. */
 @ExtendWith(ParameterizedTestExtension.class)
@@ -99,19 +114,156 @@ public class MergeSorterTest {
 
     @AfterEach
     public void afterTest() throws Exception {
-        assertThat(sorter.memoryPool().freePages()).isEqualTo(totalPages);
-        List<File> files =
-                Files.walk(tempDir)
-                        .map(Path::toFile)
-                        .filter(f -> !f.isDirectory())
-                        .collect(Collectors.toList());
-        assertThat(files).isEmpty();
-        this.ioManager.close();
+        try (Stream<Path> paths = Files.walk(tempDir)) {
+            assertThat(sorter.memoryPool().freePages()).isEqualTo(totalPages);
+            assertThat(paths.filter(Files::isRegularFile)).isEmpty();
+        } finally {
+            ioManager.close();
+        }
     }
 
     @TestTemplate
     public void testSortAndMerge() throws Exception {
         innerTest(null);
+    }
+
+    @TestTemplate
+    public void testMergeSortNoSpillClosesOpenedReadersOnRuntimeFailure() {
+        RuntimeException[] failures =
+                new RuntimeException[] {
+                    new UncheckedIOException(new SocketTimeoutException("timed out")),
+                    new CancellationException("cancelled")
+                };
+        for (RuntimeException failure : failures) {
+            AtomicInteger closed = new AtomicInteger();
+            RecordReader<KeyValue> opened =
+                    new RecordReader<KeyValue>() {
+                        @Nullable
+                        @Override
+                        public RecordIterator<KeyValue> readBatch() {
+                            return null;
+                        }
+
+                        @Override
+                        public void close() throws IOException {
+                            closed.incrementAndGet();
+                            throw new IOException("close failure must not mask primary failure");
+                        }
+                    };
+            assertThatThrownBy(
+                            () ->
+                                    sorter.mergeSortNoSpill(
+                                            Arrays.asList(
+                                                    () -> opened,
+                                                    () -> {
+                                                        throw failure;
+                                                    }),
+                                            Comparator.comparingInt(o -> o.getInt(0)),
+                                            null,
+                                            new TestMergeFunctionWrapper()))
+                    .isSameAs(failure);
+            assertThat(closed).hasValue(1);
+        }
+    }
+
+    @TestTemplate
+    public void testOriginalReaderOpenFailureAfterSpill() throws Exception {
+        SocketTimeoutException failure = new SocketTimeoutException("timed out");
+        RecordReader<KeyValue> spilled = singleRowReader();
+        RecordReader<KeyValue> opened = singleRowReader();
+        SizedReaderSupplier<KeyValue> failing = run(3, singleRowReader());
+        when(failing.get()).thenThrow(failure);
+
+        assertSpillFailure(Arrays.asList(run(1, spilled), run(2, opened), failing), failure);
+        verify(spilled).close();
+        verify(opened).close();
+    }
+
+    @TestTemplate
+    public void testLaterSpillSourceReadFailure() throws Exception {
+        IOException failure = new IOException("failed to read spill source");
+        RecordReader<KeyValue> spilled = singleRowReader();
+        RecordReader<KeyValue> failing = mock(RecordReader.class);
+        RecordReader.RecordIterator<KeyValue> batch = mock(RecordReader.RecordIterator.class);
+        when(failing.readBatch()).thenReturn(batch);
+        when(batch.next()).thenThrow(failure);
+        IOException closeFailure = new IOException("failed to close spill source");
+        doThrow(closeFailure).when(failing).close();
+
+        assertSpillFailure(
+                Arrays.asList(
+                        run(1, spilled),
+                        run(2, failing),
+                        run(3, singleRowReader()),
+                        run(4, singleRowReader())),
+                failure);
+        verify(spilled).close();
+        assertThat(failure.getSuppressed()).containsExactly(closeFailure);
+        verify(batch).releaseBatch();
+        verify(failing).close();
+    }
+
+    @TestTemplate
+    public void testLaterSpilledReaderOpenFailure() throws Exception {
+        IOException failure = new IOException("failed to open spilled reader");
+        List<BufferFileReader> opened = new ArrayList<>();
+        ioManager = spy(ioManager);
+        doAnswer(
+                        invocation -> {
+                            if (!opened.isEmpty()) {
+                                throw failure;
+                            }
+                            BufferFileReader reader =
+                                    (BufferFileReader) invocation.callRealMethod();
+                            opened.add(reader);
+                            return reader;
+                        })
+                .when(ioManager)
+                .createBufferFileReader(any());
+        RecordReader<KeyValue> first = singleRowReader();
+        RecordReader<KeyValue> second = singleRowReader();
+        RecordReader<KeyValue> third = singleRowReader();
+        RecordReader<KeyValue> fourth = singleRowReader();
+
+        assertSpillFailure(
+                Arrays.asList(run(1, first), run(2, second), run(3, third), run(4, fourth)),
+                failure);
+        verify(first).close();
+        verify(second).close();
+        verify(third).close();
+        verify(fourth).close();
+        assertThat(opened).hasSize(1);
+        assertThat(opened.get(0).isClosed()).isTrue();
+    }
+
+    private void assertSpillFailure(List<SizedReaderSupplier<KeyValue>> runs, IOException failure) {
+        Options options = new Options();
+        options.set(CoreOptions.SORT_ENGINE, sortEngine);
+        options.set(CoreOptions.SORT_SPILL_THRESHOLD, 2);
+        MergeSorter spilling =
+                new MergeSorter(new CoreOptions(options), keyType, valueType, ioManager);
+        assertThatThrownBy(
+                        () ->
+                                spilling.mergeSort(
+                                        runs,
+                                        Comparator.comparingInt(o -> o.getInt(0)),
+                                        null,
+                                        new TestMergeFunctionWrapper()))
+                .isSameAs(failure);
+    }
+
+    private static RecordReader<KeyValue> singleRowReader() {
+        KeyValue row =
+                new KeyValue().replace(GenericRow.of(1), 1L, RowKind.INSERT, GenericRow.of(1));
+        return spy(new IteratorRecordReader<>(Collections.singletonList(row).iterator()));
+    }
+
+    private static SizedReaderSupplier<KeyValue> run(long size, RecordReader<KeyValue> reader)
+            throws IOException {
+        SizedReaderSupplier<KeyValue> supplier = mock(SizedReaderSupplier.class);
+        when(supplier.estimateSize()).thenReturn(size);
+        when(supplier.get()).thenReturn(reader);
+        return supplier;
     }
 
     @TestTemplate

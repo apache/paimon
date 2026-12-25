@@ -25,6 +25,7 @@ import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.HadoopOptionsProvider;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.fs.ReadBufferIOException;
 import org.apache.paimon.fs.RemoteIterator;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.hadoop.SerializableConfiguration;
@@ -99,7 +100,11 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
     @Override
     public SeekableInputStream newInputStream(Path path) throws IOException {
         org.apache.hadoop.fs.Path hadoopPath = path(path);
-        return new HadoopSeekableInputStream(getFileSystem(hadoopPath).open(hadoopPath));
+        try {
+            return new HadoopSeekableInputStream(getFileSystem(hadoopPath).open(hadoopPath));
+        } catch (IOException e) {
+            throw ReadBufferIOException.translateAliyunOssReadBufferFailure(e);
+        }
     }
 
     @Override
@@ -274,12 +279,20 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
 
         @Override
         public int read() throws IOException {
-            return in.read();
+            try {
+                return in.read();
+            } catch (IOException e) {
+                throw ReadBufferIOException.translateAliyunOssReadBufferFailure(e);
+            }
         }
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            return in.read(b, off, len);
+            try {
+                return in.read(b, off, len);
+            } catch (IOException e) {
+                throw ReadBufferIOException.translateAliyunOssReadBufferFailure(e);
+            }
         }
 
         @Override
@@ -298,7 +311,11 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
          * @param seekPos the position to seek to.
          */
         public void forceSeek(long seekPos) throws IOException {
-            in.seek(seekPos);
+            try {
+                in.seek(seekPos);
+            } catch (IOException e) {
+                throw ReadBufferIOException.translateAliyunOssReadBufferFailure(e);
+            }
         }
 
         /**
@@ -309,7 +326,11 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
         public void skipFully(long bytes) throws IOException {
             // hadoop's helper probes with read() before calling it EOF, because skip may return 0
             // without being at the end. The loop this replaces subtracted that 0 and asked again.
-            IOUtils.skipFully(in, bytes);
+            try {
+                IOUtils.skipFully(in, bytes);
+            } catch (IOException e) {
+                throw ReadBufferIOException.translateAliyunOssReadBufferFailure(e);
+            }
         }
     }
 

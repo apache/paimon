@@ -63,6 +63,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -73,12 +75,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -228,6 +233,75 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(files.openCount()).isOne();
         assertThat(cache.metadata().retainedBytes()).isPositive();
         assertThat(cache.content().retainedBytes()).isPositive();
+    }
+
+    @Test
+    void testClosingReaderDuringSharedBitmapLoad() throws Exception {
+        disableFallbackScan();
+        GlobalIndexIOMeta meta =
+                writeData(Arrays.asList(Pair.of(str("A"), 0L), Pair.of(str("B"), 1L)));
+        List<GlobalIndexIOMeta> files = Collections.singletonList(meta);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        try (GlobalIndexReader warm =
+                globalIndexer.createReader(
+                        fileReader, files, 2, null, newDirectExecutorService(), cache)) {
+            assertRows(warm.visitEqual(fieldRef, str("A")).join(), 0L);
+        }
+
+        CountDownLatch opening = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger opens = new AtomicInteger();
+        AtomicInteger closes = new AtomicInteger();
+        GlobalIndexFileReader tracked =
+                file -> {
+                    if (opens.incrementAndGet() == 1) {
+                        opening.countDown();
+                        try {
+                            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(e);
+                        }
+                    }
+                    return new SeekableInputStreamWrapper(fileReader.getInputStream(file)) {
+                        @Override
+                        public void close() throws IOException {
+                            super.close();
+                            closes.incrementAndGet();
+                        }
+                    };
+                };
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader owner =
+                        globalIndexer.createReader(tracked, files, 2, null, pool, cache);
+                GlobalIndexReader waiter =
+                        globalIndexer.createReader(tracked, files, 2, null, pool, cache)) {
+            CompletableFuture<Optional<GlobalIndexResult>> first =
+                    owner.visitEqual(fieldRef, str("B"));
+            assertThat(opening.await(10, TimeUnit.SECONDS)).isTrue();
+            CompletableFuture<Optional<GlobalIndexResult>> second =
+                    waiter.visitEqual(fieldRef, str("B"));
+            waitUtil(
+                    () -> cache.content().waitingReaders(meta.filePath()) == 1,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(5));
+            owner.close();
+            release.countDown();
+            assertThatThrownBy(() -> first.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(ClosedChannelException.class);
+            assertRows(second.get(10, TimeUnit.SECONDS), 1L);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+        try (GlobalIndexReader cached =
+                globalIndexer.createReader(
+                        tracked, files, 2, null, newDirectExecutorService(), cache)) {
+            assertRows(cached.visitEqual(fieldRef, str("B")).join(), 1L);
+        }
+        assertThat(opens).hasValue(2);
+        assertThat(closes).hasValue(2);
     }
 
     @Test

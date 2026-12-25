@@ -51,6 +51,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -60,6 +62,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -105,6 +108,58 @@ public class BlobFallbackRecordReaderTest {
                             new DataField(1, SpecialFields.ROW_ID.name(), DataTypes.BIGINT()),
                             new DataField(
                                     2, SpecialFields.SEQUENCE_NUMBER.name(), DataTypes.BIGINT())));
+
+    @Test
+    public void testConstructorClosesOpenedGroupReadersOnFailure() {
+        List<DataFileMeta> files =
+                Arrays.asList(blobFile("blob_v1", 0, 2, 10), blobFile("blob_v2", 0, 2, 20));
+        Throwable[] failures =
+                new Throwable[] {
+                    new SocketTimeoutException("timed out"),
+                    new IllegalStateException("boom"),
+                    new AssertionError("fatal")
+                };
+        for (Throwable failure : failures) {
+            AtomicInteger opened = new AtomicInteger();
+            AtomicInteger closed = new AtomicInteger();
+            assertThatThrownBy(
+                            () ->
+                                    new BlobFallbackRecordReader(
+                                            files,
+                                            file -> {
+                                                if (opened.incrementAndGet() == 2) {
+                                                    if (failure instanceof IOException) {
+                                                        throw (IOException) failure;
+                                                    }
+                                                    if (failure instanceof RuntimeException) {
+                                                        throw (RuntimeException) failure;
+                                                    }
+                                                    throw (Error) failure;
+                                                }
+                                                return new FileRecordReader<InternalRow>() {
+                                                    @Override
+                                                    public FileRecordIterator<InternalRow>
+                                                            readBatch() {
+                                                        return null;
+                                                    }
+
+                                                    @Override
+                                                    public void close() {
+                                                        closed.incrementAndGet();
+                                                    }
+                                                };
+                                            },
+                                            (reader, range) -> reader,
+                                            new Range(0, 1),
+                                            null,
+                                            READ_ROW_TYPE,
+                                            BLOB_INDEX,
+                                            false))
+                    .isSameAs(failure);
+            assertThat(opened).hasValue(2);
+            assertThat(closed).hasValue(1);
+        }
+    }
 
     @Test
     public void testBlobSequenceGroupReaderWithRowRanges() throws Exception {

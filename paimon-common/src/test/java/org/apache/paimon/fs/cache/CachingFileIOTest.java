@@ -23,6 +23,7 @@ import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileRange;
 import org.apache.paimon.fs.FileStatus;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.RemoteIterator;
@@ -36,10 +37,16 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +72,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -824,23 +832,18 @@ class CachingFileIOTest {
         // a read that still needs the remote must fail rather than open a stream with no owner
         byte[] secondBlock = new byte[64];
         assertThatThrownBy(() -> stream.preadFully(64, secondBlock, 0, secondBlock.length))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Stream is closed");
+                .isInstanceOf(ClosedChannelException.class);
         assertThat(delegate.openCount()).as("remote streams opened").isEqualTo(1);
         assertThat(delegate.unclosedStreamCount()).as("remote streams left open").isZero();
 
         // and block 0 is still cached, so without a guard on the read itself this would quietly
         // succeed and post-close behaviour would depend on whether a block happened to be resident
         assertThatThrownBy(() -> stream.preadFully(0, new byte[64], 0, 64))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Stream is closed");
+                .isInstanceOf(ClosedChannelException.class);
         stream.seek(0);
         assertThatThrownBy(() -> stream.read(new byte[64], 0, 64))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Stream is closed");
-        assertThatThrownBy(stream::read)
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Stream is closed");
+                .isInstanceOf(ClosedChannelException.class);
+        assertThatThrownBy(stream::read).isInstanceOf(ClosedChannelException.class);
     }
 
     @Test
@@ -885,10 +888,48 @@ class CachingFileIOTest {
         assertThat(reader.isAlive()).isFalse();
         assertThat(failure.get())
                 .as("the reader that lost the race should be told the stream is closed")
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Stream is closed");
+                .isInstanceOf(ClosedChannelException.class);
         assertThat(delegate.openCount()).as("remote streams opened").isEqualTo(1);
         assertThat(delegate.unclosedStreamCount()).as("remote streams left open").isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCloseDuringRemoteRead(boolean cacheBlocks) throws Exception {
+        IOException closed = new IOException("Remote stream closed");
+        for (IOException failure :
+                new IOException[] {
+                    closed,
+                    new SocketTimeoutException(),
+                    new FileNotFoundException(),
+                    new InterruptedIOException()
+                }) {
+            SeekableInputStream remote = mock(SeekableInputStream.class);
+            FileIO io = mock(FileIO.class);
+            Path path = new Path("test.index");
+            when(io.newInputStream(path)).thenReturn(remote);
+            SeekableInputStream stream =
+                    cacheBlocks
+                            ? new CachingSeekableInputStream(
+                                    io, path, new LocalMemoryCacheManager(64, 64), "test", 64)
+                            : new LazySeekableInputStream(() -> remote);
+            // Close after the wrapper has handed the read to the underlying stream.
+            when(remote.read(any(byte[].class), anyInt(), anyInt()))
+                    .thenAnswer(
+                            invocation -> {
+                                stream.close();
+                                throw failure;
+                            });
+
+            if (failure == closed) {
+                assertThatThrownBy(() -> stream.read(new byte[1]))
+                        .isInstanceOf(ClosedChannelException.class)
+                        .hasCause(failure);
+            } else {
+                assertThatThrownBy(() -> stream.read(new byte[1])).isSameAs(failure);
+            }
+            verify(remote).close();
+        }
     }
 
     @Test
@@ -991,8 +1032,7 @@ class CachingFileIOTest {
                     // losing the race against close is legitimate, but only for that reason
                     assertThat(e.getCause())
                             .as("attempt %d, range %d", attempt, i)
-                            .isInstanceOf(IOException.class)
-                            .hasMessageContaining("closed");
+                            .isInstanceOf(ClosedChannelException.class);
                 }
             }
 

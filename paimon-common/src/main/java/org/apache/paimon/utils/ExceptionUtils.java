@@ -18,17 +18,30 @@
 
 package org.apache.paimon.utils;
 
+import org.apache.paimon.fs.ReadBufferIOException;
+
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.net.SocketTimeoutException;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.InterruptedByTimeoutException;
+import java.nio.file.NoSuchFileException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -560,6 +573,86 @@ public final class ExceptionUtils {
         if (e instanceof InterruptedException) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Returns true if any cause in the throwable chain represents an I/O or wait timeout. */
+    public static boolean isTimeoutException(@Nullable Throwable throwable) {
+        return anyCauseMatches(throwable, ExceptionUtils::isTimeoutCause);
+    }
+
+    /**
+     * Returns true if any cause in the throwable chain represents a thread interruption or task
+     * cancellation (excluding timeout subclasses of {@link InterruptedIOException}).
+     */
+    public static boolean isCancellationException(@Nullable Throwable throwable) {
+        return anyCauseMatches(throwable, ExceptionUtils::isCancellationCause);
+    }
+
+    /**
+     * Returns true if the current thread is interrupted or any cause in the throwable chain
+     * represents an interruption, cancellation, or timeout.
+     */
+    public static boolean isInterruptionOrTimeout(@Nullable Throwable throwable) {
+        return Thread.currentThread().isInterrupted()
+                || anyCauseMatches(
+                        throwable, cause -> isTimeoutCause(cause) || isCancellationCause(cause));
+    }
+
+    /** Returns true if any cause in the throwable chain indicates a read buffer failure. */
+    public static boolean isReadBufferException(@Nullable Throwable throwable) {
+        return anyCauseMatches(throwable, cause -> cause instanceof ReadBufferIOException);
+    }
+
+    /** Returns true if any cause in the throwable chain indicates a missing file. */
+    public static boolean isFileNotFoundException(@Nullable Throwable throwable) {
+        return anyCauseMatches(
+                throwable,
+                cause ->
+                        cause instanceof FileNotFoundException
+                                || cause instanceof NoSuchFileException);
+    }
+
+    private static boolean isTimeoutCause(Throwable cause) {
+        if (cause instanceof SocketTimeoutException
+                || cause instanceof TimeoutException
+                || cause instanceof InterruptedByTimeoutException) {
+            return true;
+        }
+        boolean interruptedIO = cause instanceof InterruptedIOException;
+        for (Class<?> cls = cause.getClass();
+                cls != null && cls != Throwable.class;
+                cls = cls.getSuperclass()) {
+            if (interruptedIO && cls.getSimpleName().endsWith("TimeoutException")) {
+                return true;
+            }
+            String name = cls.getName();
+            if (name.endsWith(".netty.handler.timeout.TimeoutException")
+                    || name.endsWith(".netty.channel.ConnectTimeoutException")
+                    || name.endsWith(".netty.handler.ssl.SslHandshakeTimeoutException")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCancellationCause(Throwable cause) {
+        return cause instanceof InterruptedException
+                || cause instanceof ClosedChannelException
+                || cause instanceof CancellationException
+                || (cause instanceof InterruptedIOException && !isTimeoutCause(cause));
+    }
+
+    private static boolean anyCauseMatches(
+            @Nullable Throwable throwable, Predicate<Throwable> predicate) {
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = throwable;
+                cause != null && visited.add(cause);
+                cause = cause.getCause()) {
+            if (predicate.test(cause)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static void throwMultiException(List<Exception> exceptions) throws Exception {
