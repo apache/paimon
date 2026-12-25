@@ -27,7 +27,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
@@ -231,15 +230,14 @@ def test_temporal_ltz_partition_specs_match_java_in_new_york(rest_catalog, legac
     assert [(row['partition'], row['deleted_record_count']) for row in rows] == [('p=' + expected, deleted)]
 
 
-def test_partition_split_is_captured_before_later_commits(rest_catalog):
+def test_partitions_are_listed_at_read_time(rest_catalog):
     catalog, _ = rest_catalog
     schema = pa.schema([('id', pa.int32()), ('p', pa.string())])
     table = _create(catalog, schema, ['p'])
     _append(table, [{'id': 1, 'p': 'old'}], schema)
-    system = _system(table, 'partitions', isinstance(table, RustTable))
-    builder = system.new_read_builder()
+    builder = _system(table, 'partitions', True).new_read_builder()
     splits = builder.new_scan().plan().splits()
     _append(table, [{'id': 2, 'p': 'new'}], schema)
     rows = builder.new_read().to_arrow(splits).to_pylist()
-    assert [row['partition'] for row in rows] == ['p=old']
+    assert sorted(row['partition'] for row in rows) == ['p=new', 'p=old']
     assert len(_assert_parity(table)) == 2

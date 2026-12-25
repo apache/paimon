@@ -206,8 +206,9 @@ Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
 Local and Native MERGE use shared `write` helpers without importing the public
 Ray package. Public Ray helper entry points delegate to those same helpers.
-System-table output applies common Arrow filtering/projection to `SystemSplit`
-results from either metadata provider without creating a Python file reader.
+Native system-table scans return one lightweight `SystemSplit`. The reader
+passes the predicate, projection and limit to Rust when it reads the metadata.
+Python system-table scans keep the materialized Arrow table in the split.
 
 Search readers accept an optional `SearchTaskExecutor` when executing a complete
 plan. `SearchTask` and its dependency/context transport contract stay in

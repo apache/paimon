@@ -15,26 +15,28 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Materialize table metadata through the Rust core system reader."""
+"""Read system tables with Rust's projection, filter and limit pushdown."""
 
 import pyarrow
 
-from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.read.builder import _with_snapshot
-from pypaimon.execution.native.table import _native_table
-
 from pypaimon.common.predicate import _unwrap_encoded_scalar
-from pypaimon.execution.native.read.builder import _predicate_to_native
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
+from pypaimon.execution.native.table import _native_table
+from pypaimon.schema.data_types import PyarrowFieldParser
 
 
-def _reader(table):
+def read_system_table(read):
+    table = read.system_table
     base = table.base_table
-    return _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
-
-
-def capture(table):
-    # A split can be read multiple times with different projections or filters.
-    return pyarrow.Table.from_batches([_reader(table).read()])
+    reader = _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
+    if read.predicate is not None:
+        schema = PyarrowFieldParser.from_paimon_schema(table.row_type().fields)
+        reader.with_filter(_predicate(read.predicate, schema))
+    output = PyarrowFieldParser.from_paimon_schema(read.read_type)
+    reader.with_projection(output.names)
+    if read.limit is not None:
+        reader.with_limit(read.limit)
+    return pyarrow.Table.from_batches([reader.read()]).cast(output)
 
 
 def _predicate(predicate, schema):
@@ -71,22 +73,3 @@ def _predicate(predicate, schema):
         literals.append(value)
     result['literals'] = literals
     return result
-
-
-def read_captured(read, splits):
-    schema = PyarrowFieldParser.from_paimon_schema(read.read_type)
-    batches = [batch for split in splits for batch in split.arrow_table().to_batches()]
-    if not batches:
-        return read._empty_table()
-    from pypaimon_rust import SystemRead
-    predicate = None if read.predicate is None else _predicate(read.predicate, batches[0].schema)
-    output = []
-    remaining = read.limit
-    for batch in batches:
-        result = SystemRead.read_batch(batch, schema.names, predicate, remaining)
-        output.append(result)
-        if remaining is not None:
-            remaining -= result.num_rows
-            if remaining == 0:
-                break
-    return pyarrow.Table.from_batches(output).cast(schema)

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""System-table reads retain a single snapshot across multiple requests."""
+"""Reuse one system-table split with different reader predicates."""
 
 import pyarrow as pa
 
@@ -39,11 +39,10 @@ def test_read_same_metadata_with_different_filters(tmp_path):
         finally:
             writer.close()
             committer.close()
-        if i == 1:
-            splits = builder.new_scan().plan().splits()
+    splits = builder.new_scan().plan().splits()
     builder.with_projection(['snapshot_id']).with_limit(1)
-    for version in range(1, 4):
+    for version in range(1, 5):
         builder.with_filter(pb.and_predicates([pb.contains('commit_kind', 'APP'),
                                                pb.equal('snapshot_id', version)]))
         assert builder.new_read().to_arrow(splits).to_pydict() == {
-            'snapshot_id': [version] if version < 3 else []}
+            'snapshot_id': [version] if version <= 3 else []}

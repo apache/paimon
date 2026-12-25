@@ -15,15 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Read pipeline for system tables.
-
-Mirrors the user-facing surface of :class:`TableRead` (``to_arrow``,
-``to_pandas``, ``to_iterator``, ``to_record_batch_iterator``,
-``to_duckdb``) so callers reach for the same API as a regular data
-table. The implementation operates purely on the in-memory PyArrow
-tables produced by :class:`SystemSplit` — no manifest reads, no data
-files.
-"""
+"""System-table readers and conversions to public result types."""
 
 import re
 from datetime import datetime
@@ -55,7 +47,7 @@ _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
 
 
 class SystemTableRead(TableRead):
-    """In-memory read pipeline backed by a single SystemSplit."""
+    """Read system metadata using the base table's execution mode."""
 
     def __init__(
         self,
@@ -101,29 +93,26 @@ class SystemTableRead(TableRead):
         return con
 
     def _materialise(self, splits: List[Split]) -> pyarrow.Table:
-        from pypaimon.read.push_down_utils import (
-            predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
-
         predicate = self.predicate
         if predicate is not None and not isinstance(predicate, Predicate):
-            # Preserve the public error contract for non-Predicate filter
-            # objects (e.g. ``with_filter(object())``): predicate_supports_
-            # arrow_filter dereferences ``.method`` and would otherwise leak
-            # an internal AttributeError.
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
-        requires_row_filter = predicate is not None and (
-            self._validate_filter(predicate) or not predicate_supports_arrow_filter(predicate)
-        )
-
-        if not splits:
-            return self._empty_table()
 
         options = getattr(getattr(self.system_table, 'base_table', None), 'options', None)
         if options is not None and options.native_enabled():
-            from pypaimon.execution.native.read.system_table import read_captured
-            if not all(isinstance(split, SystemSplit) for split in splits):
-                raise TypeError("SystemTableRead expects SystemSplit")
-            return read_captured(self, splits)
+            if not splits:
+                return self._empty_table()
+            if len(splits) != 1 or not isinstance(splits[0], SystemSplit):
+                raise TypeError("SystemTableRead expects one SystemSplit")
+            from pypaimon.execution.native.read.system_table import read_system_table
+            return read_system_table(self)
+
+        from pypaimon.read.push_down_utils import (
+            predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
+        requires_row_filter = predicate is not None and (
+            self._validate_filter(predicate) or not predicate_supports_arrow_filter(predicate)
+        )
+        if not splits:
+            return self._empty_table()
 
         row_predicate = None
         if requires_row_filter:
