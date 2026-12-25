@@ -30,16 +30,16 @@ from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.table_delete import TableDeleteByRowId
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32())])
 _ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed'))]
 
 
 @pytest.fixture
-def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def table(tmp_path, request):
+    native = request.node.callspec.params.get('native', False) if hasattr(request.node, 'callspec') else False
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(_SCHEMA, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',

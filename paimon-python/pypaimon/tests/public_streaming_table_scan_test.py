@@ -71,11 +71,9 @@ def test_standard_constructor_arguments_and_defaults_remain_stable(public, execu
 
 
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-@pytest.mark.parametrize('native_plan,native_read', [(True, False), (None, True), (True, True)])
-def test_all_streaming_entrypoints_select_native_without_python_resources(
-        table, entrypoint, native_plan, native_read):
-    selected = table.copy({'scan.native-plan.enabled': None if native_plan is None else str(native_plan).lower(),
-                           'read.native.enabled': str(native_read).lower()})
+@pytest.mark.execution_defaults
+def test_all_streaming_entrypoints_select_native_without_python_resources(table, entrypoint):
+    selected = table
     core = Mock()
     expected = Plan([], 7)
     with ExitStack() as stack:
@@ -99,22 +97,24 @@ def test_all_streaming_entrypoints_select_native_without_python_resources(
 
 @pytest.mark.python_plan
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-@pytest.mark.parametrize('failure', ['disabled', 'unavailable', 'preparation'])
-def test_streaming_fallback_is_selected_before_planning(table, entrypoint, failure):
-    selected = table.copy({'scan.native-plan.enabled': 'false' if failure == 'disabled' else None,
-                           'read.native.enabled': 'true'})
-    with patch('pypaimon.execution.native.runtime.native_runtime_available',
-               return_value=failure == 'preparation') as runtime, patch(
-            'pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
-            side_effect=ImportError('optional runtime unavailable')) as native:
-        scan = _create(selected, entrypoint)
+def test_python_streaming_does_not_consult_native_runtime(table, entrypoint):
+    with patch('pypaimon.execution.native.runtime.native_runtime_available') as runtime:
+        scan = _create(table, entrypoint)
         try:
             assert isinstance(scan._execution, PythonStreamScan)
             assert scan.plan() is None
         finally:
             scan.close()
-    assert native.call_count == int(failure == 'preparation')
-    assert runtime.call_count == int(failure != 'disabled')
+    runtime.assert_not_called()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
+def test_native_setup_failure_does_not_switch_to_python(table, entrypoint):
+    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
+               side_effect=ImportError('optional runtime unavailable')):
+        with pytest.raises(ImportError, match='optional runtime unavailable'):
+            _create(table, entrypoint)
 
 
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])

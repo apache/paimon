@@ -725,6 +725,12 @@ class MultimodalTable:
         from pypaimon.multimodal.video_clip import VideoStore
         return VideoStore(self, column=column, key_column=key_column)
 
+    def audio_reader(self, *, header_cache_size=1024, stream_buffer_bytes=16384, range_parallelism=4):
+        """Read audio windows from BLOB descriptors."""
+        from pypaimon.multimodal.audio import AudioBlobReader
+        return AudioBlobReader(self, header_cache_size=header_cache_size, stream_buffer_bytes=stream_buffer_bytes,
+                               range_parallelism=range_parallelism)
+
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore
         return BlobStore(self, column=column, key_column=key_column)
@@ -1072,12 +1078,12 @@ def _time_travel_table(table, snapshot_id=None, tag_name=None):
 def _validate_row_id_update_schema(owner):
     raw = owner.raw_table
     current = owner.catalog.get_table(raw.identifier)
-    if current.table_schema.id != raw.table_schema.id or current.fields != raw.fields:
+    if current.schema().id != raw.schema().id or current.fields != raw.fields:
         raise ValueError("Table schema has changed. Reopen the table before updating columns by row ID.")
 
 
 def _target_schema(table):
-    return PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    return PyarrowFieldParser.from_paimon_schema(table.fields)
 
 
 def _video_payload(video, first_frame):

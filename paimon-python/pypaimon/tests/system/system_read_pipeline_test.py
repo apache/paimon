@@ -62,7 +62,7 @@ def _fake_base():
     return types.SimpleNamespace(
         identifier=Identifier.create("db", "t"),
         file_io=object(),
-        table_path="/tmp/db/t",
+        location=lambda: "/tmp/db/t",
     )
 
 

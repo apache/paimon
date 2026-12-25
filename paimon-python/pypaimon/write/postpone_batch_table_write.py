@@ -31,7 +31,7 @@ class PostponeFixedBucketWriteBuilder(BatchWriteBuilder):
     """Write builder for fixed-bucket batches on a postpone table."""
 
     def __init__(self, table):
-        if table.bucket_mode() != BucketMode.POSTPONE_MODE:
+        if BucketMode.from_table(table) != BucketMode.POSTPONE_MODE:
             raise ValueError(
                 "Postpone fixed-bucket write requires a postpone-bucket table"
             )

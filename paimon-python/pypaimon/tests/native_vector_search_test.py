@@ -185,6 +185,9 @@ def pk_vector_table(rest_catalog, golden_catalog):
     golden = golden_catalog.get_table('default.test_pk_vector_golden')
     schema = golden.table_schema
     options = {key: value for key, value in schema.options.items() if key != 'path'}
+    # The Java fixture stores an inner-product index despite its legacy
+    # ivf-flat.metric setting. Use that same metric for the REST table.
+    options['ivf-flat.metric'] = 'inner_product'
     catalog.create_table('default.pk_vectors', Schema(
         schema.fields, schema.partition_keys, schema.primary_keys, options), False)
     source = Path(golden.table_path)
@@ -368,7 +371,6 @@ def test_unused_context_attributes_preserve_native_search(vector_table, option, 
 @pytest.mark.parametrize('mode', ['fast', 'full', 'detail'])
 @pytest.mark.parametrize('probes', [1, 4])
 def test_range_filter_without_a_scalar_index(vector_table, mode, probes):
-    from pypaimon_rust.datafusion import VectorSearchBuilder
     from pypaimon.globalindex.create_global_index import create_global_index
     from pypaimon.execution.python.read.search.vector_search_read import (
         DataEvolutionVectorRead,
@@ -401,7 +403,7 @@ def test_range_filter_without_a_scalar_index(vector_table, mode, probes):
     queries = [[0, 0], [1, 0]]
     expected = [_scores(configure(_single(classic, query)).execute_local()) for query in queries]
     assert all(len(scores) == 3 for scores in expected)
-    if probes == 1 and hasattr(VectorSearchBuilder, 'with_multi_vector'):
+    if probes == 1:
         expected = [{}, {}]
     direct_table = _native_table(native)
     direct = configure(direct_table.new_batch_vector_search_builder().with_vector_column('embedding')

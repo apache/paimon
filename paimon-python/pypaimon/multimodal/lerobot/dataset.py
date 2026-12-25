@@ -38,6 +38,11 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.compute as pc
 
+if sys.version_info >= (3, 7):
+    from contextvars import ContextVar
+
+    _TEMPORAL_READER = ContextVar("paimon_temporal_reader", default=(None, None))
+
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
@@ -117,6 +122,8 @@ class PaimonDatasetReader(ABC):
     ``torch.uint8`` representation instead of normalizing them to float32.
     Higher-bit-depth images retain the existing float32 behavior.
     """
+
+    _padding_key_format = "%s_is_pad"
 
     def __init__(
             self,
@@ -446,13 +453,17 @@ class PaimonDatasetReader(ABC):
 
     def get_items(self, indices):
         """Return fully assembled frames for one batch."""
-        return self._get_items(indices, return_batch=False, share_memory=False)
-
-    def _get_batch(self, indices, share_memory):
+        reader, padding_format = _TEMPORAL_READER.get()
         return self._get_items(
-            indices, return_batch=True, share_memory=share_memory)
+            indices, return_batch=False, share_memory=False,
+            padding_key_format=padding_format if reader is self else self._padding_key_format)
 
-    def _get_items(self, indices, return_batch, share_memory, *, excluded=()):
+    def _get_batch(self, indices, share_memory, *, padding_key_format=_padding_key_format):
+        return self._get_items(
+            indices, return_batch=True, share_memory=share_memory, padding_key_format=padding_key_format)
+
+    def _get_items(self, indices, return_batch, share_memory, *, excluded=(),
+                   padding_key_format=_padding_key_format):
         dataset_indices = [
             _normalize_index(index, len(self)) for index in indices
         ]
@@ -585,7 +596,8 @@ class PaimonDatasetReader(ABC):
                                      and all(value is None for value in values) else values)
                     else:
                         item[key] = torch.stack(values)
-            item.update(plan["padding"])
+            for key, mask in plan["padding"].items():
+                item[padding_key_format % key] = mask
             if self.image_transforms is not None:
                 for key in self._visual_keys:
                     if item.get(key) is not None and key not in getattr(self, "_depth_keys", ()):
@@ -687,7 +699,7 @@ class PaimonDatasetReader(ABC):
                     min(max(index + delta, begin), end - 1)
                     for delta in deltas
                 ]
-                padding["%s_is_pad" % key] = torch.BoolTensor([
+                padding[key] = torch.BoolTensor([
                     not begin <= index + delta < end for delta in deltas
                 ])
         return {"index": index, "windows": windows, "padding": padding}
@@ -944,6 +956,8 @@ def _official_dataset_type(name):
 class _LeRobotDataset:
     """Map-style facade shared by the single-source and combined readers."""
 
+    _padding_key_format = PaimonDatasetReader._padding_key_format
+
     def __new__(cls, *args, **kwargs):
         _require_dataset_python()
         if cls is PaimonLeRobotDataset:
@@ -1126,7 +1140,11 @@ class _LeRobotDataLoaderAdapter:
         return self.dataset[index]
 
     def __getitems__(self, indices):
-        return self.dataset.reader._get_batch(indices, self.share_memory)
+        # The fused batch path would skip a custom reader's per-sample processing.
+        if type(self.dataset.reader).get_items is not PaimonDatasetReader.get_items:
+            return _collate_lerobot_batch(self.dataset.__getitems__(indices), video_windows={})
+        return self.dataset.reader._get_batch(
+            indices, self.share_memory, padding_key_format=self.dataset._padding_key_format)
 
     @property
     def return_uint8(self):
@@ -1315,7 +1333,7 @@ def _load_dataset(table, tag_name, dataset_index=None):
             row["stats"] is not None and not row.get(_READ_CONTROL_STATS_COLUMN)
             for row in source_rows):
         # Legacy control statistics are read from Episodes on demand.
-        snapshot = episodes_table.snapshot_manager().get_latest_snapshot()
+        snapshot = episodes_table.latest_snapshot()
         if snapshot is not None:
             episodes_table = _time_travel_table(episodes_table, snapshot_id=snapshot.id)
     episodes = _episode_dataset(episodes_table, datasets)
@@ -1364,7 +1382,6 @@ def _load_dataset(table, tag_name, dataset_index=None):
 
 def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefix=None):
     """Resolve managed links on the selected frame snapshot before opening companions."""
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
     if tag_name is not None:
         _validate_tag_name(tag_name)
@@ -1373,20 +1390,20 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         if snapshot_ids is not None:
             table = _time_travel_table(table, snapshot_id=snapshot_ids[name])
         table = _component_table(catalog, table, tag_name)
-        return table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(table))
+        return table.copy_with_snapshot(table.resolve_snapshot())
 
     frames = pin(frames, "frames")
     if tag_name is not None or snapshot_ids is not None:
         # Time travel retains current runtime options. Resolve only the companion
         # links from the stored schema, including their absence in legacy groups.
-        snapshot = TimeTravelUtil.resolve_snapshot(frames)
-        schema = frames.schema_manager.get_schema(snapshot.schema_id)
+        snapshot = frames.resolve_snapshot()
+        schema = frames.metadata_reader().schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Missing schema {snapshot.schema_id} for LeRobot frames snapshot {snapshot.id}.")
         frames = frames.copy_without_time_travel({
             key: schema.options.get(key) for key in _COMPANION_OPTION_KEYS.values()
         })
-    if prefix is None or any(k in frames.table_schema.options for k in _COMPANION_OPTION_KEYS.values()):
+    if prefix is None or any(k in frames.options() for k in _COMPANION_OPTION_KEYS.values()):
         identifiers = _companion_table_identifiers(frames)
     else:
         identifiers = {key: _companion_identifier(prefix, "_" + key) for key in ("episodes", "datasets")}

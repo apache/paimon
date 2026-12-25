@@ -68,7 +68,7 @@ def _table(tmp_path, key, enabled, native_write=True):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     assert table.options.native_write_enabled() == native_write
-    assert not isinstance(writer, NativeTableWrite)
+    assert isinstance(writer, NativeTableWrite) == native_write
     try:
         # Rolling occurs at batch boundaries. Keep the two incremental calls
         # in distinct file groups, as required by the public updater contract.
@@ -105,13 +105,12 @@ def _read(table, native, projection=None):
 
 
 @contextmanager
-def _selected_update(native):
+def _require_native_update():
     with ExitStack() as stack:
-        if native:
-            for cls, method in [(PythonTableUpdateByRowId, '_load_existing_files_info'),
-                                (PythonTableUpdate, '_build_predicate_update_table'),
-                                (PythonTableUpsert, '_upsert_partition')]:
-                stack.enter_context(patch.object(cls, method, side_effect=AssertionError('Python update fallback')))
+        for cls, method in [(PythonTableUpdateByRowId, '_load_existing_files_info'),
+                            (PythonTableUpdate, '_build_predicate_update_table'),
+                            (PythonTableUpsert, '_upsert_partition')]:
+            stack.enter_context(patch.object(cls, method, side_effect=AssertionError('Python update fallback')))
         yield
 
 
@@ -141,13 +140,13 @@ def test_native_variant_partial_updates(tmp_path, stream, key, enabled, operatio
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['payload'])
     data = pa.table({'_ROW_ID': [ids[0], ids[2]], 'payload': changed})
-    with _selected_update(operation == 'ordinary_column'):
+    with _require_native_update():
         if operation == 'row_id':
             messages = (update.update_by_arrow_with_row_id(data, 7) if stream
                         else update.update_by_arrow_with_row_id(data))
         elif operation == 'incremental':
             updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
-            assert isinstance(updater._execution, PythonTableUpdateByRowId)
+            assert not isinstance(updater._execution, PythonTableUpdateByRowId)
             updater.update_columns(data.slice(0, 1), ['payload'])
             updater.update_columns(data.slice(1), ['payload'])
             messages = updater.commit_messages
@@ -210,7 +209,7 @@ def test_scalar_updates_with_unmatched_inserts_keep_variant_field_ids(tmp_path, 
                        'unchanged': _variants([None, {'count': 14, 'name': 'untouched'}]),
                        'value': [999, 14]}, schema=schema)
     builder = table.new_batch_write_builder()
-    with _selected_update(False):
+    with _require_native_update():
         update = builder.new_update().with_update_type(['value'])
         if operation == 'upsert':
             messages = update.upsert_by_arrow_with_key(source, ['id'])

@@ -17,16 +17,10 @@
 
 """File and row distribution for the Python scan planner."""
 
-from typing import List, Tuple
+from typing import List
 
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.read.split import Split
-
-
-def shard_range(total: int, index: int, count: int) -> Tuple[int, int]:
-    base, remainder = divmod(total, count)
-    start = index * base + min(index, remainder)
-    return start, start + base + int(index < remainder)
 
 
 def java_file_name_shard(file_name: str, count: int) -> int:

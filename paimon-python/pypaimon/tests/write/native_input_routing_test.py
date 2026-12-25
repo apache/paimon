@@ -34,8 +34,11 @@ from pypaimon.write.bucket_planning import PostponeBucketPlanning
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 def _table(tmp_path, bucket='4', partition='p', native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), (partition, pa.string()), ('value', pa.string())]),
@@ -59,8 +62,11 @@ def test_bucket_router_selection_finishes_before_input(tmp_path, native):
     table = _table(tmp_path, native=native)
     with patch('pypaimon.execution.native.write.input_routing.create_native_input_router',
                side_effect=RuntimeError('unsupported table environment')) as prepare:
-        router = create_input_router(table)
-    assert isinstance(router, FixedBucketInputRouter)
+        if native:
+            with pytest.raises(RuntimeError, match='unsupported table environment'):
+                create_input_router(table)
+        else:
+            assert isinstance(create_input_router(table), FixedBucketInputRouter)
     assert prepare.call_count == int(native)
 
 

@@ -21,6 +21,7 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
@@ -137,6 +138,11 @@ public class FilesTable implements ReadonlyTable {
     @Override
     public String name() {
         return storeTable.name() + SYSTEM_TABLE_SPLITTER + FILES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, FILES);
     }
 
     @Override

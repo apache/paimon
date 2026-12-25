@@ -42,7 +42,7 @@ class TestTableCommit(unittest.TestCase):
         from pypaimon import CatalogFactory, Schema
 
         with TemporaryDirectory(prefix='paimon-uncertain-commit-') as warehouse:
-            catalog = CatalogFactory.create({'warehouse': warehouse})
+            catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': warehouse})
             catalog.create_database('default', True)
             options = {'write.native.enabled': 'false', 'commit.native.enabled': 'false',
                        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}

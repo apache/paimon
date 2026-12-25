@@ -704,6 +704,25 @@ pin one named snapshot on every component.
 
 ## Train with Paimon LeRobot data
 
+For each feature in `delta_timestamps`, the dataset returns a boolean mask with
+one entry per requested offset. A value of `True` means the window extended
+past an episode boundary and the nearest frame was repeated.
+For example, the last frame of an episode with action offsets `[0, 0.1, 0.2]`
+at 10 FPS has the mask `[False, True, True]`.
+
+The mask key follows the installed LeRobot API. Versions exposing
+`lerobot.utils.constants.PAD_TIME` use `pad.time.action` for this example.
+Older versions, including 0.7.1, use `action_is_pad`. Only one key is emitted.
+This convention applies to indexing, `dataset.get_item()`, `dataset.get_items()`
+and `dataset.to_dataloader()`.
+If you pass an existing `PaimonDatasetReader` to `PaimonLeRobotDataset`,
+direct calls to the reader still return `action_is_pad`.
+For custom readers, put batch transformations such as action unit conversion
+in `get_items()`. Both PyTorch's `DataLoader` and `dataset.to_dataloader()`
+use this method for batched reads. The default `get_item()` also calls it.
+If a requested mask key matches an existing feature, the LeRobot 0.7 adapter
+raises `ValueError` at dataset construction to avoid overwriting that feature.
+
 For datasets with `subtask_index`, `to_dataloader()` always returns integer
 `subtask_index` tensors and matching boolean `subtask_index_is_valid` masks,
 including time windows. Missing labels use `-1` with a false mask; individual
@@ -760,10 +779,9 @@ MP4 videos use timestamp seeks verified against their sample table and returned 
 Decoder replicas share read-only timelines; uniform timing is stored compactly.
 Unsupported timelines or mismatched timestamps fall back to TorchCodec exact mode.
 
-With `pypaimon-rust` installed, LeRobot defaults to Rust frame lookup and table reads
-unless native read/planning options are explicitly configured. Set
-`table = table.copy({"read.native.enabled": "false"})` to use Python.
-Reads stay on the selected snapshot; unavailable or unsupported native paths use Python.
+LeRobot uses the table's execution backend for frame lookup and reads.
+To use Python, open the catalog with `native.enabled=false`. Reads stay on the
+selected snapshot.
 
 Set `table = table.copy({"read.video.max-open-decoders": "8"})` before
 constructing the dataset to limit cached decoders per camera per worker (default: 16).

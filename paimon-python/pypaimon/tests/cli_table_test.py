@@ -196,6 +196,12 @@ class CliTableTest(unittest.TestCase):
             manager.write(name, files)
         return identifier, table, entry
 
+    def _use_python_metadata(self):
+        # Fault injection into Python storage managers needs a Python catalog.
+        self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
+        with open(self.config_file, 'w') as f:
+            f.write(f"warehouse: {self.warehouse}\nnative.enabled: false\n")
+
     def _run_table_command(self, *argv, config=None):
         """Run a table command and capture stdout, stderr and the exit code."""
         out, err = StringIO(), StringIO()
@@ -317,11 +323,13 @@ class CliTableTest(unittest.TestCase):
                                   False)
         self._append_table_row(identifier, id=1, v=4)
         self._append_table_row(identifier, id=1, v=6)
+        before = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertEqual([{'id': 1, 'v': 10}], before)
         self.catalog.alter_table(identifier, [SchemaChange.set_option('fields.v.aggregate-function', 'max')])
         self._append_table_row(identifier, id=2, v=3)
 
         rows = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
-        self.assertEqual([{'id': 1, 'v': 10}], rows)
+        self.assertEqual([{'id': 1, 'v': 6}], rows)
         latest = json.loads(self._run_table_command_success('read', identifier, '-f', 'json'))
         self.assertCountEqual([{'id': 1, 'v': 6}, {'id': 2, 'v': 3}], latest)
         table = self.catalog.get_table(identifier)
@@ -342,11 +350,13 @@ class CliTableTest(unittest.TestCase):
                                   False)
         self._append_table_row(identifier, id=1, seq=20)
         self._append_table_row(identifier, id=1, seq=10)
+        before = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertEqual([{'id': 1, 'seq': 20}], before)
         self.catalog.alter_table(identifier, [SchemaChange.rename_column('seq', 'rev'),
                                               SchemaChange.set_option('sequence.field.sort-order', 'descending')])
 
         rows = json.loads(self._run_table_command_success('read', identifier, '--snapshot-id', '2', '-f', 'json'))
-        self.assertEqual([{'id': 1, 'seq': 20}], rows)
+        self.assertEqual([{'id': 1, 'seq': 10}], rows)
 
     def test_cli_table_read_explain_snapshot_deletion_vectors_merge_on_read(self):
         from pypaimon.schema.schema_change import SchemaChange
@@ -358,10 +368,10 @@ class CliTableTest(unittest.TestCase):
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, primary_keys=['id'], options=options),
                                   False)
 
-        # Each commit adds one level-0 file. The option in that snapshot determines its visibility.
+        # The snapshot selects the files. The current merge-on-read option controls visibility.
         for snapshot_id, change, expected in (
-                (1, SchemaChange.set_option(key, 'true'), []),
-                (2, SchemaChange.remove_option(key), [{'id': 1}, {'id': 2}])):
+                (1, SchemaChange.set_option(key, 'true'), [{'id': 1}]),
+                (2, SchemaChange.remove_option(key), [])):
             self._append_table_row(identifier, id=snapshot_id)
             self.catalog.alter_table(identifier, [change])
             args = (identifier, '--snapshot-id', str(snapshot_id), '-f', 'json')
@@ -392,8 +402,16 @@ class CliTableTest(unittest.TestCase):
                 commit.truncate_table()
             self._append_table_row(identifier, id=2, pt=pt)
 
-            for snapshot_id, row_id, name, override in ((1, 1, names[0], value), (3, 2, names[1], None)):
-                with self.subTest(option=option, snapshot=snapshot_id):
+            # Time travel preserves the current partition options, including overrides.
+            _, historical = table.metadata_reader().snapshot_view(1)
+            assert historical.table_schema.options[option] == value
+            assert table.copy({'scan.snapshot-id': '1'}).table_schema.options[option] == value
+
+            # Select the old layout explicitly to read files written before the ALTER.
+            old = table.copy_without_time_travel({option: None})
+            for snapshot_id, row_id, name, source in ((1, 1, names[0], old), (3, 2, names[1], table)):
+                with self.subTest(option=option, snapshot=snapshot_id), patch.object(
+                        type(self.catalog), 'get_table', return_value=source):
                     args = (identifier, '--snapshot-id', str(snapshot_id))
                     plan = self._run_table_command_success('explain', *args, '--verbose')
                     planned = [Path(line.split('file: ', 1)[1]) for line in plan.splitlines()
@@ -403,11 +421,6 @@ class CliTableTest(unittest.TestCase):
                     read_args = ('read', *args, '-s', 'id', '-f', 'json')
                     rows = json.loads(self._run_table_command_success(*read_args))
                     self.assertEqual([{'id': row_id}], rows)
-
-                    # A catalog override cannot move files already written with the old layout.
-                    view = table.copy_without_time_travel({option: override})
-                    with patch.object(type(self.catalog), 'get_table', return_value=view):
-                        self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
 
     def test_cli_table_read_explain_snapshot_branch_and_selectors(self):
         from pypaimon.schema.schema_change import SchemaChange
@@ -427,18 +440,17 @@ class CliTableTest(unittest.TestCase):
             plan = json.loads(self._run_table_command_success('explain', name, '--snapshot-id', '2', '-f', 'json'))
             self.assertEqual((name, 2), (plan['table_identifier'], plan['snapshot_id']))
 
-        for key, value, default_id in (('scan.tag-name', 'base', 1), ('incremental-between', '1,2', 2)):
-            with self.subTest(key=key):
-                self.catalog.alter_table(identifier, [SchemaChange.set_option(key, value)])
-                self.assertEqual([{'id': default_id}], json.loads(self._run_table_command_success(
-                    'read', identifier, '-f', 'json')))
-                rows = json.loads(self._run_table_command_success(
-                    'read', identifier, '--snapshot-id', '2', '-f', 'json'))
-                self.assertCountEqual([{'id': 1}, {'id': 2}], rows)
-                plan = json.loads(self._run_table_command_success(
-                    'explain', identifier, '--snapshot-id', '2', '-f', 'json'))
-                self.assertEqual((2, 2), (plan['snapshot_id'], plan['estimated_row_count']))
-                self.catalog.alter_table(identifier, [SchemaChange.remove_option(key)])
+        # Only the incremental window can be stored in the schema.
+        self.catalog.alter_table(identifier, [SchemaChange.set_option('incremental-between', '1,2')])
+        self.assertEqual([{'id': 2}], json.loads(self._run_table_command_success(
+            'read', identifier, '-f', 'json')))
+        rows = json.loads(self._run_table_command_success(
+            'read', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertCountEqual([{'id': 1}, {'id': 2}], rows)
+        plan = json.loads(self._run_table_command_success(
+            'explain', identifier, '--snapshot-id', '2', '-f', 'json'))
+        self.assertEqual((2, 2), (plan['snapshot_id'], plan['estimated_row_count']))
+        self.catalog.alter_table(identifier, [SchemaChange.remove_option('incremental-between')])
 
         # The tag still retains snapshot 1 after its numbered snapshot file expires.
         table = self.catalog.get_table(identifier)
@@ -451,6 +463,8 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_explain_snapshot_query_auth(self):
         from pypaimon.schema.schema_change import SchemaChange
 
+        self._use_python_metadata()
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         identifier = 'test_db.snapshot_authorized_reads'
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
         self._append_table_row(identifier, id=1)
@@ -465,6 +479,7 @@ class CliTableTest(unittest.TestCase):
                 auth.assert_called_once()
 
     def test_cli_table_read_explain_snapshot_errors(self):
+        self._use_python_metadata()
         identifier, _ = self._create_snapshot_table([
             self._snapshot(3, schema_id=99), self._snapshot(4, schema_id=None)])
         empty, _ = self._create_snapshot_table([], suffix='empty')
@@ -472,7 +487,7 @@ class CliTableTest(unittest.TestCase):
             for target, snapshot_id, message in (
                     (empty, '1', 'not found'), (identifier, '2', 'not found'), (identifier, '3', 'Schema 99'),
                     (identifier, '4', 'does not contain a schema ID'),
-                    (identifier + '$snapshots', '3', 'FileStoreTable')):
+                    (identifier + '$snapshots', '3', 'does not support')):
                 with self.subTest(command=command, target=target, snapshot_id=snapshot_id):
                     out, err, code = self._run_table_command(command, target, '--snapshot-id', snapshot_id)
                     self.assertEqual(('', 1), (out, code))
@@ -684,6 +699,7 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([0, 2], [s['id'] for s in schemas])
 
     def test_cli_table_list_schemas_skips_missing(self):
+        self._use_python_metadata()
         identifier, _ = self._create_schema_table()
         original = SchemaManager.get_schema
 
@@ -705,7 +721,7 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_list_schemas_empty(self):
         table = self.catalog.get_table('test_db.users')
         with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table):
-            with patch.object(table.schema_manager, '_list_versioned_files', return_value=[]):
+            with patch.object(type(table.metadata_reader()), 'list_schemas', return_value=[]):
                 self.assertEqual([], json.loads(self._run_table_command_success('list-schemas', 'test_db.users')))
                 self.assertIn('No schemas', self._run_table_command_success(
                     'list-schemas', 'test_db.users', '-f', 'table'))
@@ -780,6 +796,7 @@ class CliTableTest(unittest.TestCase):
                 f.write(original)
 
     def test_cli_table_schemas_permission_error(self):
+        self._use_python_metadata()
         identifier, table = self._create_schema_table()
         file_io = table.file_io
         original = type(file_io).read_file_utf8
@@ -816,9 +833,9 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_snapshot_basic(self):
         """Test basic table snapshot via CLI."""
         # Simulate CLI command: paimon -c <config> table snapshot test_db.users
-        manager = self.catalog.get_table('test_db.users').snapshot_manager()
+        table = self.catalog.get_table('test_db.users')
         # A second lookup could observe a different concurrent commit.
-        with patch.object(SnapshotManager, 'get_latest_snapshot', wraps=manager.get_latest_snapshot) as latest:
+        with patch.object(type(table), 'latest_snapshot', wraps=table.latest_snapshot) as latest:
             output = self._run_table_command_success('snapshot', 'test_db.users')
         latest.assert_called_once_with()
         
@@ -864,6 +881,7 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(['3', '0', '0'], rows[1].split()[-3:])
 
     def test_cli_table_list_snapshots_limit(self):
+        self._use_python_metadata()
         identifier, _ = self._create_snapshot_table()
         original = SnapshotManager.get_snapshot_by_id
         
@@ -877,6 +895,7 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([1, 2], [s['id'] for s in snapshots])
 
     def test_cli_table_list_snapshots_skips_expired(self):
+        self._use_python_metadata()
         identifier, _ = self._create_snapshot_table()
         original = SnapshotManager.get_snapshot_by_id
         
@@ -972,6 +991,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('snapshot', err.lower())
 
     def test_cli_table_snapshot_permission_error(self):
+        self._use_python_metadata()
         with patch.object(SnapshotManager, 'get_snapshot_by_id', side_effect=PermissionError('access denied')):
             for args in (('snapshot', 'test_db.users', '--snapshot-id', '2'),
                          ('list-snapshots', 'test_db.users', '-f', 'json')):
@@ -1164,8 +1184,8 @@ class CliTableTest(unittest.TestCase):
                 (('list-manifests', identifier), 'Failed to list manifests'),
                 (('manifest', identifier, '--file', 'manifest-missing'), 'Failed to read manifest'),
                 (('manifest', identifier, '--file', 'manifest-corrupt'), 'Failed to read manifest'),
-                (('list-manifests', identifier + '$snapshots'), 'expected a FileStoreTable'),
-                (('manifest', identifier + '$snapshots', '--file', 'manifest-base'), 'expected a FileStoreTable')):
+                (('list-manifests', identifier + '$snapshots'), 'does not support'),
+                (('manifest', identifier + '$snapshots', '--file', 'manifest-base'), 'does not support')):
             with self.subTest(args=args):
                 out, err, code = self._run_table_command(*args)
                 self.assertEqual(('', 1), (out, code))
@@ -1273,7 +1293,7 @@ class CliTableTest(unittest.TestCase):
         os.remove(os.path.join(table.table_path, 'manifest', 'manifest-base'))
         for args, message in (((identifier, '--snapshot-id', '99'), 'Snapshot 99 not found'),
                               ((identifier, '--snapshot-id', '1'), 'Failed to list files'),
-                              ((identifier + '$snapshots',), 'expected a FileStoreTable')):
+                              ((identifier + '$snapshots',), 'does not support')):
             with self.subTest(args=args):
                 out, err, code = self._run_table_command('list-files', *args)
                 self.assertEqual(('', 1), (out, code))
@@ -1324,11 +1344,11 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([hash_row], limited['indexes'])
 
         self.catalog.alter_table(identifier, [SchemaChange.rename_column('id', 'new_id')])
-        for selector in (('--snapshot-id', '2'), ()):
-            with self.subTest(selector=selector):
-                after_rename = json.loads(self._run_table_command_success('list-indexes', identifier, *selector,
-                                                                          '-f', 'json'))
-                self.assertEqual(result, after_rename)
+        historical = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '2',
+                                                                '-f', 'json'))
+        self.assertEqual(result, historical)
+        current = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
+        self.assertEqual([hash_row, dv_row, dict(global_row, index_field_name='region,new_id')], current['indexes'])
         with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=AssertionError('latest lookup')):
             history = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1',
                                                                  '--format', 'json'))
@@ -1457,15 +1477,18 @@ class CliTableTest(unittest.TestCase):
         self._append_table_row(identifier, id=1, pt=pa.scalar(None, pa.string()))
         table_path = Path(self.catalog.get_table(identifier).table_path)
         data_file, = (table_path / 'pt=__DEFAULT_PARTITION__').rglob('*.parquet')
-        self.catalog.alter_table(identifier, [SchemaChange.set_option('partition.default-name', 'EMPTY')])
-
-        for selector in (('--snapshot-id', '1'), ()):
-            with self.subTest(selector=selector):
-                result = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, *selector,
-                                                                    '-f', 'json'))
-                self.assertEqual(1, result['snapshot_id'])
-                row, = result['file_key_ranges']
-                self.assertEqual(data_file, Path(row['file_path']))
+        for partition in ('__DEFAULT_PARTITION__', 'EMPTY'):
+            if partition == 'EMPTY':
+                self.catalog.alter_table(identifier, [SchemaChange.set_option('partition.default-name', partition)])
+            # File names come from the manifest. The current options determine the partition directory.
+            expected = table_path / ('pt=' + partition) / data_file.relative_to(table_path / 'pt=__DEFAULT_PARTITION__')
+            for selector in (('--snapshot-id', '1'), ()):
+                with self.subTest(partition=partition, selector=selector):
+                    result = json.loads(self._run_table_command_success(
+                        'list-file-key-ranges', identifier, *selector, '-f', 'json'))
+                    self.assertEqual(1, result['snapshot_id'])
+                    row, = result['file_key_ranges']
+                    self.assertEqual(expected, Path(row['file_path']))
 
     def test_cli_table_index_inspection_empty_and_invalid_arguments(self):
         identifier, _ = self._create_snapshot_table(snapshots=[])
@@ -1494,7 +1517,7 @@ class CliTableTest(unittest.TestCase):
                          self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1'))
         for command, missing in (('list-indexes', 'missing-index-manifest'), ('list-file-indexes', 'base-2'),
                                  ('list-file-key-ranges', 'base-2')):
-            for target, message in ((identifier, missing), (identifier + '$snapshots', 'expected a FileStoreTable')):
+            for target, message in ((identifier, missing), (identifier + '$snapshots', 'does not support')):
                 with self.subTest(command=command, table=target):
                     out, err, code = self._run_table_command(command, target)
                     self.assertEqual(('', 1), (out, code))

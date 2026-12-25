@@ -60,24 +60,15 @@ def _prepare(builder, ids, partition='a', identifier=None):
 def _commit(builder, messages, identifier=None, overwrite=False):
     commit = builder.new_commit()
     try:
-        row_id_update = any(file.first_row_id is not None for message in messages for file in message.new_files)
-        with ExitStack() as stack:
-            if row_id_update:
-                stack.enter_context(patch(
-                    'pypaimon.execution.native.write.native_commit.create_native_commit',
-                    side_effect=AssertionError('Row-ID publication requires Python validation')))
-            else:
-                stack.enter_context(patch(
-                    'pypaimon.execution.python.write.file_store_commit.'
-                    'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
-                    side_effect=AssertionError('Python commit fallback')))
+        with patch('pypaimon.execution.python.write.file_store_commit.'
+                   'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
+                   side_effect=AssertionError('Python commit fallback')):
             if identifier is None:
                 commit.commit(messages)
             else:
                 commit.commit(messages, identifier)
-        if row_id_update:
-            assert commit._native_commit is None
-            assert commit._python_commit is not None
+        assert commit._native_commit is not None
+        assert commit._python_commit is None
     finally:
         commit.close()
 
@@ -213,7 +204,7 @@ def test_deletion_vector_commit_preserves_row_id_high_watermark(native_rest_cata
 
 
 @pytest.mark.parametrize('rewrite_size', [None, '0 B', '256 MB'])
-def test_preassigned_row_id_updates_retain_python_publication_validation(native_rest_catalog, rewrite_size):
+def test_preassigned_row_id_updates_use_native_commit(native_rest_catalog, rewrite_size):
     options = {} if rewrite_size is None else {
         'data-evolution.row-id-conflict-rewrite.max-size': rewrite_size}
     table = _table(native_rest_catalog, options)
@@ -379,17 +370,15 @@ def test_native_blob_update_rejects_stale_range_before_publication(native_rest_c
 
 @pytest.mark.parametrize('action', ['IGNORE', 'DROP_PARTITION_INDEX', 'THROW_ERROR'])
 def test_native_update_honors_java_global_index_policy(native_rest_catalog, action):
-    from pypaimon.tests.global_index_update_action_test import _index_entry
-    from pypaimon.write.commit_message import CommitMessage
     from pypaimon.execution.python.write.global_index_update_checker import scan_global_index_entries
 
     table = _table(native_rest_catalog, {'global-index.column-update-action': action})
     seed = table.new_batch_write_builder()
     _commit(seed, _prepare(seed, [1, 2]))
-    # Commit policy only needs manifest metadata. This fixture intentionally
-    # does not execute an index query or claim to refresh IGNORE's stale index.
-    index = _index_entry('indexed-v', ('a',), 1)
-    _commit(table.new_batch_write_builder(), [CommitMessage(('a',), 0, [], index_adds=[index])])
+    # A sorted index must carry the source snapshot and schema of its run.
+    table.create_global_index('v', 'btree')
+    indexed = scan_global_index_entries(table, table.snapshot_manager().get_latest_snapshot())
+    assert len(indexed) == 1
     builder = table.new_batch_write_builder()
     # Prepare without a Python index policy precheck, so the committer itself
     # must enforce the resolved table policy for externally produced messages.
@@ -406,5 +395,5 @@ def test_native_update_honors_java_global_index_policy(native_rest_catalog, acti
     assert snapshot.next_row_id == 2
     indexes = scan_global_index_entries(table, snapshot)
     assert [entry.index_file.file_name for entry in indexes] == (
-        [] if action == 'DROP_PARTITION_INDEX' else ['indexed-v'])
+        [] if action == 'DROP_PARTITION_INDEX' else [indexed[0].index_file.file_name])
     assert _read(table, True)['v'] == ([1, 2] if action == 'THROW_ERROR' else [99, 2])

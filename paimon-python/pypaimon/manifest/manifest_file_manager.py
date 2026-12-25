@@ -18,9 +18,11 @@
 import math
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
+
+from pypaimon.manifest.reader import ManifestFileReader
 
 try:
     from fastavro._read import (read_bytes as _read_bytes,
@@ -49,6 +51,9 @@ from pypaimon.table.row.generic_row import (GenericRow,
                                             GenericRowSerializer)
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.utils.numeric_utils import java_float_compare
+
+if TYPE_CHECKING:
+    from pypaimon.table.table import Table
 
 
 _MANIFEST_FIELD_NAMES = (
@@ -136,16 +141,15 @@ def _read_manifest_records(buffer, early_entry_filter, partition_filter,
             }, partition, True
 
 
-class ManifestFileManager:
+class ManifestFileManager(ManifestFileReader):
     """Writer for manifest files in Avro format using unified FileIO."""
 
     _AVRO_SYNC_INTERVAL = 16000
     _CHECK_ROLLING_RECORD_COUNT = 1000
 
-    def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+    def __init__(self, table: "Table"):
 
-        self.table: FileStoreTable = table
+        self.table = table
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"
         self.file_io = table.file_io
@@ -154,6 +158,10 @@ class ManifestFileManager:
         self.trimmed_primary_keys_fields = self.table.trimmed_primary_keys_fields
         from pypaimon.manifest import avro_codec
         self._codec = avro_codec(table.options.manifest_compression())
+
+    def read_snapshot(self, snapshot, *, drop_stats: bool = True) -> List[ManifestEntry]:
+        manifests = self.table.manifest_list_reader().read_all(snapshot)
+        return self.read_entries_parallel(manifests, drop_stats=drop_stats)
 
     def read_entries_parallel(self, manifest_files: List[ManifestFileMeta], manifest_entry_filter=None,
                               drop_stats=True, max_workers=8,

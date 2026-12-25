@@ -25,7 +25,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.write.write_dispatch import NativeTableWrite
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.execution_defaults
 _NATIVE = [False, pytest.param(True, marks=pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed'))]
 
@@ -41,7 +41,7 @@ def _payload(mode, value):
 def _table(tmp_path, native, mode):
     payload_type, _ = _payload(mode, None)
     schema = pa.schema([('id', pa.int32()), ('op', pa.string()), ('payload', payload_type)])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options={
         'bucket': '1', 'rowkind.field': 'op', 'ignore-delete': 'true',

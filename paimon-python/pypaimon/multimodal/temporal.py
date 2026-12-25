@@ -39,7 +39,6 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
 from pypaimon.read.read_support import _ClosableArrowBatchReader, _ParquetRowGroupCacheRequest
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
@@ -184,6 +183,8 @@ class TemporalAlignment:
         return self._append(source)
 
     def _append(self, source):
+        if source.query._table.options.native_read_enabled() != self._anchor._table.options.native_read_enabled():
+            raise ValueError("Temporal alignment requires the same backend for all inputs")
         result = object.__new__(TemporalAlignment)
         result._anchor = self._anchor
         result._on = self._on
@@ -319,7 +320,10 @@ class TemporalAlignment:
         native_keys = None
         if isinstance(anchor_rows, pa.Table):
             time_type = self._anchor_table_schema.field(self._on).type
-            native_keys = _native_anchor_keys(anchor_rows, self._on, self._by, time_type)
+            if self._anchor._table.options.native_read_enabled():
+                from pypaimon.common.native_support import require_native
+                native_keys = require_native(
+                    _native_anchor_keys(anchor_rows, self._on, self._by, time_type), 'temporal alignment keys')
             anchor_ids = anchor_rows[_ROW_ID].to_pylist()
             if native_keys is None:
                 anchor_rows = _metadata_rows(anchor_rows, self._on, time_type)
@@ -1071,18 +1075,15 @@ def _pin_scan_to_snapshot(query):
     # pinned snapshot. Otherwise an invalid or unsupported scan mode can be
     # silently converted into a latest-full scan.
     table.new_read_builder().new_scan()
-    snapshot = TimeTravelUtil.try_travel_to_snapshot(
-        options.options, table.tag_manager(), table.snapshot_manager())
-    if snapshot is None:
-        snapshot = table.snapshot_manager().get_latest_snapshot()
+    snapshot = table.resolve_snapshot()
     empty = snapshot is None
     tag_name = (
         options.scan_tag_name()
         if options.options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
         else None
     )
-    if snapshot is not None and tag_name is None:
-        table = table._copy_with_snapshot(snapshot)
+    if snapshot is not None:
+        table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
     pinned._projection = query._projection
@@ -1167,7 +1168,6 @@ def _metadata_batches(query, on, by, batch_size):
 
 
 def _metadata_builders(query, on, by):
-    _validate_pinned_tag(query)
     key_columns = list(dict.fromkeys(by + (on,)))
     output_columns = key_columns + [_ROW_ID]
     table = query._table.copy_without_time_travel({
@@ -1236,7 +1236,6 @@ def _validate_metadata(query, metadata, key_columns):
 class _RowIdFetcher:
 
     def __init__(self, query, row_group_cache, output_names=None):
-        _validate_pinned_tag(query)
         query_schema, query_paths = _query_schema_and_paths(query)
         visible_projection = query._effective_projection()
         if output_names is None:
@@ -1475,7 +1474,7 @@ def _reference_rows(metadata, source):
 
 def _native_anchor_keys(metadata, on, by, time_type):
     targets = _time_search_keys(metadata[on].combine_chunks(), time_type)
-    if targets.dtype != np.dtype("int64") or _temporal_match_kernel() is None:
+    if targets.dtype.kind not in "if" or _temporal_match_kernel() is None:
         return None
     if len(by) == 1:
         column = metadata[by[0]].combine_chunks()
@@ -1506,33 +1505,28 @@ def _temporal_match_kernel():
         import pypaimon_rust
     except ImportError:
         return None
-    return getattr(pypaimon_rust, "temporal_match", None)
+    return pypaimon_rust.temporal_match
 
 
 def _native_matches(source, native_keys, mode):
-    if native_keys is None or source._time_keys.dtype != np.dtype("int64"):
+    if native_keys is None:
         return None
     tolerance = source._tolerance_key
     preceding = getattr(source, "_preceding_key", 0)
     following = getattr(source, "_following_key", 0)
-    if any(value is not None and (
-            not isinstance(value, Integral) or not 0 <= value <= _MAX_INT64)
-            for value in (tolerance, preceding, following)):
-        return None
+    closed = getattr(source, "closed", "both")
+    left_closed = closed in ("both", "left")
+    right_closed = closed in ("both", "right")
     kernel = _temporal_match_kernel()
-    if kernel is None:
-        return None
     targets, keys, codes = native_keys
     bounds = np.asarray([source._index.get(key, (0, 0)) for key in keys],
                         dtype=np.int64).reshape((-1, 2))
-    closed = getattr(source, "closed", "both")
     result = kernel(
         pa.array(source._time_keys), pa.array(targets),
         pa.array(bounds[:, 0][codes]), pa.array(bounds[:, 1][codes]),
         mode, exact=source.allow_exact_matches, tolerance=tolerance,
         preceding=preceding, following=following,
-        left_closed=closed in ("both", "left"),
-        right_closed=closed in ("both", "right"))
+        left_closed=left_closed, right_closed=right_closed)
     return tuple(column.to_numpy(zero_copy_only=False)
                  for column in result.columns)
 
@@ -1547,16 +1541,6 @@ def _metadata_rows(table, on, time_type):
         for row in rows:
             row[_TIME_KEY] = row[on]
     return rows
-
-
-def _validate_pinned_tag(query):
-    tag_name = getattr(query, "_temporal_tag_name", None)
-    if tag_name is None:
-        return
-    tag = query._table.tag_manager().get(tag_name)
-    if tag is None or tag.id != query._temporal_snapshot_id:
-        raise RuntimeError(
-            "Tag %r changed after temporal alignment was created." % tag_name)
 
 
 def _plan_with_internal_row_id(
@@ -1738,7 +1722,7 @@ def _match_index(times, target, method, start=0, end=None, *,
 
 
 def _time_search_keys(values, data_type):
-    if pa.types.is_timestamp(data_type):
+    if pa.types.is_timestamp(data_type) or pa.types.is_signed_integer(data_type):
         values = pc.cast(values, pa.int64())
     return values.to_numpy(zero_copy_only=False)
 

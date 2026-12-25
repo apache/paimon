@@ -41,6 +41,7 @@ from pypaimon.management.policy_type import PolicyType
 from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.table.instant import Instant
@@ -69,7 +70,8 @@ _ARGUMENTS = {
     bool: False,
     Identifier: Identifier.create("db", "t"),
     Schema: Schema(),
-    List: [FunctionChange.set_option("k", "v")],  # serializes for alter_table and alter_function
+    List: [FunctionChange.set_option("k", "v")],
+    List[SchemaChange]: [SchemaChange.set_option("k", "v")],
     List[Dict[str, str]]: [{"dt": "1"}],
     List[PartitionStatistics]: [],
     Snapshot: Snapshot(version=3, id=1, schema_id=0, base_manifest_list="b", delta_manifest_list="d",

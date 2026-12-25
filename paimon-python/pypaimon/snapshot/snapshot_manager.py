@@ -359,7 +359,7 @@ class SnapshotManager:
 
         return final_snapshot_id
 
-    def list_snapshots(self) -> List[Snapshot]:
+    def list_snapshots(self, limit: Optional[int] = None) -> List[Snapshot]:
         """Return every persisted snapshot in ascending ID order.
 
         Scans ``snapshot_dir`` for ``snapshot-N`` files and decodes
@@ -369,7 +369,13 @@ class SnapshotManager:
         """
         snapshots: List[Snapshot] = []
         for snapshot_id in self.list_snapshot_ids():
-            snapshot = self.get_snapshot_by_id(snapshot_id)
+            if limit is not None and len(snapshots) >= limit:
+                break
+            try:
+                snapshot = self.get_snapshot_by_id(snapshot_id)
+            except FileNotFoundError:
+                # Expiration can remove a file between listing and opening it.
+                continue
             if snapshot is not None:
                 snapshots.append(snapshot)
         return snapshots

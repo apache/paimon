@@ -43,8 +43,8 @@ def _pandas_write_batch(table, dataframe, schema, table_schema):
     if table is not None and schema.names != table_schema.names:
         from pypaimon.table.bucket_mode import BucketMode
         required = list(table.partition_keys)
-        if table.bucket_mode() == BucketMode.HASH_FIXED and table.options.bucket() > 1:
-            required.extend(table.table_schema.bucket_keys)
+        if BucketMode.from_table(table) == BucketMode.HASH_FIXED and table.options.bucket() > 1:
+            required.extend(table.schema().bucket_keys)
         row_kind_field = table.options.options.to_map().get('rowkind.field')
         if row_kind_field is not None:
             required.append(row_kind_field)

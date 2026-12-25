@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests import native_plan_rest_test
@@ -201,18 +202,14 @@ def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(native_re
     assert _ids(table) == [0, 2, 3]
 
 
-def test_unavailable_native_operation_keeps_python_path(native_rest_catalog):
+def test_unavailable_native_operation_does_not_replay_in_python(native_rest_catalog):
     table = _table(native_rest_catalog)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
     with patch('pypaimon.execution.native.write.native_update.create_native_predicate_delete', return_value=None):
         builder = table.new_batch_write_builder()
-        messages = builder.new_update().delete_by_predicate(predicate)
-    commit = builder.new_commit()
-    try:
-        commit.commit(messages)
-    finally:
-        commit.close()
-    assert _ids(table) == [1, 2, 3]
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            builder.new_update().delete_by_predicate(predicate)
+    assert _ids(table) == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize('mode', ['append', 'pk'])
@@ -222,6 +219,14 @@ def test_partition_delete_supports_append_and_pk_tables_without_row_tracking(nat
     predicate = table.new_read_builder().new_predicate_builder().equal('p', 'a')
     _delete(table, predicate, stream)
     assert _ids(table) == [2, 3]
+
+
+def test_partition_delete_rejects_empty_and_inside_or(native_rest_catalog):
+    table = _table(native_rest_catalog, mode='append')
+    pb = table.new_read_builder().new_predicate_builder()
+    predicate = Predicate('or', None, None, [pb.equal('p', 'a'), Predicate('and', None, None, [])])
+    with pytest.raises(ValueError, match='Empty AND cannot be used inside OR|compound predicate requires children'):
+        table.new_batch_write_builder().new_update().delete_by_predicate(predicate)
 
 
 def test_partition_delete_includes_pending_pk_files(native_rest_catalog):

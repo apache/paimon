@@ -111,9 +111,6 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
         writer.close()
         commit.close()
 
-    # Native may be unavailable for the whole MERGE request. Its chosen Python
-    # executor must not attempt another Native selection for individual actions.
-    table = table.copy({'write.native.enabled': 'true'})
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     commit = builder.new_commit()
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
@@ -136,7 +133,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
                 commit.commit(messages)
         finally:
             commit.close()
-        select.assert_called_once()
+        select.assert_not_called()
         select_update.assert_not_called()
         select_delete.assert_not_called()
         select_insert.assert_not_called()

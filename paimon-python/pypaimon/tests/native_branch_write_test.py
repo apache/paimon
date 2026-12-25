@@ -50,7 +50,7 @@ def _prepare(builder, rows, checkpoint=None):
     try:
         writer.write_arrow(rows if isinstance(rows, pa.Table)
                            else pa.Table.from_pylist(rows, schema=_SCHEMA))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         return writer.prepare_commit() if checkpoint is None else writer.prepare_commit(checkpoint)
     finally:
         writer.close()
@@ -58,26 +58,16 @@ def _prepare(builder, rows, checkpoint=None):
 
 def _commit(builder, messages, checkpoint=None, overwrite=False):
     commit = builder.new_commit()
-    retained_row_ids = builder.table.options.data_evolution_enabled() and any(
-        file.first_row_id is not None for message in messages for file in message.new_files)
-    native_publication = builder.table.catalog_environment.supports_version_management and not retained_row_ids
     try:
-        def publish():
+        with patch('pypaimon.execution.python.write.file_store_commit.'
+                   'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
+                   side_effect=AssertionError('Python commit fallback')):
             if checkpoint is None:
                 commit.commit(messages)
             else:
                 commit.commit(messages, checkpoint)
-        if native_publication:
-            with patch('pypaimon.execution.python.write.file_store_commit.'
-                       'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
-                       side_effect=AssertionError('Python commit fallback')):
-                publish()
-        else:
-            with patch('pypaimon.execution.native.write.commit.NativeTableCommit.commit',
-                       side_effect=AssertionError('Unexpected Native publication')):
-                publish()
-        assert (commit._native_commit is not None) == native_publication
-        assert (commit._python_commit is None) == native_publication
+        assert commit._native_commit is not None
+        assert commit._python_commit is None
     finally:
         commit.close()
 

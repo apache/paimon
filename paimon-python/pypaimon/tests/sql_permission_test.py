@@ -164,7 +164,9 @@ def test_column_grants_restrict_both_readers(clients):
     allowed = [{'id': row['id'], 'region': row['region']} for row in ROWS]
     assert _python_rows(catalog, ('id', 'region')) == allowed
     assert _sql_rows(context, ('id', 'region')) == allowed
-    with pytest.raises(TableNoPermissionException):
+    from pypaimon.catalog.rust_catalog import RustCatalog
+    error = ValueError if isinstance(catalog, RustCatalog) else TableNoPermissionException
+    with pytest.raises(error, match='(?i)permission'):
         _python_rows(catalog)
     with pytest.raises(Exception, match='(?i)permission'):
         _sql_rows(context)

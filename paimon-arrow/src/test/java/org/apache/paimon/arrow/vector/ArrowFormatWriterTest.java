@@ -173,6 +173,33 @@ public class ArrowFormatWriterTest {
     }
 
     @Test
+    public void testDecimal256RoundTrip() {
+        RowType rowType = RowType.of(DataTypes.DECIMAL(76, 38));
+        BigDecimal value = BigDecimal.ONE.scaleByPowerOfTen(-38).subtract(BigDecimal.TEN.pow(38));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true);
+                ArrowFormatWriter columnWriter = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(GenericRow.of(Decimal.fromBigDecimal(value, 76, 38)));
+            writer.write(GenericRow.of((Object) null));
+            writer.flush();
+            FieldVector vector = writer.getVectorSchemaRoot().getVector(0);
+            assertThat(vector.getField().getType()).isEqualTo(new ArrowType.Decimal(76, 38, 256));
+            assertThat(vector.getObject(0)).isEqualTo(value);
+
+            ColumnVector column =
+                    Arrow2PaimonVectorConverter.construct(rowType.getTypeAt(0))
+                            .convertVector(vector);
+            columnWriter.write(new ColumnVector[] {column}, null, 0, 2);
+            columnWriter.flush();
+            Iterator<InternalRow> rows =
+                    new ArrowBatchReader(rowType, true)
+                            .readBatch(columnWriter.getVectorSchemaRoot())
+                            .iterator();
+            assertThat(rows.next().getDecimal(0, 76, 38).toBigDecimal()).isEqualTo(value);
+            assertThat(rows.next().isNullAt(0)).isTrue();
+        }
+    }
+
+    @Test
     public void testWritePreEpochSecondPrecisionTimestamp() {
         RowType rowType =
                 RowType.of(DataTypes.TIMESTAMP(0), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(0));

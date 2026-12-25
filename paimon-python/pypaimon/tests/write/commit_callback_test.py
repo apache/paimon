@@ -21,6 +21,8 @@ import shutil
 import tempfile
 import unittest
 
+import pytest
+
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
@@ -133,6 +135,7 @@ class CommitCallbackTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
+    @pytest.mark.python_commit
     def test_callback_invoked_after_lost_commit_response(self):
         table = self._create_table(
             'test_callback_response_loss',

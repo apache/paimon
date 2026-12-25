@@ -29,15 +29,14 @@ from typing import TYPE_CHECKING, List, Optional
 
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import DataField, RowType
-from pypaimon.table.table import Table
+from pypaimon.table.source import ReadBuilder, TableRead
+from pypaimon.table.table import Table, TableOptions
 
 if TYPE_CHECKING:  # pragma: no cover - import for type hints only
     import pyarrow
 
-    from pypaimon.table.file_store_table import FileStoreTable
-    from pypaimon.table.system.system_table_read import SystemTableRead
     from pypaimon.table.system.system_table_scan import SystemTableScan
 
 
@@ -56,16 +55,14 @@ def metadata_epoch_millis(millis):
 
 def metadata_snapshot(table):
     """Use the table's captured view, including an explicitly empty snapshot."""
-    if '_read_snapshot' in vars(table):
-        return table._read_snapshot
-    from pypaimon.common.options.options import Options
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    snapshot = TimeTravelUtil.try_travel_to_snapshot(
-        Options(table.table_schema.options), table.tag_manager(), table.snapshot_manager())
-    return snapshot if snapshot is not None else table.snapshot_manager().get_latest_snapshot()
+    return table.resolve_snapshot()
 
 
-_READ_ONLY_MESSAGE = "System table is read-only"
+class _SystemPrimaryKeys(list):
+    """Keep the original system_table.primary_keys() accessor working."""
+
+    def __call__(self) -> List[str]:
+        return list(self)
 
 
 class SystemTable(Table):
@@ -81,10 +78,15 @@ class SystemTable(Table):
       enough that one in-memory pass is the simplest correct shape.
     """
 
-    def __init__(self, base_table: "FileStoreTable"):
+    def __init__(self, base_table: Table):
         self.base_table = base_table
         self.file_io = base_table.file_io
-        self.table_path = base_table.table_path
+        self.table_path = base_table.location()
+        self.fields = list(self.row_type().fields)
+        self.field_names = [field.name for field in self.fields]
+        self.primary_keys = _SystemPrimaryKeys(self._primary_keys())
+        self.partition_keys = []
+        self.options = TableOptions(Options.from_none())
         self.identifier = Identifier.create(
             base_table.identifier.get_database_name(),
             base_table.identifier.get_table_name(),
@@ -100,7 +102,18 @@ class SystemTable(Table):
     def row_type(self) -> RowType:
         """Return the schema of this system table."""
 
-    def primary_keys(self) -> List[str]:
+    def location(self) -> str:
+        return self.table_path
+
+    def copy(self, options: dict) -> "SystemTable":
+        result = type(self)(self.base_table.copy(options))
+        # Preserve explicit selectors when serializing a system-table read.
+        overrides = self.options()
+        overrides.update(options)
+        result.options = TableOptions(Options({k: v for k, v in overrides.items() if v is not None}))
+        return result
+
+    def _primary_keys(self) -> List[str]:
         """Return primary key column names; default is no primary key."""
         return []
 
@@ -115,37 +128,12 @@ class SystemTable(Table):
     def new_read_builder(self) -> "SystemReadBuilder":
         return SystemReadBuilder(self)
 
-    def new_stream_read_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
-
-    def new_batch_write_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
-
-    def new_stream_write_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
-
-    def new_full_text_search_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
-
-    def new_vector_search_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
-
-    def new_hybrid_search_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
-
-    def new_batch_vector_search_builder(self):
-        raise NotImplementedError(_READ_ONLY_MESSAGE)
+    def _unsupported(self, operation: str) -> NotImplementedError:
+        return NotImplementedError("System table is read-only and does not support %s." % operation)
 
 
-class SystemReadBuilder:
-    """ReadBuilder-shaped facade exposing the system table's data.
-
-    Mirrors :class:`pypaimon.read.read_builder.ReadBuilder` enough that
-    callers can reach for ``with_filter``, ``with_projection``,
-    ``with_limit``, ``new_predicate_builder``, ``read_type``,
-    ``new_scan`` and ``new_read`` without knowing they are talking to a
-    system table.
-    """
+class SystemReadBuilder(ReadBuilder):
+    """Plan a read of a system table's metadata."""
 
     def __init__(self, system_table: SystemTable):
         self.system_table = system_table
@@ -157,16 +145,9 @@ class SystemReadBuilder:
         self._predicate = predicate
         return self
 
-    def with_projection(self, projection: List[str]) -> "SystemReadBuilder":
-        self._projection = list(projection)
-        return self
-
     def with_limit(self, limit: int) -> "SystemReadBuilder":
         self._limit = limit
         return self
-
-    def new_predicate_builder(self) -> PredicateBuilder:
-        return PredicateBuilder(self.read_type())
 
     def read_type(self) -> List[DataField]:
         all_fields = self.system_table.row_type().fields
@@ -184,11 +165,11 @@ class SystemReadBuilder:
             table = table._with_scan_filter(self._predicate)
         return SystemTableScan(table)
 
-    def new_read(self) -> "SystemTableRead":
+    def new_read(self) -> TableRead:
         from pypaimon.table.system.system_table_read import SystemTableRead
-        return SystemTableRead(
+        return self._project_reader(SystemTableRead(
             system_table=self.system_table,
             read_type=self.read_type(),
             predicate=self._predicate,
             limit=self._limit,
-        )
+        ))

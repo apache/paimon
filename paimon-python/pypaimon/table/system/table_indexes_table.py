@@ -21,7 +21,6 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         RowType)
 from pypaimon.table.system.files_table import _render_partition
@@ -69,13 +68,12 @@ class TableIndexesTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["file_name"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
         snapshot = metadata_snapshot(self.base_table)
-        # scan(None) means latest; a resolved empty view must stay empty.
-        entries = [] if snapshot is None else IndexFileHandler(self.base_table).scan(snapshot)
+        entries = self.base_table.index_manifest_file_reader().read_snapshot(snapshot)
 
         rows = {
             "partition": [],

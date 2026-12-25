@@ -25,7 +25,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.options.options import Options
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 
 
@@ -236,9 +235,9 @@ class AbstractVectorSearchBuilderImpl:
         return create_vector_scan(self, execution, self._native_batch_search)
 
     def _is_primary_key_vector_search(self):
-        if self._vector_column is None or not getattr(self._table.table_schema, 'primary_keys', None):
+        if self._vector_column is None or not self._table.primary_keys:
             return False
-        return self._vector_column.name in VectorIndexOptions.columns(Options(dict(self._table.table_schema.options)))
+        return self._vector_column.name in VectorIndexOptions.columns(self._table.options.options)
 
     def _validate_query_matrix_column(self):
         if getattr(self, '_multi_vector', None) is not None and (

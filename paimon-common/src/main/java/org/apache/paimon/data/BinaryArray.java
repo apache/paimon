@@ -384,23 +384,14 @@ public final class BinaryArray extends BinarySection implements InternalArray, D
         } else {
             int fieldOffset = getElementOffset(pos, 8);
             int cursor = (int) (MemorySegmentUtils.getLong(segments, fieldOffset) >>> 32);
-            assert cursor > 0 : "invalid cursor " + cursor;
-            // zero-out the bytes
-            MemorySegmentUtils.setLong(segments, offset + cursor, 0L);
-            MemorySegmentUtils.setLong(segments, offset + cursor + 8, 0L);
+            int length = writeDecimalBytes(cursor, value, precision);
 
             if (value == null) {
                 setNullAt(pos);
                 // keep the offset for future update
                 MemorySegmentUtils.setLong(segments, fieldOffset, ((long) cursor) << 32);
             } else {
-
-                byte[] bytes = value.toUnscaledBytes();
-                assert (bytes.length <= 16);
-
-                // Write the bytes to the variable length portion.
-                MemorySegmentUtils.copyFromBytes(segments, offset + cursor, bytes, 0, bytes.length);
-                setLong(pos, ((long) cursor << 32) | ((long) bytes.length));
+                setLong(pos, ((long) cursor << 32) | length);
             }
         }
     }

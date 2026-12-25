@@ -702,7 +702,8 @@ class AoReaderTest(unittest.TestCase):
         self.assertEqual(expected, actual)
 
     def test_incremental_read_multi_snapshots(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
+        # Snapshot numbers in this test count appends, excluding automatic compactions.
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'write-only': 'true'})
         self.catalog.create_table('default.test_incremental_100', schema, False)
         table = self.catalog.get_table('default.test_incremental_100')
 

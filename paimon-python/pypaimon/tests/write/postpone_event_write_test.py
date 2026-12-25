@@ -23,6 +23,9 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 def make_table(tmp_path, options=None, partition_keys=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

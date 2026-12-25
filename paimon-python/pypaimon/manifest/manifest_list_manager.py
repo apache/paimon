@@ -16,9 +16,11 @@
 # under the License.
 
 from io import BytesIO
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 
 import fastavro
+
+from pypaimon.manifest.reader import ManifestListReader
 
 from pypaimon.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
@@ -29,15 +31,17 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRowSerializer
 
+if TYPE_CHECKING:
+    from pypaimon.table.table import Table
 
-class ManifestListManager:
+
+class ManifestListManager(ManifestListReader):
     """Manager for manifest list files in Avro format using unified FileIO."""
 
-    def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+    def __init__(self, table: "Table"):
         from pypaimon.manifest import avro_codec
 
-        self.table: FileStoreTable = table
+        self.table = table
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"
         self.file_io = self.table.file_io

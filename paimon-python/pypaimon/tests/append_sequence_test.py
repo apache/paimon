@@ -76,8 +76,7 @@ class AppendSequenceTest(unittest.TestCase):
                     ranges.append(
                         (data_file.min_sequence_number, data_file.max_sequence_number))
 
-        # A bucket without files restores max sequence number 1.
-        self.assertEqual([(2, 2), (3, 4), (5, 5)], ranges)
+        self.assertEqual([(0, 0), (1, 2), (3, 3)], ranges)
 
     def test_unaware_bucket_files_keep_zero_range(self):
         # Commit replaces the zero range with the snapshot id on row-tracking

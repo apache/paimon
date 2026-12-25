@@ -171,6 +171,7 @@ public class CatalogUtils {
     }
 
     public static void validateCreateTable(Schema schema, boolean dataTokenEnabled) {
+        schema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         Options options = Options.fromMap(schema.options());
         checkArgument(
                 !options.get(AUTO_CREATE),
@@ -433,7 +434,7 @@ public class CatalogUtils {
                 List<Table> tables = listAllTables(catalog);
                 Map<Identifier, Map<String, String>> allOptions = new HashMap<>();
                 for (Table table : tables) {
-                    allOptions.put(Identifier.fromString(table.fullName()), table.options());
+                    allOptions.put(table.identifier(), table.options());
                 }
                 return new AllTableOptionsTable(allOptions);
             case ALL_TABLES:
@@ -479,8 +480,7 @@ public class CatalogUtils {
             TableSnapshot snapshot = null;
             if (catalog.supportsVersionManagement()) {
                 try {
-                    Optional<TableSnapshot> optional =
-                            catalog.loadSnapshot(Identifier.fromString(table.fullName()));
+                    Optional<TableSnapshot> optional = catalog.loadSnapshot(table.identifier());
                     if (optional.isPresent()) {
                         snapshot = optional.get();
                     }
@@ -502,7 +502,7 @@ public class CatalogUtils {
                 continue;
             }
 
-            Identifier identifier = Identifier.fromString(table.fullName());
+            Identifier identifier = table.identifier();
             try {
                 List<Partition> partitions = catalog.listPartitions(identifier);
                 allPartitions.put(identifier, partitions);

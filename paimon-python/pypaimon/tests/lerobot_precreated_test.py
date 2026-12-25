@@ -406,7 +406,6 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
 def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, native_rest_catalog, append_only, outcome):
     from pypaimon.multimodal.connection import MultimodalConnection
     from pypaimon.multimodal.lerobot.dataset import _read_arrow
-    from pypaimon.table.file_store_table import FileStoreTable
 
     conn, uri = precreated(tmp_path, connection=MultimodalConnection(native_rest_catalog))
     if append_only:
@@ -420,7 +419,8 @@ def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, native_rest_ca
         SchemaChange.set_option("commit.max-retries", "1" if outcome == "published-retry" else "0"),
     ])
     original = type(conn.catalog).commit_snapshot
-    rollback_to = FileStoreTable.rollback_to
+    table_class = type(conn.catalog.get_table(conn._identifier("empty_episodes")))
+    rollback_to = table_class.rollback_to
     pending = []
 
     def defer_dataset(catalog, *args):
@@ -445,7 +445,7 @@ def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, native_rest_ca
         return rollback_to(table, snapshot_id)
 
     with patch.object(type(conn.catalog), "commit_snapshot", defer_dataset), \
-            patch.object(FileStoreTable, "rollback_to", fail_rollback):
+            patch.object(table_class, "rollback_to", fail_rollback):
         with pytest.raises(RuntimeError, match="Commit failed|automatic recovery failed"):
             conn.load_from_lerobot("empty", uri, append=True)
     assert len(pending) == (2 if outcome == "published-retry" else 1)

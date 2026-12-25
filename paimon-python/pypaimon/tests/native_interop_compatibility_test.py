@@ -30,6 +30,7 @@ from pypaimon.data.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import NativeTableRead, native_read
 from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.write.write_dispatch import NativeTableWrite
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -65,8 +66,9 @@ def _write(table):
 @pytest.mark.parametrize('layout', ['default', 'shared-shredding'])
 @pytest.mark.parametrize('selected', [False, True])
 def test_native_defaults_read_python_physical_map_files(tmp_path, layout, selected):
-    table = _table(tmp_path, layout, **{'write.native.enabled': 'false'})
-    messages = _write(table)
+    table = _table(tmp_path, layout)
+    messages = _write(CatalogFactory.create(
+        {'warehouse': str(tmp_path), 'native.enabled': False}).get_table('default.t'))
     physical = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
     assert is_shared_shredding(physical) == (layout == 'shared-shredding')
     builder = table.new_read_builder()
@@ -94,7 +96,8 @@ def test_native_default_writer_preserves_configured_map_layout(tmp_path, layout)
 def test_native_default_update_preserves_shared_shredding_map_layout(tmp_path):
     table = _table(tmp_path, 'shared-shredding', **{
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
-    _write(table.copy({'write.native.enabled': 'false'}))
+    _write(CatalogFactory.create(
+        {'warehouse': str(tmp_path), 'native.enabled': False}).get_table('default.t'))
     builder = table.new_batch_write_builder()
     messages = builder.new_update().with_update_type(['metrics']).update_by_arrow_with_row_id(
         pa.table({'_ROW_ID': pa.array([0], type=pa.int64()),
@@ -114,17 +117,13 @@ def test_native_default_update_preserves_shared_shredding_map_layout(tmp_path):
 @pytest.mark.parametrize('layout', ['default', 'shared-shredding'])
 @pytest.mark.parametrize('overrides', [
     {}, {'file.format': 'parquet'}, {'fields.metrics.map.storage-layout': 'default'}])
-def test_orc_shared_shredding_is_qualified_before_native_read(tmp_path, layout, overrides):
+def test_native_read_accepts_orc_map_files_after_option_changes(tmp_path, layout, overrides):
     table = _table(tmp_path, layout, **{'file.format': 'orc'}).copy(overrides)
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
         result = NativeTableRead(table.new_read_builder().new_read()).read_batches([split], _SCHEMA)
-        if layout == 'shared-shredding':
-            assert result is None
-            native.assert_not_called()
-        else:
-            assert list(result) == []
-            native.assert_called_once()
+        assert list(result) == []
+        native.assert_called_once()
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -139,6 +138,7 @@ def test_native_default_bucketed_append_restores_advancing_sequence_ranges(nativ
         builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
+            assert isinstance(writer, NativeTableWrite)
             writer.write_arrow(pa.Table.from_pydict({'id': [1], 'seq': [seq]}, schema=schema))
             messages = writer.prepare_commit(seq) if stream else writer.prepare_commit()
             ranges.extend((f.min_sequence_number, f.max_sequence_number)
@@ -148,17 +148,17 @@ def test_native_default_bucketed_append_restores_advancing_sequence_ranges(nativ
         finally:
             writer.close()
             commit.close()
-    # Java compaction sorts ordinary append files by these ranges.
-    assert ranges == [(seq, seq) for seq in range(2, 8)]
+    # Java starts at maxSequenceNumber + 1, with -1 for an empty bucket.
+    assert ranges == [(seq, seq) for seq in range(6)]
 
 
 @pytest.mark.parametrize('kind', ['ordinary', 'fork', 'cause', 'context'])
-def test_orc_schema_probe_selects_fallback_but_propagates_fork_errors(tmp_path, kind):
+def test_orc_native_read_propagates_errors(tmp_path, kind):
     from pypaimon_rust import ForkSafetyError
 
     table = _table(tmp_path, 'default', **{'file.format': 'orc'})
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
-    error = OSError('schema probe failed')
+    error = OSError('native read failed')
     if kind != 'ordinary':
         fork = ForkSafetyError('Native runtime cannot be reused after fork')
         if kind == 'fork':
@@ -167,15 +167,15 @@ def test_orc_schema_probe_selects_fallback_but_propagates_fork_errors(tmp_path, 
             error.__cause__ = fork
         else:
             error.__context__ = fork
-    with patch.object(table.schema_manager, 'get_schema', side_effect=error), \
-            patch('pypaimon.execution.native.read.table_read.native_read') as native:
+    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=error) as native:
         read = NativeTableRead(table.new_read_builder().new_read())
         if kind == 'ordinary':
-            assert read.read_batches([split], _SCHEMA) is None
+            with pytest.raises(OSError, match='native read failed'):
+                read.read_batches([split], _SCHEMA)
         else:
             with pytest.raises(ForkSafetyError):
                 read.read_batches([split], _SCHEMA)
-    native.assert_not_called()
+    native.assert_called_once()
 
 
 @pytest.mark.parametrize('option', ['variant.shreddingSchema', 'parquet.variant.shreddingSchema'])

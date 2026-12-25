@@ -36,6 +36,9 @@ from pypaimon.execution.python.write.input_routing import (
 from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 
 
+pytestmark = pytest.mark.mixed_execution
+
+
 @pytest.mark.parametrize('row_count', [0, 3])
 def test_arrow_transport_preserves_rows_when_all_columns_are_projected_out(row_count):
     data = pa.table({'id': list(range(row_count))}).select([])
@@ -107,7 +110,7 @@ def _uncombined_table(batch):
 
 
 def _table(tmp_path, native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('p', pa.string()), ('value', pa.string())]),
@@ -308,10 +311,16 @@ def test_native_dynamic_errors_never_replay_python(tmp_path, sdk, operation, pha
 
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
-def test_missing_native_environment_selects_python_before_input(tmp_path, operation):
+def test_missing_native_environment_requires_explicit_python(tmp_path, operation):
     table = _table(tmp_path)
+
+    def create(table):
+        return (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
+                create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
+
     with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=False):
-        execution = (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
-                     create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            create(table)
+        execution = create(table.copy({'write.native.enabled': 'false'}))
     expected_type = PythonDynamicBucketAssignerRouter if operation == 'route' else PythonDynamicBucketAssigner
     assert isinstance(execution, expected_type)

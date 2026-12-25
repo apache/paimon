@@ -24,10 +24,14 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.projected_row import ProjectedRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.write.write_dispatch import NativeTableWrite
+
+
+pytestmark = pytest.mark.mixed_execution
 
 
 @pytest.fixture(
@@ -59,7 +63,11 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
         'scan.native-plan.enabled': 'false',
     }
     settings.update(options or {})
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    # The explicit-null fixture exercises Python metadata. Rust options are string pairs.
+    explicit_null = 'rowkind.field' in settings and settings['rowkind.field'] is None
+    if native and explicit_null:
+        settings.pop('rowkind.field')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table(
         'default.events',
@@ -72,7 +80,7 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
         False,
     )
     table = catalog.get_table('default.events')
-    assert isinstance(table, FileStoreTable)
+    assert type(table) is (RustTable if native else FileStoreTable)
     return table, schema
 
 
@@ -87,9 +95,9 @@ def new_builder(table, fixed=False):
 def assert_backend(writer, native):
     assert isinstance(writer, NativeTableWrite) == native
     if native:
-        assert writer._python_writer is None
         assert writer._native_writer is not None
-        assert type(writer._native_writer).__module__ == 'pypaimon_rust.datafusion'
+        from pypaimon_rust import BatchTableWrite, StreamTableWrite
+        assert isinstance(writer._native_writer, (BatchTableWrite, StreamTableWrite))
 
 
 def physical_rows(table, messages):
@@ -122,7 +130,7 @@ def test_object_delete_across_commits(tmp_path, native, bucket, options):
     table, _ = make_table(
         tmp_path, native, bucket, {'postpone.default-bucket-num': '1', **options}
     )
-    if 'rowkind.field' in options:
+    if 'rowkind.field' in options and not native:
         # Creation retains explicit nulls; table.copy() would remove this key.
         assert 'rowkind.field' in table.options.options.to_map()
         assert table.options.options.to_map()['rowkind.field'] is None

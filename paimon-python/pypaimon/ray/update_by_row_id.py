@@ -39,12 +39,13 @@ from pypaimon.ray.partitioning import (
     _estimate_dataset_size_bytes,
 )
 from pypaimon.schema.data_types import is_blob_file_field
+from pypaimon.table.table import Table
 
 __all__ = ["update_by_row_id"]
 
 
-def _blob_col_names(table: "FileStoreTable") -> set:
-    return {f.name for f in table.table_schema.fields
+def _blob_col_names(table: Table) -> set:
+    return {f.name for f in table.fields
             if is_blob_file_field(f)}
 
 
@@ -125,7 +126,7 @@ def update_by_row_id(
 
     # Cast to the on-disk schema (int64 _ROW_ID + target column types) so the writer
     # gets exactly the target types regardless of the source's arrow types.
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    target_pa = PyarrowFieldParser.from_paimon_schema(table.fields)
     update_schema = build_update_schema(target_pa, update_cols, rid)
 
     def _project_cast(batch: pa.Table) -> pa.Table:
@@ -133,7 +134,7 @@ def update_by_row_id(
 
     update_ds = source_ds.map_batches(_project_cast, batch_format="pyarrow")
 
-    base = table.snapshot_manager().get_latest_snapshot()
+    base = table.latest_snapshot()
     if base is None or (base.total_record_count == 0
                         and not table.options.deletion_vectors_enabled()):
         # Every source row id is foreign; don't silently no-op non-empty input.

@@ -29,7 +29,11 @@ class PrimaryKeyIndexDefinitions:
 
     @staticmethod
     def create(schema):
-        core = CoreOptions(Options(dict(schema.options)))
+        return PrimaryKeyIndexDefinitions.from_fields(schema.fields, CoreOptions(Options(dict(schema.options))))
+
+    @staticmethod
+    def from_fields(fields, core: CoreOptions):
+        """Resolve index definitions from table fields and their effective options."""
         btree = core.btree_index_columns()
         bitmap = core.bitmap_index_columns()
         vector = VectorIndexOptions.columns(core.options)
@@ -47,7 +51,7 @@ class PrimaryKeyIndexDefinitions:
             owned.update(columns)
 
         definitions = []
-        for field in schema.fields:
+        for field in fields:
             if field.name in btree:
                 definitions.append(PrimaryKeyIndexDefinition(
                     field.name, field.id, "btree",

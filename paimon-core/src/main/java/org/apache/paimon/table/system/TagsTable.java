@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -109,6 +110,11 @@ public class TagsTable implements ReadonlyTable {
     @Override
     public String name() {
         return location.getName() + SYSTEM_TABLE_SPLITTER + TAGS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, TAGS);
     }
 
     @Override

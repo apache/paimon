@@ -31,7 +31,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 
 
-@pytest.fixture(params=[False, pytest.param(
+@pytest.fixture(params=[pytest.param(False, marks=pytest.mark.python_plan), pytest.param(
     True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
         not native_runtime_available(), reason='native planning required')])],
     ids=['python', 'native'])
@@ -44,7 +44,7 @@ def _table(tmp_path, engine, dv, mor):
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         SCHEMA, primary_keys=['id'], options={
-            'bucket': '1', 'merge-engine': engine,
+            'write-only': 'true', 'bucket': '1', 'merge-engine': engine,
             'deletion-vectors.enabled': str(dv).lower(),
             'deletion-vectors.merge-on-read': str(mor).lower(),
             'source.split.target-size': '1 b',

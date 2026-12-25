@@ -232,9 +232,10 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
     def _create_and_expect_unsupported(self, table_name, extra_options,
                                        expected_substring,
                                        error_type=NotImplementedError):
-        table = self._create_pk_table(
-            table_name, extra_options=extra_options
-        )
+        # These tests exercise Python writer and reader validation. Rust
+        # rejects invalid schemas earlier, when creating the table.
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table = self._create_pk_table(table_name, extra_options=extra_options)
         with self.assertRaises(error_type) as write_error:
             self._write(table, [
                 {'id': 1, 'total': 10, 'max_score': 1, 'label': 'a'},

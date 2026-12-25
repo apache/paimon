@@ -17,6 +17,7 @@
 
 """Ray coordination uses public hooks without selecting either file backend."""
 
+from decimal import Decimal
 from pathlib import Path
 import pickle
 import subprocess
@@ -25,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import Schema
 from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
@@ -70,6 +72,152 @@ assert type(result).__module__ == 'pypaimon.write.ray_datasink'
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_format_table_write_without_snapshot_callback(tmp_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.table.format import Format, FormatTable
+    from pypaimon.write.ray_datasink import write_paimon_dataset
+
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
+    catalog.create_database("db", False)
+    catalog.create_table("db.t", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
+    base = catalog.get_table("db.t")
+    table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "format"),
+                        format=Format.PARQUET)
+    dataset = Mock()
+
+    def run(sink, **kwargs):
+        sink.on_write_start()
+        sink.on_write_complete([sink.write([pa.table({"id": [value]})], None) for value in (1, 2)])
+
+    dataset.write_datasink.side_effect = run
+    assert write_paimon_dataset(dataset, table, overwrite=True) is None
+    dataset.repartition.assert_not_called()
+    reader = table.new_read_builder()
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert sorted(rows["id"].to_pylist()) == [1, 2]
+    PaimonDatasink(table, overwrite=True).on_write_complete([])
+    assert not reader.new_scan().plan().splits()
+
+
+def test_format_ray_attempts_publish_only_selected_files(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])))
+    sink = PaimonDatasink(table)
+    data = pa.table({"id": [1]})
+    lost = sink.write([data], None)
+    retry = sink.write([data], None)
+    reader = table.new_read_builder()
+    assert not reader.new_scan().plan().splits()
+    sink.on_write_complete([retry])
+    table.new_batch_write_builder().new_commit().abort(lost)
+    next_sink = PaimonDatasink(table)
+    next_sink.on_write_complete([next_sink.write([pa.table({"id": pa.array([2], pa.int32())})], None)])
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert rows.schema.field("id").type == pa.int32()
+    assert sorted(rows["id"].to_pylist()) == [1, 2]
+
+
+def test_format_ray_empty_overwrite_validates_available_columns(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+    from pypaimon.write.ray_datasink import write_paimon_dataset
+
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])))
+    sink = PaimonDatasink(table)
+    sink.on_write_complete([sink.write([pa.table({"id": [1]})], None)])
+    dataset = Mock()
+    dataset.write_datasink.side_effect = lambda sink, **kwargs: sink.on_write_complete([])
+    invalid = pa.table({"typo": pa.array([], pa.int32())})
+    dataset.schema.return_value = invalid.schema
+    with pytest.raises(ValueError, match="typo"):
+        write_paimon_dataset(dataset, table, overwrite=True)
+    dataset.schema.assert_called_once_with(fetch_if_missing=False)
+    dataset.write_datasink.assert_not_called()
+    with pytest.raises(ValueError, match="typo"):
+        PaimonDatasink(table, overwrite=True).on_write_start(invalid.schema)
+    with pytest.raises(ValueError, match="typo"):
+        PaimonDatasink(table, overwrite=True).write([invalid], None)
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {"id": [1]}
+    dataset.schema.return_value = pa.schema([("id", pa.int32())])
+    write_paimon_dataset(dataset, table, overwrite=True)
+    assert not reader.new_scan().plan().splits()
+
+
+def test_format_ray_append_after_inferred_local_write(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    table = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({"id": [1], "pt": ["A"]}))
+    builder.new_commit().commit(writer.prepare_commit())
+    writer.close()
+    sink = PaimonDatasink(table)
+    sink.on_write_complete([sink.write([pa.table({"id": [2], "pt": ["A"]})], None)])
+    reader = table.new_read_builder()
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert rows.schema.field("id").type == pa.int32()
+    assert sorted(rows["id"].to_pylist()) == [1, 2]
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_format_ray_overwrites_equivalent_decimal_directories(tmp_path, static):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    table = _table(tmp_path, pa_schema=pa.schema([("id", pa.int64()), ("pt", pa.decimal128(9, 2))]))
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({"id": [1, 3], "pt": [Decimal("1"), Decimal("2")]}))
+    writer.close()
+    partition = {"pt": Decimal("1")}
+    sink = PaimonDatasink(table, overwrite=True, static_partition=partition if static else None)
+    sink.on_write_complete([sink.write([pa.table({"id": [2], "pt": [Decimal("1")]})], None)])
+    reader = table.new_read_builder()
+    assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist()) == [2, 3]
+    PaimonDatasink(table, static_partition=partition).on_write_complete([])
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist() == [3]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows disallows colons in directory names")
+def test_format_ray_overwrites_duplicate_timestamp_partitions(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    dtype = pa.timestamp("ms", tz="Asia/Shanghai")
+    table = _table(tmp_path, pa_schema=pa.schema([("id", pa.int32()), ("pt", dtype)]))
+    partition = pa.array([1700000000000], type=dtype)
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({"id": [1], "pt": partition}))
+    writer.close()
+    sink = PaimonDatasink(table, overwrite=True)
+    sink.on_write_complete([sink.write([pa.table({"id": [2], "pt": partition})], None)])
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())["id"].to_pylist() == [2]
+    table.new_batch_write_builder().overwrite({"pt": "2023-11-14T22:13:20Z"}).new_commit().commit([])
+    assert not reader.new_scan().plan().splits()
+
+
+def test_format_ray_overwrite_rejects_incompatible_input_before_publish(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    schema = pa.schema([pa.field("id", pa.int32(), nullable=False), ("value", pa.string())])
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(schema))
+    sink = PaimonDatasink(table, overwrite=True)
+    valid = pa.table({"value": ["old"], "id": [1]})
+    sink.on_write_complete([sink.write([valid], None)])
+    for invalid in (pa.table({"typo": [2], "value": ["a"]}),
+                    pa.table({"id": [2], "value": ["a"], "extra": [3]}),
+                    pa.table({"id": [None], "value": ["a"]}),
+                    pa.table({"id": [2 ** 40], "value": ["a"]}),
+                    pa.Table.from_arrays([[1], [2]], names=["id", "id"])):
+        with pytest.raises(ValueError):
+            PaimonDatasink(table, overwrite=True).write([valid, invalid], None)
+    reader = table.new_read_builder()
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert rows.column_names == ["id", "value"]
+    assert rows.to_pydict() == {"id": [1], "value": ["old"]}
+    assert not list((tmp_path / "format").glob(".data-*"))
+
+
 def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
     class HookedSink(PaimonDatasink):
         def _is_overwrite(self):
@@ -78,7 +226,7 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
 
     table = Mock()
     table.identifier.get_full_name.return_value = 'default.data'
-    table.table_schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]))
+    table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
     builder = table.new_batch_write_builder.return_value
     builder.overwrite.return_value = builder
     writer = builder.new_write.return_value
@@ -154,7 +302,7 @@ from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
 
 table = Mock()
 table.identifier.get_full_name.return_value = 'default.data'
-table.table_schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]))
+table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
 builder = table.new_batch_write_builder.return_value
 writer = builder.new_write.return_value
 message = Mock()

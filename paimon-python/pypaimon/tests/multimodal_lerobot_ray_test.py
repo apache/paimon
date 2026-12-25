@@ -33,6 +33,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from pyarrow.fs import FileInfo, FileType
 from PIL import Image
 
@@ -467,6 +468,13 @@ class LeRobotRayImportTest(unittest.TestCase):
                     (index, camera))
 
     @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
+    def test_parallel_video_round_trip(self):
+        self._staggered_video_source()
+        self.conn.load_from_lerobot("parallel", self.source.as_uri(), batch_size=1, parallelism=2)
+        self._check_staggered_video_frames("parallel")
+
+    @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
+    @pytest.mark.python_write
     def test_oversized_videos_reused_across_staggered_episodes(self):
         from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
 
@@ -489,6 +497,7 @@ class LeRobotRayImportTest(unittest.TestCase):
         self._check_staggered_video_frames("reused")
 
     @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
+    @pytest.mark.python_write
     def test_shared_videos_keep_normal_buffer_size_rolling(self):
         from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
 
@@ -511,6 +520,7 @@ class LeRobotRayImportTest(unittest.TestCase):
         self._check_staggered_video_frames("bounded")
 
     @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
+    @pytest.mark.python_write
     def test_parallel_remux_modes(self):
         self._staggered_video_source()
         for mode, clip_prefix, clip_count, whole_count in (
@@ -538,6 +548,7 @@ class LeRobotRayImportTest(unittest.TestCase):
                 self._check_staggered_video_frames(name)
 
     @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
+    @pytest.mark.python_write
     def test_parallel_remux_when_first_video_pts_follows_episode_start(self):
         self._staggered_video_source(video_start_tick=1)
         trace_path = self.root / "shifted.jsonl"

@@ -33,6 +33,8 @@ from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.table.rust_table import RustTable
 
 
 class FileSystemCatalogTest(unittest.TestCase):
@@ -63,7 +65,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(database.name, "test_db")
 
     def test_cascade_drop_preserves_table_created_during_drop(self):
-        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog = CatalogFactory.create({"warehouse": self.warehouse, "native.enabled": False})
         catalog.create_database("db", False)
         schema = Schema(fields=[DataField(0, "value", AtomicType("INT"))])
         catalog.create_table("db.old", schema, False)
@@ -112,13 +114,13 @@ class FileSystemCatalogTest(unittest.TestCase):
 
         table = catalog.get_table("test_db.test_table")
         self.assertTrue(table is not None)
-        self.assertTrue(isinstance(table, FileStoreTable))
+        self.assertTrue(isinstance(table, RustTable if isinstance(catalog, RustCatalog) else FileStoreTable))
         self.assertEqual(table.fields[2].name, "f2")
         self.assertTrue(isinstance(table.fields[2].type, AtomicType))
         self.assertEqual(table.fields[2].type.type, "STRING")
 
     def test_rename_table_reports_failed_move(self):
-        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog = CatalogFactory.create({"warehouse": self.warehouse, "native.enabled": False})
         other = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("db", False)
         schema = Schema(fields=[DataField(0, "value", AtomicType("INT"))])
@@ -413,12 +415,13 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.alter_table(
             identifier, [SchemaChange.set_option("target-file-size", "10mb")], False)
 
-        # repeated changes to the same option in one batch apply in order
+        # Like Java SchemaManagerUtils, a SET equal to the pre-alter value
+        # is ignored even when an earlier change in the batch wrote the key.
         catalog.alter_table(identifier, [
             SchemaChange.set_option("target-file-size", "20mb"),
             SchemaChange.set_option("target-file-size", "10mb")], False)
         table = catalog.get_table(identifier)
-        self.assertEqual(table.table_schema.options.get("target-file-size"), "10mb")
+        self.assertEqual(table.table_schema.options.get("target-file-size"), "20mb")
         catalog.alter_table(identifier, [
             SchemaChange.remove_option("target-file-size"),
             SchemaChange.set_option("target-file-size", "10mb")], False)
@@ -522,11 +525,12 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.create_table(identifier, schema, False)
 
         # TIME precision changes have no executor in either reader backend.
-        with self.assertRaisesRegex(RuntimeError, "no executable cast"):
+        with self.assertRaisesRegex(RuntimeError, r"Column type t\[.*\] cannot be converted to"):
             catalog.alter_table(
                 identifier,
                 [SchemaChange.update_column_type("t", AtomicType("TIME(1)"))],
                 False)
+        self.assertEqual(catalog.get_table(identifier).fields[1].type.type, "TIME(3)")
 
         # INT -> DECIMAL(12, 2) is executable in both reader backends.
         catalog.alter_table(
@@ -642,7 +646,7 @@ class FileSystemCatalogTest(unittest.TestCase):
 
     def test_get_database_propagates_exists_error(self):
         catalog = CatalogFactory.create({
-            "warehouse": self.warehouse
+            "warehouse": self.warehouse, "native.enabled": False
         })
 
         with self.assertRaises(DatabaseNotExistException):

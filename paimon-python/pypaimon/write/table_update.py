@@ -26,6 +26,7 @@ from pypaimon.utils.range import Range
 
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_input import RowIdInput
 from pypaimon.write.commit_identifier import validate_commit_identifier
@@ -37,10 +38,8 @@ __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUp
 class TableUpdate:
     """Public batch and stream update configuration and execution entry points."""
 
-    def __init__(self, table, commit_user):
-        from pypaimon.table.file_store_table import FileStoreTable
-
-        self.table: FileStoreTable = table
+    def __init__(self, table: Table, commit_user):
+        self.table = table
         self.commit_user = commit_user
         self.update_cols = None
         self.projection = None

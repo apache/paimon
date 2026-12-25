@@ -24,10 +24,15 @@ from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 from pypaimon.common.memory_size import MemorySize
+from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.config_options import ConfigOptions
 from pypaimon.common.options.options_utils import OptionsUtils
+
+
+# Java String.trim() leaves non-breaking spaces in column names intact.
+JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
 
 
 class ExternalPathStrategy(str, Enum):
@@ -691,6 +696,22 @@ class CoreOptions:
         )
     )
 
+    # Point-in-time selectors are dynamic only, matching Java CoreOptions.
+    TIME_TRAVEL_KEYS = [
+        SCAN_VERSION.key(),
+        SCAN_SNAPSHOT_ID.key(),
+        SCAN_TAG_NAME.key(),
+        SCAN_WATERMARK.key(),
+        SCAN_TIMESTAMP.key(),
+        SCAN_TIMESTAMP_MILLIS.key(),
+    ]
+
+    @staticmethod
+    def validate_schema_option(key: str) -> None:
+        if key in CoreOptions.TIME_TRAVEL_KEYS or key == 'log.scan.timestamp-millis':
+            raise ValueError(
+                f"Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema.")
+
     SCAN_FILE_CREATION_TIME_MILLIS: ConfigOption[int] = (
         ConfigOptions.key("scan.file-creation-time-millis")
         .long_type()
@@ -744,41 +765,6 @@ class CoreOptions:
         .boolean_type()
         .default_value(False)
         .with_description("Whether to store bucket index files in the data file directory.")
-    )
-
-    SCAN_NATIVE_PLAN_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("scan.native-plan.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Plan splits via the native (pypaimon_rust) planner "
-                          "instead of the Python manifest scanner; the pypaimon "
-                          "reader still reads the files.")
-    )
-
-    READ_NATIVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("read.native.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Read data via pypaimon_rust and return PyArrow batches. "
-                          "This also requests native split planning unless explicitly disabled; unsupported "
-                          "routes fall back to pypaimon.")
-    )
-
-    COMMIT_NATIVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("commit.native.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Commit append and batch overwrite messages via pypaimon_rust. Unsupported "
-                          "operations use Python before any native commit is attempted.")
-    )
-
-    WRITE_NATIVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("write.native.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Write Arrow data via pypaimon_rust when the table and "
-                          "writer API are supported. Unsupported routes use Python "
-                          "before any native data is written.")
     )
 
     CHANGELOG_PRODUCER: ConfigOption[ChangelogProducer] = (
@@ -859,6 +845,14 @@ class CoreOptions:
         .default_value(False)
         .with_description("Acquire a REST commit lease on publication retries. Requires "
                           "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
+    )
+
+    COMMIT_DISCARD_DUPLICATE_FILES: ConfigOption[bool] = (
+        ConfigOptions.key("commit.discard-duplicate-files")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Discard files already present in the current snapshot on append. "
+                          "Requires scanning the affected partitions at commit time.")
     )
 
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
@@ -1376,7 +1370,8 @@ class CoreOptions:
         )
     )
 
-    def __init__(self, options: Options):
+    def __init__(self, options: Options, *, native_execution=None):
+        self._native_execution = native_execution
         self.options = options
 
     def set(self, key: ConfigOption, value):
@@ -1384,7 +1379,7 @@ class CoreOptions:
 
     @staticmethod
     def copy(options: 'CoreOptions') -> 'CoreOptions':
-        return CoreOptions.from_dict(dict(options.options.to_map()))
+        return CoreOptions(options.options.copy(), native_execution=options._native_execution)
 
     @staticmethod
     def from_dict(options: dict) -> 'CoreOptions':
@@ -1473,7 +1468,7 @@ class CoreOptions:
         return self.options.get(CoreOptions.MANIFEST_SORT_ENABLED)
 
     def file_format(self, default=None):
-        return self.options.get(CoreOptions.FILE_FORMAT, default)
+        return self.options.get(CoreOptions.FILE_FORMAT, default).lower()
 
     def parquet_write_page_index_enabled(self) -> Optional[bool]:
         return self.options.get(CoreOptions.PARQUET_WRITE_PAGE_INDEX_ENABLED)
@@ -1597,7 +1592,8 @@ class CoreOptions:
         return size
 
     def vector_file_format(self, default=None):
-        return self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
+        value = self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
+        return value.lower() if value is not None else None
 
     def with_vector_format(self) -> bool:
         return self.options.contains(CoreOptions.VECTOR_FILE_FORMAT)
@@ -1763,17 +1759,15 @@ class CoreOptions:
     def index_file_in_data_file_dir(self, default=None):
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
-    def native_plan_enabled(self, default=None):
-        return self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
+    def native_enabled(self, default=None):
+        if self._native_execution is not None:
+            return self._native_execution
+        return self.options.get(CatalogOptions.NATIVE_ENABLED, default)
 
-    def native_read_enabled(self, default=None):
-        return self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
-
-    def native_commit_enabled(self, default=None):
-        return self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
-
-    def native_write_enabled(self, default=None):
-        return self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
+    native_plan_enabled = native_enabled
+    native_read_enabled = native_enabled
+    native_write_enabled = native_enabled
+    native_commit_enabled = native_enabled
 
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)
@@ -1802,7 +1796,7 @@ class CoreOptions:
         segments = raw.split(",")
         while segments and segments[-1] == "":
             segments.pop()
-        return [name.strip() for name in segments]
+        return [name.strip(JAVA_TRIM_CHARACTERS) for name in segments]
 
     def sequence_field_sort_order_is_ascending(self) -> bool:
         """Whether ``sequence.field.sort-order`` is ascending (the default).
@@ -1861,6 +1855,9 @@ class CoreOptions:
 
     def rest_commit_lock_enabled(self) -> bool:
         return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
+
+    def commit_discard_duplicate_files(self) -> bool:
+        return self.options.get(CoreOptions.COMMIT_DISCARD_DUPLICATE_FILES)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)

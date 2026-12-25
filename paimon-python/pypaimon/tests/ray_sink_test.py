@@ -162,8 +162,12 @@ class RaySinkTest(unittest.TestCase):
             self.fail(f"Overwrite WriterBuilder is not serializable: {e}")
 
     def test_write_builder_new_write_carries_static_partition(self):
+        schema = Schema.from_pyarrow_schema(
+            pa.schema([('id', pa.int64()), ('dt', pa.string())]), partition_keys=['dt'])
+        self.catalog.create_table('test_db.partitioned', schema, False)
+        table = self.catalog.get_table('test_db.partitioned')
         batch_write = (
-            self.table
+            table
             .new_batch_write_builder()
             .overwrite({'dt': '2024-01-01'})
             .new_write()
@@ -173,7 +177,7 @@ class RaySinkTest(unittest.TestCase):
         finally:
             batch_write.close()
 
-        stream_builder = self.table.new_stream_write_builder()
+        stream_builder = table.new_stream_write_builder()
         self.assertFalse(hasattr(stream_builder, 'overwrite'))
         stream_write = stream_builder.new_write()
         try:

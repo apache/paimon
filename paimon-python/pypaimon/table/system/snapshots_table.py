@@ -57,11 +57,11 @@ class SnapshotsTable(SystemTable):
     def row_type(self) -> RowType:
         return TABLE_TYPE
 
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["snapshot_id"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        snapshots = self.base_table.snapshot_manager().list_snapshots()
+        snapshots = self.base_table.metadata_reader().list_snapshots()
 
         snapshot_ids: List[int] = []
         schema_ids: List[int] = []

@@ -935,6 +935,51 @@ public class LazyFilteredBitmapIndexReaderTest {
     }
 
     @Test
+    void testEagerRangeAcrossBitmapShards() throws Exception {
+        GlobalIndexIOMeta left = writeData(Collections.singletonList(Pair.of(str("A"), 0L)));
+        GlobalIndexIOMeta middle =
+                writeData(Arrays.asList(Pair.of(str("B"), 1L), Pair.of(str("C"), 2L)));
+        GlobalIndexIOMeta right = writeData(Collections.singletonList(Pair.of(str("D"), 3L)));
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                org.apache.paimon.options.MemorySize.ofBytes(middle.fileSize()));
+        BitmapGlobalIndexer indexer = new BitmapGlobalIndexer(dataField, options);
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        List<GlobalIndexReader> shards = new ArrayList<>();
+        long boundary = 1L << 32;
+        for (long start : new long[] {boundary - 2, 0, 10}) {
+            GlobalIndexReader reader =
+                    indexer.createReader(
+                            counting,
+                            Arrays.asList(left, middle, right),
+                            4,
+                            null,
+                            newDirectExecutorService());
+            shards.add(new OffsetGlobalIndexReader(reader, start, start + 3));
+        }
+        try (GlobalIndexReader union = new UnionGlobalIndexReader(shards)) {
+            assertThat(union.visitIsNotNull(fieldRef).join().get().results().toRangeList())
+                    .containsExactly(
+                            new Range(0, 3),
+                            new Range(10, 13),
+                            new Range(boundary - 2, boundary + 1));
+            assertThat(counting.openCount()).isZero();
+
+            // Only the middle file fits each shard's budget after pruning both bounds.
+            assertRows(
+                    union.visitRange(fieldRef, str("A"), str("D"), false, false).join(),
+                    1L,
+                    2L,
+                    11L,
+                    12L,
+                    boundary - 1,
+                    boundary);
+            assertThat(counting.openCount()).isEqualTo(3);
+        }
+    }
+
+    @Test
     void testRangeAcrossOffsetReadersRequiresEveryResult() throws Exception {
         GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));
         GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));

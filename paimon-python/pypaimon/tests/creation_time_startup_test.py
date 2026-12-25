@@ -18,6 +18,7 @@
 """Batch startup modes based on data-file and snapshot creation times."""
 
 import json
+from contextlib import closing
 from dataclasses import replace
 
 import pyarrow as pa
@@ -31,14 +32,18 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 _CREATION_STEP_MILLIS = 3_600_000
 
 
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+def native_plan(request):
+    if request.param:
+        pytest.importorskip('pypaimon_rust.datafusion')
+    return request.param
+
+
 @pytest.fixture(params=['append', 'pk'])
-def catalog(tmp_path, request):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def catalog(tmp_path, request, native_plan):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
     catalog.create_database('default', True)
     options = {
-        'write.native.enabled': 'false',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
         'source.split.target-size': '1 b',
         'source.split.open-file-cost': '1 b',
     }
@@ -86,7 +91,12 @@ def _set_snapshot_time(catalog, snapshot_id, time_millis):
 def _read(catalog, options):
     table = catalog.get_table('default.t').copy(options)
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan()
+    scan = builder.new_scan()
+    plan = scan.plan()
+    if table.options.native_plan_enabled():
+        assert scan._execution._is_native
+        files = scan._execution.plan_files(False, False)
+        assert files is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -116,6 +126,40 @@ def staged(catalog):
     }
 
 
+def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
+    table = catalog.get_table('default.t')
+    first = staged['first_snapshot_time']
+    second = staged['second_snapshot_time']
+    windows = [
+        {'scan.file-creation-time-millis': str(staged['second_epoch'])},
+        {'scan.creation-time-millis': str(staged['second_epoch'])},
+        {'scan.mode': 'latest-delta'},
+        {'incremental-between': f"{staged['first_id']},{staged['second_id']}"},
+        {'incremental-between-timestamp': f'{first},{second + 10_000_000}'},
+    ]
+
+    def read_ids(view):
+        builder = view.new_read_builder()
+        return builder.new_read().to_arrow(builder.new_scan().plan().splits())['id'].to_pylist()
+
+    pinned = []
+    for options in windows:
+        view = table.copy(options)
+        assert read_ids(view) == [2]
+        pinned.extend([view.pin_read_view(), view.copy_with_snapshot(view.resolve_snapshot())])
+    future = table.copy({'scan.creation-time-millis': str(second + 100)})
+    before_append = future.resolve_snapshot()
+    assert read_ids(future) == []
+    snapshot_id, _ = _write(catalog, [{'id': 3, 'v': 'third'}], second + 1000)
+    _set_snapshot_time(catalog, snapshot_id, second + 2000)
+
+    assert read_ids(future.copy_with_snapshot(before_append)) == []
+    for view in pinned:
+        assert read_ids(view) == [2]
+        assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
+        assert read_ids(view.metadata_reader().pinned_view().restore(catalog.get_table('default.t'))) == [2]
+
+
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):
     threshold = (staged['first_epoch'] + staged['second_epoch']) // 2
 
@@ -126,6 +170,100 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
 
     assert rows == [{'id': 2, 'v': 'second'}]
     assert plan.snapshot_id == staged['second_id']
+
+
+@pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
+def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_plan, key, monkeypatch):
+    from pypaimon.utils.data_evolution_utils import is_dedicated
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
+    catalog.create_database('default', True)
+    data = pa.table({
+        'id': [10, 11],
+        'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+        'image': pa.array([b'a', b'b'], pa.large_binary()),
+    })
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'vector.file.format': 'parquet',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        messages = writer.prepare_commit()
+        # Both timestamps predate the first snapshot. Only the BLOB and
+        # vector files meet the inclusive cutoff, as in Java's file filter.
+        for message in messages:
+            for file in message.new_files:
+                millis = 1_000_000_000_000 + (_CREATION_STEP_MILLIS if is_dedicated(file) else 0)
+                file.creation_time = Timestamp.from_epoch_millis(millis)
+        threshold = max(f.creation_time_epoch_millis() for m in messages for f in m.new_files)
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+
+    reader = table.copy({key: str(threshold)}).new_read_builder().with_projection(
+        ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
+    scan = reader.new_scan()
+    splits = scan.plan().splits()
+    assert all(is_dedicated(f) for split in splits for f in split.files)
+    if native_plan:
+        from pypaimon.execution.python.read import table_read
+        assert scan._execution._is_native
+        monkeypatch.setattr(table_read, 'PythonTableRead', lambda *_: pytest.fail('Python reader ran'))
+    assert reader.new_read().to_arrow(splits).to_pydict() == {
+        'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
+        '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [1, 1],
+    }
+
+
+@pytest.mark.parametrize('delete', [False, True])
+def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, native_plan, delete):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(SCHEMA, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'deletion-vectors.enabled': str(delete).lower(),
+    }), False)
+    _write(catalog, [{'id': 10, 'v': 'a'}, {'id': 11, 'v': 'b'}], 1_000_000_000_000)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_commit()) as commit:
+        messages = builder.new_update().new_update_by_row_id().update_columns(
+            pa.table({'_ROW_ID': [0, 1], 'v': ['x', 'y']}), ['v'])
+        cutoff = messages[0].new_files[0].creation_time_epoch_millis()
+        commit.commit(messages)
+    if delete:
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_commit()) as commit:
+            predicate = table.new_read_builder().new_predicate_builder().equal('id', 10)
+            commit.commit(builder.new_update().delete_by_predicate(predicate))
+    else:
+        table.create_global_index('id', index_type='bitmap')
+
+    reader = table.copy({'scan.file-creation-time-millis': str(cutoff)}).new_read_builder()
+    reader.with_projection(['id', 'v', '_ROW_ID'])
+    if not delete:
+        reader.with_filter(reader.new_predicate_builder().is_null('id'))
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict()
+    assert rows == ({'id': [None], 'v': ['y'], '_ROW_ID': [1]} if delete else
+                    {'id': [None, None], 'v': ['x', 'y'], '_ROW_ID': [0, 1]})
+    if delete:
+        chunks = reader.new_scan().with_chunk_shuffle(42, 1).plan().splits()
+        assert len(chunks) == 1
+        assert reader.new_read().to_arrow(chunks).to_pydict() == rows
+    elif native_plan:
+        unindexed = table.copy({'scan.file-creation-time-millis': str(cutoff), 'global-index.enabled': 'false'})
+        reader = unindexed.new_read_builder().with_projection(['id', 'v', '_ROW_ID'])
+        reader.with_filter(reader.new_predicate_builder().is_null('id'))
+        scan = reader.new_scan()
+        assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == rows
+        assert scan._execution._is_native
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):

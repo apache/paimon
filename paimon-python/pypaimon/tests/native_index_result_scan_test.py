@@ -25,7 +25,6 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
-from pypaimon.execution.native.table import (_partition_fields)
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.tests import native_hybrid_search_test as hybrid
@@ -308,7 +307,7 @@ def test_all_core_searches_return_one_result_for_read_and_scan(rest_catalog, fam
         assert sorted(rows.column('id').to_pylist()) == sorted(ranked.column('id').to_pylist())
         carried_scores = {}
         for selected in plan.splits():
-            split = deserialize_split_v1(selected.serialize(), _partition_fields(table), [])
+            split = deserialize_split_v1(selected.serialize(), table.partition_keys_fields, [])
             for range_ in split.row_ranges():
                 for row_id in range(range_.from_, range_.to + 1):
                     carried_scores[row_id] = split.get_score(row_id)

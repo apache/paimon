@@ -94,7 +94,7 @@ def test_custom_uri_reader_keeps_native_writer(tmp_path):
             {'id': 2, 'large': descriptor, 'small': None},
         ], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert _read(table, True, True) == [
             {'id': 1, 'large': payload, 'small': b'inline'},
             {'id': 2, 'large': payload, 'small': None},
@@ -148,7 +148,7 @@ def test_scoped_application_factory_preserves_native_and_live_row_sources(tmp_pa
                 schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
         commit.commit(messages, 7) if stream else commit.commit(messages)
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert sorted(factory.selected) == sorted([source.as_uri(), 'custom://source'])
         assert factory.created == ['custom://source']
         assert max(factory.requests) == 3
@@ -192,7 +192,7 @@ def test_application_factory_selection_errors_do_not_fall_back_to_native_io(tmp_
                                    schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         assert caught.value is error
         assert selected == [source.as_uri()]
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert writer._execution._blob_rows.readers == {}
     finally:
         writer.close()
@@ -229,7 +229,7 @@ def test_custom_readers_copy_scalar_and_collection_windows(tmp_path, native, str
         assert factory.opened == ['custom://source'] * 3
         assert factory.closed == factory.opened
         if native:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
             assert all(length <= 3 for length in factory.requests)
         assert [_payload_at(descriptor) for name, descriptor in received
                 if name == 'payload' and descriptor is not None] == [b'PAYLOAD', b'']
@@ -280,7 +280,7 @@ def test_custom_reader_exceptions_are_not_retried_and_streams_close(tmp_path, op
             with pytest.raises(RuntimeError) as caught:
                 writer.write_arrow(data)
         assert caught.value is failure
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         assert factory.opened == factory.closed
         expected = (RuntimeError, 'one-time committing') if operation == 'close' else (
             ValueError, 'cannot be reused')
@@ -317,7 +317,7 @@ def test_reader_factory_replacement_clear_and_native_rows(tmp_path):
         writer.with_blob_uri_reader_factory(factory)
         writer.write_row(GenericRow([
             2, BlobDescriptor('custom://source', 6, 7).serialize(), None], table.fields))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
         assert factory.opened == factory.closed == ['custom://source']
         assert _read(table, True, True) == [{'id': 2, 'large': b'PAYLOAD', 'small': None}]
@@ -342,7 +342,7 @@ def test_managed_blob_copies_use_the_configured_reader_factory(tmp_path, mode):
         writer.write_arrow(_input(table, values))
         messages = writer.prepare_commit()
         commit.commit(messages)
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         if mode == 'pending':
             import pyarrow.parquet as pq
             from pypaimon.table.row.blob import Blob

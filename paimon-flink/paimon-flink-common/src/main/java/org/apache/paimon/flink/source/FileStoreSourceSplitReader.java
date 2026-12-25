@@ -20,7 +20,6 @@ package org.apache.paimon.flink.source;
 
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.FlinkRowData;
-import org.apache.paimon.flink.FlinkRowDataWithBlob;
 import org.apache.paimon.flink.source.metrics.FileStoreSourceReaderMetrics;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReader.RecordIterator;
@@ -28,7 +27,6 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.Splits;
 import org.apache.paimon.table.source.TableRead;
-import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pool;
 
@@ -49,12 +47,13 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** The {@link SplitReader} implementation for the file store source. */
 public class FileStoreSourceSplitReader
@@ -78,23 +77,38 @@ public class FileStoreSourceSplitReader
     private boolean paused;
     private final AtomicBoolean wakeup;
     private final FileStoreSourceReaderMetrics metrics;
-    private final boolean blobAsDescriptor;
+    private final FlinkRowData.Factory rowFactory;
+    private final int maxRecordsPerPoll;
+
+    @Nullable private FlinkRecordsWithSplitIds budgetedBatch;
 
     public FileStoreSourceSplitReader(
             TableRead tableRead,
             @Nullable RecordLimiter limiter,
             FileStoreSourceReaderMetrics metrics,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor) {
+        this(tableRead, limiter, metrics, readType, blobAsDescriptor, 0);
+    }
+
+    public FileStoreSourceSplitReader(
+            TableRead tableRead,
+            @Nullable RecordLimiter limiter,
+            FileStoreSourceReaderMetrics metrics,
+            RowType readType,
+            boolean blobAsDescriptor,
+            int maxRecordsPerPoll) {
+        checkArgument(maxRecordsPerPoll >= 0, "scan.max-records-per-poll must not be negative.");
         this.tableRead = tableRead;
         this.limiter = limiter;
         this.splits = new LinkedList<>();
         this.pool = new Pool<>(1);
-        this.pool.add(new FileStoreRecordIterator(readType));
+        this.pool.add(new FileStoreRecordIterator());
         this.paused = false;
         this.metrics = metrics;
         this.wakeup = new AtomicBoolean(false);
-        this.blobAsDescriptor = blobAsDescriptor;
+        this.rowFactory = new FlinkRowData.Factory(readType, blobAsDescriptor);
+        this.maxRecordsPerPoll = maxRecordsPerPoll;
     }
 
     @Override
@@ -127,7 +141,13 @@ public class FileStoreSourceSplitReader
             pool.recycler().recycle(iterator);
             return finishSplit();
         }
-        return FlinkRecordsWithSplitIds.forRecords(currentSplitId, iterator.replace(nextBatch));
+        FlinkRecordsWithSplitIds records =
+                FlinkRecordsWithSplitIds.forRecords(
+                        currentSplitId, iterator.replace(nextBatch), maxRecordsPerPoll);
+        if (maxRecordsPerPoll > 0) {
+            budgetedBatch = records;
+        }
+        return records;
     }
 
     private boolean reachLimit() {
@@ -193,6 +213,10 @@ public class FileStoreSourceSplitReader
     @Override
     public void close() throws Exception {
         try {
+            if (budgetedBatch != null) {
+                budgetedBatch.recycle();
+                budgetedBatch = null;
+            }
             if (currentFirstBatch != null) {
                 try {
                     currentFirstBatch.releaseBatch();
@@ -280,21 +304,6 @@ public class FileStoreSourceSplitReader
 
         private final MutableRecordAndPosition<RowData> recordAndPosition =
                 new MutableRecordAndPosition<>();
-        private final Set<Integer> blobFields;
-
-        private FileStoreRecordIterator(@Nullable RowType rowType) {
-            this.blobFields = rowType == null ? Collections.emptySet() : blobFieldIndexes(rowType);
-        }
-
-        private Set<Integer> blobFieldIndexes(RowType rowType) {
-            Set<Integer> result = new HashSet<>();
-            for (int i = 0; i < rowType.getFieldCount(); i++) {
-                if (BlobType.isBlobFileField(rowType.getTypeAt(i))) {
-                    result.add(i);
-                }
-            }
-            return result;
-        }
 
         public FileStoreRecordIterator replace(RecordIterator<InternalRow> iterator) {
             this.iterator = iterator;
@@ -318,10 +327,7 @@ public class FileStoreSourceSplitReader
                 return null;
             }
 
-            recordAndPosition.setNext(
-                    blobFields.isEmpty()
-                            ? new FlinkRowData(row)
-                            : new FlinkRowDataWithBlob(row, blobFields, blobAsDescriptor));
+            recordAndPosition.setNext(rowFactory.create(row));
             currentNumRead++;
             if (limiter != null) {
                 limiter.increment();

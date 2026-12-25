@@ -57,7 +57,9 @@ def native_rest_catalog(tmp_path):
         config=ConfigResponse(defaults={'prefix': 'native-test'}), warehouse='warehouse')
     server.start()
     try:
+        from pypaimon.execution.native.runtime import native_runtime_available
         catalog = CatalogFactory.create({
+            'native.enabled': native_runtime_available(),
             'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
             'token.provider': 'bear', 'token': token, 'data-token.enabled': 'false'})
         catalog.create_database('default', True)
@@ -99,6 +101,8 @@ def pytest_configure(config):
         "markers", "native_plan: exercise the released Rust runtime in Native CI")
     config.addinivalue_line(
         "markers", "execution_defaults: exercise product defaults without CI backend overrides")
+    config.addinivalue_line(
+        "markers", "mixed_execution: choose backends independently in execution protocol tests")
     config.addinivalue_line(
         "markers", "python_write: keep Python writer assertions on the Python lane")
     config.addinivalue_line(
@@ -226,18 +230,40 @@ def pytest_collection_modifyitems(config, items):
         config.hook.pytest_deselected(items=deselected)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def catalog_execution_default():
+    # unittest.setUpClass may open a catalog before function fixtures run.
+    from pypaimon.common.options.config import CatalogOptions
+    from pypaimon.common.options.config_options import ConfigOptions
+    default = CatalogOptions.NATIVE_ENABLED
+    if os.environ.get(_EXECUTION_ENV) == "python":
+        CatalogOptions.NATIVE_ENABLED = ConfigOptions.key("native.enabled").boolean_type().default_value(False)
+    try:
+        yield default
+    finally:
+        CatalogOptions.NATIVE_ENABLED = default
+
+
 @pytest.fixture(autouse=True)
-def enable_native_backends(request, monkeypatch):
+def enable_native_backends(request, monkeypatch, catalog_execution_default):
     global _force_native_for_test, _force_native_read_for_test
     global _force_native_write_for_test, _force_native_commit_for_test
     global _force_native_update_for_test
     if request.node.get_closest_marker("execution_defaults") is not None:
+        from pypaimon.common.options.config import CatalogOptions
+        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", catalog_execution_default)
         yield
         return
     python_plan = request.node.get_closest_marker("python_plan") is not None
     python_read = request.node.get_closest_marker("python_read") is not None
     python_write = request.node.get_closest_marker("python_write") is not None
     python_commit = request.node.get_closest_marker("python_commit") is not None
+    if python_plan or python_read or python_write or python_commit:
+        # Python hooks must be selected before the catalog constructs its tables.
+        from pypaimon.common.options.config import CatalogOptions
+        from pypaimon.common.options.config_options import ConfigOptions
+        python_default = ConfigOptions.key("native.enabled").boolean_type().default_value(False)
+        monkeypatch.setattr(CatalogOptions, "NATIVE_ENABLED", python_default)
     # request.path requires pytest 7; Python 3.6 uses pytest 6.
     native_plan_test = os.path.basename(request.node.location[0]) in (
         "native_plan_test.py", "native_plan_integration_test.py",
@@ -251,34 +277,35 @@ def enable_native_backends(request, monkeypatch):
     from pypaimon.common.options.core_options import CoreOptions
 
     python_execution = os.environ.get(_EXECUTION_ENV) == "python"
-    if python_execution or python_plan:
-        original_plan = CoreOptions.native_plan_enabled
+    # Backend tests exercise combinations such as a Python writer and a Rust committer.
+    # Keep the per-stage switches local to those tests. Product defaults are tested
+    # separately with execution_defaults, including tables carrying old options.
+    mixed = (python_plan or python_read or python_write or python_commit
+             or request.node.get_closest_marker("native_plan") is not None
+             or request.node.get_closest_marker("mixed_execution") is not None)
 
-        def plan_enabled(self, default=None):
-            return original_plan(self, False if default is None else default)
+    def select_backend(stage, key, python_only):
+        if not mixed and not python_execution:
+            return
+        from pypaimon.common.options.config_options import ConfigOptions
+        option = ConfigOptions.key(key).boolean_type().default_value(False)
+        original = getattr(CoreOptions, "native_" + stage + "_enabled")
 
-        monkeypatch.setattr(CoreOptions, "native_plan_enabled", plan_enabled)
-    if python_execution or python_plan or python_read:
-        original_read = CoreOptions.native_read_enabled
+        def enabled(self, default=None):
+            if mixed and self.options.contains(option):
+                return self.options.get(option)
+            if python_only:
+                return False
+            if python_execution and self._native_execution is None:
+                return False
+            return original(self, default)
 
-        def read_enabled(self, default=None):
-            return original_read(self, False if default is None else default)
+        monkeypatch.setattr(CoreOptions, "native_" + stage + "_enabled", enabled)
 
-        monkeypatch.setattr(CoreOptions, "native_read_enabled", read_enabled)
-    if python_execution or python_write:
-        original_write = CoreOptions.native_write_enabled
-
-        def write_enabled(self, default=None):
-            return original_write(self, False if default is None else default)
-
-        monkeypatch.setattr(CoreOptions, "native_write_enabled", write_enabled)
-    if python_execution or python_commit:
-        original_commit = CoreOptions.native_commit_enabled
-
-        def commit_enabled(self, default=None):
-            return original_commit(self, False if default is None else default)
-
-        monkeypatch.setattr(CoreOptions, "native_commit_enabled", commit_enabled)
+    select_backend("plan", "scan.native-plan.enabled", python_plan)
+    select_backend("read", "read.native.enabled", python_plan or python_read)
+    select_backend("write", "write.native.enabled", python_write)
+    select_backend("commit", "commit.native.enabled", python_commit)
     _force_native_for_test = force_plan
     _force_native_read_for_test = force_read
     _force_native_write_for_test = force_write

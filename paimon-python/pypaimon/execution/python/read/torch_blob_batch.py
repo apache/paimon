@@ -62,14 +62,21 @@ def _references(table, name, file, ranges):
         reader.close()
 
 
-def _payloads(read, files, name, parallelism):
+def _payloads(read, files, name, parallelism, session):
+    from pypaimon.common.file_io import FileIO
+
     table = read.table
     budget = read._MAX_TOTAL_BLOB_WORKERS
     workers = min(budget, len(files), read._resolve_parallelism(None, len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
-        return dict(zip(ids, table.file_io.read_blobs_concurrent(blobs, limit)))
+        fetch_blobs = table.file_io.read_blobs_concurrent
+        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+            values = fetch_blobs(blobs, limit, _session=session)
+        else:
+            values = fetch_blobs(blobs, limit)
+        return dict(zip(ids, values))
 
     def one_file(pair):
         return fetch(_references(table, name, *pair), read._cap_blob_parallelism(workers, parallelism))
@@ -85,8 +92,10 @@ def _payloads(read, files, name, parallelism):
         return fetch([ref for part in parts for ref in part], budget)
 
 
-def try_read_blob_batch(read, splits, row_ids, name, parallelism):
+def try_read_blob_batch(dataset, splits, row_ids, name):
     """Return ordered rows or None when the general merge path is required."""
+    read = dataset.table_read
+    parallelism = dataset._blob_parallelism
     options = read.table.options
     fields = read.read_type
     if (read.output_projection is not None
@@ -108,7 +117,7 @@ def try_read_blob_batch(read, splits, row_ids, name, parallelism):
     # and physical row IDs. Neither side needs the other's result to start.
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(id_read.to_arrow, splits, blob_parallelism=parallelism)
-        payloads = _payloads(read, files, name, parallelism or 1)
+        payloads = _payloads(read, files, name, parallelism or 1, dataset._range_session())
         records = pending.result().to_pylist()
 
     by_id = {row[key]: row for row in records}

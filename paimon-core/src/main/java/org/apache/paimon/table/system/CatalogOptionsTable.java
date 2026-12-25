@@ -18,6 +18,8 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -75,6 +77,11 @@ public class CatalogOptionsTable implements ReadonlyTable {
     @Override
     public String name() {
         return CATALOG_OPTIONS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return Identifier.create(Catalog.SYSTEM_DATABASE_NAME, name());
     }
 
     /** Returns the row type of this table. */

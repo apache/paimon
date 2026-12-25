@@ -31,11 +31,34 @@ from pypaimon.execution.native.table import _native_table
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 
 
 pytestmark = pytest.mark.native_plan
 native_required = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust required')
+
+
+@native_required
+@pytest.mark.parametrize('shared', ['true', 'false'])
+def test_native_filesystem_uses_configured_disk_cache(tmp_path, shared):
+    directory = tmp_path / 'cache'
+    catalog = CatalogFactory.create({
+        'warehouse': str(tmp_path / 'warehouse'), 'local-cache.enabled': 'true',
+        'local-cache.dir': str(directory), 'local-cache.shared': shared,
+        'local-cache.max-size': '16 mb', 'local-cache.whitelist': '*'})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = catalog.get_table('default.t')
+    native = _native_table(table)
+    assert native is not None
+    prefix = 'paimon-shared-local-cache-' if shared == 'true' else 'paimon-local-cache-'
+    native_directory, = directory.glob(prefix + '*')
+    marker = native_directory / 'native-block'
+    marker.write_bytes(b'native')
+    from pypaimon.filesystem.caching_file_io import LocalDiskCacheManager
+    cache = LocalDiskCacheManager(str(directory), 1)
+    cache._evict()
+    assert marker.read_bytes() == b'native'
 
 
 def _append(table, sample_id):
@@ -53,14 +76,14 @@ def _append(table, sample_id):
 
 
 @pytest.fixture
-def source(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def source(tmp_path, request):
+    catalog = CatalogFactory.create({
+        'warehouse': str(tmp_path), 'native.enabled': getattr(request, 'param', True)})
     catalog.create_database('d', True)
     catalog.create_table('d.t', Schema(fields=[
         DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))
     ], options={'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-                'file.format': 'parquet', 'read.native.enabled': 'true',
-                'scan.native-plan.enabled': 'true'}), False)
+                'file.format': 'parquet'}), False)
     table = catalog.get_table('d.t')
     _append(table, 1)
     return table
@@ -82,13 +105,22 @@ def _read(table, descriptors=False, predicate=None):
 
 @native_required
 @pytest.mark.parametrize('predicate', [None, 'id = 1'])
+@pytest.mark.parametrize('source', [True, False], indirect=True)
 def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate):
     from pypaimon_rust.datafusion import Table
     create = Mock(wraps=Table.from_resolved_schema)
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         for _ in range(2):
-            assert _read(source, predicate=predicate) == (1, [{'id': 1, 'payload': b'image-1'}])
-    assert create.call_count == 1
+            if isinstance(source, RustTable):
+                assert _read(source, predicate=predicate) == (1, [{'id': 1, 'payload': b'image-1'}])
+            else:
+                builder = source.copy({}).new_read_builder()
+                if predicate is not None:
+                    builder.with_filter(predicate)
+                plan = builder.new_scan().plan()
+                assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [
+                    {'id': 1, 'payload': b'image-1'}]
+    create.assert_not_called()
 
 
 @pytest.mark.parametrize('path', ['file:///tmp/native-cache-table', 'oss://bucket/native-cache-table'])
@@ -97,7 +129,7 @@ def test_explicit_storage_binding_reuses_and_rotates_credentials(path, impl):
     options = Options({'fs.oss.endpoint': 'https://oss.example.invalid',
                        'fs.oss.accessKeyId': 'test-ak', 'fs.oss.accessKeySecret': 'test-sk',
                        'fs.oss.securityToken': 'test-token', 'fs.oss.impl': impl})
-    table = FileStoreTable(LocalFileIO(catalog_options=options), Identifier('d', 't'), path, TableSchema())
+    table = RustTable(LocalFileIO(catalog_options=options), Identifier('d', 't'), path, TableSchema())
     create = Mock(side_effect=lambda *args, **kwargs: object())
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         first = _native_table(table)
@@ -163,7 +195,7 @@ def test_warm_table_does_not_authorize_caller_supplied_query_auth(source):
 
 @pytest.mark.parametrize('changed', ['path', 'identifier', 'schema', 'options', 'file_io'])
 def test_resolved_table_identity_changes_invalidate_cache(changed):
-    table = FileStoreTable(LocalFileIO(), Identifier('d', 't'), '/tmp/native-cache-table', TableSchema())
+    table = RustTable(LocalFileIO(), Identifier('d', 't'), '/tmp/native-cache-table', TableSchema())
     create = Mock(side_effect=lambda *args, **kwargs: object())
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         first = _native_table(table)
@@ -188,8 +220,8 @@ def test_resolved_table_identity_changes_invalidate_cache(changed):
     ('oss://bucket/table', {'fs.oss.endpoint': 'endpoint', 'fs.oss.accessKeyId': 'ak'}),
 ])
 def test_implicit_or_unbound_storage_is_not_cached(path, options):
-    table = FileStoreTable(LocalFileIO(catalog_options=Options(options)), Identifier('d', 't'),
-                           path, TableSchema())
+    table = RustTable(LocalFileIO(catalog_options=Options(options)), Identifier('d', 't'),
+                      path, TableSchema())
     create = Mock(side_effect=lambda *args, **kwargs: object())
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         assert _native_table(table) is not _native_table(table)
@@ -208,8 +240,8 @@ def test_windows_absolute_paths_are_cacheable(path):
 def test_jindo_environment_binding_is_not_reused_after_change(monkeypatch):
     options = Options({'fs.oss.endpoint': 'endpoint', 'fs.oss.accessKeyId': 'ak',
                        'fs.oss.accessKeySecret': 'sk', 'fs.oss.impl': 'jindo'})
-    table = FileStoreTable(LocalFileIO(catalog_options=options), Identifier('d', 't'),
-                           'oss://bucket/table', TableSchema())
+    table = RustTable(LocalFileIO(catalog_options=options), Identifier('d', 't'),
+                      'oss://bucket/table', TableSchema())
     create = Mock(side_effect=lambda *args, **kwargs: object())
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         first = _native_table(table)

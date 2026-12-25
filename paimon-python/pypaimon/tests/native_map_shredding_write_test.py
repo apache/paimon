@@ -61,7 +61,8 @@ def _write(table, schema, rows, stream=False):
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativeTableWrite)
     try:
-        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python writer fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Python writer fallback')):
             for row in rows:
                 writer.write_arrow(pa.Table.from_pylist([row], schema=schema))
             messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
@@ -194,7 +195,7 @@ def test_native_map_nested_values_and_sliced_input(tmp_path, mode, value_type, v
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema).slice(1, 3))
         writer.write_row(GenericRow([rows[-1][name] for name in schema.names], table.fields))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()

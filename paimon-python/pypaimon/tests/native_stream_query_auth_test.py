@@ -197,6 +197,26 @@ def test_a_native_frame_keeps_captured_rules_when_python_reads_it_later(source):
     assert _rows(fallback, plan, False) == _rows(builder, plan, True)
 
 
+def test_pinned_incremental_worker_keeps_bounds_and_uses_current_grant(source):
+    import pickle
+
+    plain, table, server, _ = source
+    name = table.identifier.get_full_name()
+    _write(plain, [{'id': 4, 'name': 'dave', 'p': 'a'}])
+    server.table_query_auth_store[name] = AuthTableQueryResponse()
+    selected = table.copy({'incremental-between': '0,2', 'incremental-between-scan-mode': 'delta'})
+    view = selected.pin_read_view()
+    captured = pickle.dumps(view.metadata_reader().pinned_view())
+    _write(plain, [{'id': 5, 'name': 'erin', 'p': 'a'}])
+    server.table_query_auth_store[name] = _policy('GREATER_THAN', 2)
+    restored = pickle.loads(captured).restore(table)
+    builder = restored.new_read_builder().with_projection(['id', 'name'])
+    plan = builder.new_scan().plan()
+    assert plan.snapshot_id == 2
+    rows = builder.new_read().to_arrow(pickle.loads(pickle.dumps(plan.splits()))).to_pylist()
+    assert sorted(rows, key=lambda row: row['id']) == [{'id': 3, 'name': 'CAROL'}, {'id': 4, 'name': 'DAVE'}]
+
+
 def test_combined_timestamp_events_apply_auth_and_masked_filter_before_limit(source):
     plain, table, server, _ = source
     _write(plain, [{'id': 4, 'name': 'dave', 'p': 'a'}])
@@ -262,6 +282,10 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
     if custom_policy == 'instance':
         custom.table_query_auth = lambda options, identifier: lambda select: policy
     selected = table.copy({'scan.native-plan.enabled': 'true'})
+    selected.catalog_environment = custom
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        selected.new_stream_read_builder().with_projection(['id']).new_streaming_scan()
+    selected = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
     selected.catalog_environment = custom
     builder = selected.new_stream_read_builder().with_projection(['id'])
     scan = builder.new_streaming_scan()

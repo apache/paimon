@@ -135,7 +135,7 @@ def _not_null_fields(table, write_cols=None):
     delete_fields = None
     if (table.is_primary_key_table and table.options.merge_engine() == MergeEngine.DEDUPLICATE
             and not table.cross_partition_update):
-        delete_fields = set(table.table_schema.primary_keys + table.options.sequence_field())
+        delete_fields = set(table.primary_keys + table.options.sequence_field())
     return [(field.name, delete_fields is None or field.name in delete_fields)
             for field in table.fields if not field.type.nullable
             and (write_cols is None or field.name in write_cols)]
@@ -146,7 +146,7 @@ def write_value_schema(table, schema):
     if (not table.is_primary_key_table or table.cross_partition_update
             or table.options.merge_engine() != MergeEngine.DEDUPLICATE):
         return schema
-    required = set(table.table_schema.primary_keys + table.options.sequence_field())
+    required = set(table.primary_keys + table.options.sequence_field())
     return pa.schema([field if field.name in required else field.with_nullable(True)
                       for field in schema], metadata=schema.metadata)
 

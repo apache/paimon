@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -97,6 +98,11 @@ public class RowTrackingTable implements DataTable, ReadonlyTable {
     @Override
     public String name() {
         return wrapped.name() + SYSTEM_TABLE_SPLITTER + ROW_TRACKING;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(wrapped, ROW_TRACKING);
     }
 
     @Override

@@ -124,11 +124,12 @@ def test_native_read_preparation_distinguishes_empty_results_from_unsupported(ta
         assert list(execution.read_rows([])) == []
     else:
         assert list(execution.read_batches([], schema)) == []
-    read.table = table
-    if method == 'read_rows':
-        assert execution.read_rows([]) is None
-    else:
-        assert execution.read_batches([], schema) is None
+    with patch.object(read.table.options, 'file_format', return_value='unsupported'):
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            if method == 'read_rows':
+                list(execution.read_rows([]))
+            else:
+                execution.read_batches([], schema)
 
 
 @pytest.mark.parametrize('failure', [False, True])
@@ -173,7 +174,8 @@ def test_native_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(
     execution = NativeTableScan(scan)
     with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('prepare failed')), \
             patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
-        assert getattr(execution, method)() is None
+        with pytest.raises(OSError, match='prepare failed'):
+            getattr(execution, method)()
     assert scan._file_scanner is None
 
 

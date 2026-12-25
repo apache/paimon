@@ -15,13 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, List, Optional
+import re
+from typing import List, Optional
 
+import pyarrow as pa
 import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.read.plan import Plan
 from pypaimon.table.format.format_data_split import FormatDataSplit
+from pypaimon.table.format.format_table import Format
 
 
 def _is_data_file_name(name: str) -> bool:
@@ -45,6 +48,8 @@ def _list_data_files_recursive(
     path: str,
     partition_keys: List[str],
     partition_only_value: bool,
+    default_partition: str,
+    text_format: bool,
     rel_path_parts: Optional[List[str]] = None,
 ) -> List[FormatDataSplit]:
     splits: List[FormatDataSplit] = []
@@ -63,31 +68,32 @@ def _list_data_files_recursive(
         if info.path.startswith("/") or info.path.startswith("file:"):
             full_path = info.path
         if info.type == pafs.FileType.Directory:
-            if _is_reserved_dir_name(name):
+            if _is_reserved_dir_name(name) and not (partition_only_value and name == default_partition):
                 continue
             part_value = name
             if not partition_only_value and "=" in name:
                 part_value = name.split("=", 1)[1]
-            child_parts = rel_path_parts + [part_value]
+            child_parts = rel_path_parts + [None if part_value == default_partition else part_value]
             if len(child_parts) <= len(partition_keys):
                 sub_splits = _list_data_files_recursive(
                     file_io,
                     full_path,
                     partition_keys,
                     partition_only_value,
+                    default_partition,
+                    text_format,
                     child_parts,
                 )
                 splits.extend(sub_splits)
         elif info.type == pafs.FileType.File and _is_data_file_name(name):
             size = getattr(info, "size", None) or 0
-            part_spec: Optional[Dict[str, str]] = None
-            if partition_keys and len(rel_path_parts) >= len(partition_keys):
-                part_spec = dict(
-                    zip(
-                        partition_keys,
-                        rel_path_parts[: len(partition_keys)],
-                    )
-                )
+            # Older writers stopped at the first null key. Keep the prefix
+            # for files such as TEXT that do not store partition columns.
+            part_spec = dict(zip(partition_keys, rel_path_parts)) or None
+            if text_format and part_spec and re.fullmatch(r"data-[0-9a-f]{32}\.txt", name):
+                # Python used to omit the null suffix entirely. In a legacy
+                # writer's directory the marker therefore denotes a literal.
+                part_spec = {key: default_partition if val is None else val for key, val in part_spec.items()}
             splits.append(
                 FormatDataSplit(
                     file_path=full_path,
@@ -98,21 +104,62 @@ def _list_data_files_recursive(
     return splits
 
 
+def _partition_token(value, data_type):
+    try:
+        scalar = pa.scalar(str(value)).cast(data_type)
+    except (ValueError, NotImplementedError):
+        if not (pa.types.is_timestamp(data_type) and data_type.tz):
+            raise
+        # Arrow 6 does not parse numeric UTC offsets.
+        import pandas as pd
+        stamp = pd.Timestamp(value)
+        if stamp.tz is None:
+            raise
+        scalar = pa.scalar(stamp.asm8).cast(data_type)
+    return scalar.value if pa.types.is_timestamp(data_type) else scalar.as_py()
+
+
+def _partition_matches(actual, expected, data_type, recheck, default_partition):
+    if actual is None:
+        # A legacy file can contain the literal string used by a later null
+        # marker. Let the row predicate distinguish the two in that directory.
+        return expected is None or (recheck and str(expected) == default_partition)
+    if expected is None:
+        return False
+    if str(actual) == str(expected):
+        return True
+    if pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
+        return False
+    try:
+        return _partition_token(actual, data_type) == _partition_token(expected, data_type)
+    except (ValueError, TypeError, OverflowError, NotImplementedError):
+        # A failed conversion is insufficient evidence to prune a file.
+        return recheck
+
+
 def plan(self) -> Plan:
-    partition_only_value = self.table.options().get(
-        "format-table.partition-path-only-value", "false"
-    ).lower() == "true"
+    self.table._validate_read_options()
+    default_partition = self.table.partition_default_name()
     splits = _list_data_files_recursive(
         self.table.file_io,
         self.table.location(),
         self.table.partition_keys,
-        partition_only_value,
+        self.table.partition_path_only_value(),
+        default_partition,
+        self.table.format() == Format.TEXT,
     )
     if self.partition_filter:
+        from pypaimon.execution.python.read.format_table_read import _partition_key_types
+        types = _partition_key_types(self.table)
         filtered = []
         for s in splits:
-            match = s.partition and all(
-                str(s.partition.get(k)) == str(v)
+            if s.partition is None:
+                if self.include_unknown_partitions:
+                    filtered.append(s)
+                continue
+            match = all(
+                self.include_unknown_partitions if k not in s.partition else _partition_matches(
+                    s.partition[k], v, types[k], self.include_unknown_partitions, default_partition)
                 for k, v in self.partition_filter.items()
             )
             if match:

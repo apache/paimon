@@ -56,6 +56,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.read.table_read import NativeTableRead
@@ -1371,6 +1372,7 @@ class TestShreddingWrite(unittest.TestCase):
 #    the same code path used by real applications.
 # ===========================================================================
 
+@pytest.mark.mixed_execution
 class TestVariantPaimonTable(unittest.TestCase):
     """End-to-end tests that use the real Paimon Python API.
 
@@ -1382,7 +1384,8 @@ class TestVariantPaimonTable(unittest.TestCase):
     def setUpClass(cls):
         cls.tmpdir = tempfile.mkdtemp()
         warehouse = os.path.join(cls.tmpdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': warehouse})
+        cls.catalog = CatalogFactory.create({
+            'warehouse': warehouse, 'native.enabled': _native_variant_projection_available()})
         cls.catalog.create_database('default', True)
 
     @classmethod
@@ -1438,7 +1441,9 @@ class TestVariantPaimonTable(unittest.TestCase):
                 commit.close()
 
                 projection = {'ratio': "try_variant_get(payload, '$.ratio', 'float')"}
-                builder = table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(projection)
+                python = CatalogFactory.create({
+                    'warehouse': os.path.join(self.tmpdir, 'warehouse'), 'native.enabled': False})
+                builder = python.get_table(identifier).new_read_builder().with_projection(projection)
                 splits = builder.new_scan().plan().splits()
                 self.assertTrue(splits)
                 read = builder.new_read()
@@ -1450,16 +1455,10 @@ class TestVariantPaimonTable(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
                     list(dataset)
 
-                builder = table.copy({'read.native.enabled': 'true'}).new_read_builder().with_projection(projection)
-                read = builder.new_read()
-                with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False):
-                    with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
-                        read.to_torch(splits, streaming=False)
-                    dataset = read.to_torch(splits, streaming=True)
-                    with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
-                        list(dataset)
-
                 if _native_variant_projection_available():
+                    builder = table.new_read_builder().with_projection(projection)
+                    splits = builder.new_scan().plan().splits()
+                    read = builder.new_read()
                     self.assertEqual(read.to_torch(splits, streaming=False)[0], {'ratio': 1.25})
                     self.assertEqual(list(read.to_torch(splits, streaming=True)), [{'ratio': 1.25}])
 
@@ -1678,7 +1677,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
             self.assertEqual(type(writer).__name__,
-                             'NativeBatchTableWrite' if native and not shredded else 'BatchTableWrite')
+                             'NativeBatchTableWrite' if native else 'BatchTableWrite')
             commit = builder.new_commit()
             try:
                 for start in range(0, len(gvs), 3):

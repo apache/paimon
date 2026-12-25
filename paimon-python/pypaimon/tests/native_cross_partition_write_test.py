@@ -100,7 +100,7 @@ def test_cross_partition_engines_rebuild_full_primary_keys(
         assert isinstance(writer, NativeTableWrite)
         try:
             writer.write_arrow_batch(_batch(data))
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
             messages = writer.prepare_commit()
             # Global index is rebuilt from data, not the HASH index of local dynamic buckets.
             assert all(not m.index_adds and not m.index_deletes for m in messages)
@@ -134,7 +134,7 @@ def test_cross_partition_historical_writer_restores_latest_locations(
         assert isinstance(writer, NativeTableWrite)
         try:
             writer.write_arrow_batch(_batch(data))
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
             _commit(commit, writer.prepare_commit(), native_commit)
         finally:
             writer.close()
@@ -189,7 +189,7 @@ def test_cross_partition_rowkind_and_row_input(tmp_path):
         writer.write_arrow_batch(_batch([
             ('x', 'b', 1, 20, '+U'), ('x', 'a', 1, 30, '+U'),
             ('x', 'a', 2, 40, '+I'), ('x', 'b', 2, 50, '-D')], True))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -211,7 +211,7 @@ def test_cross_partition_internal_row_kinds_and_migration_deletes(tmp_path):
             (['x', 'b', 1, 40], RowKind.DELETE),
         ]:
             writer.write_row(GenericRow(values, table.fields, kind))
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()

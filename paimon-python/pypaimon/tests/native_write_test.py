@@ -18,6 +18,8 @@
 
 from unittest.mock import Mock, patch
 
+import sys
+
 import pyarrow as pa
 import pytest
 
@@ -59,14 +61,14 @@ def _rows(table):
 
 @pytest.mark.execution_defaults
 def test_native_write_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_write_enabled()
-    assert not CoreOptions(Options({'write.native.enabled': 'false'})).native_write_enabled()
+    assert CoreOptions(Options({})).native_write_enabled() == (sys.version_info >= (3, 10))
+    assert not CoreOptions(Options({'native.enabled': 'false'})).native_write_enabled()
 
 
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('sequence', ['missing', 'id,id', 'id,,pt'])
 def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequence):
-    table = _table(tmp_path, primary_key=True, table_options={'sequence.field': sequence})
+    table = _table(tmp_path, primary_key=True).copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
     # A usable native backend must not bypass validation. This also runs when
@@ -158,8 +160,9 @@ def test_native_vector_write_preserves_slices_and_nulls(
     ], schema=schema).slice(1)
     try:
         assert isinstance(writer, NativeTableWrite)
-        assert writer._python_writer is None
-        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Vector fallback')):
+        assert writer._native_writer is not None
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Vector fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
         commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -171,7 +174,7 @@ def test_native_vector_write_preserves_slices_and_nulls(
 
 @requires_native
 @pytest.mark.parametrize('streaming', [False, True])
-def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_catalog, streaming):
+def test_native_vortex_vector_write(native_rest_catalog, streaming):
     schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
     native_rest_catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
         'write.native.enabled': 'true', 'row-tracking.enabled': 'true',
@@ -181,8 +184,19 @@ def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert not isinstance(writer, NativeTableWrite)
-        assert table.snapshot_manager().get_latest_snapshot() is None
+        assert isinstance(writer, NativeTableWrite)
+        data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Vortex fallback')):
+            writer.write_arrow(data)
+        messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
+        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
+        commit = builder.new_commit()
+        try:
+            commit.commit(messages, 7) if streaming else commit.commit(messages)
+        finally:
+            commit.close()
+        assert _rows(table) == data.to_pylist()
     finally:
         writer.close()
 
@@ -226,8 +240,7 @@ def test_escaped_partition_file_path_and_abort(tmp_path, native_rest_catalog, di
 
 
 @requires_native
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.execution_defaults
 def test_escaped_partition_native_write_is_readable_by_python(tmp_path):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -238,7 +251,8 @@ def test_escaped_partition_native_write_is_readable_by_python(tmp_path):
         builder.new_commit().commit(messages)
     finally:
         writer.close()
-    assert _rows(table) == [{'id': 1, 'pt': 'a/b'}]
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    assert _rows(catalog.get_table('default.t')) == [{'id': 1, 'pt': 'a/b'}]
 
 
 @requires_native
@@ -386,12 +400,12 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
     writer = builder.new_write()
     try:
         assert writer.with_write_type(['pt', 'id']) is writer
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         partial = pa.schema([PyarrowFieldParser.from_paimon_schema(table.fields).field(name)
                              for name in ['pt', 'id']])
         data = pa.table({'pt': ['b', 'a', None], 'id': [1, 2, 3]}, schema=partial)
-        with patch.object(NativeTableWrite, '_switch_to_python',
-                          side_effect=AssertionError('Partial write fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Partial write fallback')):
             if input_kind == 'arrow':
                 writer.write_arrow(data)
             elif input_kind == 'full-arrow':
@@ -475,8 +489,8 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
         writer.close()
     writer = builder.new_write().with_write_type(['payload'])
     try:
-        with patch.object(NativeTableWrite, '_switch_to_python',
-                          side_effect=AssertionError('Blob-only write fallback')):
+        with patch('pypaimon.write.backend_dispatch.create_python_write',
+                   side_effect=AssertionError('Blob-only write fallback')):
             writer.write_arrow(pa.table(
                 {'payload': [b'first', None, b'third']},
                 schema=pa.schema([schema.field('payload')]),
@@ -501,7 +515,7 @@ def test_primary_key_full_write_type_keeps_native_writer(tmp_path, streaming):
     writer = builder.new_write()
     try:
         assert writer.with_write_type(table.field_names) is writer
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
         writer.write_arrow_batch(_batch([1], ['a']))
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
         commit = builder.new_commit()
@@ -521,7 +535,7 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
     writer = builder.new_write()
     assert isinstance(writer, NativeTableWrite)
     assert writer.with_blob_uri_reader_factory(None) is writer
-    assert writer._python_writer is None
+    assert writer._native_writer is not None
     writer.write_arrow_batch(_batch([1], ['a']))
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()
@@ -537,14 +551,13 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
 
 
 @requires_native
-def test_unavailable_native_writer_falls_back_before_table_reconstruction(tmp_path):
+def test_unavailable_native_writer_fails_before_table_reconstruction(tmp_path):
     table = _table(tmp_path)
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=False), \
             patch('pypaimon.execution.native.write.native_write.create_native_write_table',
                   side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            table.new_batch_write_builder().new_write()
 
 
 @requires_native
@@ -567,25 +580,29 @@ def test_custom_prefix_uses_native_writer(tmp_path, primary_key):
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
 
 
-def test_external_data_paths_fall_back_before_native_write(tmp_path):
+@requires_native
+def test_native_write_with_external_data_paths(tmp_path):
     table = _table(tmp_path).copy({
         'data-file.external-paths': 'file://' + str(tmp_path / 'external')})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()
 
 
-def test_unsupported_primary_key_write_falls_back_before_native_reconstruction(tmp_path):
+@requires_native
+def test_native_write_with_unused_changelog_format(tmp_path):
     table = _table(tmp_path, primary_key=True).copy({'changelog-file.format': 'orc'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()
 
 
 @requires_native
@@ -602,24 +619,28 @@ def test_native_write_validates_input_schema_before_writing(tmp_path):
 
 
 @pytest.mark.parametrize('engine', ['partial-update', 'aggregation'])
-def test_deletion_vectors_with_merge_engine_fall_back(tmp_path, engine):
+@requires_native
+def test_native_write_with_deletion_vectors_and_merge_engine(tmp_path, engine):
     table = _table(tmp_path).copy({
         'deletion-vectors.enabled': 'true', 'merge-engine': engine})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()
 
 
-def test_data_evolution_row_sidecar_falls_back_before_native_write(tmp_path):
+@requires_native
+def test_native_write_with_data_evolution_row_sidecar(tmp_path):
     table = _table(tmp_path).copy({
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'data-evolution.row-sidecar.enabled': 'true'})
-    with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write_table',
-                  side_effect=AssertionError('must not reconstruct')):
-        writer = table.new_batch_write_builder().new_write()
-    assert not isinstance(writer, NativeTableWrite)
-    writer.close()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow_batch(_batch([1], ['a']))
+        assert writer.prepare_commit()
+    finally:
+        writer.close()

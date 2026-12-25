@@ -164,7 +164,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', False)
-    options = {'file.format': 'parquet', 'deletion-vectors.enabled': 'true',
+    options = {'file.format': 'parquet', 'deletion-vectors.enabled': 'true', 'write-only': 'true',
                'deletion-vectors.merge-on-read': 'true', 'scan.native-plan.enabled': 'false',
                'read.batch-size': str(batch_size)}
     if mode != 'append':
@@ -233,11 +233,10 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
 def _write_timestamp_table(tmp_path, monkeypatch, data, native):
     from functools import partial
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
-        'file.format': 'parquet', 'scan.native-plan.enabled': str(native).lower(),
-        'read.native.enabled': str(native).lower(),
+        'file.format': 'parquet',
     }), False)
     table = catalog.get_table('default.t')
     # Arrow 6 defaults to Parquet 1.0, which cannot store these nanosecond values.
@@ -287,6 +286,7 @@ def scalar_predicate_table(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.parametrize('row_filter', [False, True])
+@pytest.mark.python_read
 def test_read_arrow_scalar_literals(scalar_predicate_table, row_filter):
     table, data, stats = scalar_predicate_table
     pb = table.new_read_builder().new_predicate_builder()
@@ -320,6 +320,7 @@ def test_read_arrow_scalar_literals(scalar_predicate_table, row_filter):
 
 
 @pytest.mark.parametrize('row_filter', [False, True])
+@pytest.mark.python_read
 def test_read_timestamp_scalar_literals(scalar_predicate_table, row_filter):
     table, data, stats = scalar_predicate_table
     pb = table.new_read_builder().new_predicate_builder()

@@ -74,7 +74,7 @@ def _write(table, rows):
         writer.write_arrow(pa.Table.from_pylist(
             rows, schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
-        assert writer._python_writer is None
+        assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()

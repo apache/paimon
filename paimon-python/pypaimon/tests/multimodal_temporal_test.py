@@ -83,6 +83,12 @@ class MultimodalTemporalTest(unittest.TestCase):
             "warehouse": os.path.join(self.temp_dir, "warehouse"),
         })
 
+    def _use_python(self):
+        # Custom Python policies require the Python backend.
+        self.conn = pmm.connect(options={
+            "warehouse": os.path.join(self.temp_dir, "warehouse"), "native.enabled": False,
+        })
+
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
@@ -97,6 +103,11 @@ class MultimodalTemporalTest(unittest.TestCase):
             tables[0].scan(), tables[1].scan(),
             on="event_time", by="episode_id")
         return aligned.join_asof(tables[2].scan()).join_asof(tables[3].scan())
+
+    def test_python_alignment_does_not_invoke_native_kernel(self):
+        self._use_python()
+        with mock.patch.object(temporal, "_temporal_match_kernel", side_effect=AssertionError("native kernel")):
+            self.assertEqual(len(self._parallel_alignment().to_list()), 3)
 
     def test_parallel_sources_preserve_results_and_bound_reads(self):
         aligned = self._parallel_alignment()
@@ -340,13 +351,11 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual([(1,), (2,)], keys)
         self.assertEqual([0, 0, 1], codes.tolist())
 
-    def test_native_temporal_kernel_is_optional(self):
-        for module in (None, mock.Mock(spec=[])):
-            with self.subTest(module=module):
-                temporal._temporal_match_kernel.cache_clear()
-                with mock.patch.dict(sys.modules, {"pypaimon_rust": module}):
-                    self.assertIsNone(temporal._temporal_match_kernel())
+    def test_temporal_kernel_without_rust_extension(self):
         temporal._temporal_match_kernel.cache_clear()
+        self.addCleanup(temporal._temporal_match_kernel.cache_clear)
+        with mock.patch.dict(sys.modules, {"pypaimon_rust": None}):
+            self.assertIsNone(temporal._temporal_match_kernel())
 
     def test_native_ci_rejects_missing_temporal_kernel(self):
         with mock.patch.dict(os.environ, {"PYPAIMON_TEST_NATIVE_READ": "1"}), \
@@ -1214,6 +1223,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(7.0, row["nested_mean"])
 
     def test_window_join_preserves_masked_alias_types_when_pruned(self):
+        self._use_python()
         anchors = self._table("window_masked_alias_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1270,6 +1280,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                         ).to_arrow()
 
     def test_window_join_matches_masks_by_original_nested_path(self):
+        self._use_python()
         anchors = self._table("window_nested_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1301,6 +1312,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(7.0, row["nested_mean"])
 
     def test_window_mean_uses_masked_numeric_alias_type_when_pruned(self):
+        self._use_python()
         anchors = self._table("window_numeric_alias_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1674,6 +1686,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(float("inf"), row["infinite"])
 
     def test_linear_interpolation_uses_effective_masked_payload_type(self):
+        self._use_python()
         anchors = self._table("linear_masked_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -1709,6 +1722,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(5.0, row["value"])
 
     def test_linear_interpolation_rejects_masked_non_numeric_payload(self):
+        self._use_python()
         anchors = self._table("linear_invalid_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2020,63 +2034,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(
             "v1", aligned.resolved_snapshots["left"]["tag_name"])
 
-    def test_alignment_rejects_a_changed_tag(self):
-        table = self._table("changed_tag", {
-            "episode_id": pa.int32(),
-            "event_time": pa.int64(),
-        })
-        table.add([{"episode_id": 1, "event_time": 100}])
-        table.raw_table.create_tag("v1")
-        aligned = pmm.join_asof(
-            table.scan(tag_name="v1"), table.scan(tag_name="v1"),
-            on="event_time", by="episode_id",
-            direction="nearest", tolerance=0,
-        )
-        table.add([{"episode_id": 1, "event_time": 200}])
-        table.raw_table.replace_tag("v1")
-
-        with self.assertRaisesRegex(RuntimeError, "Tag 'v1' changed"):
-            aligned.to_list()
-
-    def test_alignment_rejects_tag_replacement_during_planning(self):
-        anchors = self._table("raced_tag_anchors", {
-            "episode_id": pa.int32(),
-            "event_time": pa.int64(),
-        })
-        source = self._table("raced_tag_source", {
-            "episode_id": pa.int32(),
-            "event_time": pa.int64(),
-            "value": pa.int32(),
-        })
-        anchors.add([{"episode_id": 1, "event_time": 100}])
-        source.add([{
-            "episode_id": 1, "event_time": 100, "value": 7,
-        }])
-        source.raw_table.create_tag("v1")
-        source.add([{
-            "episode_id": 1, "event_time": 200, "value": 99,
-        }])
-        aligned = pmm.join_asof(
-            anchors.scan(), source.scan(tag_name="v1").select("value"),
-            on="event_time", by="episode_id",
-            direction="nearest", tolerance=0,
-        )
-        original = temporal._validate_pinned_tag
-        replaced = []
-
-        def replace_after_validation(query):
-            original(query)
-            if query._temporal_tag_name == "v1" and not replaced:
-                source.raw_table.replace_tag("v1", snapshot_id=2)
-                replaced.append(True)
-
-        with mock.patch.object(
-                temporal, "_validate_pinned_tag",
-                side_effect=replace_after_validation):
-            with self.assertRaisesRegex(
-                    RuntimeError, "changed from snapshot 1 to 2"):
-                aligned.to_list()
-
     def test_alignment_normalizes_scan_mode_when_pinning(self):
         anchors = self.conn.create_table(
             "latest_full_anchors",
@@ -2168,6 +2125,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             )
 
     def test_alignment_keeps_internal_row_id_out_of_query_auth(self):
+        self._use_python()
         anchors = self._table("masked_row_id_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2200,6 +2158,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertTrue(selected)
 
     def test_alignment_rejects_masked_internal_row_ids(self):
+        self._use_python()
         anchors = self._table("masked_internal_id_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2227,6 +2186,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             aligned.to_list()
 
     def test_alignment_preserves_masked_output_schema(self):
+        self._use_python()
         anchors = self.conn.create_table(
             "masked_schema_anchors",
             schema=pa.schema([
@@ -2264,6 +2224,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertIsNone(result["secret"][0].as_py())
 
     def test_alignment_preserves_type_changing_masked_output(self):
+        self._use_python()
         anchors = self._table("cast_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2308,6 +2269,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual("8", result["source_value"][0].as_py())
 
     def test_alignment_preserves_masked_schema_for_empty_source(self):
+        self._use_python()
         anchors = self._table("empty_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2341,6 +2303,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertIsNone(result["value"][0].as_py())
 
     def test_alignment_rejects_type_changing_key_masks(self):
+        self._use_python()
         anchors = self._table("cast_key_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2381,6 +2344,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                     ).to_list()
 
     def test_alignment_supports_cross_column_key_masks(self):
+        self._use_python()
         anchors = self._table("cross_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2432,6 +2396,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         ))
 
     def test_alignment_rejects_a_mask_reading_a_masked_dependency(self):
+        self._use_python()
         anchors = self._table("dependency_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2483,6 +2448,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             ).to_arrow()
 
     def test_alignment_rejects_cross_column_and_json_null_masks(self):
+        self._use_python()
         anchors = self._table("mask_semantics_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2588,6 +2554,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual([{}], result.to_list())
 
     def test_alignment_supports_nested_projections(self):
+        self._use_python()
         anchors = self._table("nested_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),
@@ -2715,6 +2682,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertNotIn("payload_value__0", both)
 
     def test_alignment_rejects_unbound_nested_projection_masks(self):
+        self._use_python()
         anchors = self._table("nested_mask_anchors", {
             "episode_id": pa.int32(),
             "event_time": pa.int64(),

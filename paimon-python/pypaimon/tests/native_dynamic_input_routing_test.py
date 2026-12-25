@@ -129,7 +129,6 @@ def test_native_daft_fixed_and_dynamic_grouped_writes_skip_python_input_executio
         native_rest_catalog, bucket, partitioned):
     daft = pytest.importorskip('daft')
     from pypaimon.daft.daft_paimon import _write_table
-    from pypaimon.write.write_dispatch import NativeTableWrite
 
     table = _table(native_rest_catalog, bucket, partitioned)
     first = {'id': [1, 2], 'value': ['old', 'keep']}
@@ -140,7 +139,7 @@ def test_native_daft_fixed_and_dynamic_grouped_writes_skip_python_input_executio
     with _forbid_python_input_execution(), \
             patch.object(RESTCatalogServer, '_table_query_auth_handle',
                          side_effect=AssertionError('Distributed writes must not request SELECT')) as query, \
-            patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Writer replay')):
+            patch('pypaimon.write.backend_dispatch.create_python_write', side_effect=AssertionError('Writer replay')):
         for rows, mode in [(first, 'append'), (second, 'append'), (overwritten, 'overwrite')]:
             assert _write_table(daft.from_pydict(rows), table, mode).to_pydict()['rows']
         query.assert_not_called()

@@ -413,7 +413,7 @@ them back. A matching numeric snapshot ID alone does not establish that those
 annotations are still valid.
 
 `merge_columns` delegates matching and updates to the standard MERGE executor.
-With a compatible `pypaimon_rust` runtime and `write.native.enabled=true`,
+With a compatible `pypaimon_rust` runtime and `native.enabled=true`,
 supported tables use native MERGE without a separate Python target-key scan.
 Local `add_columns` and `compute_columns` can use the native shard reader and writer
 with the same option; the supplied `fn` still runs in Python. Unsupported native

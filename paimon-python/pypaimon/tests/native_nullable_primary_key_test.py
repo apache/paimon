@@ -71,7 +71,7 @@ def _write(table, rows, native, stream=False, identifier=1, row_input=False):
                       for index, field in enumerate(_SCHEMA)]
             writer.write_arrow(pa.Table.from_arrays(arrays, schema=_SCHEMA))
         if native:
-            assert writer._python_writer is None
+            assert writer._native_writer is not None
         messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
         commit.commit(messages, identifier) if stream else commit.commit(messages)
         return messages
@@ -195,7 +195,7 @@ def test_nullable_scalar_key_distinguishes_null_from_default_value(rest_catalog,
                 writer.write_arrow(pa.Table.from_arrays([
                     pa.array([row[index] for row in values], type=field.type)
                     for index, field in enumerate(input_schema)], schema=input_schema))
-                assert writer._python_writer is None
+                assert writer._native_writer is not None
             else:
                 for row in values:
                     writer.write_row(GenericRow(list(row), table.fields))

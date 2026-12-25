@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -98,7 +99,7 @@ public class AllTablesTable implements ReadonlyTable {
         for (Pair<Table, TableSnapshot> pair : tables) {
             Table table = pair.getKey();
             TableSnapshot snapshot = pair.getValue();
-            Identifier identifier = Identifier.fromString(table.fullName());
+            Identifier identifier = table.identifier();
             Map<String, String> options = table.options();
             rows.add(
                     GenericRow.of(
@@ -132,6 +133,11 @@ public class AllTablesTable implements ReadonlyTable {
     @Override
     public String name() {
         return ALL_TABLES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return Identifier.create(Catalog.SYSTEM_DATABASE_NAME, name());
     }
 
     @Override

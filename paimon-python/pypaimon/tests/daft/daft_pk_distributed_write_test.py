@@ -319,12 +319,11 @@ def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_grouped_pk_writes_use_native_without_python_fallback(
         catalog, monkeypatch, bucket, partitioned, overwrite):
-    from pypaimon.write.write_dispatch import NativeTableWrite
 
-    def reject_fallback(self):
+    def reject_fallback(*args, **kwargs):
         raise AssertionError('Grouped Daft write fell back to Python')
 
-    monkeypatch.setattr(NativeTableWrite, '_switch_to_python', reject_fallback)
+    monkeypatch.setattr('pypaimon.write.backend_dispatch.create_python_write', reject_fallback)
     table = _create_pk_table(catalog, 'native_grouped', partitioned=partitioned, options={
         'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
         'write.native.enabled': 'true', 'read.native.enabled': 'true',

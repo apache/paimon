@@ -27,6 +27,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pyarrow as pa
+import pytest
 
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
@@ -63,7 +64,9 @@ class _OSSCompanionTable:
 
     def __init__(self, table):
         self._table = table
-        self.table_path = "oss://mock-bucket/" + str(table.identifier)
+
+    def location(self):
+        return "oss://mock-bucket/" + str(self._table.identifier)
 
     def copy(self, options):
         return self._table.copy(options)
@@ -87,6 +90,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    @pytest.mark.python_write
     def test_selects_companion_writers_on_create_and_reopen(self):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table

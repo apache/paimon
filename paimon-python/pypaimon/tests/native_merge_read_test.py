@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Native merge capabilities must never bypass Python fallback validation."""
+"""Each backend validates and executes primary-key merge reads independently."""
 
 import sys
 from unittest.mock import patch
@@ -24,11 +24,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import (
-    create_native_write_table, from_native_commit_messages)
+from pypaimon.execution.native.runtime import native_runtime_available
 
 
+pytestmark = pytest.mark.execution_defaults
+native_reader = pytest.mark.skipif(not native_runtime_available(), reason='native reader required')
 _SCHEMA = pa.schema([(name, pa.int64()) for name in ('id', 'seq', 'value')])
 _ADVANCED = {
     'merge-engine': 'partial-update',
@@ -37,19 +37,17 @@ _ADVANCED = {
 }
 
 
-def _table(tmp_path, options=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, options=None, native=True):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
-    opts = {'bucket': '1', 'file.format': 'parquet', 'read.native.enabled': 'true',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false'}
+    opts = {'bucket': '1', 'file.format': 'parquet'}
     opts.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, primary_keys=['id'], options=opts), False)
     return catalog.get_table('default.t')
 
 
-@pytest.mark.native_plan
-@pytest.mark.skipif(not native_runtime_available(), reason='native reader required')
+@native_reader
 @pytest.mark.parametrize('options', [_ADVANCED, {
     'merge-engine': 'partial-update', 'ignore-delete': 'true',
 }])
@@ -59,12 +57,11 @@ def test_native_merge_reads_configurations_outside_python_subset(tmp_path, optio
     # Separate commits require the reader to merge, even if the writer has
     # already combined all rows within each file.
     for seq, value in [(2, 10), (1, 3), (3, 7)]:
-        writer = create_native_write_table(table).new_batch_write_builder().new_write()
+        writer = table.new_batch_write_builder().new_write()
         commit = table.new_batch_write_builder().new_commit()
         try:
             writer.write_arrow(pa.record_batch([[1], [seq], [value]], schema=_SCHEMA))
-            messages = from_native_commit_messages(table, writer.prepare_commit())
-            commit.commit(messages)
+            commit.commit(writer.prepare_commit())
         finally:
             writer.close()
             commit.close()
@@ -87,12 +84,11 @@ def test_native_merge_reads_configurations_outside_python_subset(tmp_path, optio
         {'id': 1, 'seq': 3, 'value': 20 if options is _ADVANCED else 7}]
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_write
+@native_reader
 @pytest.mark.parametrize('backend', ['setup_failure', 'missing_binding'])
 @pytest.mark.parametrize('api', ['arrow', 'streaming', 'iterator'])
 @pytest.mark.parametrize('parallelism', [1, 2])
-def test_unsupported_python_merge_fails_before_raw_split_dispatch(
+def test_native_merge_setup_failure_does_not_dispatch_raw_splits(
         tmp_path, backend, api, parallelism):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -106,11 +102,9 @@ def test_unsupported_python_merge_fails_before_raw_split_dispatch(
         commit.close()
     splits = table.new_read_builder().new_scan().plan().splits()
     assert splits and all(split.raw_convertible for split in splits)
-    # Keep the raw plan: its Python dispatch would bypass the merge reader.
+    # Even raw-convertible splits must not be retried with the Python reader.
     read = table.copy(_ADVANCED).new_read_builder().new_read()
     splits = splits * parallelism
-    for split in splits:
-        split._native_split = object()
     if backend == 'missing_binding':
         failure = patch.dict(sys.modules, {
             'pypaimon_rust': None, 'pypaimon_rust.datafusion': None})
@@ -120,7 +114,8 @@ def test_unsupported_python_merge_fails_before_raw_split_dispatch(
     with failure, patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read'
     ) as dispatch:
-        with pytest.raises(NotImplementedError, match='sequence-group'):
+        message = 'needs the pypaimon-rust extension' if backend == 'missing_binding' else 'native setup failed'
+        with pytest.raises(RuntimeError, match=message):
             if api == 'arrow':
                 read.to_arrow(splits, parallelism=parallelism)
             elif api == 'streaming':
@@ -130,8 +125,7 @@ def test_unsupported_python_merge_fails_before_raw_split_dispatch(
         dispatch.assert_not_called()
 
 
-@pytest.mark.python_read
-@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('native', [False, pytest.param(True, marks=native_reader)])
 @pytest.mark.parametrize('options,match', [
     ({'sequence.field': 'missing'}, 'can not be found'),
     ({'sequence.field': 'seq,seq'}, 'defined repeatedly'),
@@ -140,13 +134,12 @@ def test_unsupported_python_merge_fails_before_raw_split_dispatch(
     ({'sequence.field': 'seq', 'merge-engine': 'first-row'}, 'FIRST_ROW'),
 ])
 def test_invalid_sequence_configuration_is_rejected_before_dispatch(tmp_path, native, options, match):
-    table = _table(tmp_path).copy(dict(options, **{'read.native.enabled': str(native).lower()}))
+    table = _table(tmp_path, native=native).copy(options)
     with pytest.raises(ValueError, match=match):
         table.new_read_builder().new_read()
 
 
-@pytest.mark.python_read
 def test_python_only_reader_retains_eager_merge_validation(tmp_path):
-    table = _table(tmp_path, dict(_ADVANCED, **{'read.native.enabled': 'false'}))
+    table = _table(tmp_path, _ADVANCED, native=False)
     with pytest.raises(NotImplementedError, match='sequence-group'):
         table.new_read_builder().new_read()

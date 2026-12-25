@@ -64,6 +64,7 @@ def read_paimon(
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     _preserve_current_schema: bool = False,
+    _for_merge: bool = False,
     **read_args,
 ) -> "ray.data.Dataset":
     """Read a Paimon table into a Ray Dataset.
@@ -92,7 +93,6 @@ def read_paimon(
 
     from pypaimon.read.datasource.ray_datasource import RayDatasource
     from pypaimon.read.datasource.split_provider import CatalogSplitProvider
-    from pypaimon.schema.data_types import PyarrowFieldParser
 
     if snapshot_id is not None and tag_name is not None:
         raise ValueError(
@@ -114,17 +114,11 @@ def read_paimon(
         tag_name=tag_name,
         dynamic_options=dynamic_options,
         preserve_current_schema=_preserve_current_schema,
+        for_merge=_for_merge,
     )
 
     if not split_provider.splits():
-        schema = PyarrowFieldParser.from_paimon_schema(
-            split_provider.read_type()
-        )
-        output_projection = split_provider.output_projection()
-        if output_projection is not None:
-            from pypaimon.read.table_read import TableRead
-            schema = TableRead._apply_output_projection_to_schema(
-                schema, output_projection)
+        schema = split_provider.arrow_schema()
         import pyarrow
         empty_table = pyarrow.Table.from_arrays(
             [pyarrow.array([], type=field.type) for field in schema],
