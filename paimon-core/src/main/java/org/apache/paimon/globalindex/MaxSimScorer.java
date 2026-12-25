@@ -134,7 +134,7 @@ public final class MaxSimScorer {
     private void checkDimension(int length) {
         if (length != dimension) {
             throw new IllegalArgumentException(
-                    "Query vector dimension mismatch: expected " + length + ", got " + dimension);
+                    "Query vector dimension mismatch: expected " + dimension + ", got " + length);
         }
     }
 

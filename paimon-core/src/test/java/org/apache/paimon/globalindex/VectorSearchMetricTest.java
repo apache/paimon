@@ -171,7 +171,8 @@ class VectorSearchMetricTest {
                                         new GenericArray(
                                                 new Object[] {
                                                     new GenericArray(new float[] {1f, 2f, 3f})
-                                                })));
+                                                })))
+                .withMessage("Query vector dimension mismatch: expected 2, got 3");
     }
 
     @Test
