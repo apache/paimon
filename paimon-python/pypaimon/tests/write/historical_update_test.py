@@ -265,10 +265,10 @@ def test_historical_partial_files_keep_original_field_ids(rest_client, change, o
             if message.check_from_snapshot is not None:
                 assert file.write_cols == ['value']
     if change == 'drop_readd':
-        # Both writer backends publish through the Python committer here.
         # Reject the entire commit, including new rows from upsert/merge.
         before = latest.snapshot_manager().get_latest_snapshot()
-        with pytest.raises(RuntimeError, match='cannot restore a dropped field'):
+        error = ValueError if isinstance(historical, RustTable) else RuntimeError
+        with pytest.raises(error, match='cannot restore a dropped field'):
             _commit(historical, messages)
         assert latest.snapshot_manager().get_latest_snapshot().id == before.id
         assert _rows(latest) == {
