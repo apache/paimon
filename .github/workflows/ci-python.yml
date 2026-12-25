@@ -360,7 +360,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0']
+        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0', '24.0.0', '25.0.0']
     steps:
       - uses: actions/checkout@v6
       - *download-backend
