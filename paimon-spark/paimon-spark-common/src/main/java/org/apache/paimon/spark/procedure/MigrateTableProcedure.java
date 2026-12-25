@@ -96,13 +96,14 @@ public class MigrateTableProcedure extends BaseProcedure {
         int parallelism =
                 args.isNullAt(6) ? Runtime.getRuntime().availableProcessors() : args.getInt(6);
 
-        Identifier sourceTableId = Identifier.fromString(sourceTable);
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        Identifier sourceTableId = sparkCatalog.parseIdentifier(sourceTable);
         Identifier tmpTableId =
-                StringUtils.isEmpty(targetTable)
-                        ? Identifier.fromString(sourceTable + TMP_TBL_SUFFIX)
-                        : Identifier.fromString(targetTable);
-
-        Catalog paimonCatalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
+                sparkCatalog.parseIdentifier(
+                        StringUtils.isEmpty(targetTable)
+                                ? sourceTable + TMP_TBL_SUFFIX
+                                : targetTable);
+        Catalog paimonCatalog = sparkCatalog.paimonCatalog();
 
         Map<String, String> options = ParameterUtils.parseCommaSeparatedKeyValues(properties);
         options.putAll(optionMap);
