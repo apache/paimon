@@ -53,7 +53,7 @@ def _builder(table):
 
 
 @pytest.mark.parametrize('phase', ['routes', 'rank'])
-def test_native_phase_uses_dispatch_without_python_execution(search_table, phase):
+def test_phase_uses_dispatch_without_python_execution(search_table, phase):
     builder = _builder(search_table)
     expected = object()
     target = 'try_native_hybrid_routes' if phase == 'routes' else 'rank_hybrid_results'
@@ -69,7 +69,7 @@ def test_native_phase_uses_dispatch_without_python_execution(search_table, phase
 
 
 @pytest.mark.parametrize('phase', ['routes', 'rank'])
-def test_native_phase_failure_is_not_replayed_in_python(search_table, phase):
+def test_phase_failure_is_not_replayed_in_python(search_table, phase):
     failure = RuntimeError('selected Native phase failed')
     target = 'try_native_hybrid_routes' if phase == 'routes' else 'rank_hybrid_results'
     builder = _builder(search_table)
@@ -84,7 +84,7 @@ def test_native_phase_failure_is_not_replayed_in_python(search_table, phase):
     rank.assert_not_called()
 
 
-def test_native_route_capture_delegates_authorization_to_rust(search_table):
+def test_route_capture_delegates_authorization_to_rust(search_table):
     builder = _builder(search_table.copy({'query-auth.enabled': 'true'}))
     with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_routes',
                side_effect=PermissionError('denied')) as native:
@@ -94,7 +94,7 @@ def test_native_route_capture_delegates_authorization_to_rust(search_table):
 
 
 @pytest.mark.parametrize('captured', [False, True])
-def test_native_routes_keep_public_builders_and_captured_metadata(search_table, captured):
+def test_routes_keep_public_builders_and_captured_metadata(search_table, captured):
     from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
 
     builder = _builder(search_table)

@@ -127,7 +127,7 @@ def test_filtered_ranges_preserve_raw_metric(
 
 
 @unittest.skipUnless(importlib.util.find_spec("paimon_vindex"), "paimon-vindex is not installed")
-class NativeVectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+class VectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
     pa_schema = pa.schema([('embedding', pa.list_(pa.float32()))])
     table_options = {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',

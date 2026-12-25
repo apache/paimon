@@ -3063,7 +3063,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 "subtask_index": [0],
             }), info)
 
-    def test_native_metadata_does_not_require_json_values(self):
+    def test_metadata_does_not_require_json_values(self):
         import pandas as pd
 
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_native_"))

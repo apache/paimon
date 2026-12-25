@@ -138,7 +138,7 @@ def forbid_python_execution():
 
 
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_native_ray_planning_uses_native_metadata_and_input_routing(
+def test_ray_planning_uses_native_metadata_and_input_routing(
         tmp_path, forbid_python_execution, overwrite):
     pytest.importorskip('ray')
     table = _table(tmp_path)
@@ -174,7 +174,7 @@ def test_native_ray_planning_uses_native_metadata_and_input_routing(
     writer.close()
 
 
-def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execution):
+def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execution):
     pytest.importorskip('ray')
     table = _table(tmp_path)
     explicit = PostponeBucketPlan({('existing',): 7})
@@ -194,7 +194,7 @@ def test_native_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python
     writer.close()
 
 
-def test_native_metadata_preparation_failure_propagates_before_input(tmp_path):
+def test_metadata_preparation_failure_propagates_before_input(tmp_path):
     from pypaimon.write.input_adapter import create_postpone_bucket_planner
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
@@ -212,7 +212,7 @@ def test_native_metadata_preparation_failure_propagates_before_input(tmp_path):
         load.assert_not_called()
 
 
-def test_native_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_python_execution):
+def test_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_python_execution):
     pytest.importorskip('ray')
     table = _table(tmp_path)
     writer = NativePostponeFixedBucketTableWrite(table, 'user', None, None, Mock())
@@ -246,7 +246,7 @@ def test_direct_public_bucket_planner_uses_native_file_metadata(tmp_path, forbid
     files.assert_called_once_with(table)
 
 
-def test_native_bucket_metadata_reports_core_conflicts(tmp_path, forbid_python_execution):
+def test_bucket_metadata_reports_core_conflicts(tmp_path, forbid_python_execution):
     from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 
     table = _table(tmp_path)
@@ -259,7 +259,7 @@ def test_native_bucket_metadata_reports_core_conflicts(tmp_path, forbid_python_e
     assert raised.value is failure
 
 
-def test_native_bucket_plan_keeps_a_partition_named_total_buckets(tmp_path):
+def test_bucket_plan_keeps_a_partition_named_total_buckets(tmp_path):
     from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 
     table = _table(tmp_path, 'total_buckets')

@@ -97,7 +97,7 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
             assert (captured._query_vector if kind == 'vector' else captured._query_vectors[0]) == [1.0, 2.0]
 
 
-def test_native_search_factories_do_not_import_python_execution(tmp_path):
+def test_search_factories_do_not_import_python_execution(tmp_path):
     source = r"""
 import importlib.abc
 import sys

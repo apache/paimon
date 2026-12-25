@@ -58,7 +58,7 @@ def test_fork_error_is_never_retried_by_python():
     assert caught.value is failure
 
 
-def test_native_write_error_cannot_trigger_python_replay():
+def test_write_error_cannot_trigger_python_replay():
     failure = OSError('write may already have created a file')
     table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
@@ -75,7 +75,7 @@ def test_native_write_error_cannot_trigger_python_replay():
         python_write.assert_not_called()
 
 
-def test_native_row_id_updater_keeps_the_public_return_type():
+def test_row_id_updater_keeps_the_public_return_type():
     from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -107,7 +107,7 @@ def test_merge_failure_never_replays_python(phase):
     python_merge.assert_not_called()
 
 
-def test_native_writer_has_no_backend_switch():
+def test_writer_has_no_backend_switch():
     from pypaimon.execution.native.write.native_write import NativeTableWrite
     assert not hasattr(NativeTableWrite, '_switch_to_python')
     assert not hasattr(table_write, 'switch_writer_to_python')

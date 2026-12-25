@@ -135,7 +135,7 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
 @pytest.mark.parametrize('input_', ['row', 'batch', 'table', 'pandas'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('kind,field', [('-D', 'id'), ('-D', 'seq'), ('-U', 'value'), ('+I', 'value')])
-def test_native_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kind, field):
+def test_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kind, field):
     table, schema = _table(tmp_path, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
@@ -152,7 +152,7 @@ def test_native_filtered_events_keep_required_null_checks(tmp_path, input_, stre
         writer.close()
 
 
-def test_native_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
+def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     import pandas as pd
 
     table, schema = _table(tmp_path, native=True)
@@ -230,7 +230,7 @@ def test_internal_row_kinds_check_required_nulls_before_filtering(tmp_path, kind
         writer.close()
 
 
-def test_native_bridge_leaves_nested_value_validation_to_core():
+def test_bridge_leaves_nested_value_validation_to_core():
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon_rust import TableType
 

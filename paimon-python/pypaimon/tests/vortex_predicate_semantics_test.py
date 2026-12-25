@@ -86,7 +86,7 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
         self._assert_rows([2], lambda pb: pb.equal('ts', datetime.datetime(2024, 1, 2)))
 
     @pytest.mark.execution_defaults
-    def test_native_vortex_predicate_on_unprojected_column(self):
+    def test_vortex_predicate_on_unprojected_column(self):
         pytest.importorskip('pypaimon_rust')
         table = self.table.copy({
             'file.format': 'VoRtEx'})

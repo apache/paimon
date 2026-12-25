@@ -26,7 +26,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 
 
-def test_native_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
+def test_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
     warehouse = str(tmp_path / 'warehouse')
     catalog = CatalogFactory.create({'warehouse': warehouse})
     catalog.create_database('default', True)

@@ -152,7 +152,7 @@ def test_python_dynamic_hash_transport_rejects_invalid_arrays(tmp_path, hashes, 
         assigner.assign(pa.table({'id': [1, 2], 'p': ['west', 'west']}), hashes)
 
 
-def test_native_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, sdk):
+def test_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, sdk):
     table = _table(tmp_path)
     native_table = Mock()
     batch = pa.record_batch([[1, 2], ['west', 'west']], names=['id', 'p'])
@@ -176,7 +176,7 @@ def test_native_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, 
         batch.slice(0, 1).to_pydict(), batch.slice(1).to_pydict()]
 
 
-def test_native_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_path, sdk):
+def test_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_path, sdk):
     router = NativeDynamicBucketAssignerRouter(_table(tmp_path), 2, 2)
     router._router = sdk.DynamicBucketAssignerRouter.return_value
     schema = pa.schema([
@@ -193,7 +193,7 @@ def test_native_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_
 
 
 @pytest.mark.parametrize('precomputed', [False, True])
-def test_native_assignment_keeps_state_and_slices_hashes_across_input_batches(tmp_path, precomputed):
+def test_assignment_keeps_state_and_slices_hashes_across_input_batches(tmp_path, precomputed):
     assigner = NativeDynamicBucketAssigner(_table(tmp_path), 1, 1, 0)
     core = assigner._assigner = Mock()
     core.assign.side_effect = [pa.array([0], type=pa.int32()), pa.array([1, 0], type=pa.int32())]
@@ -218,7 +218,7 @@ def test_native_assignment_keeps_state_and_slices_hashes_across_input_batches(tm
     (pa.array([1, 2, 3], type=pa.int64()), TypeError),
     ([1, 2, 3], TypeError),
 ])
-def test_native_assignment_validates_all_hashes_before_accepting_any_input(tmp_path, hashes, error):
+def test_assignment_validates_all_hashes_before_accepting_any_input(tmp_path, hashes, error):
     assigner = NativeDynamicBucketAssigner(_table(tmp_path), 1, 1, 0)
     core = assigner._assigner = Mock()
     data = _uncombined_table(pa.record_batch([[1, 2, 3]], names=['id']))
@@ -228,7 +228,7 @@ def test_native_assignment_validates_all_hashes_before_accepting_any_input(tmp_p
 
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
-def test_native_dynamic_later_batch_errors_are_terminal(tmp_path, sdk, operation):
+def test_dynamic_later_batch_errors_are_terminal(tmp_path, sdk, operation):
     if operation == 'route':
         execution = NativeDynamicBucketAssignerRouter(_table(tmp_path), 1, 1)
         core = execution._router = sdk.DynamicBucketAssignerRouter.return_value
@@ -252,7 +252,7 @@ def test_native_dynamic_later_batch_errors_are_terminal(tmp_path, sdk, operation
 
 @pytest.mark.parametrize('overwrite', [False, True])
 @pytest.mark.parametrize('base_snapshot_id', [None, 0, 7])
-def test_native_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
+def test_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
         tmp_path, sdk, overwrite, base_snapshot_id):
     table = _table(tmp_path)
     native_table = Mock()
@@ -280,7 +280,7 @@ def test_native_assignment_uses_dedicated_constructor_and_precomputed_arrow_hash
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
-def test_native_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
+def test_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
     table = _table(tmp_path)
     failure = TableNoPermissionException(table.identifier)
     native_table = Mock()

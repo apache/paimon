@@ -160,7 +160,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
             ['id'].to_pylist())
 
     # Python splits individual rows; Rust/Java bundled writes roll at batch
-    # boundaries (covered by native_write_capabilities_test).
+    # boundaries (covered by write_capabilities_test).
     @pytest.mark.usefixtures("python_catalog")
     def test_rolls_when_row_count_exceeds_limit(self):
         table = self._create({**self.de_options, 'target-file-row-num': '3'})

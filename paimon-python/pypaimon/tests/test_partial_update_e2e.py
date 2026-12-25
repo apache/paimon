@@ -303,7 +303,7 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
     # -- partial-update + out-of-scope option combinations ---------------
     #
     # These tests exercise Python-only writer limitations. The native writer
-    # supports these options; native_write_capabilities_test covers that path.
+    # supports these options; write_capabilities_test covers that path.
     # When a user pairs ``merge-engine: partial-update`` with any option
     # this port doesn't implement (sequence-group, per-field aggregator
     # override, ignore-delete, partial-update.remove-record-on-sequence-

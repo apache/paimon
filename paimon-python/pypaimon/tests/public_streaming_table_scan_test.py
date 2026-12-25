@@ -107,7 +107,7 @@ def test_python_streaming_does_not_consult_native_runtime(table, entrypoint):
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-def test_native_setup_failure_does_not_switch_to_python(table, entrypoint):
+def test_setup_failure_does_not_switch_to_python(table, entrypoint):
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
                side_effect=ImportError('optional runtime unavailable')):
         with pytest.raises(ImportError, match='optional runtime unavailable'):

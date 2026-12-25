@@ -37,7 +37,7 @@ from pypaimon.api.token_loader import DLFToken
 from pypaimon.api.typedef import RESTAuthParameter
 from pypaimon import CatalogFactory
 from pypaimon.common.identifier import Identifier
-from pypaimon.tests.native_branch_write_test import _assert_rows, _branch, _table, _write
+from pypaimon.tests.write.branch_write_test import _assert_rows, _branch, _table, _write
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 

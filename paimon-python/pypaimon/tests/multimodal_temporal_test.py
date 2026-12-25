@@ -297,7 +297,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(metadata, pa.concat_tables([first] + remaining))
         self.assertEqual([True], closed)
 
-    def test_native_interpolation_scans_right_time_bounds_only_during_plan(self):
+    def test_interpolation_scans_right_time_bounds_only_during_plan(self):
         reductions = []
 
         class TrackedTimes(np.ndarray):
@@ -340,7 +340,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                 (np.array([0]), np.array([1]))))
         self.assertEqual(["min", "max"], reductions)
 
-    def test_native_anchor_keys_preserve_timestamp_precision(self):
+    def test_anchor_keys_preserve_timestamp_precision(self):
         times = pa.array([1, 2, 3], type=pa.timestamp("ns"))
         metadata = pa.table({"episode_id": [1, 1, 2], "event_time": times,
                              temporal._ROW_ID: [8, 9, 10]})
@@ -357,13 +357,13 @@ class MultimodalTemporalTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"pypaimon_rust": None}):
             self.assertIsNone(temporal._temporal_match_kernel())
 
-    def test_native_ci_rejects_missing_temporal_kernel(self):
+    def test_ci_rejects_missing_temporal_kernel(self):
         with mock.patch.dict(os.environ, {"PYPAIMON_TEST_EXECUTION": "native"}), \
                 mock.patch.object(temporal, "_temporal_match_kernel", return_value=None):
             with self.assertRaisesRegex(AssertionError, "Native CI requires temporal_match"):
-                self.test_native_temporal_matching_matches_reference()
+                self.test_temporal_matching_matches_reference()
 
-    def test_native_temporal_matching_matches_reference(self):
+    def test_temporal_matching_matches_reference(self):
         kernel = temporal._temporal_match_kernel()
         if os.environ.get("PYPAIMON_TEST_EXECUTION") == "native":
             self.assertIsNotNone(kernel, "Native CI requires temporal_match")

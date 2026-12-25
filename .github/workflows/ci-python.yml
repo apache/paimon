@@ -405,10 +405,10 @@ jobs:
         run: |
           for zone in Asia/Shanghai America/New_York; do
             TZ="$zone" python -m pytest -q \
-              paimon-python/pypaimon/tests/native_cast_completion_test.py \
-              paimon-python/pypaimon/tests/native_temporal_zone_cast_test.py \
-              paimon-python/pypaimon/tests/native_schema_cast_test.py \
-              paimon-python/pypaimon/tests/native_partition_metadata_test.py \
+              paimon-python/pypaimon/tests/read/authorization_cast_test.py \
+              paimon-python/pypaimon/tests/read/temporal_zone_cast_test.py \
+              paimon-python/pypaimon/tests/read/schema_cast_test.py \
+              paimon-python/pypaimon/tests/catalog/partition_metadata_test.py \
               -k 'TIMESTAMP or temporal'
           done
 
@@ -542,7 +542,7 @@ jobs:
             pypaimon/tests/lerobot_merge_test.py \
             pypaimon/tests/lerobot_text_fields_test.py \
             pypaimon/tests/lerobot_video_timestamps_test.py \
-            pypaimon/tests/lerobot_native_reader_test.py \
+            pypaimon/tests/lerobot_frame_lookup_test.py \
             pypaimon/tests/lerobot_official_reader_test.py \
             pypaimon/tests/multimodal_lerobot_writer_test.py
 

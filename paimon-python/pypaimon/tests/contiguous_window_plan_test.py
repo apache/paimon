@@ -151,7 +151,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
-    def test_native_plan_retains_independent_payload_column_files(self):
+    def test_plan_retains_independent_payload_column_files(self):
         self._check_independent_column_files(native=True)
 
     def _check_independent_column_files(self, native):

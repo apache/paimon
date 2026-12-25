@@ -96,7 +96,7 @@ def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(va
 
 
 @pytest.mark.parametrize('value, error', _INVALID)
-def test_native_stream_prepare_validates_before_crossing_ffi(value, error):
+def test_stream_prepare_validates_before_crossing_ffi(value, error):
     writer = object.__new__(NativeStreamTableWrite)
     writer._native_writer = Mock()
     with pytest.raises(error):
@@ -104,7 +104,7 @@ def test_native_stream_prepare_validates_before_crossing_ffi(value, error):
     writer._native_writer.prepare_commit.assert_not_called()
 
 
-def test_native_stream_prepare_transports_the_normalized_index_value():
+def test_stream_prepare_transports_the_normalized_index_value():
     writer = object.__new__(NativeStreamTableWrite)
     writer._native_writer = Mock()
     writer.table = object()
@@ -115,7 +115,7 @@ def test_native_stream_prepare_transports_the_normalized_index_value():
     assert identifier.calls == 1
 
 
-def test_native_batch_writer_keeps_its_signature():
+def test_batch_writer_keeps_its_signature():
     writer = object.__new__(NativeBatchTableWrite)
     writer._native_writer = Mock()
     with pytest.raises(TypeError):

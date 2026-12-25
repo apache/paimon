@@ -141,7 +141,7 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids):
 
 
 @pytest.mark.execution_defaults
-def test_native_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
+def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
     original = pa.chunked_array([pa.array([99, 1, 3], type=pa.int64()).slice(1),
                                  pa.array([0], type=pa.int64())])
     visited = []

@@ -614,7 +614,7 @@ class LuminaOptionsTest(unittest.TestCase):
         self.assertEqual("128", merged["hnsw.ef_search"])
 
 
-class NativeFullTextIndexOptionsTest(unittest.TestCase):
+class FullTextIndexOptionsTest(unittest.TestCase):
     """Native full-text option metadata."""
 
     def test_empty_metadata_uses_empty_options(self):

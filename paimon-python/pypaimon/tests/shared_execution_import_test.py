@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pytest
 
 
-def test_native_table_preparation_does_not_load_python_write_implementations():
+def test_table_preparation_does_not_load_python_write_implementations():
     source = """
 import importlib.abc
 import sys
@@ -118,7 +118,7 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon_rust')) f
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_native_read_schema_and_commit_path_adapters_do_not_load_python_casts():
+def test_read_schema_and_commit_path_adapters_do_not_load_python_casts():
     source = """
 import importlib.abc
 import sys

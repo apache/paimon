@@ -326,7 +326,7 @@ class GlobalIndexBuildTest(
         self.assertEqual([], IndexFileHandler(table).scan(None))
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_vector_build_preserves_field_option_formats(self):
+    def test_vector_build_preserves_field_option_formats(self):
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         configurations = {
             'shared': {'fields.embedding.index-options':
@@ -353,7 +353,7 @@ class GlobalIndexBuildTest(
                     self.assertEqual(value, actual[key])
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_scalar_and_full_text_builds_preserve_field_options(self):
+    def test_scalar_and_full_text_builds_preserve_field_options(self):
         schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         for kind, key, value in (('btree', 'btree-index.block-size', '4 kb'),
                                  ('bitmap', 'bitmap-index.dictionary-block-size', '8 kb'),
@@ -369,7 +369,7 @@ class GlobalIndexBuildTest(
                     self.assertEqual(configured, actual[name])
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_build_keeps_table_and_user_options(self):
+    def test_build_keeps_table_and_user_options(self):
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         for kind in ('ivf-pq', 'diskann'):
             with self.subTest(index_type=kind):
@@ -384,7 +384,7 @@ class GlobalIndexBuildTest(
                     self.assertEqual(value, actual[key])
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_build_preserves_captured_view_and_option_sources(self):
+    def test_build_preserves_captured_view_and_option_sources(self):
         from pypaimon.execution.native.write import native_index_build
         from pypaimon.execution.native.table import _resolved_schema_json
         from unittest.mock import Mock
@@ -420,7 +420,7 @@ class GlobalIndexBuildTest(
                 self.assertEqual('l2', table.table_schema.options['ivf-pq.metric'])
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_build_preserves_dimension_override_source(self):
+    def test_build_preserves_dimension_override_source(self):
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options=dict(self.table_options, **{
             'ivf-flat.dimension': '4'}))
@@ -430,7 +430,7 @@ class GlobalIndexBuildTest(
         self.assertNotIn('ivf-flat.index.dimension', self._captured_native_table.table_schema.options)
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_build_preserves_typed_parallelism(self):
+    def test_build_preserves_typed_parallelism(self):
         key = 'global-index.build.parallelism'
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         for source in ('table', 'build'):
@@ -445,7 +445,7 @@ class GlobalIndexBuildTest(
                     self.assertEqual(expected, actual.get(key))
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_native_build_parallelism_override_ignores_invalid_typed_default(self):
+    def test_build_parallelism_override_ignores_invalid_typed_default(self):
         key = 'global-index.build.parallelism'
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         for value in (float('nan'), float('inf')):
@@ -1355,7 +1355,7 @@ class GlobalIndexBuildTest(
                 table.file_io.new_input_stream(file_path).read(),
             )
 
-    def test_native_fulltext_writer_accepts_jieba_tokenizer(self):
+    def test_fulltext_writer_accepts_jieba_tokenizer(self):
         table = self._create_table()
         index_path = (
             table.path_factory()
@@ -1386,7 +1386,7 @@ class GlobalIndexBuildTest(
         self.assertEqual({"tokenizer": "jieba"}, ftindex.writers[0].options)
         self.assertTrue(ftindex.writers[0].closed)
 
-    def test_native_fulltext_options_are_passed_through(self):
+    def test_fulltext_options_are_passed_through(self):
         ngram = NativeFullTextIndexOptions.from_options({
             'full-text.tokenizer': 'ngram',
             'full-text.ngram.min-gram': '2',

@@ -30,7 +30,7 @@ from pypaimon.write.row_id_plan import create_row_id_plan_execution
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize("enabled", [True, False])
-def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
+def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema, Table
     from pypaimon.catalog.rust_catalog import RustCatalog

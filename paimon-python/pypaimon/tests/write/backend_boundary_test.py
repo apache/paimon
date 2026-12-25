@@ -74,7 +74,7 @@ def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, overrid
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
 
 
-def test_native_adapter_owns_only_one_backend(tmp_path):
+def test_adapter_owns_only_one_backend(tmp_path):
     core = Mock()
     writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     for name in ('_python_writer', '_new_python_writer', '_switch_to_python',
@@ -111,7 +111,7 @@ def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
 
 
 @pytest.mark.parametrize('row_bridge', [False, True])
-def test_native_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row_bridge):
+def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row_bridge):
     core = Mock()
     writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     factory = Mock()
@@ -134,7 +134,7 @@ def test_native_uri_reader_factory_validation_precedes_core_configuration(tmp_pa
     'file_store_write', 'row_key_extractor', 'table_pyarrow_schema',
     'restore_snapshot_id', 'batch_committed',
 ])
-def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
+def test_facade_does_not_expose_execution_state(tmp_path, attribute):
     core = Mock()
     writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     try:

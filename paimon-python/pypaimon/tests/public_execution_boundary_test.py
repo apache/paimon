@@ -60,7 +60,7 @@ assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.executio
 
 
 @pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-def test_native_temporal_reads_never_import_python_execution(tmp_path):
+def test_temporal_reads_never_import_python_execution(tmp_path):
     script = r'''
 # NATIVE_TEMPORAL_BOUNDARY: the test requires the current SDK in this process.
 import importlib.abc

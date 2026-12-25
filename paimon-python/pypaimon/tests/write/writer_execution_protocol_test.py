@@ -69,7 +69,7 @@ def _table(tmp_path, native=False):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_native_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
+def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
     table = _table(tmp_path, native=True)
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
@@ -202,7 +202,7 @@ def _selected_writer(table, columns=None):
     return writer, core
 
 
-def test_native_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouched(row_table):
+def test_full_named_row_encodes_selected_columns_and_leaves_unused_blob_untouched(row_table):
     from pypaimon.table.row.blob import Blob
     blob = Mock(spec=Blob)
     blob.new_input_stream.side_effect = AssertionError('unwritten Blob was opened')
@@ -221,7 +221,7 @@ def test_native_full_named_row_encodes_selected_columns_and_leaves_unused_blob_u
         writer.close()
 
 
-def test_native_partial_named_row_omits_unselected_non_null_payload(row_table):
+def test_partial_named_row_omits_unselected_non_null_payload(row_table):
     writer, core = _selected_writer(row_table)
     try:
         writer.write_row(_named_row(row_table, {'id': 222, 'pt': 1}))
@@ -232,7 +232,7 @@ def test_native_partial_named_row_omits_unselected_non_null_payload(row_table):
         writer.close()
 
 
-def test_native_type_change_rejected_by_core_preserves_adapter_configuration(row_table):
+def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table):
     writer, core = _selected_writer(row_table)
     try:
         failure = ValueError('with_write_type must be called before any write operation')
@@ -248,7 +248,7 @@ def test_native_type_change_rejected_by_core_preserves_adapter_configuration(row
 
 
 @pytest.mark.parametrize('columns', [['id', 'pt'], ['pt', 'id']])
-def test_native_named_row_preserves_selected_column_order(row_table, columns):
+def test_named_row_preserves_selected_column_order(row_table, columns):
     writer, core = _selected_writer(row_table, columns)
     try:
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
@@ -259,7 +259,7 @@ def test_native_named_row_preserves_selected_column_order(row_table, columns):
         writer.close()
 
 
-def test_native_selected_not_null_validation_precedes_encoding(row_table):
+def test_selected_not_null_validation_precedes_encoding(row_table):
     writer, core = _selected_writer(row_table, ['value'])
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
@@ -270,7 +270,7 @@ def test_native_selected_not_null_validation_precedes_encoding(row_table):
         writer.close()
 
 
-def test_native_row_missing_selected_value_fails_before_encoding_or_staging(row_table):
+def test_row_missing_selected_value_fails_before_encoding_or_staging(row_table):
     writer, core = _selected_writer(row_table)
     try:
         with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
@@ -281,7 +281,7 @@ def test_native_row_missing_selected_value_fails_before_encoding_or_staging(row_
         writer.close()
 
 
-def test_native_ignored_row_does_not_encode_or_stage_payloads(row_table):
+def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
     from pypaimon.table.row.row_kind import RowKind
     writer, core = _selected_writer(row_table)
     try:
@@ -292,7 +292,7 @@ def test_native_ignored_row_does_not_encode_or_stage_payloads(row_table):
         writer.close()
 
 
-def test_native_unpartitioned_rows_only_call_the_write_interface(tmp_path):
+def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path, True)
     core = Mock(spec_set=['with_write_type', 'write_arrow', 'close'])
     writer = NativeStreamTableWrite(table, 'rows', None, core)

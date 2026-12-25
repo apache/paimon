@@ -116,7 +116,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
 
 
 @pytest.mark.execution_defaults
-def test_native_captured_plan_does_not_construct_python_index(table):
+def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
     split = plan.splits()[0]
@@ -264,7 +264,7 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
 @pytest.mark.parametrize('layout', ['external', 'dedicated'])
 @pytest.mark.parametrize('authorized', [False, True])
 @pytest.mark.parametrize('bucket_path', [None, '', 'memory:/foreign/bucket-0'])
-def test_native_mutation_transport_retains_canonical_bucket_and_external_layout(
+def test_mutation_transport_retains_canonical_bucket_and_external_layout(
         table, layout, authorized, bucket_path):
     from dataclasses import replace
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult

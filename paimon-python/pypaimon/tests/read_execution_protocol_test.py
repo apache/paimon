@@ -146,7 +146,7 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
 
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
-def test_native_bound_scan_uses_live_configuration_without_creating_a_python_scanner(table, method):
+def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(table, method):
     scan = table.new_read_builder().new_scan()
     execution = NativeTableScan(scan)
     scan.limit = 1
@@ -161,7 +161,7 @@ def test_native_bound_scan_uses_live_configuration_without_creating_a_python_sca
 
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
-def test_native_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(table, method):
+def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(table, method):
     scan = table.new_read_builder().new_scan()
     execution = NativeTableScan(scan)
     with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('prepare failed')), \
@@ -172,7 +172,7 @@ def test_native_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(
 
 
 @pytest.mark.parametrize('ordered', [False, True])
-def test_native_bound_batches_preserve_the_requested_order_mode(tmp_path, ordered):
+def test_bound_batches_preserve_the_requested_order_mode(tmp_path, ordered):
     read = _table(tmp_path, native=True).new_read_builder().new_read()
     execution = NativeTableRead(read)
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.parquet')], _native_split=object())

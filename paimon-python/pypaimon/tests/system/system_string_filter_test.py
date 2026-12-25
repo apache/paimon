@@ -585,7 +585,7 @@ def test_string_filter_applies_to_all_outputs(table, output):
     assert result == [{"id": 2}]
 
 
-def test_native_result_handoff_uses_string_filter(table):
+def test_result_handoff_uses_string_filter(table):
     from types import SimpleNamespace
 
     table.base_table.options = SimpleNamespace(native_read_enabled=lambda: True)

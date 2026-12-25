@@ -152,7 +152,7 @@ def test_python_captured_routing_pickle_and_complete_group_scope(captured):
 
 
 @pytest.mark.parametrize('operation', ['route', 'route_by_bucket', 'select'])
-def test_native_routing_is_arrow_transport_and_never_replays_python(captured, operation):
+def test_routing_is_arrow_transport_and_never_replays_python(captured, operation):
     core = Mock()
     expected = (Plan([], 7) if operation == 'select' else pa.array([10, 20], type=pa.int64()))
     getattr(core, operation).return_value = expected
@@ -181,7 +181,7 @@ def test_native_routing_is_arrow_transport_and_never_replays_python(captured, op
     assert raised.value is failure
 
 
-def test_native_routing_pickle_rebuilds_only_the_captured_plan(captured, monkeypatch):
+def test_routing_pickle_rebuilds_only_the_captured_plan(captured, monkeypatch):
     sdk = SimpleNamespace(RowIdPlan=Mock())
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', sdk)
     sdk.RowIdPlan.return_value.route.return_value = pa.array([20, 10], type=pa.int64())

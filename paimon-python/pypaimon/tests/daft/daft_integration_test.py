@@ -312,7 +312,7 @@ def test_read_paimon_drop_readd_same_column_isolates_field_ids(
     }
 
 
-def test_native_read_handles_name_aligned_schema_evolution(catalog_options):
+def test_read_handles_name_aligned_schema_evolution(catalog_options):
     old_schema = pa.schema([
         pa.field("id", pa.int32(), nullable=False),
         pa.field("value", pa.string()),
@@ -360,7 +360,7 @@ def test_native_read_handles_name_aligned_schema_evolution(catalog_options):
     assert filtered_result == {"id": [2]}
 
 
-def test_native_read_handles_nested_type_widening(catalog_options):
+def test_read_handles_nested_type_widening(catalog_options):
     old_schema = pa.schema([
         ("id", pa.int64()),
         ("payload", pa.struct([

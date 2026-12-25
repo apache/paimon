@@ -100,7 +100,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         self.assertEqual(sorted(result.column("id").to_pylist()), [1, 2, 3])
 
     @pytest.mark.execution_defaults
-    def test_native_plan_accepts_configured_directory(self):
+    def test_plan_accepts_configured_directory(self):
         table = self._create_with_options(
             "db.t_native", {"data-file.path-directory": "data"})
         scan = table.new_read_builder().new_scan()
@@ -108,7 +108,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
             self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
     @pytest.mark.execution_defaults
-    def test_native_write_dispatches_with_configured_directory(self):
+    def test_write_dispatches_with_configured_directory(self):
         table = self._create_with_options(
             "db.t_native_write", {"data-file.path-directory": "data"})
         from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
@@ -137,7 +137,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         adapter.close.assert_called_once_with()
 
     @pytest.mark.execution_defaults
-    def test_native_commit_dispatches_with_configured_directory(self):
+    def test_commit_dispatches_with_configured_directory(self):
         table = self._create_with_options(
             "db.t_native_commit", {"data-file.path-directory": "data"})
         commit = table.new_batch_write_builder().new_commit()

@@ -836,7 +836,7 @@ def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(f
 
 
 @pytest.mark.execution_defaults
-def test_native_merge_columns_uses_standard_merge_cardinality(frames):
+def test_merge_columns_uses_standard_merge_cardinality(frames):
     frames.add([{"id": 1, "label": "duplicate", "image": b"other"}])
     table = frames
     with patch("pypaimon.execution.python.write.merge_into._build_tables",
