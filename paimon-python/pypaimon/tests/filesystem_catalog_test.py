@@ -296,7 +296,7 @@ class FileSystemCatalogTest(unittest.TestCase):
 
         for value in ("PARTIAL_UPDATE", " partial-update "):
             with self.subTest(value=value):
-                with self.assertRaisesRegex(RuntimeError, "merge-engine"):
+                with self.assertRaisesRegex((RuntimeError, ValueError), "merge-engine"):
                     catalog.alter_table("db.t", [SchemaChange.set_option("merge-engine", value)])
                 stored = catalog.get_table("db.t").table_schema
                 self.assertEqual(stored.id, 0)

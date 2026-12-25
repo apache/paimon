@@ -34,10 +34,7 @@ from pypaimon.table.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import (
-    _NativeRestTableCache,
-    _catalog_context_options,
-)
+from pypaimon.execution.native.table import _NativeRestTableCache
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.read import query_auth_test
@@ -232,10 +229,9 @@ def test_mount_cache_is_keyed_by_catalog_fuse_options():
     (False, 'false'), ('off', 'false'), (0, 'false'),
 ])
 def test_fuse_enabled_preserves_python_typed_boolean_options(enabled, expected):
-    from pypaimon.common.options.options import Options
-    table = Mock(table_path='file:///warehouse/db/t')
-    table.catalog_environment.catalog_loader.context().options = Options({'fuse.enabled': enabled})
-    assert _catalog_context_options(table)['fuse.enabled'] == expected
+    from pypaimon.catalog.catalog_context import CatalogContext
+    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': enabled}))
+    assert loader.native_options()['fuse.enabled'] == expected
 
 
 @completion_api

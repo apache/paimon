@@ -40,6 +40,7 @@ from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_function_test import _mock_function
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
@@ -99,7 +100,7 @@ def test_table_and_column_grants_follow_rename_and_drop(rest):
     catalog.rename_table('default.users', 'default.members')
     assert _grants(catalog, 'members') == [('SELECT', 'analyst')]
     assert _column_grants(catalog, 'members') == [(None, ('email',))]
-    with pytest.raises(TableNoPermissionException):
+    with raises_catalog_error(catalog, TableNoPermissionException, 403):
         catalog.auth_table_query(MEMBERS, ['email'])
     catalog.create_table('default.users', _schema(), False)
     assert [_grants(catalog, 'users'), _column_grants(catalog)] == [[], []]
@@ -146,7 +147,7 @@ def test_column_grants_limit_the_selected_columns_until_they_expire(rest, expire
         if expired:
             catalog.auth_table_query(USERS, select)
         else:
-            with pytest.raises(TableNoPermissionException):
+            with raises_catalog_error(catalog, TableNoPermissionException, 403):
                 catalog.auth_table_query(USERS, select)
 
 
@@ -161,18 +162,18 @@ def test_column_grants_restrict_only_their_principal(rest, columns):
     server.set_query_principals('analyst')
     catalog.auth_table_query(USERS, ['id'])
     for select in (['email'], ['id', 'phone'], None):
-        with pytest.raises(TableNoPermissionException):
+        with raises_catalog_error(catalog, TableNoPermissionException, 403):
             catalog.auth_table_query(USERS, select)
 
 
 def test_column_grants_need_query_auth_and_existing_columns(rest):
     catalog, _ = rest
     catalog.create_table('default.plain', _schema(query_auth=False), False)
-    with pytest.raises(AlreadyExistsException):
+    with raises_catalog_error(catalog, AlreadyExistsException, 409):
         catalog.permission_management().grant_permission(PermissionAssignment(
             PermissionResource(ResourceType.COLUMN, 'default', 'plain'), 'SELECT', 'analyst',
             PermissionColumns(column_names=['id'])))
-    with pytest.raises(NoSuchResourceException):
+    with raises_catalog_error(catalog, NoSuchResourceException, 404):
         catalog.permission_management().grant_permission(PermissionAssignment(
             COLUMNS, 'SELECT', 'analyst', PermissionColumns(column_names=['id', 'mobile'])))
     assert [_column_grants(catalog, 'plain'), _column_grants(catalog)] == [[], []]
@@ -192,7 +193,7 @@ def test_column_grants_follow_column_renames(rest):
     catalog.alter_table('default.users', [SchemaChange.rename_column('email', 'contact')])
     catalog.alter_table('default.users', [SchemaChange.drop_column('id')])
     for change in (SchemaChange.drop_column('contact'), SchemaChange.set_option('query-auth.enabled', 'false')):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             catalog.alter_table('default.users', [change])
 
     table = catalog.get_table('default.users')
@@ -219,14 +220,14 @@ def test_tables_with_branches_cannot_have_column_grants(rest):
     catalog, _ = rest
     grant = PermissionAssignment(COLUMNS, 'SELECT', 'analyst', PermissionColumns(excluded_column_names=['email']))
     catalog.create_branch(USERS, 'b1')
-    with pytest.raises(BadRequestException):
+    with raises_catalog_error(catalog, BadRequestException, 400):
         catalog.permission_management().grant_permission(grant)
     assert _column_grants(catalog) == []
 
     catalog.drop_table('default.users')
     catalog.create_table('default.users', _schema(), False)
     catalog.permission_management().grant_permission(grant)
-    with pytest.raises(IllegalArgumentError):
+    with raises_catalog_error(catalog, IllegalArgumentError, 400):
         catalog.create_branch(USERS, 'b1')
 
 
@@ -304,7 +305,9 @@ def test_a_branch_is_not_dropped_as_a_table(rest, branch):
     catalog, _ = rest
     catalog.create_branch(USERS, 'b1')
     with pytest.raises(NoSuchResourceException):
-        catalog.rest_api.drop_table(Identifier('default', 'users', branch=branch))
+        from pypaimon.api.rest_api import RESTApi
+        api = RESTApi(catalog.context.options, config_required=False)
+        api.drop_table(Identifier('default', 'users', branch=branch))
     catalog.alter_table('default.users', [SchemaChange.set_option('a', 'b')])
     assert catalog.get_table('default.users').table_schema.options['a'] == 'b'
     assert catalog.list_branches(USERS) == ['b1']
@@ -329,7 +332,7 @@ def test_management_requests_check_principals_and_management_permission(rest):
                         ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', principal='nobody')),
                     lambda: policies.create_policy(_mask('email', STARS_MASK, 'nobody')),
                     lambda: policies.list_policies(ListPoliciesRequest(_table('users'), principal='nobody'))):
-        with pytest.raises(NoSuchResourceException) as error:
+        with raises_catalog_error(catalog, NoSuchResourceException, 404) as error:
             request()
         assert error.value.resource_type == 'PRINCIPAL'
     permissions.grant_permission(PermissionAssignment(_table('users'), 'SELECT', 'analyst'))
@@ -342,7 +345,7 @@ def test_management_requests_check_principals_and_management_permission(rest):
                     lambda: _grants(catalog, 'users'), lambda: _policies(catalog, 'users'),
                     lambda: policies.create_policy(_mask('phone', STARS_MASK)),
                     lambda: policies.drop_policy(*drop)):
-        with pytest.raises(ForbiddenException):
+        with raises_catalog_error(catalog, ForbiddenException, 403):
             request()
     assert [len(server.permission_store), [len(table) for table in server.policy_store.values()]] == [1, [1]]
 
@@ -350,11 +353,11 @@ def test_management_requests_check_principals_and_management_permission(rest):
 def test_policies_need_query_auth_and_existing_columns(rest):
     catalog, _ = rest
     catalog.create_table('default.plain', _schema(query_auth=False), False)
-    with pytest.raises(AlreadyExistsException):
+    with raises_catalog_error(catalog, AlreadyExistsException, 409):
         catalog.policy_management().create_policy(_mask('email', STARS_MASK, table='plain'))
     for policy in (_mask('mobile', STARS_MASK),
                    DataPolicy.row_filter(_table('users'), _row_filter('FIELD_REF', 'mobile', 'BIGINT'), 'analyst')):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             catalog.policy_management().create_policy(policy)
 
 
@@ -373,7 +376,7 @@ def test_schema_changes_cannot_orphan_policies(rest, policy, column, other):
                     [SchemaChange.rename_column(column, 'renamed')],
                     [SchemaChange.drop_column(column)],
                     [SchemaChange.rename_column(column, 'renamed'), SchemaChange.add_column(column, column_type)]):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             catalog.alter_table('default.users', changes)
 
     current = catalog.get_table('default.users').table_schema
@@ -410,7 +413,7 @@ def test_policy_expressions_must_fit_the_table_schema(rest):
                 'type': 'VECTOR', 'element': 'FLOAT', 'length': 3}}}}))]
     for policy in ([_mask(column, json.dumps(transform)) for column, transform in masks]
                    + [DataPolicy.row_filter(_table('users'), row_filter, 'analyst') for row_filter in row_filters]):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             policies.create_policy(policy)
 
     policies.create_policy(_mask('email', LOWER_MASK))
@@ -425,7 +428,7 @@ def test_policy_expressions_must_fit_the_table_schema(rest):
     policies.create_policy(DataPolicy.row_filter(
         _table('users'), _row_filter('FIELD_REF', 'score', 'FLOAT', literal=1.5), 'writer'))
     for column, new_type in (('email', 'BIGINT'), ('joined', 'STRING')):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             catalog.alter_table('default.users', [SchemaChange.update_column_type(column, AtomicType(new_type))])
 
 
@@ -438,7 +441,7 @@ def test_float_literals_block_widening_unless_exact(rest):
 
     policies.create_policy(DataPolicy.row_filter(
         _table('metrics'), _row_filter('FIELD_REF', 'v', 'FLOAT', literal=1e11), 'analyst'))
-    with pytest.raises(BadRequestException):
+    with raises_catalog_error(catalog, BadRequestException, 400):
         catalog.alter_table('default.metrics', widen)
 
     policies.drop_policy(_table('metrics'), PolicyType.ROW_FILTER, 'analyst', None, False)
@@ -454,7 +457,7 @@ def test_instants_take_a_leap_second_only_at_the_end_of_a_day(rest):
         pa.schema([('at', pa.timestamp('us', tz='UTC'))]), options={'query-auth.enabled': 'true'}), False)
     policies = catalog.policy_management()
 
-    with pytest.raises(BadRequestException):
+    with raises_catalog_error(catalog, BadRequestException, 400):
         policies.create_policy(DataPolicy.row_filter(_table('events'), _row_filter(
             'FIELD_REF', 'at', 'TIMESTAMP_LTZ(6)', literal='2024-01-01T12:34:60Z'), 'analyst'))
     policies.create_policy(DataPolicy.row_filter(_table('events'), _row_filter(
@@ -476,7 +479,7 @@ def test_temporal_literals_keep_to_the_years_java_writes(rest):
             ('at', 'TIMESTAMP_LTZ(6)', '+1000000000-01-01T00:00:00Z'),
             ('ts', 'TIMESTAMP(6)', '-0000-01-01T00:00'), ('ts', 'TIMESTAMP(6)', '+5881580-07-12T00:00'),
             ('day', 'DATE', '-0000-01-01')):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             policies.create_policy(DataPolicy.row_filter(
                 _table('events'), _row_filter('FIELD_REF', column, column_type, literal=literal), 'analyst'))
     for principal, column, column_type, literal in (
@@ -546,7 +549,7 @@ def test_query_auth_returns_policies_for_the_current_schema(rest):
     catalog.policy_management().create_policy(
         DataPolicy.row_filter(_table('users'), _row_filter('FIELD_REF', 'score', 'DOUBLE', literal=1.5), 'auditor'))
     for column, column_type in (('id', 'DECIMAL(20, 0)'), ('score', 'STRING')):
-        with pytest.raises(BadRequestException):
+        with raises_catalog_error(catalog, BadRequestException, 400):
             catalog.alter_table('default.users', [SchemaChange.update_column_type(column, AtomicType(column_type))])
     catalog.alter_table('default.users', [SchemaChange.update_column_type('id', AtomicType('STRING'))])
 
@@ -564,21 +567,21 @@ def test_masks_of_two_query_principals_on_one_column_deny_the_query(rest):
     server.set_query_principals('analyst')
     assert catalog.auth_table_query(USERS).column_masking == {'email': '{"name":"CONCAT","inputs":["***"]}'}
     server.set_query_principals('analyst', 'auditor')
-    with pytest.raises(TableNoPermissionException):
+    with raises_catalog_error(catalog, TableNoPermissionException, 403):
         catalog.auth_table_query(USERS)
 
 
 def test_tables_with_branches_cannot_have_policies(rest):
     catalog, _ = rest
-    with pytest.raises(NoSuchResourceException):
+    with raises_catalog_error(catalog, NoSuchResourceException, 404):
         catalog.policy_management().create_policy(_mask('email', STARS_MASK, table='users$branch_missing'))
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(catalog, TableNotExistException, 404):
         catalog.auth_table_query(Identifier('default', 'users', branch='missing'))
     catalog.create_branch(USERS, 'b1')
-    with pytest.raises(BadRequestException):
+    with raises_catalog_error(catalog, BadRequestException, 400):
         catalog.policy_management().create_policy(_mask('email', STARS_MASK))
 
     catalog.drop_branch(USERS, 'b1')
     catalog.policy_management().create_policy(_mask('email', STARS_MASK))
-    with pytest.raises(IllegalArgumentError):
+    with raises_catalog_error(catalog, IllegalArgumentError, 400):
         catalog.create_branch(USERS, 'b1')

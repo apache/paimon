@@ -357,7 +357,9 @@ class FileStoreCommit:
         if acquire_on_retry:
             if not self.table.options.rest_commit_lock_enabled():
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
-            if not hasattr(self.snapshot_commit, "new_commit_lease"):
+            from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+            from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+            if not isinstance(self.snapshot_commit, CatalogSnapshotCommit):
                 raise ValueError("REST commit leases require a REST catalog.")
 
         # Rewriting stale row IDs clears the cached retry result, but a prior
@@ -377,7 +379,9 @@ class FileStoreCommit:
             with ExitStack() as attempt:
                 lease = None
                 if lease_required:
-                    lease = self.snapshot_commit.new_commit_lease(self.commit_user)
+                    snapshot = self.snapshot_commit
+                    lease = RESTCommitLease(snapshot.catalog.rest_api, snapshot.identifier, snapshot.uuid,
+                                            self.commit_user)
                     # A busy lease consumes the same retry budget as a failed CAS.
                     # Keep the previous result for duplicate detection after acquisition.
                     remaining_lease_budget()

@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from pypaimon.execution.native.catalog.rust_catalog import (
     _ProcessLocalHandles, _option_value_to_string, _options_to_native, native_filesystem_path,
 )
-from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
+from pypaimon.common.options.config import FuseOptions, OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
@@ -67,22 +67,9 @@ def _catalog_options(table) -> dict:
     loader = getattr(getattr(table, 'catalog_environment', None), 'catalog_loader', None)
     if loader is None:
         raise ValueError("native_plan requires a catalog-backed table (no catalog loader)")
-    metastore = _catalog_metastore(loader)
-    if metastore is None:
+    if _catalog_metastore(loader) is None:
         raise ValueError("native_plan requires an exact built-in catalog loader")
-    normalized = _catalog_context_options(table)
-    normalized[CatalogOptions.METASTORE.key()] = metastore
-    return normalized
-
-
-def _catalog_context_options(table) -> dict:
-    """Normalize catalog storage properties without rebuilding the metastore."""
-    loader = table.catalog_environment.catalog_loader
-    context_options = loader.context().options
-    normalized = _options_to_native(context_options.to_map())
-    if FuseOptions.FUSE_ENABLED.key() in normalized:
-        normalized[FuseOptions.FUSE_ENABLED.key()] = _option_value_to_string(
-            context_options.get(FuseOptions.FUSE_ENABLED))
+    normalized = loader.native_options()
     if str(getattr(table, 'table_path', '')).startswith('oss://'):
         from pypaimon.filesystem.jindo_file_system_handler import (
             JINDO_AVAILABLE,
@@ -124,7 +111,7 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     context = loader.context()
     if context.options is None:
         return None
-    return _catalog_context_options(table)
+    return _catalog_options(table)
 
 
 def _native_option_changes(overrides):
@@ -195,8 +182,7 @@ def _resolved_rest_table_response(table, identifier=None):
     metadata = json.loads(response)
     if (metadata.get('path') != table.table_path
             or metadata.get('name') != identifier.get_object_name()
-            or ('database' in metadata
-                and metadata['database'] != identifier.get_database_name())):
+            or metadata.get('database') not in (None, identifier.get_database_name())):
         return None
     return response
 
@@ -204,14 +190,30 @@ def _resolved_rest_table_response(table, identifier=None):
 class _NativeRestTableCache(_ProcessLocalHandles):
     """Reuse the unpinned table across views of one REST response."""
 
-    def get(self, response, database, table, catalog, token_loader=None):
+    def get(self, response, database, table, catalog, token_loader=None, *, resolved=None):
         def create():
+            if resolved is not None:
+                return resolved
             token = token_loader() if token_loader else None
             initial = None if token is None else (dict(token.token), token.expire_at_millis)
             return catalog.table_from_rest_response(
                 (database, table), response, initial_data_token=initial)
 
         return self.get_or_create((catalog, response, database, table), create)
+
+
+def retain_rest_table(table, native, catalog):
+    """Share the opened table with copies of this REST response in this process."""
+    environment = table.catalog_environment
+    if environment.catalog_loader is None:
+        # External file-store tables read snapshots and commit directly on storage.
+        options = _resolved_schema_file_io_options(table)
+        if options is not None:
+            retain_storage_table(table, native, options=options)
+        return
+    cache = environment._native_rest_table_cache = _NativeRestTableCache()
+    cache.get(environment.rest_table_response, table.identifier.get_database_name(),
+              table.identifier.get_object_name(), catalog, resolved=native)
 
 
 def _rest_data_token(table):

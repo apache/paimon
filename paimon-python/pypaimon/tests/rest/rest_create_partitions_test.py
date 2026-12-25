@@ -21,6 +21,7 @@ from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import IllegalStateError, TableNotExistException
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.format.format_table import FormatTable
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -70,7 +71,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         specs = [{"dt": "20260807", "hh": "01"}]
         self.rest_catalog.create_partitions(table_name, specs)
 
-        with self.assertRaises(IllegalStateError):
+        with raises_catalog_error(self.rest_catalog, IllegalStateError, 409):
             self.rest_catalog.create_partitions(table_name, specs, ignore_if_exists=False)
 
     def test_rejected_request_creates_nothing(self):
@@ -78,7 +79,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         self.rest_catalog.create_partitions(table_name, [{"dt": "20260807", "hh": "01"}])
         before = self._listed_specs(table_name)
 
-        with self.assertRaises(IllegalStateError):
+        with raises_catalog_error(self.rest_catalog, IllegalStateError, 409):
             self.rest_catalog.create_partitions(
                 table_name,
                 [{"dt": "20260808", "hh": "00"}, {"dt": "20260807", "hh": "01"}],

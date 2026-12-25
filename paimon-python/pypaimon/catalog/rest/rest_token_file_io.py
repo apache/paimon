@@ -428,8 +428,7 @@ class RESTTokenFileIO(FileIO):
         api = self.api_instance
         loader = getattr(self, 'catalog_loader', None)
         if api is None and loader is not None:
-            from pypaimon.execution.native.catalog.rest_catalog import NativeRESTApi
-            api = NativeRESTApi(loader)
+            api = loader
         if api is None:
             self.api_instance = api = RESTApi(self.properties, False)
         response = api.load_table_token(table_identifier)

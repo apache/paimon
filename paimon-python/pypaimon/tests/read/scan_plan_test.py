@@ -347,7 +347,7 @@ class PlanTest(unittest.TestCase):
             context = CatalogContext.create_from_options(Options({}))
             setattr(context, attr, object())
             table.catalog_environment.catalog_loader = _rust_loader(context)
-            self.assertEqual(_resolved_schema_file_io_options(table), {})
+            self.assertEqual(_resolved_schema_file_io_options(table), {'metastore': 'filesystem'})
 
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):

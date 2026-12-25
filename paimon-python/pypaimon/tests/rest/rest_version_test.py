@@ -33,6 +33,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.table.instant import Instant
 from pypaimon.tests.rest import rest_branch_transport_test as branch_fixtures
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 
 transport_server = branch_fixtures.transport_server
 _OPERATIONS = ('create_tag', 'get_tag', 'list_tags_paged', 'delete_tag', 'load_snapshot', 'rollback_to')
@@ -230,7 +231,7 @@ def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection
             with pytest.raises(RuntimeError, match='table UUID mismatch'):
                 table.rollback_to(7)
         else:
-            with pytest.raises(BadRequestException, match='snapshot head mismatch'):
+            with raises_catalog_error(catalog, BadRequestException, 400, match='snapshot head mismatch'):
                 catalog.rollback_to('db.table', Instant.snapshot(7), 8, table_uuid='incarnation-A')
     assert len(server.requests) == 1
     assert server.bodies[0]['tableId'] == 'incarnation-A'

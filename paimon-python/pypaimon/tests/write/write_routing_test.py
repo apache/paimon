@@ -27,7 +27,8 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse, GetTableResponse
+from pypaimon.common.json_util import JSON
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -124,7 +125,7 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
 
     catalog, server = rest_catalog
     original = _table(catalog, 'data-evolution', guarded=guarded)
-    response = catalog.rest_api.get_table(original.identifier)
+    response = JSON.from_json(original.catalog_environment.rest_table_response, GetTableResponse)
     # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
     response.path = 'oss://127/segment'
     options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})

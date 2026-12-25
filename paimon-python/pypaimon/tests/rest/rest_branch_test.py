@@ -27,6 +27,7 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -83,11 +84,13 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
     def test_create_branch_preserves_unknown_missing_resource(self):
         from pypaimon.api.rest_exception import NoSuchResourceException
 
-        error = NoSuchResourceException('OTHER', 'resource', 'unknown resource missing')
-        with patch.object(self.rest_catalog.rest_api, 'create_branch', side_effect=error):
-            with self.assertRaises(NoSuchResourceException) as raised:
+        from pypaimon.api.api_response import ErrorResponse
+
+        error = ErrorResponse('OTHER', 'resource', 'unknown resource missing', 404)
+        with patch.object(self.server, '_route_request', return_value=self.server._mock_response(error, 404)):
+            with raises_catalog_error(self.rest_catalog, NoSuchResourceException, 404) as raised:
                 self.rest_catalog.create_branch(self._identifier(), 'new')
-        self.assertIs(raised.exception, error)
+        self.assertEqual(raised.value.resource_type, 'OTHER')
 
     def test_branch_table_uses_branch_schema_manager(self):
         identifier = self._identifier()

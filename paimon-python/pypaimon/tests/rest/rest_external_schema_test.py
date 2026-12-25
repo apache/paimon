@@ -32,6 +32,7 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
@@ -261,7 +262,7 @@ def test_corrupt_latest_schema_does_not_send_create(catalog, existing_table):
     (path / 'schema' / ('schema-%d' % latest.id)).write_text('invalid JSON')
     before = _schema_files(path)
     with patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
-        with pytest.raises(RuntimeError, match='Failed to (load|parse) schema'):
+        with raises_catalog_error(rest, RuntimeError, 400, match='Failed to (load|parse) schema'):
             rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
         create.assert_not_called()
     assert _schema_files(path) == before

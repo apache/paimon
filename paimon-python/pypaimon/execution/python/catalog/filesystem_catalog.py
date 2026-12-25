@@ -17,10 +17,9 @@
 
 from typing import Dict, List, Optional, Union
 
-from pypaimon.catalog.abstract_filesystem_catalog import AbstractFileSystemCatalog
 from pypaimon.catalog.catalog import Catalog, _responses
+from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
                                                 DatabaseAlreadyExistException,
@@ -29,21 +28,57 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TableNotExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)
+from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
+from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
+from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import (duration_to_iso8601,
                                         local_datetime_to_system_zone_millis)
+from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
-class FileSystemCatalog(AbstractFileSystemCatalog):
+class FileSystemCatalog(Catalog):
+    def __init__(self, catalog_options: Options,
+                 catalog_context: Optional[CatalogContext] = None):
+        if not catalog_options.contains(CatalogOptions.WAREHOUSE):
+            raise ValueError(f"Paimon '{CatalogOptions.WAREHOUSE.key()}' path must be set")
+        self.warehouse = catalog_options.get(CatalogOptions.WAREHOUSE)
+        self.catalog_options = catalog_options
+        self.catalog_context = (
+            catalog_context
+            if catalog_context is not None
+            else CatalogContext.create_from_options(catalog_options)
+        )
+        self._cache_manager = CachingFileIO.create_cache_manager(self.catalog_options)
+        self.file_io = CachingFileIO.wrap_with_caching_if_needed(
+            FileIO.get(self.warehouse, self.catalog_options), self.catalog_options,
+            self._cache_manager)
+
+    def get_database_path(self, name) -> str:
+        warehouse = self.warehouse.rstrip('/')
+        return f"{warehouse}/{name}{Catalog.DB_SUFFIX}"
+
+    def get_table_path(self, identifier: Identifier) -> str:
+        db_path = self.get_database_path(identifier.get_database_name())
+        return f"{db_path}/{identifier.get_table_name()}"
+
+    def get_table(self, identifier: Union[str, Identifier]) -> Table:
+        return load_table(identifier, self._load_data_table)
+
     def list_databases(self) -> List[str]:
         statuses = self.file_io.list_status(self.warehouse)
         database_names = []
@@ -249,6 +284,49 @@ class FileSystemCatalog(AbstractFileSystemCatalog):
         # Delete the table directory
         table_path = self.get_table_path(identifier)
         self.file_io.delete(table_path, True)
+
+    def commit_snapshot(
+            self,
+            identifier: Identifier,
+            table_uuid: Optional[str],
+            base_snapshot_uuid: Optional[str],
+            snapshot: Snapshot,
+            statistics: List[PartitionStatistics]
+    ) -> bool:
+        raise NotImplementedError("This catalog does not support commit catalog")
+
+    def load_snapshot(self, identifier: Identifier) -> Optional[TableSnapshot]:
+        raise NotImplementedError("Filesystem catalog does not support load_snapshot")
+
+    def drop_partitions(
+            self,
+            identifier: Union[str, Identifier],
+            partitions: List[Dict[str, str]],
+    ) -> None:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        if not partitions:
+            raise ValueError("Partitions list cannot be empty.")
+        table = self.get_table(identifier)
+        commit = table.new_batch_write_builder().new_commit()
+        try:
+            commit.truncate_partitions(partitions)
+        finally:
+            commit.close()
+
+    def list_partitions_paged(
+            self,
+            identifier: Union[str, Identifier],
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+            partition_name_pattern: Optional[str] = None,
+    ) -> '_responses.PagedList[_responses.Partition]':
+        """Return all filesystem partitions in one page, as in Java AbstractCatalog."""
+        if partition_name_pattern is not None:
+            raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        return self._list_partitions(identifier)
 
     def _list_partitions(self, identifier: Identifier) -> '_responses.PagedList[_responses.Partition]':
         from pypaimon.catalog.catalog_utils import list_partitions_from_file_system

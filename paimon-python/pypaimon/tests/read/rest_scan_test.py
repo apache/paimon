@@ -138,62 +138,48 @@ def test_resolved_rest_table_keeps_refreshable_file_io(rest_source, rest_catalog
 @pytest.mark.skipif(not native_runtime_available(),
                     reason='REST data token reuse binding required')
 @pytest.mark.parametrize('local_cache', [False, True])
-def test_rest_reuses_python_data_token(
+def test_rest_reuses_data_token_across_scans_and_worker_restore(
         rest_source, rest_catalog, tmp_path, local_cache):
+    import pickle
     import time
 
     from pypaimon.catalog.rest.rest_token import RESTToken
     from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.execution.native.table import (_catalog_options, _resolved_rest_table_response)
-    from pypaimon_rust.datafusion import Table as NativeTable
 
     source, server, _ = rest_source
     catalog, _ = rest_catalog
-    options = dict(catalog.context.options.to_map())
-    options['data-token.enabled'] = 'true'
+    options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
     if local_cache:
-        options.update({'local-cache.enabled': 'true',
-                        'local-cache.dir': str(tmp_path / 'cache')})
-    server.set_table_token(
-        source.identifier, RESTToken({}, int(time.time() * 1000) + 7_200_000))
-    table = CatalogFactory.create(options).get_table(source.identifier)
-    reused_table = CatalogFactory.create(options).get_table(source.identifier)
-    uncached_table = CatalogFactory.create(options).get_table(source.identifier)
+        options.update({'local-cache.enabled': 'true', 'local-cache.dir': str(tmp_path / 'cache')})
+    server.set_table_token(source.identifier, RESTToken({}, int(time.time() * 1000) + 7_200_000))
 
-    def token_file_io(table):
+    with patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}), \
+            patch.object(server, '_table_token_handle', wraps=server._table_token_handle) as load, \
+            patch('pypaimon.catalog.rest.rest_token_file_io.RESTApi.load_table_token',
+                  side_effect=AssertionError('unexpected Python token request')):
+        table = CatalogFactory.create(options).get_table(source.identifier)
+        for _ in range(2):
+            assert table.new_read_builder().new_scan().plan().snapshot_id == 2
+        assert load.call_count == 1
+
+        # The worker must open its own Rust FileIO when no token was serialized.
+        worker = pickle.loads(pickle.dumps(table))
+        assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
+        assert load.call_count == 2
+
+        # A token already obtained for a Python FileIO operation can seed the worker.
         file_io = table.file_io
-        assert (type(file_io) is CachingFileIO) == local_cache
-        if type(file_io) is CachingFileIO:
+        assert isinstance(file_io, CachingFileIO) == local_cache
+        if local_cache:
             file_io = file_io._delegate
-        assert type(file_io) is RESTTokenFileIO
-        return file_io
-
-    # The old bridge fetched a Python token and an independent Rust token.
-    with patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}):
-        with patch.object(server, '_table_token_handle',
-                          wraps=server._table_token_handle) as load:
-            with patch('pypaimon.catalog.rest.rest_token_file_io.RESTApi.load_table_token',
-                       side_effect=AssertionError('unexpected Python token request')):
-                token_file_io(table).valid_token()
-            assert token_file_io(table).api_instance is None
-            baseline = NativeTable.from_rest_response(
-                _resolved_rest_table_response(table), database='default', table='t',
-                rest_options=_catalog_options(table))
-            assert baseline.new_read_builder().new_scan().plan().snapshot_id() == 2
-            assert load.call_count == 2
-            load.reset_mock()
-            RESTTokenFileIO._TOKEN_CACHE.clear()
-
-            token_file_io(reused_table).token = token_file_io(table).token
-
-            for _ in range(2):
-                assert reused_table.new_read_builder().new_scan().plan().snapshot_id == 2
-            assert load.call_count == 0
-
-            # No instance token: Rust obtains one instead of making Python refresh.
-            assert uncached_table.new_read_builder().new_scan().plan().snapshot_id == 2
-            assert load.call_count == 1
+        assert isinstance(file_io, RESTTokenFileIO)
+        file_io.valid_token()
+        assert file_io.api_instance is None
+        assert load.call_count == 3
+        worker = pickle.loads(pickle.dumps(table))
+        assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
+        assert load.call_count == 3
 
 
 @pytest.mark.parametrize('branch,by_id', [(None, False), ('dev', False), (None, True)])

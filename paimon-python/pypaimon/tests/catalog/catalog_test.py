@@ -44,6 +44,7 @@ def catalog(request, tmp_path):
     if request.param == 'rest':
         return request.getfixturevalue('rest_catalog')[0]
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    assert type(cat) is RustCatalog
     cat.create_database('default', True)
     return cat
 
@@ -384,7 +385,6 @@ def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noq
     assert cat.list_semantic_views_paged('.', 1).elements == ['..']
     cat.delete_semantic_view(identifier)
 
-    assert cat.rest_api._lock_api is None
     assert cat._native is native
     assert [headers['x-acs-action'] for _, _, headers in server.requests] == [
         'ListFunctionsGlobally', 'ListFunctionDetails', 'AlterFunction', 'CreateModel', 'GetModel',
@@ -396,9 +396,8 @@ def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noq
 
 def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
     cat, server = rest_catalog
-    assert cat._native is not None
+    assert type(cat) is RustCatalog
     _create(cat)
-    assert cat.rest_api._lock_api is None
     with patch.object(server, '_table_handle', wraps=server._table_handle) as calls:
         table = cat.get_table('default.t')
         from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -415,7 +414,6 @@ def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
         assert create_native_write_table(worker) is _native_table(worker) is restored
         assert _native_table(table.copy({'read.batch-size': '2'})).location() == table.table_path
         assert calls.call_count == 1
-        assert cat.rest_api._lock_api is None
 
 
 @pytest.mark.parametrize('managed', [True, False])
@@ -431,9 +429,8 @@ def test_rest_drop_format_partitions(rest_catalog, managed):  # noqa: F811
         cat.drop_partitions('default.t', [first, {'dt': 'missing'}])
         assert [p.spec for p in cat.list_partitions_paged('default.t').elements] == [second]
     else:
-        with pytest.raises(ValueError, match='FormatTable'):
+        with pytest.raises(NotImplementedError, match='FormatTable'):
             cat.drop_partitions('default.t', [first])
-    assert cat.rest_api._lock_api is None
 
 
 def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):

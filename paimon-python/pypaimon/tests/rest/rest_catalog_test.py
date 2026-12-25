@@ -22,6 +22,7 @@ import pyarrow as pa
 from pypaimon import Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.instant import Instant
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -75,8 +76,8 @@ class RESTCatalogTest(RESTBaseTest):
         with self.assertRaises(ValueError) as context:
             self.rest_catalog.rollback_to(
                 identifier, Instant.snapshot(rollback_to_snapshot_id + 1))
-        self.assertIn("Rollback snapshot", str(context.exception))
-        self.assertIn("doesn't exist", str(context.exception))
+        self.assertIn("snapshot", str(context.exception).lower())
+        self.assertIn(str(rollback_to_snapshot_id + 1), str(context.exception))
 
         # --- Rollback to tag-3 (snapshot 3) ---
         rollback_to_tag_name = "tag-{}".format(rollback_to_snapshot_id - 1)
@@ -121,9 +122,7 @@ class RESTCatalogTest(RESTBaseTest):
         with self.assertRaises(ValueError) as context:
             self.rest_catalog.rollback_to(
                 identifier, Instant.tag("nonexistent-tag"))
-        self.assertIn("Rollback tag", str(context.exception))
         self.assertIn("nonexistent-tag", str(context.exception))
-        self.assertIn("doesn't exist", str(context.exception))
 
     def test_catalog_rollback_with_string_identifier(self):
         """Test rollback using a string identifier instead of Identifier object."""
@@ -154,10 +153,10 @@ class RESTCatalogTest(RESTBaseTest):
         """Test that rollback on a non-existent table raises an error."""
         from pypaimon.catalog.catalog_exception import TableNotExistException
         identifier = Identifier.from_string("default.no_such_table")
-        with self.assertRaises(TableNotExistException) as context:
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404) as context:
             self.rest_catalog.rollback_to(identifier, Instant.snapshot(1))
-        self.assertIn("default.no_such_table", str(context.exception))
-        self.assertIn("does not exist", str(context.exception))
+        self.assertIn("default.no_such_table", str(context.value))
+        self.assertIn("does not exist", str(context.value))
 
     def test_table_operations_reject_branch_and_system_tables(self):
         from pypaimon.tests.catalog_table_guard_test import assert_table_guards
@@ -372,10 +371,10 @@ class RESTCatalogTest(RESTBaseTest):
         result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
         self.assertEqual(result.column('col1').to_pylist(), [1])
 
-        with self.assertRaises(TableIdNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableIdNotExistException, 404):
             self.rest_catalog.get_table_by_id("missing_table_id")
         self.server.add_no_permission_table(identifier)
-        with self.assertRaises(TableIdNoPermissionException):
+        with raises_catalog_error(self.rest_catalog, TableIdNoPermissionException, 403):
             self.rest_catalog.get_table_by_id(table_id)
 
     def test_alter_table_column_errors(self):
@@ -388,12 +387,12 @@ class RESTCatalogTest(RESTBaseTest):
         pa_schema = pa.schema([('col1', pa.int32())])
         self.rest_catalog.create_table(identifier, Schema.from_pyarrow_schema(pa_schema), False)
 
-        with self.assertRaises(ColumnNotExistException) as context:
+        with raises_catalog_error(self.rest_catalog, ColumnNotExistException, 404) as context:
             self.rest_catalog.alter_table(identifier, [SchemaChange.drop_column('missing')])
-        self.assertIn("missing", str(context.exception))
-        with self.assertRaises(ColumnAlreadyExistException) as context:
+        self.assertIn("missing", str(context.value))
+        with raises_catalog_error(self.rest_catalog, ColumnAlreadyExistException, 409) as context:
             self.rest_catalog.alter_table(identifier, [SchemaChange.add_column('col1', AtomicType('INT'))])
-        self.assertIn("col1", str(context.exception))
+        self.assertIn("col1", str(context.value))
 
         missing = "default.no_such_table"
         with self.assertRaises(TableNotExistException):

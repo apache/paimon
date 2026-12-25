@@ -17,11 +17,43 @@
 
 """Helpers shared across catalog implementations."""
 
+import re
 from typing import Optional
 
 from pypaimon.catalog.catalog import Catalog, _responses
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.table import Table
+
+
+def is_valid_function_name(name: str) -> bool:
+    return bool(name and re.fullmatch(r'(?=.*[A-Za-z])[A-Za-z0-9._-]+', name))
+
+
+def check_function_name(name: str) -> None:
+    if not is_valid_function_name(name):
+        from pypaimon.catalog.catalog_exception import IllegalArgumentError
+        raise IllegalArgumentError("Invalid function name: " + str(name))
+
+
+def load_table(identifier, load_data_table) -> Table:
+    """Resolve a system table against the selected backend's base table and branch."""
+    if not isinstance(identifier, Identifier):
+        identifier = Identifier.from_string(identifier)
+    if not identifier.is_system_table():
+        return load_data_table(identifier)
+
+    from pypaimon.catalog.catalog_exception import TableNotExistException
+    from pypaimon.table.system import system_table_loader
+    base = load_data_table(Identifier.create(
+        identifier.get_database_name(), identifier.get_table_name(), branch=identifier.get_branch_name()))
+    try:
+        base.metadata_reader()
+    except NotImplementedError:
+        raise TableNotExistException(identifier) from None
+    table = system_table_loader.load(identifier.get_system_table_name(), base)
+    if table is None:
+        raise TableNotExistException(identifier)
+    return table
 
 
 def encoded_branch_name(identifier: Identifier) -> Optional[str]:

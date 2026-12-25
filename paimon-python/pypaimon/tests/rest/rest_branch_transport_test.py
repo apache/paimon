@@ -29,16 +29,16 @@ from urllib.parse import parse_qsl, urlsplit
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import ErrorResponse
 from pypaimon.api.auth.dlf_signer import DLFOpenApiV4Signer
 from pypaimon.api.rest_exception import ServiceFailureException
 from pypaimon.api.token_loader import DLFToken
 from pypaimon.api.typedef import RESTAuthParameter
-from pypaimon import CatalogFactory
 from pypaimon.common.identifier import Identifier
-from pypaimon.tests.write.branch_write_test import _assert_rows, _branch, _table, _write
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
+from pypaimon.tests.write.branch_write_test import _assert_rows, _branch, _table, _write
 
 
 @pytest.fixture
@@ -226,7 +226,7 @@ def test_published_branch_survives_uncertain_response(tmp_path, rest_client):
             return server._mock_response(ErrorResponse(None, None, 'uncertain result', 500), 500)
         return response
     with patch.object(RESTCatalogServer, '_branches_handle', publish_then_fail):
-        with pytest.raises(ServiceFailureException):
+        with raises_catalog_error(catalog, ServiceFailureException, 500):
             catalog.create_branch(table.identifier, 'dev')
         assert catalog.list_branches(table.identifier) == ['dev']
     assert published == [table.identifier]

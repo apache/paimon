@@ -16,6 +16,7 @@
 # under the License.
 
 import json
+import pickle
 from contextlib import ExitStack
 from types import ModuleType
 from unittest.mock import Mock, patch
@@ -175,6 +176,10 @@ def test_external_native_writer_uses_resolved_filesystem_schema(external_table):
     catalog, filesystem, _ = external_table
     catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
     table = catalog.get_table('default.external')
+    handle = create_native_write_table(table)
+    assert handle.uuid() == table.catalog_environment.uuid
+    assert create_native_write_table(table) is handle
+    table = pickle.loads(pickle.dumps(table))
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
