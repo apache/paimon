@@ -97,17 +97,17 @@ def test_rest_branch_keeps_catalog_snapshot_and_schema(rest_source, rest_catalog
 
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty-branch', 'tagged-branch'])
 def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag):
-    from pypaimon.execution.native.table import (_resolved_rest_table_response)
-    from pypaimon.execution.native.read.plan import (native_plan)
-    table, _, _ = rest_source
+    from pypaimon.execution.native.read.plan import native_plan
+    table, server, _ = rest_source
     catalog, _ = rest_catalog
     if from_tag:
         catalog.create_tag(table.identifier, 'first', 1)
     catalog.create_branch(table.identifier, 'dev', tag_name='first' if from_tag else None)
     branch = table.copy({'branch': 'dev'})
-    assert branch.catalog_environment.rest_table_response == table.catalog_environment.rest_table_response
-    assert _resolved_rest_table_response(branch) is None
-    plan = native_plan(branch)
+    with patch.object(server, '_table_snapshot_handle', wraps=server._table_snapshot_handle) as load:
+        plan = native_plan(branch)
+        load.assert_called()
+        assert all(call.args[2] == 'dev' for call in load.call_args_list)
     assert plan.snapshot_id == (1 if from_tag else None)
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                side_effect=AssertionError('native read fell back')):
@@ -262,8 +262,7 @@ def test_reused_rest_environment_sees_new_snapshot(rest_source):
 @pytest.mark.skipif(not native_runtime_available(),
                     reason='REST response binding required')
 @pytest.mark.parametrize('recorded_sizes', [True, False], ids=['recorded', 'legacy'])
-def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path, recorded_sizes):
-    import json
+def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_path, recorded_sizes):
     from collections import Counter
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -271,13 +270,10 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path, recorded_
     from threading import Thread
     from urllib.parse import urlparse
 
-    from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
-    from pypaimon.common.options.options import Options
-    from pypaimon.execution.native.read.plan import (native_plan)
+    from pypaimon.execution.native.read.plan import native_plan
 
-    table, catalog_server, _ = rest_source
+    table, _, _ = rest_source
+    catalog, catalog_server = rest_catalog
     root = Path(urlparse(table.table_path).path)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     if recorded_sizes:
@@ -323,18 +319,12 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path, recorded_
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        options = dict(table.catalog_environment.catalog_loader.context().options.to_map(), **{
+        options = dict(catalog.context.options.to_map(), **{
             's3.endpoint': 'http://127.0.0.1:%s' % server.server_port,
             's3.region': 'us-east-1', 's3.path.style.access': 'true', 's3.anonymous': 'true',
             'local-cache.enabled': 'true', 'local-cache.dir': str(tmp_path / 'cache')})
-        response = json.loads(table.catalog_environment.rest_table_response)
-        response['path'] = 's3://bucket/t'
-        table.table_path = response['path']
-        table.catalog_environment = CatalogEnvironment(
-            identifier=table.identifier, uuid=response['id'], supports_version_management=True,
-            catalog_loader=RustCatalogLoader(
-                CatalogContext.create_from_options(Options(options)), config_required=False),
-            rest_table_response=json.dumps(response))
+        catalog_server.table_path_overrides[table.identifier.get_full_name()] = 's3://bucket/t'
+        table = CatalogFactory.create(options).get_table(table.identifier)
         with patch.object(catalog_server, '_table_snapshot_handle',
                           return_value=catalog_server._mock_response(reply, 200)):
             first = native_plan(table)

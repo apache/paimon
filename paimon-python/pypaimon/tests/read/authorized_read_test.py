@@ -383,15 +383,8 @@ def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_pat
                     'fuse.mode': mode, 'fuse.validation-mode': 'none', 'data-token.enabled': 'true'})
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
-    original_response = server.mock_table
-
-    def mounted_response(*args, **kwargs):
-        response = original_response(*args, **kwargs)
-        response.path = remote
-        return response
-
-    with patch.object(server, 'mock_table', side_effect=mounted_response), \
-            patch.object(server, '_table_token_handle', side_effect=AssertionError('FUSE must not request tokens')):
+    server.table_path_overrides[table.identifier.get_full_name()] = remote
+    with patch.object(server, '_table_token_handle', side_effect=AssertionError('FUSE must not request tokens')):
         table = CatalogFactory.create(options).get_table(table.identifier)
         assert _read(table, ['id']).to_pylist() == [{'id': 2}]
 
