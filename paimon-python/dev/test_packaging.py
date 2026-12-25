@@ -197,6 +197,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/native/file_table.py",
             "pypaimon/execution/native/metadata.py",
             "pypaimon/execution/native/read/table_read.py",
+            "pypaimon/execution/native/read/blob_batch.py",
             "pypaimon/execution/native/read/plan.py",
             "pypaimon/execution/native/read/system_table.py",
             "pypaimon/execution/native/read/vindex_reader.py",

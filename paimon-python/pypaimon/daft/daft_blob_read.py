@@ -25,10 +25,10 @@ from typing import BinaryIO, Dict
 
 
 @lru_cache(maxsize=16)
-def _get_file_io(catalog_key: tuple, table: str):
+def _get_table(catalog_key: tuple, table: str):
     from pypaimon.catalog.catalog_factory import CatalogFactory
     catalog_options = dict(catalog_key)
-    return CatalogFactory.create(catalog_options).get_table(table).file_io
+    return CatalogFactory.create(catalog_options).get_table(table)
 
 
 def _cache_key(catalog_options: Dict[str, str]) -> tuple:
@@ -59,10 +59,13 @@ def _resolve_file_range(file, pos_field=None, size_field=None):
 
 def open_blob(file, catalog_options: Dict[str, str], table: str) -> BinaryIO:
     """Open a Daft ``File`` as a seekable stream via pypaimon's FileIO."""
-    from pypaimon.table.row.blob import OffsetInputStream
+    from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream
+    from pypaimon.table.rust_table import RustTable
     path, offset, length = _resolve_file_range(file)
-    fio = _get_file_io(_cache_key(catalog_options), table)
-    stream = fio.new_input_stream(path)
+    source = _get_table(_cache_key(catalog_options), table)
+    if isinstance(source, RustTable):
+        return source._native_table().open_blob(BlobDescriptor(path, offset, length).serialize())
+    stream = source.file_io.new_input_stream(path)
     try:
         return OffsetInputStream(stream, offset, length)
     except Exception:
@@ -94,9 +97,18 @@ def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concur
             ranges = [None if f is None else _resolve_file_range(f, pos_field, size_field)
                       for f in files.to_pylist()]
 
-        fio = _get_file_io(_cache_key(catalog_options), table)
-        # Build Arrow from shared views without intermediate BLOB copies.
-        views = fio.read_ranges_coalesced_views(ranges, max_concurrency)
-        return pa.array(views, type=pa.binary())
+        from pypaimon.table.rust_table import RustTable
+        source = _get_table(_cache_key(catalog_options), table)
+        if isinstance(source, RustTable):
+            from pypaimon.execution.native.read.blob_batch import read_descriptors
+            from pypaimon.table.row.blob import BlobDescriptor
+            descriptors = [
+                None if item is None or None in item else BlobDescriptor(*item).serialize()
+                for item in ranges
+            ]
+            values = read_descriptors(source, descriptors, max_concurrency)
+        else:
+            values = source.file_io.read_ranges_coalesced_views(ranges, max_concurrency)
+        return pa.array(values, type=pa.binary())
 
     return _read_blobs(column)

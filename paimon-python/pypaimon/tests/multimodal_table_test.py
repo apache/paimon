@@ -1801,6 +1801,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(external_path, store.head_object("videos/1").descriptor.uri)
         self.assertEqual(data, store.get_object("videos/2").read())
 
+    @pytest.mark.python_read
     def test_blob_store_managed_object_reads_through_fuse_file_io(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.filesystem.local_file_io import FuseLocalFileIO
@@ -3190,7 +3191,7 @@ class MultimodalTableTest(unittest.TestCase):
             stream.close()
             self.assertEqual([True], closed)
 
-            for method in ("ScanQuery._fetch_bodies", "_select_arrow_columns"):
+            for method in ("fetch_blob_bodies", "_select_arrow_columns"):
                 with self.subTest(method=method):
                     closed.clear()
                     query = table.scan()
@@ -3574,7 +3575,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     def test_fetch_bodies_decodes_descriptor_inline_and_null(self):
         # Cells may be descriptor bytes (incl. -1 read-to-EOF), inline bytes, or null.
-        from pypaimon.multimodal.query import ScanQuery
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.common.file_io import FileIO
         from pypaimon.table.row.blob import BlobDescriptor
         data = bytes(range(64))
@@ -3588,7 +3589,7 @@ class MultimodalTableTest(unittest.TestCase):
             b"raw-inline-bytes",
             None,
         ]
-        bodies = ScanQuery._fetch_bodies(
+        bodies = fetch_blob_bodies(
             file_io, {"image": cells}, ["image"], 4)
         self.assertEqual(
             [data, data[10:18], b"raw-inline-bytes", None], bodies["image"])
@@ -3597,7 +3598,7 @@ class MultimodalTableTest(unittest.TestCase):
         # Blobs must be read through file_io.read_ranges_coalesced (which carries the
         # resolved DLF/OSS token), never via uri_reader_factory -- that would rebuild a
         # FileIO from the raw catalog options and fail in DLF data-token mode.
-        from pypaimon.multimodal.query import ScanQuery
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobDescriptor
 
         class _FakeIO:
@@ -3609,7 +3610,7 @@ class MultimodalTableTest(unittest.TestCase):
                 return [None if r is None else b"BODY:" + r[0].encode() for r in ranges]
 
         cells = [BlobDescriptor("oss://bucket/x", 4, 10).serialize(), b"inline-blob", None]
-        bodies = ScanQuery._fetch_bodies(_FakeIO(), {"img": cells}, ["img"], 8)
+        bodies = fetch_blob_bodies(_FakeIO(), {"img": cells}, ["img"], 8)
         self.assertEqual([b"BODY:oss://bucket/x", b"inline-blob", None], bodies["img"])
 
     def test_fetch_bodies_coalesces_mixed_array_map_and_scalar_blobs(self):
@@ -3640,11 +3641,11 @@ class MultimodalTableTest(unittest.TestCase):
         }, bodies)
 
     def test_fetch_bodies_rejects_unresolved_blob_view(self):
-        from pypaimon.multimodal.query import ScanQuery
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobViewStruct
         view_bytes = BlobViewStruct("db.tbl", 1, 2).serialize()
         with self.assertRaisesRegex(ValueError, "blob-view"):
-            ScanQuery._fetch_bodies(None, {"image": [view_bytes]}, ["image"], 4)
+            fetch_blob_bodies(None, {"image": [view_bytes]}, ["image"], 4)
 
     def test_scan_does_not_expose_pre_filter(self):
         users = self.conn.create_table(

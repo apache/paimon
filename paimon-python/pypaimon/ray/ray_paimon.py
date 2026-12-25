@@ -200,7 +200,7 @@ def map_with_blobs(
 
     resolved_file_io = file_io
     if resolved_file_io is None:
-        resolved_file_io = getattr(dataset, "_paimon_blob_file_io", None)
+        resolved_file_io = getattr(dataset, "_paimon_blob_table", None)
     if resolved_file_io is None:
         raise ValueError(
             "map_with_blobs requires a FileIO. Use table.scan().to_ray() or "
