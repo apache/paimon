@@ -1044,7 +1044,13 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table = self.catalog.get_table(
             f'default.mixed_test_append_tablej_{file_format}_gz')
         read_builder = table.new_read_builder()
-        result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
+        splits = read_builder.new_scan().plan().splits()
+        reader = read_builder.new_read()
+        if not table.options.native_enabled():
+            with self.assertRaisesRegex(NotImplementedError, f"Reading '{file_format}' format is not yet supported"):
+                reader.to_arrow(splits)
+            return
+        result = reader.to_arrow(splits)
         self.assertEqual(table_sort_by(result, 'id').to_pydict(), {
             'id': [1, 2, 3],
             'name': ['Apple', 'Banana', 'Carrot'],
