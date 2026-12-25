@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.read
 
 import org.apache.paimon.partition.PartitionPredicate
+import org.apache.paimon.predicate.PredicateVisitor
 import org.apache.paimon.spark.{PaimonInputPartition, SparkFilterConverter}
 import org.apache.paimon.table.source.{ReadBuilder, Split}
 
@@ -76,19 +77,24 @@ trait PaimonSupportsRuntimeFiltering extends BaseScan with SupportsRuntimeFilter
   override def filter(filters: Array[Filter]): Unit = {
     val partitionType = table.rowType().project(table.partitionKeys())
     val converter = new SparkFilterConverter(partitionType)
-    val runtimePartitionFilters = filters.toSeq
-      .map(converter.convertIgnoreFailure)
-      .filter(_ != null)
-      .map(PartitionPredicate.fromPredicate(partitionType, _))
+    val converted = filters.toSeq.map(converter.convertIgnoreFailure).filter(_ != null)
+    val runtimePartitionFilters = converted.map(PartitionPredicate.fromPredicate(partitionType, _))
     if (runtimePartitionFilters.nonEmpty) {
       synchronized {
         appendRuntimePartitionFilters(runtimePartitionFilters)
         // Build a fresh ReadBuilder instead of mutating the previous instance in place:
         // batches already handed out (Spark AQE stage-cache keys) alias that instance.
         _readBuilder = buildReadBuilder(pushedPartitionFilters ++ pushedRuntimePartitionFilters)
-        // set inputPartitions null to trigger to get the new splits.
         _inputPartitions = null
-        _inputSplits = null
+        // Filter the planned splits rather than plan again: a new plan would read the latest
+        // snapshot, which can differ from the snapshot the other scans of the query read.
+        _inputSplits = Option(_inputSplits)
+          .flatMap(
+            RuntimeFilteredSplits.filter(
+              _,
+              PartitionPredicate.and(runtimePartitionFilters.asJava),
+              converted.flatMap(PredicateVisitor.collectFieldNames(_).asScala).toSet))
+          .orNull
       }
     }
   }
