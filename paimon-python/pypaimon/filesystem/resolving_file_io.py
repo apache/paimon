@@ -48,8 +48,10 @@ class ResolvingFileIO(FileIO):
         cache_key = self._cache_key(path)
         fileio = self._fileio_cache.get(cache_key)
         if fileio is None:
-            fileio = FileIO.get(path, self._options)
-            self._fileio_cache[cache_key] = fileio
+            created = FileIO.get(path, self._options)
+            fileio = self._fileio_cache.setdefault(cache_key, created)
+            if fileio is not created:
+                created.close()
         return fileio
 
     @property
